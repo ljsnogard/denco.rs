@@ -4,5 +4,6 @@ pub mod arena;
 pub mod driver;
 pub mod mini_json;
 pub mod mini_mp;
+pub mod layered_core;
 pub mod step_core;
 pub mod stream_core;
