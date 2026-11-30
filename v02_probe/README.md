@@ -22,6 +22,19 @@ RUSTDOCFLAGS="-D warnings" cargo doc --offline --no-deps
 
 需要 nightly（`allocator_ext` / `btreemap_alloc` 等）。
 
+## 显式 Step 状态机
+
+`app/src/step_core.rs` 是 sans-io 形状的核心：
+
+```rust
+DecodeMachine::step(&mut self, input: &[u8]) -> DecodeStep<T>  // Done / NeedMore
+EncodeMachine::step(&mut self, output: &mut [u8]) -> EncodeStep // Done / NeedOutput
+```
+
+`tests/step_.rs`：`std::io` 每次 1 字节、buffex ring 容量 1，同一个
+`StreamUserEncoder` / `StreamUserDecoder` 完成往返；并手动验证
+`NeedMore` → `Done`。
+
 ## 1 字节缓冲
 
 整值 `Encode`/`Decode` 的 `Output`/`Input` 是连续窗口，要求缓冲容纳完整值；
