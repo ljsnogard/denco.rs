@@ -120,13 +120,30 @@ impl fmt::Display for EncodeError {
 
 impl std::error::Error for EncodeError {}
 
+/// 结构体在格式层的表示方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StructMode {
+    /// 带字段名的 map / object。
+    Named,
+    /// 不带字段名的位置数组 / tuple。
+    Positional,
+}
+
 /// 格式层：只把小 token 写进 `TokenBuf`，不接触 IO、不持有输出缓冲。
 pub trait FormatEncode {
-    /// 写 map header。
-    fn map_header(&mut self, token: &mut TokenBuf, len: usize) -> Result<(), FormatError>;
+    /// 当前结构体表示方式。
+    fn struct_mode(&self) -> StructMode;
 
-    /// 写字段名（包含格式自己的键分隔符）。
-    fn field_name(&mut self, token: &mut TokenBuf, name: &str) -> Result<(), FormatError>;
+    /// 写结构头：Named 写 map 头，Positional 写 array 头。
+    fn struct_header(&mut self, token: &mut TokenBuf, len: usize) -> Result<(), FormatError>;
+
+    /// 写字段头：Named 写字段名（含键分隔符），Positional 不写任何字节。
+    fn field_header(
+        &mut self,
+        token: &mut TokenBuf,
+        index: usize,
+        name: &str,
+    ) -> Result<(), FormatError>;
 
     /// 写无符号整数。
     fn u64(&mut self, token: &mut TokenBuf, value: u64) -> Result<(), FormatError>;
@@ -137,30 +154,73 @@ pub trait FormatEncode {
     /// 写序列头。
     fn seq_header(&mut self, token: &mut TokenBuf, len: usize) -> Result<(), FormatError>;
 
-    /// 写 map 收尾。
-    fn end_map(&mut self, token: &mut TokenBuf) -> Result<(), FormatError>;
+    /// 写结构尾（map 的 `}` 等；MessagePack 为空）。
+    fn end_struct(&mut self, token: &mut TokenBuf) -> Result<(), FormatError>;
 }
 
 /// MessagePack 格式编码器。
-pub struct MpFormat;
+pub struct MpFormat {
+    mode_: StructMode,
+}
+
+impl MpFormat {
+    /// 带字段名。
+    pub fn named() -> Self {
+        Self {
+            mode_: StructMode::Named,
+        }
+    }
+
+    /// 不带字段名的位置数组。
+    pub fn positional() -> Self {
+        Self {
+            mode_: StructMode::Positional,
+        }
+    }
+
+    /// 指定模式。
+    pub fn new(mode: StructMode) -> Self {
+        Self { mode_: mode }
+    }
+}
+
+impl Default for MpFormat {
+    fn default() -> Self {
+        Self::positional()
+    }
+}
 
 impl FormatEncode for MpFormat {
-    fn map_header(&mut self, token: &mut TokenBuf, len: usize) -> Result<(), FormatError> {
+    fn struct_mode(&self) -> StructMode {
+        self.mode_
+    }
+
+    fn struct_header(&mut self, token: &mut TokenBuf, len: usize) -> Result<(), FormatError> {
         if len > 0x0f {
-            return Err(FormatError::new("probe only supports maps up to 15 entries"));
+            return Err(FormatError::new("probe only supports structs up to 15 fields"));
         }
         token.clear_();
-        token.push_(0x80 | len as u8);
+        token.push_(match self.mode_ {
+            StructMode::Named => 0x80 | len as u8,
+            StructMode::Positional => 0x90 | len as u8,
+        });
         Ok(())
     }
 
-    fn field_name(&mut self, token: &mut TokenBuf, name: &str) -> Result<(), FormatError> {
-        if name.len() > 0x1f {
-            return Err(FormatError::new("probe only supports short field names"));
-        }
+    fn field_header(
+        &mut self,
+        token: &mut TokenBuf,
+        _index: usize,
+        name: &str,
+    ) -> Result<(), FormatError> {
         token.clear_();
-        token.push_(0xa0 | name.len() as u8);
-        token.extend_(name.as_bytes());
+        if self.mode_ == StructMode::Named {
+            if name.len() > 0x1f {
+                return Err(FormatError::new("probe only supports short field names"));
+            }
+            token.push_(0xa0 | name.len() as u8);
+            token.extend_(name.as_bytes());
+        }
         Ok(())
     }
 
@@ -209,7 +269,7 @@ impl FormatEncode for MpFormat {
         Ok(())
     }
 
-    fn end_map(&mut self, token: &mut TokenBuf) -> Result<(), FormatError> {
+    fn end_struct(&mut self, token: &mut TokenBuf) -> Result<(), FormatError> {
         token.clear_();
         Ok(())
     }
@@ -263,6 +323,11 @@ impl<'a, F: FormatEncode> EncodeCtx<'a, F> {
     /// 当前是否还有未写完的 token。
     pub fn has_pending_token(&self) -> bool {
         self.token_position_ < self.token_.len()
+    }
+
+    /// 当前格式的结构体表示方式。
+    pub fn struct_mode(&self) -> StructMode {
+        self.format_.struct_mode()
     }
 
     /// 清空当前 token（下个阶段会写新 token）。
@@ -530,36 +595,62 @@ pub struct User {
     pub tags: Vec<u32>,
 }
 
-/// `User` 的字段阶段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum UserStage {
-    MapHeader,
-    KeyId,
-    Id,
-    KeyName,
-    Name,
-    KeyTags,
-    Tags,
-    EndMap,
+    StructHeader,
+    Field,
+    EndStruct,
     Done,
 }
 
-/// derive 会生成的 `User` 编码状态机：字段索引 + 每个字段的子状态。
+enum UserFieldState<'a> {
+    Id(U64State),
+    Name(StrState<'a>),
+    Tags(U32SliceState<'a>),
+}
+
+/// derive 会生成的 `User` 编码状态机：结构头 + 字段(索引/子状态) + 结构尾。
+///
+/// 字段名不是独立阶段：`FormatEncode::field_header` 决定 Named 模式写名字、
+/// Positional 模式写 0 字节。因此同一份状态机同时支持 map 与 tuple 表示。
 pub struct UserState<'a> {
+    value_: &'a User,
     stage_: UserStage,
-    id_state_: U64State,
-    name_state_: StrState<'a>,
-    tags_state_: U32SliceState<'a>,
+    field_index_: usize,
+    field_header_ready_: bool,
+    field_state_: UserFieldState<'a>,
 }
 
 impl<'a> UserState<'a> {
     /// 从 `User` 构造；对应 derive 生成的 `start()`。
     pub fn new(value: &'a User) -> Self {
         Self {
-            stage_: UserStage::MapHeader,
-            id_state_: U64State::new(value.id),
-            name_state_: StrState::new(&value.name),
-            tags_state_: U32SliceState::new(&value.tags),
+            value_: value,
+            stage_: UserStage::StructHeader,
+            field_index_: 0,
+            field_header_ready_: false,
+            field_state_: UserFieldState::Id(U64State::new(value.id)),
         }
+    }
+
+    fn field_name_(&self) -> &'static str {
+        match self.field_index_ {
+            0 => "id",
+            1 => "name",
+            2 => "tags",
+            _ => unreachable!("User has exactly three fields"),
+        }
+    }
+
+    fn start_field_(&mut self, index: usize) {
+        self.field_index_ = index;
+        self.field_header_ready_ = false;
+        self.field_state_ = match index {
+            0 => UserFieldState::Id(U64State::new(self.value_.id)),
+            1 => UserFieldState::Name(StrState::new(&self.value_.name)),
+            2 => UserFieldState::Tags(U32SliceState::new(&self.value_.tags)),
+            _ => unreachable!("User has exactly three fields"),
+        };
     }
 }
 
@@ -584,13 +675,14 @@ impl EncodeState for UserState<'_> {
                 });
             }
             match self.stage_ {
-                UserStage::MapHeader => {
+                UserStage::StructHeader => {
                     if !context.has_pending_token() {
-                        context.set_token(|format, token| format.map_header(token, 3))?;
+                        context.set_token(|format, token| format.struct_header(token, 3))?;
                     }
                     written += context.flush_token(&mut out[written..]);
                     if context.token_done() {
-                        self.stage_ = UserStage::KeyId;
+                        self.start_field_(0);
+                        self.stage_ = UserStage::Field;
                     } else {
                         return Ok(EncodeStep::NeedOutput {
                             written,
@@ -598,87 +690,50 @@ impl EncodeState for UserState<'_> {
                         });
                     }
                 }
-                UserStage::KeyId => {
-                    if !context.has_pending_token() {
-                        context.set_token(|format, token| format.field_name(token, "id"))?;
+                UserStage::Field => {
+                    if !self.field_header_ready_ {
+                        if !context.has_pending_token() {
+                            let index = self.field_index_;
+                            let name = self.field_name_();
+                            context.set_token(|format, token| {
+                                format.field_header(token, index, name)
+                            })?;
+                        }
+                        written += context.flush_token(&mut out[written..]);
+                        if !context.token_done() {
+                            return Ok(EncodeStep::NeedOutput {
+                                written,
+                                hint: 1,
+                            });
+                        }
+                        self.field_header_ready_ = true;
                     }
-                    written += context.flush_token(&mut out[written..]);
-                    if context.token_done() {
-                        self.stage_ = UserStage::Id;
-                    } else {
-                        return Ok(EncodeStep::NeedOutput {
-                            written,
-                            hint: 1,
-                        });
-                    }
-                }
-                UserStage::Id => match self.id_state_.step(context, &mut out[written..])? {
-                    EncodeStep::Done { written: count } => {
-                        written += count;
-                        self.stage_ = UserStage::KeyName;
-                    }
-                    EncodeStep::NeedOutput { written: count, .. } => {
-                        return Ok(EncodeStep::NeedOutput {
-                            written: written + count,
-                            hint: 1,
-                        });
-                    }
-                },
-                UserStage::KeyName => {
-                    if !context.has_pending_token() {
-                        context.set_token(|format, token| format.field_name(token, "name"))?;
-                    }
-                    written += context.flush_token(&mut out[written..]);
-                    if context.token_done() {
-                        self.stage_ = UserStage::Name;
-                    } else {
-                        return Ok(EncodeStep::NeedOutput {
-                            written,
-                            hint: 1,
-                        });
-                    }
-                }
-                UserStage::Name => match self.name_state_.step(context, &mut out[written..])? {
-                    EncodeStep::Done { written: count } => {
-                        written += count;
-                        self.stage_ = UserStage::KeyTags;
-                    }
-                    EncodeStep::NeedOutput { written: count, .. } => {
-                        return Ok(EncodeStep::NeedOutput {
-                            written: written + count,
-                            hint: 1,
-                        });
-                    }
-                },
-                UserStage::KeyTags => {
-                    if !context.has_pending_token() {
-                        context.set_token(|format, token| format.field_name(token, "tags"))?;
-                    }
-                    written += context.flush_token(&mut out[written..]);
-                    if context.token_done() {
-                        self.stage_ = UserStage::Tags;
-                    } else {
-                        return Ok(EncodeStep::NeedOutput {
-                            written,
-                            hint: 1,
-                        });
+                    let step = match &mut self.field_state_ {
+                        UserFieldState::Id(state) => state.step(context, &mut out[written..])?,
+                        UserFieldState::Name(state) => state.step(context, &mut out[written..])?,
+                        UserFieldState::Tags(state) => state.step(context, &mut out[written..])?,
+                    };
+                    match step {
+                        EncodeStep::Done { written: count } => {
+                            written += count;
+                            let next = self.field_index_ + 1;
+                            if next == 3 {
+                                self.stage_ = UserStage::EndStruct;
+                            } else {
+                                self.start_field_(next);
+                            }
+                        }
+                        EncodeStep::NeedOutput { written: count, .. } => {
+                            return Ok(EncodeStep::NeedOutput {
+                                written: written + count,
+                                hint: 1,
+                            });
+                        }
                     }
                 }
-                UserStage::Tags => match self.tags_state_.step(context, &mut out[written..])? {
-                    EncodeStep::Done { written: count } => {
-                        written += count;
-                        self.stage_ = UserStage::EndMap;
-                    }
-                    EncodeStep::NeedOutput { written: count, .. } => {
-                        return Ok(EncodeStep::NeedOutput {
-                            written: written + count,
-                            hint: 1,
-                        });
-                    }
-                },
-                UserStage::EndMap => {
+                UserStage::EndStruct => {
                     if !context.has_pending_token() {
-                        context.set_token(|format, token| format.end_map(token))?;
+                        context.set_token(|format, token| format.end_struct(token))?;
                     }
                     written += context.flush_token(&mut out[written..]);
                     if context.token_done() {

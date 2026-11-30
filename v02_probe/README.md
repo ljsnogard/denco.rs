@@ -28,8 +28,10 @@ RUSTDOCFLAGS="-D warnings" cargo doc --offline --no-deps
 
 - `UserState`：字段索引 + `U64State` / `StrState` / `U32SliceState` 子状态；
 - `FormatEncode` / `MpFormat` / `TokenBuf`：格式层只写完整小 token，不碰 IO；
+  `MpFormat::named()` / `MpFormat::positional()` 控制字段名是否写入；
 - `EncodeCtx`：格式 + token 缓冲；`step` 从驱动借 `&mut [u8]`；
-- `tests/layered_.rs`：1 字节 `std::io` 与 buffex ring 容量 1 的端到端编码。
+- `tests/layered_.rs`：1 字节 `std::io`、buffex ring 容量 1、Named/Positional
+  两种结构体表示的端到端编码。
 
 ## 显式 Step 状态机
 

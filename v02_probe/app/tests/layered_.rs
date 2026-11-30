@@ -33,7 +33,7 @@ fn sample_() -> v02_app::layered_core::User {
 fn layered_encode_one_byte_output_() {
     let value = sample_();
     let mut bytes = Vec::new();
-    encode_sync(&value, &mut MpFormat, &mut Cursor::new(&mut bytes), 1)
+    encode_sync(&value, &mut MpFormat::named(), &mut Cursor::new(&mut bytes), 1)
         .expect("1 字节输出应当成功");
     let decoded = v02_app::step_core::decode_sync(
         &mut StreamUserDecoder::new(),
@@ -63,14 +63,14 @@ fn layered_encode_one_byte_output_() {
 async fn layered_encode_buffex_one_byte_() {
     let value = sample_();
     let mut sync_bytes = Vec::new();
-    encode_sync(&value, &mut MpFormat, &mut Cursor::new(&mut sync_bytes), 1)
+    encode_sync(&value, &mut MpFormat::positional(), &mut Cursor::new(&mut sync_bytes), 1)
         .expect("同步编码应当成功");
 
     let (write_device, mut read_device) = tokio::io::duplex(64 * 1024);
     let writer = BuffWrite::<_, DefaultAllocConfig>::try_new(write_device, 1, DefaultAllocConfig)
         .expect("容量 1 的 buffex 写端应当合法");
     let mut writer = BuffexWriter::new(writer);
-    let mut format = MpFormat;
+    let mut format = MpFormat::positional();
     let mut context = EncodeCtx::new(&mut format);
     let mut state = UserState::new(&value);
     let mut out = [0u8; 1];
@@ -115,4 +115,63 @@ async fn write_all_<W: ByteWrite>(writer: &mut W, bytes: &[u8]) {
         assert!(moved > 0, "buffex write 不应零进展");
         remaining = &remaining[moved..];
     }
+}
+
+
+/// 测试同一份字段状态机支持 Named 与 Positional 两种结构体表示。
+/// Test that one field state machine supports both named and positional
+/// struct representations.
+///
+/// - 测试目标 / Goal：字段名不是状态机阶段；`FormatEncode::field_header` 在
+///   Positional 模式写 0 字节，在 Named 模式写字段名。解码器根据结构头
+///   (`0x83` map / `0x93` array) 自动选择按名或按位置。
+/// - 手段 / Method：分别用 `MpFormat::named()` / `MpFormat::positional()`
+///   编码同一个 `User`，再用同一个 `StreamUserDecoder` 解码。
+/// - 判断 / Assert：两种模式都能解回原值；首字节分别为 map/array 头。
+#[test]
+fn layered_named_and_positional_modes_() {
+    let value = sample_();
+
+    let mut named = Vec::new();
+    encode_sync(&value, &mut MpFormat::named(), &mut Cursor::new(&mut named), 1)
+        .expect("named 编码应当成功");
+    assert_eq!(named[0], 0x83, "Named 应当写 map 头");
+    let named_value = v02_app::step_core::decode_sync(
+        &mut StreamUserDecoder::new(),
+        &mut Cursor::new(&named),
+        1,
+    )
+    .expect("named 解码应当成功");
+    assert_eq!(
+        named_value,
+        StreamUser {
+            id: value.id,
+            name: value.name.clone(),
+            tags: value.tags.clone(),
+        }
+    );
+
+    let mut positional = Vec::new();
+    encode_sync(
+        &value,
+        &mut MpFormat::positional(),
+        &mut Cursor::new(&mut positional),
+        1,
+    )
+    .expect("positional 编码应当成功");
+    assert_eq!(positional[0], 0x93, "Positional 应当写 array 头");
+    let positional_value = v02_app::step_core::decode_sync(
+        &mut StreamUserDecoder::new(),
+        &mut Cursor::new(&positional),
+        1,
+    )
+    .expect("positional 解码应当成功");
+    assert_eq!(
+        positional_value,
+        StreamUser {
+            id: value.id,
+            name: value.name.clone(),
+            tags: value.tags.clone(),
+        }
+    );
 }

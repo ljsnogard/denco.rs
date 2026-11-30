@@ -300,7 +300,7 @@ impl EncodeMachine for StreamUserEncoder<'_> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DecodeStage {
-    MapHeader,
+    StructHeader,
     Key,
     Id,
     Name,
@@ -364,11 +364,13 @@ fn parse_str_(input: &[u8]) -> Option<(String, usize)> {
 
 /// `StreamUser` 的解码状态机。
 ///
-/// 字段级进度保存在 `stage_`；输入按需缓存在 `buffer_`。当某个字段尚未完整时，
-/// 状态机返回 `NeedMore`，下次从同一字段继续解析。
+/// 结构头 `0x83` 表示带字段名的 map，`0x93` 表示位置数组；状态机据此选择
+/// 按名匹配或按声明顺序匹配。字段级进度保存在 `stage_`，输入按需缓存在
+/// `buffer_`；字段未完整时返回 `NeedMore`，下次从同一字段继续。
 pub struct StreamUserDecoder {
     buffer_: Vec<u8>,
     stage_: DecodeStage,
+    named_: bool,
     id_: Option<u64>,
     name_: Option<String>,
     tags_: Vec<u32>,
@@ -381,7 +383,8 @@ impl StreamUserDecoder {
     pub fn new() -> Self {
         Self {
             buffer_: Vec::new(),
-            stage_: DecodeStage::MapHeader,
+            stage_: DecodeStage::StructHeader,
+            named_: false,
             id_: None,
             name_: None,
             tags_: Vec::new(),
@@ -412,15 +415,26 @@ impl DecodeMachine for StreamUserDecoder {
         let mut position = 0usize;
         loop {
             match self.stage_ {
-                DecodeStage::MapHeader => {
+                DecodeStage::StructHeader => {
                     let Some(&tag) = self.buffer_.get(position) else {
                         return self.need_more_(input.len());
                     };
-                    if tag != 0x83 {
-                        return Err(StepError::new("expected a 3-field map"));
-                    }
                     position += 1;
-                    self.stage_ = DecodeStage::Key;
+                    match tag {
+                        0x83 => {
+                            self.named_ = true;
+                            self.stage_ = DecodeStage::Key;
+                        }
+                        0x93 => {
+                            self.named_ = false;
+                            self.stage_ = DecodeStage::Id;
+                        }
+                        _ => {
+                            return Err(StepError::new(
+                                "expected a 3-field map or array",
+                            ))
+                        }
+                    }
                 }
                 DecodeStage::Key => {
                     let Some((key, used)) = parse_str_(&self.buffer_[position..]) else {
@@ -442,7 +456,11 @@ impl DecodeMachine for StreamUserDecoder {
                     };
                     position += used;
                     self.id_ = Some(value);
-                    self.stage_ = DecodeStage::Key;
+                    self.stage_ = if self.named_ {
+                        DecodeStage::Key
+                    } else {
+                        DecodeStage::Name
+                    };
                 }
                 DecodeStage::Name => {
                     let Some((value, used)) = parse_str_(&self.buffer_[position..]) else {
@@ -451,7 +469,11 @@ impl DecodeMachine for StreamUserDecoder {
                     };
                     position += used;
                     self.name_ = Some(value);
-                    self.stage_ = DecodeStage::Key;
+                    self.stage_ = if self.named_ {
+                        DecodeStage::Key
+                    } else {
+                        DecodeStage::TagsHeader
+                    };
                 }
                 DecodeStage::TagsHeader => {
                     let Some(&tag) = self.buffer_.get(position) else {
