@@ -33,6 +33,17 @@ RUSTDOCFLAGS="-D warnings" cargo doc --offline --no-deps
 - `tests/layered_.rs`：1 字节 `std::io`、buffex ring 容量 1、Named/Positional
   两种结构体表示的端到端编码。
 
+## 解码
+
+`app/src/decode_core.rs` 修正了 decode 的三个问题：
+
+- `DecodeStep::Done` 不携带值；`DecodeState::finish()` 返回 `Output` 句柄；
+- 格式操作 `NeedMore { consumed }` 可消费部分字节，1 字节 ring 可用；
+- `DecodeCtx` 只持有固定字段名 scratch，不保存输入字节流；字符串边解边写目标。
+
+`tests/decode_.rs`：Named/Positional 1 字节解码、`NeedMore.consumed > 0`、
+buffex ring 容量 1 异步解码。
+
 ## 显式 Step 状态机
 
 `app/src/step_core.rs` 是 sans-io 形状的核心：
