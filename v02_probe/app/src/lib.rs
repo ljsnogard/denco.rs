@@ -4,3 +4,4 @@ pub mod arena;
 pub mod driver;
 pub mod mini_json;
 pub mod mini_mp;
+pub mod stream_core;

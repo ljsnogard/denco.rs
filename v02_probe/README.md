@@ -22,6 +22,16 @@ RUSTDOCFLAGS="-D warnings" cargo doc --offline --no-deps
 
 需要 nightly（`allocator_ext` / `btreemap_alloc` 等）。
 
+## 1 字节缓冲
+
+整值 `Encode`/`Decode` 的 `Output`/`Input` 是连续窗口，要求缓冲容纳完整值；
+它只是快路径，不是 0.2 的唯一核心。`app/src/stream_core.rs` 提供
+`ByteWrite`/`ByteRead` + `StreamEncode`/`StreamDecode`，每步只处理 sink/source
+接受的片段：
+
+- `tests/stream_.rs`：`std::io` 每次 1 字节、buffex ring 容量 1，二者都完成往返；
+- `tests/buffex_.rs`：整值快路径 + buffex 段搬运的对照。
+
 ## 同步/异步如何共用核心
 
 - 同步：`to_frame`（核心 `MpEncoder`）→ `write_frame_sync`（`std::io::Write`）；
