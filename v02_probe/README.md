@@ -22,6 +22,17 @@ RUSTDOCFLAGS="-D warnings" cargo doc --offline --no-deps
 
 需要 nightly（`allocator_ext` / `btreemap_alloc` 等）。
 
+## 同步/异步如何共用核心
+
+- 同步：`to_frame`（核心 `MpEncoder`）→ `write_frame_sync`（`std::io::Write`）；
+  `read_frame_sync`（`std::io::Read`）→ `from_frame`（核心 `MpDecoder`）。
+- 异步：`to_frame`（同一核心）→ `buffex_tokio_adapt::BuffWrite::write_async`
+  借段写出；`BuffRead::read_async` 借段读入 → `from_slice` / `from_frame`
+  （同—核心）。
+
+可直接看 [`app/tests/buffex_.rs`](app/tests/buffex_.rs) 与报告 §6.2。
+异步驱动测试用 path dev-dependency 引用同级的 `../buffex.rs` 仓库。
+
 ## 限制
 
 - 这是 API 形状探针，不是生产实现：

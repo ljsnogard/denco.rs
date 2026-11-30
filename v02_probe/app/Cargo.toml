@@ -13,3 +13,6 @@ bumplist_alloc = { path = "../../../bumplist_alloc.rs" }
 
 [dev-dependencies]
 v02_derive = { path = "../derive" }
+abs_buff = { path = "../../../buffex.rs/abs_buff" }
+buffex_tokio_adapt = { path = "../../../buffex.rs/buffex_tokio_adapt" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util", "time"] }
