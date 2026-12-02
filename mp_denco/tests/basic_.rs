@@ -1,0 +1,281 @@
+//! MessagePack 基础类型的编解码集成测试。
+
+use core::fmt;
+
+use abs_denco::{
+    de::{
+        DecodeMachineStatus, TrBorrowingDecodeMachine, TrBorrowingDecoder, TrDecodeError,
+        TrDecodeMachine, TrDecoder,
+    },
+    en::{EncodeMachineStatus, TrEncodeError, TrEncodeMachine, TrEncoder},
+};
+use mp_denco::{
+    MpDecodeKind,
+    de::{
+        MpBorrowingStrDecoder, MpBytesDecoder, MpStrDecoder, MpU64Decoder, MpVecU64Decoder,
+    },
+    en::{
+        MpBytesEncoder, MpStrEncoder, MpU64Encoder, MpVecU64Encoder,
+    },
+};
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 本地驱动
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+#[derive(Debug)]
+enum DriveError<TyErr> {
+    Machine(TyErr),
+    Stalled,
+    Incomplete,
+}
+
+impl<TyErr> fmt::Display for DriveError<TyErr>
+where
+    TyErr: fmt::Display,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Machine(err) => write!(f, "状态机错误：{err}"),
+            Self::Stalled => f.write_str("状态机在非空输入上没有推进"),
+            Self::Incomplete => f.write_str("状态机成功但解码器给不出结果"),
+        }
+    }
+}
+
+impl<TyErr> std::error::Error for DriveError<TyErr>
+where
+    TyErr: std::error::Error + 'static,
+{
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Machine(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+fn encode_to_vec_<E, T>(encoder: &mut E) -> Result<Vec<u8>, DriveError<E::Error>>
+where
+    E: TrEncoder<T>,
+    T: ?Sized,
+{
+    let mut machine = encoder.machine();
+    let mut out = Vec::new();
+    let mut buff = [0u8; 64];
+    loop {
+        match machine.feed(&mut buff) {
+            Ok(EncodeMachineStatus::Progress { written, needed: _ }) => {
+                out.extend_from_slice(&buff[..written]);
+            }
+            Ok(EncodeMachineStatus::Success { written, sum: _ }) => {
+                out.extend_from_slice(&buff[..written]);
+                return Ok(out);
+            }
+            Err(err) => {
+                let written = err.written();
+                if written > buff.len() {
+                    return Err(DriveError::Stalled);
+                }
+                out.extend_from_slice(&buff[..written]);
+                return Err(DriveError::Machine(err));
+            }
+        }
+    }
+}
+
+fn decode_from_slice_<D, T>(
+    mut decoder: D,
+    input: &[u8],
+) -> Result<D::Output, DriveError<D::Error>>
+where
+    D: TrDecoder<T>,
+    T: ?Sized,
+{
+    let mut machine = decoder.machine();
+    let mut offset = 0usize;
+    let outcome = loop {
+        let rest = &input[offset..];
+        match machine.feed(rest) {
+            Ok(DecodeMachineStatus::Progress { read, needed: _ }) => {
+                if read == 0 {
+                    break Err(DriveError::Stalled);
+                }
+                offset += read;
+            }
+            Ok(DecodeMachineStatus::Success { .. }) => break Ok(()),
+            Err(err) => {
+                break Err(DriveError::Machine(err));
+            }
+        }
+    };
+    drop(machine);
+    match outcome {
+        Ok(()) => decoder.try_into_output().map_err(|_| DriveError::Incomplete),
+        Err(err) => Err(err),
+    }
+}
+
+fn decode_borrowing_<'buf, D, T>(
+    mut decoder: D,
+    input: &'buf [u8],
+) -> Result<D::Output, DriveError<D::Error>>
+where
+    D: TrBorrowingDecoder<'buf, T>,
+    T: ?Sized,
+{
+    let mut machine = decoder.machine();
+    let mut offset = 0usize;
+    let outcome = loop {
+        let rest = &input[offset..];
+        match machine.feed(rest) {
+            Ok(DecodeMachineStatus::Progress { read, needed: _ }) => {
+                if read == 0 {
+                    break Err(DriveError::Stalled);
+                }
+                offset += read;
+            }
+            Ok(DecodeMachineStatus::Success { .. }) => break Ok(()),
+            Err(err) => {
+                break Err(DriveError::Machine(err));
+            }
+        }
+    };
+    drop(machine);
+    match outcome {
+        Ok(()) => decoder.try_into_output().map_err(|_| DriveError::Incomplete),
+        Err(err) => Err(err),
+    }
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 测试
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 验证 `u64` 的整数 tag 选择与往返。
+/// Verify the integer tag selection and round trip for `u64`.
+///
+/// - 测试目标 / Goal：`MpU64Encoder` 按值选择 positive fixint / uint8 / uint16 /
+///   uint32 / uint64，`MpU64Decoder` 能解回原值。
+///   / The encoder picks the right integer tag and the decoder round-trips it.
+/// - 测试手段 / Method：表驱动编码 0、127、128、300、70000、
+///   `0x1_0000_0000`、`u64::MAX`，比对字节并解码。
+///   / Table-drive the values, compare the bytes, and decode them.
+/// - 判定标准 / Criteria：每个值的编码字节与预期一致，解码结果等于原值。
+///   / Each encoded byte sequence matches the expectation and decodes back.
+#[test]
+fn round_trip_u64_tags_() {
+    let cases: &[(u64, &[u8])] = &[
+        (0, &[0x00]),
+        (127, &[0x7f]),
+        (128, &[0xcc, 0x80]),
+        (300, &[0xcd, 0x01, 0x2c]),
+        (70_000, &[0xce, 0x00, 0x01, 0x11, 0x70]),
+        (0x1_0000_0000, &[0xcf, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]),
+        (u64::MAX, &[0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+    ];
+
+    for (value, expected) in cases {
+        let mut encoder = MpU64Encoder::new(*value);
+        let encoded = encode_to_vec_(&mut encoder).unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(encoded.as_slice(), *expected, "值 {value} 的 tag 选择");
+        let decoded = decode_from_slice_(MpU64Decoder::new(), &encoded)
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(decoded, *value);
+    }
+}
+
+/// 验证 `str`、`[u8]`（bin）与 `[u64]`（array）的往返。
+/// Verify the round trip for `str`, `[u8]` (bin), and `[u64]` (array).
+///
+/// - 测试目标 / Goal：字符串、二进制、数组三类 tag 的编码与解码。
+///   / Encode/decode the str, bin, and array tag families.
+/// - 测试手段 / Method：编码 `"hello"`、`[1, 2, 3]`、`[1, 2, 3]`，比对字节并解回。
+///   / Encode `"hello"`, `[1, 2, 3]`, `[1, 2, 3]`, compare bytes, and decode.
+/// - 判定标准 / Criteria：编码前缀分别为 fixstr `0xa5`、bin8 `0xc4 0x03`、
+///   fixarray `0x93`，解码结果与原值相等。
+///   / The prefixes are fixstr `0xa5`, bin8 `0xc4 0x03`, fixarray `0x93`, and the
+///   decoded values equal the originals.
+#[test]
+fn round_trip_str_bin_and_array_() {
+    let mut encoder = MpStrEncoder::new("hello");
+    let encoded = encode_to_vec_(&mut encoder).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(encoded.as_slice(), b"\xa5hello");
+    let decoded = decode_from_slice_(MpStrDecoder::new(), &encoded)
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(decoded, "hello");
+
+    let mut encoder = MpBytesEncoder::new(&[1, 2, 3]);
+    let encoded = encode_to_vec_(&mut encoder).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(encoded.as_slice(), &[0xc4, 0x03, 1, 2, 3]);
+    let decoded = decode_from_slice_(MpBytesDecoder::new(), &encoded)
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(decoded, vec![1, 2, 3]);
+
+    let mut encoder = MpVecU64Encoder::new(&[1, 2, 3]);
+    let encoded = encode_to_vec_(&mut encoder).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(encoded.as_slice(), &[0x93, 1, 2, 3]);
+    let decoded = decode_from_slice_(MpVecU64Decoder::new(), &encoded)
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(decoded, vec![1, 2, 3]);
+}
+
+/// 验证零拷贝字符串解码器直接借用输入。
+/// Verify the zero-copy string decoder borrows the input directly.
+///
+/// - 测试目标 / Goal：`MpBorrowingStrDecoder` 的 `&str` 指向输入缓冲。
+///   / The borrowing decoder's `&str` points into the input buffer.
+/// - 测试手段 / Method：编码 `"hello"`，零拷贝解码并比较指针。
+///   / Encode `"hello"`, decode with the borrowing decoder, and compare pointers.
+/// - 判定标准 / Criteria：输出为 `"hello"`，且 `as_ptr()` 等于输入正文起点。
+///   / The output is `"hello"` and its pointer equals the body's start.
+#[test]
+fn zero_copy_str_borrows_input_() {
+    let mut encoder = MpStrEncoder::new("hello");
+    let encoded = encode_to_vec_(&mut encoder).unwrap_or_else(|err| panic!("{err}"));
+    let decoded = decode_borrowing_(MpBorrowingStrDecoder::new(), &encoded)
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(decoded, "hello");
+    assert_eq!(
+        decoded.as_ptr(),
+        encoded[1..].as_ptr(),
+        "零拷贝输出必须直接指向输入"
+    );
+}
+
+/// 验证 MessagePack 解码错误携带失败偏移与种类。
+/// Verify MessagePack decode errors carry offsets and kinds.
+///
+/// - 测试目标 / Goal：截断、非法 tag、非法 UTF-8 都通过 `TrDecodeError` 的
+///   `read` / `sum` 报告精确位置。
+///   / Truncation, invalid tags, and invalid UTF-8 all report precise offsets.
+/// - 测试手段 / Method：分别解码 `[0xce, 0x00]`、`[0xc1]`、`[0xa1, 0xff]`。
+///   / Decode the three malformed inputs.
+/// - 判定标准 / Criteria：前者的 `read() == 2`、后者 `read() == 0`，
+///   非法 UTF-8 的 `read() == 1`，且种类分别为 `UnexpectedEof` / `InvalidTag` /
+///   `InvalidUtf8`。
+///   / `read()` is 2, 0, 1 respectively, with the corresponding kinds.
+#[test]
+fn decode_error_reports_offset_() {
+    let err = decode_from_slice_(MpU64Decoder::new(), &[0xce, 0x00]).unwrap_err();
+    let DriveError::Machine(err) = err else {
+        panic!("期望状态机错误，得到 {err:?}");
+    };
+    assert_eq!(err.kind(), MpDecodeKind::UnexpectedEof);
+    assert_eq!(err.read(), 2);
+    assert_eq!(err.sum(), 2);
+
+    let err = decode_from_slice_(MpU64Decoder::new(), &[0xc1]).unwrap_err();
+    let DriveError::Machine(err) = err else {
+        panic!("期望状态机错误，得到 {err:?}");
+    };
+    assert_eq!(err.kind(), MpDecodeKind::InvalidTag);
+    assert_eq!(err.read(), 0);
+
+    let err = decode_from_slice_(MpStrDecoder::new(), &[0xa1, 0xff]).unwrap_err();
+    let DriveError::Machine(err) = err else {
+        panic!("期望状态机错误，得到 {err:?}");
+    };
+    assert_eq!(err.kind(), MpDecodeKind::InvalidUtf8);
+    assert_eq!(err.read(), 1);
+}
