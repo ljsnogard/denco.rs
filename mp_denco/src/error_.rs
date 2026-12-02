@@ -35,6 +35,15 @@ impl MpEncodeError {
     pub const fn kind(&self) -> MpEncodeKind {
         self.kind_
     }
+
+    /// 父状态机上抛子状态机错误时，把「父已写出的前缀」加到偏移上。
+    pub(crate) fn shift_(self, written: usize, sum: usize) -> Self {
+        MpEncodeError {
+            kind_: self.kind_,
+            written_: self.written_ + written,
+            sum_: self.sum_ + sum,
+        }
+    }
 }
 
 impl fmt::Display for MpEncodeError {
@@ -92,6 +101,15 @@ impl MpDecodeError {
     /// 错误种类。
     pub const fn kind(&self) -> MpDecodeKind {
         self.kind_
+    }
+
+    /// 父状态机上抛子状态机错误时，把「父已消费的前缀」加到偏移上。
+    pub(crate) fn shift_(self, read: usize, sum: usize) -> Self {
+        MpDecodeError {
+            kind_: self.kind_,
+            read_: self.read_ + read,
+            sum_: self.sum_ + sum,
+        }
     }
 }
 

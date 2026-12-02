@@ -26,6 +26,7 @@ use mp_denco::{
 #[derive(Debug)]
 enum DriveError<TyErr> {
     Machine(TyErr),
+    UnexpectedEof,
     Stalled,
     Incomplete,
 }
@@ -37,6 +38,7 @@ where
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Machine(err) => write!(f, "状态机错误：{err}"),
+            Self::UnexpectedEof => f.write_str("输入已结束但状态机仍未完成"),
             Self::Stalled => f.write_str("状态机在非空输入上没有推进"),
             Self::Incomplete => f.write_str("状态机成功但解码器给不出结果"),
         }
@@ -62,7 +64,7 @@ where
 {
     let mut machine = encoder.machine();
     let mut out = Vec::new();
-    let mut buff = [0u8; 64];
+    let mut buff = [0u8; 1];
     loop {
         match machine.feed(&mut buff) {
             Ok(EncodeMachineStatus::Progress { written, needed: _ }) => {
@@ -95,7 +97,11 @@ where
     let mut machine = decoder.machine();
     let mut offset = 0usize;
     let outcome = loop {
-        let rest = &input[offset..];
+        let end = core::cmp::min(offset + 1, input.len());
+        let rest = &input[offset..end];
+        if rest.is_empty() {
+            break Err(DriveError::UnexpectedEof);
+        }
         match machine.feed(rest) {
             Ok(DecodeMachineStatus::Progress { read, needed: _ }) => {
                 if read == 0 {
@@ -257,13 +263,9 @@ fn zero_copy_str_borrows_input_() {
 ///   / `read()` is 2, 0, 1 respectively, with the corresponding kinds.
 #[test]
 fn decode_error_reports_offset_() {
+    // 截断：u64 状态机只会在拿不到 payload 时返回 Progress；输入耗尽由驱动报 EOF。
     let err = decode_from_slice_(MpU64Decoder::new(), &[0xce, 0x00]).unwrap_err();
-    let DriveError::Machine(err) = err else {
-        panic!("期望状态机错误，得到 {err:?}");
-    };
-    assert_eq!(err.kind(), MpDecodeKind::UnexpectedEof);
-    assert_eq!(err.read(), 2);
-    assert_eq!(err.sum(), 2);
+    assert!(matches!(err, DriveError::UnexpectedEof), "得到 {err:?}");
 
     let err = decode_from_slice_(MpU64Decoder::new(), &[0xc1]).unwrap_err();
     let DriveError::Machine(err) = err else {
@@ -277,5 +279,6 @@ fn decode_error_reports_offset_() {
         panic!("期望状态机错误，得到 {err:?}");
     };
     assert_eq!(err.kind(), MpDecodeKind::InvalidUtf8);
-    assert_eq!(err.read(), 1);
+    assert_eq!(err.read(), 0, "非法字节是本段的第 0 个字节");
+    assert_eq!(err.sum(), 1, "header 已经消费了 1 字节");
 }

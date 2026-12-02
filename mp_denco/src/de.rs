@@ -1,7 +1,8 @@
 //! MessagePack 基础类型解码器。
 //!
-//! 当前实现按“整条消息一次 `feed`”解析，不做跨段增量解析；trait 形状与错误
-//! 偏移已经按正式契约设计。
+//! 每个类型有自己的状态机；`u64` 按 tag/payload 增量读，`str`/`bin` 把 body 直接
+//! 追加到 decoder 自己的存储，`array` 父状态持有子 `u64` 状态并反复 `feed`。
+//! 长度前缀决定值边界；没有 `feed_eof`。
 
 use abs_denco::de::{
     DecodeMachineStatus, TrBorrowingDecodeMachine, TrBorrowingDecoder, TrDecodeMachine,
@@ -9,14 +10,6 @@ use abs_denco::de::{
 };
 
 use crate::error_::{MpDecodeError, MpDecodeKind};
-
-// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
-// 解析辅助
-// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
-
-fn unexpected_eof_(read: usize) -> MpDecodeError {
-    MpDecodeError::new_(MpDecodeKind::UnexpectedEof, read, read)
-}
 
 fn invalid_tag_(read: usize) -> MpDecodeError {
     MpDecodeError::new_(MpDecodeKind::InvalidTag, read, read)
@@ -27,7 +20,11 @@ fn take_(rx: &[u8], index: usize, count: usize) -> Result<usize, MpDecodeError> 
         .checked_add(count)
         .ok_or_else(|| MpDecodeError::new_(MpDecodeKind::LengthOverflow, index, index))?;
     if end > rx.len() {
-        return Err(unexpected_eof_(rx.len()));
+        return Err(MpDecodeError::new_(
+            MpDecodeKind::UnexpectedEof,
+            rx.len(),
+            rx.len(),
+        ));
     }
     Ok(end)
 }
@@ -51,142 +48,31 @@ fn read_u32_(rx: &[u8], index: usize) -> Result<(usize, u32), MpDecodeError> {
     Ok((end, u32::from_be_bytes(bytes)))
 }
 
-fn parse_u64_(rx: &[u8], start: usize) -> Result<(usize, u64), MpDecodeError> {
-    let tag = *rx.get(start).ok_or_else(|| unexpected_eof_(start))?;
-    match tag {
-        0x00..=0x7f => Ok((start + 1, tag as u64)),
-        0xcc => {
-            let (next, value) = read_u8_(rx, start + 1)?;
-            Ok((next, value as u64))
-        }
-        0xcd => {
-            let (next, value) = read_u16_(rx, start + 1)?;
-            Ok((next, value as u64))
-        }
-        0xce => {
-            let (next, value) = read_u32_(rx, start + 1)?;
-            Ok((next, value as u64))
-        }
-        0xcf => {
-            let end = take_(rx, start + 1, 8)?;
-            let mut bytes = [0u8; 8];
-            bytes.copy_from_slice(&rx[start + 1..end]);
-            Ok((end, u64::from_be_bytes(bytes)))
-        }
-        _ => Err(invalid_tag_(start)),
-    }
-}
-
-/// 返回 `(结束位置, 正文起点, 正文)`。
-fn parse_str_chunk_(
-    rx: &[u8],
-    start: usize,
-) -> Result<(usize, usize, &[u8]), MpDecodeError> {
-    let tag = *rx.get(start).ok_or_else(|| unexpected_eof_(start))?;
-    let (len, content_start) = match tag {
-        0xa0..=0xbf => ((tag & 0x1f) as usize, start + 1),
-        0xd9 => {
-            let (next, len) = read_u8_(rx, start + 1)?;
-            (len as usize, next)
-        }
-        0xda => {
-            let (next, len) = read_u16_(rx, start + 1)?;
-            (len as usize, next)
-        }
-        0xdb => {
-            let (next, len) = read_u32_(rx, start + 1)?;
-            (len as usize, next)
-        }
-        _ => return Err(invalid_tag_(start)),
-    };
-    let end = take_(rx, content_start, len)?;
-    Ok((end, content_start, &rx[content_start..end]))
-}
-
-fn parse_str_(rx: &[u8]) -> Result<(usize, String), MpDecodeError> {
-    let (end, content_start, bytes) = parse_str_chunk_(rx, 0)?;
-    let text = core::str::from_utf8(bytes).map_err(|err| {
-        let read = content_start + err.valid_up_to();
-        MpDecodeError::new_(MpDecodeKind::InvalidUtf8, read, read)
-    })?;
-    Ok((end, text.to_owned()))
-}
-
-fn parse_borrowed_str_(rx: &[u8]) -> Result<(usize, &str), MpDecodeError> {
-    let (end, content_start, bytes) = parse_str_chunk_(rx, 0)?;
-    let text = core::str::from_utf8(bytes).map_err(|err| {
-        let read = content_start + err.valid_up_to();
-        MpDecodeError::new_(MpDecodeKind::InvalidUtf8, read, read)
-    })?;
-    Ok((end, text))
-}
-
-fn parse_bin_(rx: &[u8]) -> Result<(usize, Vec<u8>), MpDecodeError> {
-    let tag = *rx.first().ok_or_else(|| unexpected_eof_(0))?;
-    let (len, content_start) = match tag {
-        0xc4 => {
-            let (next, len) = read_u8_(rx, 1)?;
-            (len as usize, next)
-        }
-        0xc5 => {
-            let (next, len) = read_u16_(rx, 1)?;
-            (len as usize, next)
-        }
-        0xc6 => {
-            let (next, len) = read_u32_(rx, 1)?;
-            (len as usize, next)
-        }
-        _ => return Err(invalid_tag_(0)),
-    };
-    let end = take_(rx, content_start, len)?;
-    Ok((end, rx[content_start..end].to_vec()))
-}
-
-fn parse_array_u64_(rx: &[u8]) -> Result<(usize, Vec<u64>), MpDecodeError> {
-    let tag = *rx.first().ok_or_else(|| unexpected_eof_(0))?;
-    let mut index = 0usize;
-    let len = match tag {
-        0x90..=0x9f => {
-            index += 1;
-            (tag & 0x0f) as usize
-        }
-        0xdc => {
-            let (next, len) = read_u16_(rx, 1)?;
-            index = next;
-            len as usize
-        }
-        0xdd => {
-            let (next, len) = read_u32_(rx, 1)?;
-            index = next;
-            len as usize
-        }
-        _ => return Err(invalid_tag_(0)),
-    };
-    let mut values = Vec::new();
-    for _ in 0..len {
-        let (next, value) = parse_u64_(rx, index)?;
-        values.push(value);
-        index = next;
-    }
-    Ok((index, values))
-}
-
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 // u64
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum U64Stage {
+    Tag,
+    Payload { width_: u8, pos_: u8 },
+    Done,
+}
+
 /// `u64` 的 MessagePack 解码器。
 pub struct MpU64Decoder {
-    value_: u64,
-    done_: bool,
+    state_: MpU64DecodeState,
 }
 
 impl MpU64Decoder {
     /// 构造一个空的 `u64` 解码器。
     pub fn new() -> Self {
         MpU64Decoder {
-            value_: 0,
-            done_: false,
+            state_: MpU64DecodeState {
+                value_: 0,
+                stage_: U64Stage::Tag,
+                consumed_: 0,
+            },
         }
     }
 }
@@ -197,36 +83,148 @@ impl Default for MpU64Decoder {
     }
 }
 
-/// [`MpU64Decoder`] 的解码状态机。
-pub struct MpU64Machine<'a> {
-    dec_: &'a mut MpU64Decoder,
+/// [`MpU64Decoder`] 持有的解码状态。
+pub struct MpU64DecodeState {
+    value_: u64,
+    stage_: U64Stage,
+    consumed_: usize,
 }
 
-impl TrDecodeMachine for MpU64Machine<'_> {
+impl MpU64DecodeState {
+    fn value_(&self) -> u64 {
+        self.value_
+    }
+
+    fn feed_(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, MpDecodeError> {
+        let mut read = 0usize;
+        loop {
+            match self.stage_ {
+                U64Stage::Tag => {
+                    let Some(&tag) = rx.get(read) else { break };
+                    match tag {
+                        0x00..=0x7f => {
+                            self.value_ = tag as u64;
+                            read += 1;
+                            self.consumed_ += read;
+                            self.stage_ = U64Stage::Done;
+                            return Ok(DecodeMachineStatus::Success {
+                                read,
+                                sum: self.consumed_,
+                            });
+                        }
+                        0xcc => {
+                            read += 1;
+                            self.stage_ = U64Stage::Payload {
+                                width_: 1,
+                                pos_: 0,
+                            };
+                        }
+                        0xcd => {
+                            read += 1;
+                            self.stage_ = U64Stage::Payload {
+                                width_: 2,
+                                pos_: 0,
+                            };
+                        }
+                        0xce => {
+                            read += 1;
+                            self.stage_ = U64Stage::Payload {
+                                width_: 4,
+                                pos_: 0,
+                            };
+                        }
+                        0xcf => {
+                            read += 1;
+                            self.stage_ = U64Stage::Payload {
+                                width_: 8,
+                                pos_: 0,
+                            };
+                        }
+                        _ => {
+                            return Err(invalid_tag_(read));
+                        }
+                    }
+                }
+                U64Stage::Payload { width_, pos_ } => {
+                    let mut pos = pos_;
+                    while pos < width_ {
+                        let Some(&byte) = rx.get(read) else { break };
+                        self.value_ = (self.value_ << 8) | byte as u64;
+                        pos += 1;
+                        read += 1;
+                    }
+                    if pos == width_ {
+                        self.consumed_ += read;
+                        self.stage_ = U64Stage::Done;
+                        return Ok(DecodeMachineStatus::Success {
+                            read,
+                            sum: self.consumed_,
+                        });
+                    }
+                    self.stage_ = U64Stage::Payload { width_, pos_: pos };
+                    self.consumed_ += read;
+                    return Ok(DecodeMachineStatus::Progress {
+                        read,
+                        needed: (width_ - pos) as usize,
+                    });
+                }
+                U64Stage::Done => {
+                    self.consumed_ += read;
+                    return Ok(DecodeMachineStatus::Success {
+                        read,
+                        sum: self.consumed_,
+                    });
+                }
+            }
+        }
+        self.consumed_ += read;
+        Ok(DecodeMachineStatus::Progress { read, needed: 1 })
+    }
+}
+
+impl TrDecodeMachine for &mut MpU64DecodeState {
     type Error = MpDecodeError;
 
     fn feed(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
-        let (read, value) = parse_u64_(rx, 0)?;
-        self.dec_.value_ = value;
-        self.dec_.done_ = true;
-        Ok(DecodeMachineStatus::Success { read, sum: read })
+        (*self).feed_(rx)
     }
 }
 
 impl TrDecoder<u64> for MpU64Decoder {
     type Error = MpDecodeError;
-    type Machine<'a> = MpU64Machine<'a>;
+    type Machine<'a> = &'a mut MpU64DecodeState where Self: 'a;
     type Output = u64;
 
     fn machine(&mut self) -> Self::Machine<'_> {
-        MpU64Machine { dec_: self }
+        &mut self.state_
     }
 
     fn try_into_output(self) -> Result<Self::Output, Self> {
-        if self.done_ {
-            Ok(self.value_)
+        if self.state_.stage_ == U64Stage::Done {
+            Ok(self.state_.value_())
         } else {
             Err(self)
+        }
+    }
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 长度头
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LenBytes {
+    One,
+    Two,
+    Four,
+}
+
+impl LenBytes {
+    fn count_(self) -> u8 {
+        match self {
+            Self::One => 1,
+            Self::Two => 2,
+            Self::Four => 4,
         }
     }
 }
@@ -235,18 +233,32 @@ impl TrDecoder<u64> for MpU64Decoder {
 // str（owned）
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StrStage {
+    Tag,
+    Header { kind_: LenBytes, pos_: u8 },
+    Body,
+    Done,
+}
+
 /// `str` 的 owned MessagePack 解码器。
 pub struct MpStrDecoder {
-    value_: String,
-    done_: bool,
+    state_: MpStrDecodeState,
 }
 
 impl MpStrDecoder {
     /// 构造一个空的字符串解码器。
     pub fn new() -> Self {
         MpStrDecoder {
-            value_: String::new(),
-            done_: false,
+            state_: MpStrDecodeState {
+                bytes_: Vec::new(),
+                stage_: StrStage::Tag,
+                len_: 0,
+                remaining_: 0,
+                consumed_: 0,
+                string_start_: 0,
+                done_: false,
+            },
         }
     }
 }
@@ -257,34 +269,157 @@ impl Default for MpStrDecoder {
     }
 }
 
-/// [`MpStrDecoder`] 的解码状态机。
-pub struct MpStrMachine<'a> {
-    dec_: &'a mut MpStrDecoder,
+/// [`MpStrDecoder`] 持有的解码状态。
+///
+/// body 直接追加到 decoder 的 `bytes_`，状态机不另外攒一份。
+pub struct MpStrDecodeState {
+    bytes_: Vec<u8>,
+    stage_: StrStage,
+    len_: u32,
+    remaining_: usize,
+    consumed_: usize,
+    string_start_: usize,
+    done_: bool,
 }
 
-impl TrDecodeMachine for MpStrMachine<'_> {
+impl MpStrDecodeState {
+    fn finish_body_(&mut self, read: usize) -> Result<DecodeMachineStatus, MpDecodeError> {
+        match core::str::from_utf8(&self.bytes_) {
+            Ok(_) => {
+                self.done_ = true;
+                self.stage_ = StrStage::Done;
+                self.consumed_ += read;
+                Ok(DecodeMachineStatus::Success {
+                    read,
+                    sum: self.consumed_,
+                })
+            }
+            Err(err) => {
+                let invalid_abs = self.string_start_ + err.valid_up_to();
+                let read_err = invalid_abs.saturating_sub(self.consumed_);
+                Err(MpDecodeError::new_(
+                    MpDecodeKind::InvalidUtf8,
+                    read_err,
+                    invalid_abs,
+                ))
+            }
+        }
+    }
+
+    fn feed_(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, MpDecodeError> {
+        let mut read = 0usize;
+        loop {
+            match self.stage_ {
+                StrStage::Tag => {
+                    let Some(&tag) = rx.get(read) else { break };
+                    read += 1;
+                    match tag {
+                        0xa0..=0xbf => {
+                            self.len_ = (tag & 0x1f) as u32;
+                            self.remaining_ = self.len_ as usize;
+                            self.string_start_ = self.consumed_ + read;
+                            self.stage_ = StrStage::Body;
+                            if self.remaining_ == 0 {
+                                return self.finish_body_(read);
+                            }
+                        }
+                        0xd9 => {
+                            self.stage_ = StrStage::Header {
+                                kind_: LenBytes::One,
+                                pos_: 0,
+                            };
+                        }
+                        0xda => {
+                            self.stage_ = StrStage::Header {
+                                kind_: LenBytes::Two,
+                                pos_: 0,
+                            };
+                        }
+                        0xdb => {
+                            self.stage_ = StrStage::Header {
+                                kind_: LenBytes::Four,
+                                pos_: 0,
+                            };
+                        }
+                        _ => return Err(invalid_tag_(read - 1)),
+                    }
+                }
+                StrStage::Header { kind_, pos_ } => {
+                    let mut pos = pos_;
+                    while pos < kind_.count_() {
+                        let Some(&byte) = rx.get(read) else { break };
+                        self.len_ = (self.len_ << 8) | byte as u32;
+                        read += 1;
+                        pos += 1;
+                    }
+                    if pos == kind_.count_() {
+                        self.remaining_ = self.len_ as usize;
+                        self.string_start_ = self.consumed_ + read;
+                        self.stage_ = StrStage::Body;
+                        if self.remaining_ == 0 {
+                            return self.finish_body_(read);
+                        }
+                    } else {
+                        self.stage_ = StrStage::Header { kind_, pos_: pos };
+                        self.consumed_ += read;
+                        return Ok(DecodeMachineStatus::Progress { read, needed: 1 });
+                    }
+                }
+                StrStage::Body => {
+                    let take = core::cmp::min(self.remaining_, rx.len() - read);
+                    self.bytes_.extend_from_slice(&rx[read..read + take]);
+                    self.remaining_ -= take;
+                    read += take;
+                    if self.remaining_ == 0 {
+                        return self.finish_body_(read);
+                    }
+                    self.consumed_ += read;
+                    return Ok(DecodeMachineStatus::Progress {
+                        read,
+                        needed: self.remaining_,
+                    });
+                }
+                StrStage::Done => {
+                    self.consumed_ += read;
+                    return Ok(DecodeMachineStatus::Success {
+                        read,
+                        sum: self.consumed_,
+                    });
+                }
+            }
+        }
+        self.consumed_ += read;
+        Ok(DecodeMachineStatus::Progress { read, needed: 1 })
+    }
+}
+
+impl TrDecodeMachine for &mut MpStrDecodeState {
     type Error = MpDecodeError;
 
     fn feed(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
-        let (read, value) = parse_str_(rx)?;
-        self.dec_.value_ = value;
-        self.dec_.done_ = true;
-        Ok(DecodeMachineStatus::Success { read, sum: read })
+        (*self).feed_(rx)
     }
 }
 
 impl TrDecoder<str> for MpStrDecoder {
     type Error = MpDecodeError;
-    type Machine<'a> = MpStrMachine<'a>;
+    type Machine<'a> = &'a mut MpStrDecodeState where Self: 'a;
     type Output = String;
 
     fn machine(&mut self) -> Self::Machine<'_> {
-        MpStrMachine { dec_: self }
+        &mut self.state_
     }
 
-    fn try_into_output(self) -> Result<Self::Output, Self> {
-        if self.done_ {
-            Ok(self.value_)
+    fn try_into_output(mut self) -> Result<Self::Output, Self> {
+        if self.state_.done_ {
+            let bytes = core::mem::take(&mut self.state_.bytes_);
+            match String::from_utf8(bytes) {
+                Ok(text) => Ok(text),
+                Err(err) => {
+                    self.state_.bytes_ = err.into_bytes();
+                    Err(self)
+                }
+            }
         } else {
             Err(self)
         }
@@ -296,17 +431,21 @@ impl TrDecoder<str> for MpStrDecoder {
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
 /// `str` 的零拷贝 MessagePack 解码器。
+///
+/// 与 owned 版本不同：要求整条 `str` 在一次 `feed` 的稳定切片里出现，输出直接
+/// 借用输入。跨段字符串请用 [`MpStrDecoder`]。
 pub struct MpBorrowingStrDecoder<'buf> {
-    value_: Option<&'buf str>,
-    done_: bool,
+    state_: MpBorrowingStrDecodeState<'buf>,
 }
 
 impl<'buf> MpBorrowingStrDecoder<'buf> {
     /// 构造一个空的零拷贝字符串解码器。
     pub fn new() -> Self {
         MpBorrowingStrDecoder {
-            value_: None,
-            done_: false,
+            state_: MpBorrowingStrDecodeState {
+                value_: None,
+                done_: false,
+            },
         }
     }
 }
@@ -317,34 +456,67 @@ impl<'buf> Default for MpBorrowingStrDecoder<'buf> {
     }
 }
 
-/// [`MpBorrowingStrDecoder`] 的解码状态机。
-pub struct MpBorrowingStrMachine<'a, 'buf> {
-    dec_: &'a mut MpBorrowingStrDecoder<'buf>,
+/// [`MpBorrowingStrDecoder`] 持有的解码状态。
+pub struct MpBorrowingStrDecodeState<'buf> {
+    value_: Option<&'buf str>,
+    done_: bool,
 }
 
-impl<'buf, 'a> TrBorrowingDecodeMachine<'buf> for MpBorrowingStrMachine<'a, 'buf> {
+impl<'buf> MpBorrowingStrDecodeState<'buf> {
+    fn feed_(&mut self, rx: &'buf [u8]) -> Result<DecodeMachineStatus, MpDecodeError> {
+        let tag = *rx.first().ok_or_else(|| {
+            MpDecodeError::new_(MpDecodeKind::UnexpectedEof, 0, 0)
+        })?;
+        let (len, content_start) = match tag {
+            0xa0..=0xbf => ((tag & 0x1f) as usize, 1usize),
+            0xd9 => {
+                let (next, len) = read_u8_(rx, 1)?;
+                (len as usize, next)
+            }
+            0xda => {
+                let (next, len) = read_u16_(rx, 1)?;
+                (len as usize, next)
+            }
+            0xdb => {
+                let (next, len) = read_u32_(rx, 1)?;
+                (len as usize, next)
+            }
+            _ => return Err(invalid_tag_(0)),
+        };
+        let end = take_(rx, content_start, len)?;
+        let text = core::str::from_utf8(&rx[content_start..end]).map_err(|err| {
+            let invalid_abs = content_start + err.valid_up_to();
+            MpDecodeError::new_(MpDecodeKind::InvalidUtf8, invalid_abs, invalid_abs)
+        })?;
+        self.value_ = Some(text);
+        self.done_ = true;
+        Ok(DecodeMachineStatus::Success {
+            read: end,
+            sum: end,
+        })
+    }
+}
+
+impl<'buf> TrBorrowingDecodeMachine<'buf> for &mut MpBorrowingStrDecodeState<'buf> {
     type Error = MpDecodeError;
 
     fn feed(&mut self, rx: &'buf [u8]) -> Result<DecodeMachineStatus, Self::Error> {
-        let (read, value) = parse_borrowed_str_(rx)?;
-        self.dec_.value_ = Some(value);
-        self.dec_.done_ = true;
-        Ok(DecodeMachineStatus::Success { read, sum: read })
+        (*self).feed_(rx)
     }
 }
 
 impl<'buf> TrBorrowingDecoder<'buf, str> for MpBorrowingStrDecoder<'buf> {
     type Error = MpDecodeError;
-    type Machine<'a> = MpBorrowingStrMachine<'a, 'buf> where Self: 'a;
+    type Machine<'a> = &'a mut MpBorrowingStrDecodeState<'buf> where Self: 'a;
     type Output = &'buf str;
 
     fn machine(&mut self) -> Self::Machine<'_> {
-        MpBorrowingStrMachine { dec_: self }
+        &mut self.state_
     }
 
-    fn try_into_output(self) -> Result<Self::Output, Self> {
-        if self.done_ {
-            self.value_.ok_or(self)
+    fn try_into_output(mut self) -> Result<Self::Output, Self> {
+        if self.state_.done_ {
+            self.state_.value_.take().ok_or(self)
         } else {
             Err(self)
         }
@@ -352,21 +524,34 @@ impl<'buf> TrBorrowingDecoder<'buf, str> for MpBorrowingStrDecoder<'buf> {
 }
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
-// [u8]
+// [u8]（bin）
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BinStage {
+    Tag,
+    Header { kind_: LenBytes, pos_: u8 },
+    Body,
+    Done,
+}
 
 /// `[u8]` 的 MessagePack `bin` 解码器。
 pub struct MpBytesDecoder {
-    value_: Vec<u8>,
-    done_: bool,
+    state_: MpBytesDecodeState,
 }
 
 impl MpBytesDecoder {
-    /// 构造一个空的字节数组解码器。
+    /// 构造一个空的 `bin` 解码器。
     pub fn new() -> Self {
         MpBytesDecoder {
-            value_: Vec::new(),
-            done_: false,
+            state_: MpBytesDecodeState {
+                bytes_: Vec::new(),
+                stage_: BinStage::Tag,
+                len_: 0,
+                remaining_: 0,
+                consumed_: 0,
+                done_: false,
+            },
         }
     }
 }
@@ -377,34 +562,124 @@ impl Default for MpBytesDecoder {
     }
 }
 
-/// [`MpBytesDecoder`] 的解码状态机。
-pub struct MpBytesMachine<'a> {
-    dec_: &'a mut MpBytesDecoder,
+/// [`MpBytesDecoder`] 持有的解码状态。
+pub struct MpBytesDecodeState {
+    bytes_: Vec<u8>,
+    stage_: BinStage,
+    len_: u32,
+    remaining_: usize,
+    consumed_: usize,
+    done_: bool,
 }
 
-impl TrDecodeMachine for MpBytesMachine<'_> {
+impl MpBytesDecodeState {
+    fn finish_body_(&mut self, read: usize) -> Result<DecodeMachineStatus, MpDecodeError> {
+        self.done_ = true;
+        self.stage_ = BinStage::Done;
+        self.consumed_ += read;
+        Ok(DecodeMachineStatus::Success {
+            read,
+            sum: self.consumed_,
+        })
+    }
+
+    fn feed_(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, MpDecodeError> {
+        let mut read = 0usize;
+        loop {
+            match self.stage_ {
+                BinStage::Tag => {
+                    let Some(&tag) = rx.get(read) else { break };
+                    read += 1;
+                    match tag {
+                        0xc4 => {
+                            self.stage_ = BinStage::Header {
+                                kind_: LenBytes::One,
+                                pos_: 0,
+                            };
+                        }
+                        0xc5 => {
+                            self.stage_ = BinStage::Header {
+                                kind_: LenBytes::Two,
+                                pos_: 0,
+                            };
+                        }
+                        0xc6 => {
+                            self.stage_ = BinStage::Header {
+                                kind_: LenBytes::Four,
+                                pos_: 0,
+                            };
+                        }
+                        _ => return Err(invalid_tag_(read - 1)),
+                    }
+                }
+                BinStage::Header { kind_, pos_ } => {
+                    let mut pos = pos_;
+                    while pos < kind_.count_() {
+                        let Some(&byte) = rx.get(read) else { break };
+                        self.len_ = (self.len_ << 8) | byte as u32;
+                        read += 1;
+                        pos += 1;
+                    }
+                    if pos == kind_.count_() {
+                        self.remaining_ = self.len_ as usize;
+                        self.stage_ = BinStage::Body;
+                        if self.remaining_ == 0 {
+                            return self.finish_body_(read);
+                        }
+                    } else {
+                        self.stage_ = BinStage::Header { kind_, pos_: pos };
+                        self.consumed_ += read;
+                        return Ok(DecodeMachineStatus::Progress { read, needed: 1 });
+                    }
+                }
+                BinStage::Body => {
+                    let take = core::cmp::min(self.remaining_, rx.len() - read);
+                    self.bytes_.extend_from_slice(&rx[read..read + take]);
+                    self.remaining_ -= take;
+                    read += take;
+                    if self.remaining_ == 0 {
+                        return self.finish_body_(read);
+                    }
+                    self.consumed_ += read;
+                    return Ok(DecodeMachineStatus::Progress {
+                        read,
+                        needed: self.remaining_,
+                    });
+                }
+                BinStage::Done => {
+                    self.consumed_ += read;
+                    return Ok(DecodeMachineStatus::Success {
+                        read,
+                        sum: self.consumed_,
+                    });
+                }
+            }
+        }
+        self.consumed_ += read;
+        Ok(DecodeMachineStatus::Progress { read, needed: 1 })
+    }
+}
+
+impl TrDecodeMachine for &mut MpBytesDecodeState {
     type Error = MpDecodeError;
 
     fn feed(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
-        let (read, value) = parse_bin_(rx)?;
-        self.dec_.value_ = value;
-        self.dec_.done_ = true;
-        Ok(DecodeMachineStatus::Success { read, sum: read })
+        (*self).feed_(rx)
     }
 }
 
 impl TrDecoder<[u8]> for MpBytesDecoder {
     type Error = MpDecodeError;
-    type Machine<'a> = MpBytesMachine<'a>;
+    type Machine<'a> = &'a mut MpBytesDecodeState where Self: 'a;
     type Output = Vec<u8>;
 
     fn machine(&mut self) -> Self::Machine<'_> {
-        MpBytesMachine { dec_: self }
+        &mut self.state_
     }
 
-    fn try_into_output(self) -> Result<Self::Output, Self> {
-        if self.done_ {
-            Ok(self.value_)
+    fn try_into_output(mut self) -> Result<Self::Output, Self> {
+        if self.state_.done_ {
+            Ok(core::mem::take(&mut self.state_.bytes_))
         } else {
             Err(self)
         }
@@ -412,21 +687,35 @@ impl TrDecoder<[u8]> for MpBytesDecoder {
 }
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
-// [u64]
+// [u64]（array）
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArrayStage {
+    Tag,
+    Header { kind_: LenBytes, pos_: u8 },
+    Elements,
+    Done,
+}
 
 /// `[u64]` 的 MessagePack `array` 解码器。
 pub struct MpVecU64Decoder {
-    value_: Vec<u64>,
-    done_: bool,
+    state_: MpVecU64DecodeState,
 }
 
 impl MpVecU64Decoder {
-    /// 构造一个空的 `u64` 数组解码器。
+    /// 构造一个空的 `array` 解码器。
     pub fn new() -> Self {
         MpVecU64Decoder {
-            value_: Vec::new(),
-            done_: false,
+            state_: MpVecU64DecodeState {
+                values_: Vec::new(),
+                stage_: ArrayStage::Tag,
+                len_: 0,
+                index_: 0,
+                child_: None,
+                consumed_: 0,
+                done_: false,
+            },
         }
     }
 }
@@ -437,34 +726,162 @@ impl Default for MpVecU64Decoder {
     }
 }
 
-/// [`MpVecU64Decoder`] 的解码状态机。
-pub struct MpVecU64Machine<'a> {
-    dec_: &'a mut MpVecU64Decoder,
+/// [`MpVecU64Decoder`] 持有的解码状态。
+pub struct MpVecU64DecodeState {
+    values_: Vec<u64>,
+    stage_: ArrayStage,
+    len_: u32,
+    index_: usize,
+    child_: Option<MpU64DecodeState>,
+    consumed_: usize,
+    done_: bool,
 }
 
-impl TrDecodeMachine for MpVecU64Machine<'_> {
+impl MpVecU64DecodeState {
+    fn feed_(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, MpDecodeError> {
+        let mut read = 0usize;
+        loop {
+            match self.stage_ {
+                ArrayStage::Tag => {
+                    let Some(&tag) = rx.get(read) else { break };
+                    read += 1;
+                    match tag {
+                        0x90..=0x9f => {
+                            self.len_ = (tag & 0x0f) as u32;
+                            self.index_ = 0;
+                            self.stage_ = if self.len_ == 0 {
+                                ArrayStage::Done
+                            } else {
+                                ArrayStage::Elements
+                            };
+                            if self.len_ == 0 {
+                                self.done_ = true;
+                                self.consumed_ += read;
+                                return Ok(DecodeMachineStatus::Success {
+                                    read,
+                                    sum: self.consumed_,
+                                });
+                            }
+                        }
+                        0xdc => {
+                            self.stage_ = ArrayStage::Header {
+                                kind_: LenBytes::Two,
+                                pos_: 0,
+                            };
+                        }
+                        0xdd => {
+                            self.stage_ = ArrayStage::Header {
+                                kind_: LenBytes::Four,
+                                pos_: 0,
+                            };
+                        }
+                        _ => return Err(invalid_tag_(read - 1)),
+                    }
+                }
+                ArrayStage::Header { kind_, pos_ } => {
+                    let mut pos = pos_;
+                    while pos < kind_.count_() {
+                        let Some(&byte) = rx.get(read) else { break };
+                        self.len_ = (self.len_ << 8) | byte as u32;
+                        read += 1;
+                        pos += 1;
+                    }
+                    if pos == kind_.count_() {
+                        self.index_ = 0;
+                        self.stage_ = if self.len_ == 0 {
+                            ArrayStage::Done
+                        } else {
+                            ArrayStage::Elements
+                        };
+                        if self.len_ == 0 {
+                            self.done_ = true;
+                            self.consumed_ += read;
+                            return Ok(DecodeMachineStatus::Success {
+                                read,
+                                sum: self.consumed_,
+                            });
+                        }
+                    } else {
+                        self.stage_ = ArrayStage::Header { kind_, pos_: pos };
+                        self.consumed_ += read;
+                        return Ok(DecodeMachineStatus::Progress { read, needed: 1 });
+                    }
+                }
+                ArrayStage::Elements => {
+                    if self.index_ >= self.len_ as usize {
+                        self.stage_ = ArrayStage::Done;
+                        self.done_ = true;
+                        self.consumed_ += read;
+                        return Ok(DecodeMachineStatus::Success {
+                            read,
+                            sum: self.consumed_,
+                        });
+                    }
+                    if self.child_.is_none() {
+                        self.child_ = Some(MpU64DecodeState {
+                            value_: 0,
+                            stage_: U64Stage::Tag,
+                            consumed_: 0,
+                        });
+                    }
+                    let outcome = match self.child_.as_mut() {
+                        Some(child) => child.feed_(&rx[read..]),
+                        None => break,
+                    };
+                    match outcome {
+                        Ok(DecodeMachineStatus::Progress { read: r, needed: _ }) => {
+                            read += r;
+                            self.consumed_ += read;
+                            return Ok(DecodeMachineStatus::Progress { read, needed: 1 });
+                        }
+                        Ok(DecodeMachineStatus::Success { read: r, sum: _ }) => {
+                            read += r;
+                            let value = match self.child_.take() {
+                                Some(child) => child.value_(),
+                                None => 0,
+                            };
+                            self.values_.push(value);
+                            self.index_ += 1;
+                        }
+                        Err(err) => {
+                            return Err(err.shift_(read, self.consumed_ + read));
+                        }
+                    }
+                }
+                ArrayStage::Done => {
+                    self.consumed_ += read;
+                    return Ok(DecodeMachineStatus::Success {
+                        read,
+                        sum: self.consumed_,
+                    });
+                }
+            }
+        }
+        self.consumed_ += read;
+        Ok(DecodeMachineStatus::Progress { read, needed: 1 })
+    }
+}
+
+impl TrDecodeMachine for &mut MpVecU64DecodeState {
     type Error = MpDecodeError;
 
     fn feed(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
-        let (read, value) = parse_array_u64_(rx)?;
-        self.dec_.value_ = value;
-        self.dec_.done_ = true;
-        Ok(DecodeMachineStatus::Success { read, sum: read })
+        (*self).feed_(rx)
     }
 }
 
 impl TrDecoder<[u64]> for MpVecU64Decoder {
     type Error = MpDecodeError;
-    type Machine<'a> = MpVecU64Machine<'a>;
+    type Machine<'a> = &'a mut MpVecU64DecodeState where Self: 'a;
     type Output = Vec<u64>;
 
     fn machine(&mut self) -> Self::Machine<'_> {
-        MpVecU64Machine { dec_: self }
+        &mut self.state_
     }
 
-    fn try_into_output(self) -> Result<Self::Output, Self> {
-        if self.done_ {
-            Ok(self.value_)
+    fn try_into_output(mut self) -> Result<Self::Output, Self> {
+        if self.state_.done_ {
+            Ok(core::mem::take(&mut self.state_.values_))
         } else {
             Err(self)
         }
