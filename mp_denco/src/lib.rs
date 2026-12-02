@@ -12,6 +12,7 @@
 //!   [`de::MpBytesDecoder`]、[`de::MpVecU64Decoder`]。
 
 mod error_;
+mod tag_;
 
 pub mod de;
 pub mod en;

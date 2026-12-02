@@ -6,7 +6,16 @@
 
 use abs_denco::en::{EncodeMachineStatus, TrEncodeMachine, TrEncoder};
 
-use crate::error_::{MpEncodeError, MpEncodeKind};
+use crate::{
+    error_::{MpEncodeError, MpEncodeKind},
+    tag_::{
+        BITS_PER_BYTE, FIXARRAY_MAX_LEN, FIXINT_MAX, FIXSTR_MAX_LEN, SHIFT_16, SHIFT_24,
+        SHIFT_8, TAG_ARRAY16, TAG_ARRAY32, TAG_BIN16, TAG_BIN32, TAG_BIN8,
+        TAG_FIXARRAY_MIN, TAG_FIXSTR_MIN, TAG_LEN, TAG_STR16, TAG_STR32, TAG_STR8,
+        TAG_UINT16, TAG_UINT32, TAG_UINT64, TAG_UINT8, WIDTH_0, WIDTH_1, WIDTH_2, WIDTH_4,
+        WIDTH_8,
+    },
+};
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 // u64
@@ -23,26 +32,26 @@ enum U64Form {
 
 impl U64Form {
     fn of_(value: u64) -> (Self, u8) {
-        if value <= 0x7f {
-            (Self::Fix, 0)
+        if value <= FIXINT_MAX as u64 {
+            (Self::Fix, WIDTH_0)
         } else if value <= u8::MAX as u64 {
-            (Self::U8, 1)
+            (Self::U8, WIDTH_1)
         } else if value <= u16::MAX as u64 {
-            (Self::U16, 2)
+            (Self::U16, WIDTH_2)
         } else if value <= u32::MAX as u64 {
-            (Self::U32, 4)
+            (Self::U32, WIDTH_4)
         } else {
-            (Self::U64, 8)
+            (Self::U64, WIDTH_8)
         }
     }
 
     fn tag_(self) -> u8 {
         match self {
             Self::Fix => 0,
-            Self::U8 => 0xcc,
-            Self::U16 => 0xcd,
-            Self::U32 => 0xce,
-            Self::U64 => 0xcf,
+            Self::U8 => TAG_UINT8,
+            Self::U16 => TAG_UINT16,
+            Self::U32 => TAG_UINT32,
+            Self::U64 => TAG_UINT64,
         }
     }
 }
@@ -83,7 +92,7 @@ impl MpU64EncodeState {
     }
 
     fn feed_(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, MpEncodeError> {
-        let total = 1usize + self.width_ as usize;
+        let total = TAG_LEN as usize + self.width_ as usize;
         let mut written = 0usize;
         if self.written_ == 0 {
             if tx.is_empty() {
@@ -97,12 +106,12 @@ impl MpU64EncodeState {
             } else {
                 self.form_.tag_()
             };
-            written = 1;
-            self.written_ = 1;
+            written = TAG_LEN as usize;
+            self.written_ = TAG_LEN;
         }
         while (self.written_ as usize) < total && written < tx.len() {
-            let payload_pos = self.written_ as usize - 1;
-            let shift = 8 * (self.width_ as usize - 1 - payload_pos);
+            let payload_pos = self.written_ as usize - TAG_LEN as usize;
+            let shift = BITS_PER_BYTE * (self.width_ as u32 - 1 - payload_pos as u32);
             tx[written] = (self.value_ >> shift) as u8;
             written += 1;
             self.written_ += 1;
@@ -160,7 +169,7 @@ enum StrKind {
 
 impl StrKind {
     fn of_(len: u32) -> Self {
-        if len <= 31 {
+        if len <= FIXSTR_MAX_LEN {
             Self::Fix
         } else if len <= u8::MAX as u32 {
             Self::Str8
@@ -173,33 +182,33 @@ impl StrKind {
 
     fn header_len_(self) -> u8 {
         match self {
-            Self::Fix => 1,
-            Self::Str8 => 2,
-            Self::Str16 => 3,
-            Self::Str32 => 5,
+            Self::Fix => TAG_LEN,
+            Self::Str8 => TAG_LEN + WIDTH_1,
+            Self::Str16 => TAG_LEN + WIDTH_2,
+            Self::Str32 => TAG_LEN + WIDTH_4,
         }
     }
 
     fn header_byte_(self, len: u32, pos: u8) -> u8 {
         match self {
-            Self::Fix => 0xa0 | len as u8,
+            Self::Fix => TAG_FIXSTR_MIN | len as u8,
             Self::Str8 => {
                 if pos == 0 {
-                    0xd9
+                    TAG_STR8
                 } else {
                     len as u8
                 }
             }
             Self::Str16 => match pos {
-                0 => 0xda,
-                1 => (len >> 8) as u8,
+                0 => TAG_STR16,
+                1 => (len >> SHIFT_8) as u8,
                 _ => len as u8,
             },
             Self::Str32 => match pos {
-                0 => 0xdb,
-                1 => (len >> 24) as u8,
-                2 => (len >> 16) as u8,
-                3 => (len >> 8) as u8,
+                0 => TAG_STR32,
+                1 => (len >> SHIFT_24) as u8,
+                2 => (len >> SHIFT_16) as u8,
+                3 => (len >> SHIFT_8) as u8,
                 _ => len as u8,
             },
         }
@@ -338,9 +347,9 @@ impl BinKind {
 
     fn header_len_(self) -> u8 {
         match self {
-            Self::Bin8 => 2,
-            Self::Bin16 => 3,
-            Self::Bin32 => 5,
+            Self::Bin8 => TAG_LEN + WIDTH_1,
+            Self::Bin16 => TAG_LEN + WIDTH_2,
+            Self::Bin32 => TAG_LEN + WIDTH_4,
         }
     }
 
@@ -348,21 +357,21 @@ impl BinKind {
         match self {
             Self::Bin8 => {
                 if pos == 0 {
-                    0xc4
+                    TAG_BIN8
                 } else {
                     len as u8
                 }
             }
             Self::Bin16 => match pos {
-                0 => 0xc5,
-                1 => (len >> 8) as u8,
+                0 => TAG_BIN16,
+                1 => (len >> SHIFT_8) as u8,
                 _ => len as u8,
             },
             Self::Bin32 => match pos {
-                0 => 0xc6,
-                1 => (len >> 24) as u8,
-                2 => (len >> 16) as u8,
-                3 => (len >> 8) as u8,
+                0 => TAG_BIN32,
+                1 => (len >> SHIFT_24) as u8,
+                2 => (len >> SHIFT_16) as u8,
+                3 => (len >> SHIFT_8) as u8,
                 _ => len as u8,
             },
         }
@@ -488,7 +497,7 @@ enum ArrayKind {
 
 impl ArrayKind {
     fn of_(len: u32) -> Self {
-        if len <= 15 {
+        if len <= FIXARRAY_MAX_LEN {
             Self::Fix
         } else if len <= u16::MAX as u32 {
             Self::Array16
@@ -499,25 +508,25 @@ impl ArrayKind {
 
     fn header_len_(self) -> u8 {
         match self {
-            Self::Fix => 1,
-            Self::Array16 => 3,
-            Self::Array32 => 5,
+            Self::Fix => TAG_LEN,
+            Self::Array16 => TAG_LEN + WIDTH_2,
+            Self::Array32 => TAG_LEN + WIDTH_4,
         }
     }
 
     fn header_byte_(self, len: u32, pos: u8) -> u8 {
         match self {
-            Self::Fix => 0x90 | len as u8,
+            Self::Fix => TAG_FIXARRAY_MIN | len as u8,
             Self::Array16 => match pos {
-                0 => 0xdc,
-                1 => (len >> 8) as u8,
+                0 => TAG_ARRAY16,
+                1 => (len >> SHIFT_8) as u8,
                 _ => len as u8,
             },
             Self::Array32 => match pos {
-                0 => 0xdd,
-                1 => (len >> 24) as u8,
-                2 => (len >> 16) as u8,
-                3 => (len >> 8) as u8,
+                0 => TAG_ARRAY32,
+                1 => (len >> SHIFT_24) as u8,
+                2 => (len >> SHIFT_16) as u8,
+                3 => (len >> SHIFT_8) as u8,
                 _ => len as u8,
             },
         }

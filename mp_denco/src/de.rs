@@ -9,7 +9,16 @@ use abs_denco::de::{
     TrDecoder,
 };
 
-use crate::error_::{MpDecodeError, MpDecodeKind};
+use crate::{
+    error_::{MpDecodeError, MpDecodeKind},
+    tag_::{
+        BITS_PER_BYTE, FIXARRAY_LEN_MASK, FIXINT_MAX, FIXSTR_LEN_MASK,
+        TAG_ARRAY16, TAG_ARRAY32, TAG_BIN16, TAG_BIN32, TAG_BIN8,
+        TAG_FIXARRAY_MAX, TAG_FIXARRAY_MIN, TAG_FIXSTR_MAX, TAG_FIXSTR_MIN, TAG_LEN,
+        TAG_STR16, TAG_STR32, TAG_STR8, TAG_UINT16, TAG_UINT32, TAG_UINT64, TAG_UINT8,
+        WIDTH_1, WIDTH_2, WIDTH_4, WIDTH_8,
+    },
+};
 
 fn invalid_tag_(read: usize) -> MpDecodeError {
     MpDecodeError::new_(MpDecodeKind::InvalidTag, read, read)
@@ -102,9 +111,9 @@ impl MpU64DecodeState {
                 U64Stage::Tag => {
                     let Some(&tag) = rx.get(read) else { break };
                     match tag {
-                        0x00..=0x7f => {
+                        tag if tag <= FIXINT_MAX => {
                             self.value_ = tag as u64;
-                            read += 1;
+                            read += TAG_LEN as usize;
                             self.consumed_ += read;
                             self.stage_ = U64Stage::Done;
                             return Ok(DecodeMachineStatus::Success {
@@ -112,31 +121,31 @@ impl MpU64DecodeState {
                                 sum: self.consumed_,
                             });
                         }
-                        0xcc => {
-                            read += 1;
+                        TAG_UINT8 => {
+                            read += TAG_LEN as usize;
                             self.stage_ = U64Stage::Payload {
-                                width_: 1,
+                                width_: WIDTH_1,
                                 pos_: 0,
                             };
                         }
-                        0xcd => {
-                            read += 1;
+                        TAG_UINT16 => {
+                            read += TAG_LEN as usize;
                             self.stage_ = U64Stage::Payload {
-                                width_: 2,
+                                width_: WIDTH_2,
                                 pos_: 0,
                             };
                         }
-                        0xce => {
-                            read += 1;
+                        TAG_UINT32 => {
+                            read += TAG_LEN as usize;
                             self.stage_ = U64Stage::Payload {
-                                width_: 4,
+                                width_: WIDTH_4,
                                 pos_: 0,
                             };
                         }
-                        0xcf => {
-                            read += 1;
+                        TAG_UINT64 => {
+                            read += TAG_LEN as usize;
                             self.stage_ = U64Stage::Payload {
-                                width_: 8,
+                                width_: WIDTH_8,
                                 pos_: 0,
                             };
                         }
@@ -149,9 +158,9 @@ impl MpU64DecodeState {
                     let mut pos = pos_;
                     while pos < width_ {
                         let Some(&byte) = rx.get(read) else { break };
-                        self.value_ = (self.value_ << 8) | byte as u64;
+                        self.value_ = (self.value_ << BITS_PER_BYTE) | byte as u64;
                         pos += 1;
-                        read += 1;
+                        read += TAG_LEN as usize;
                     }
                     if pos == width_ {
                         self.consumed_ += read;
@@ -222,9 +231,9 @@ enum LenBytes {
 impl LenBytes {
     fn count_(self) -> u8 {
         match self {
-            Self::One => 1,
-            Self::Two => 2,
-            Self::Four => 4,
+            Self::One => WIDTH_1,
+            Self::Two => WIDTH_2,
+            Self::Four => WIDTH_4,
         }
     }
 }
@@ -312,10 +321,10 @@ impl MpStrDecodeState {
             match self.stage_ {
                 StrStage::Tag => {
                     let Some(&tag) = rx.get(read) else { break };
-                    read += 1;
+                    read += TAG_LEN as usize;
                     match tag {
-                        0xa0..=0xbf => {
-                            self.len_ = (tag & 0x1f) as u32;
+                        TAG_FIXSTR_MIN..=TAG_FIXSTR_MAX => {
+                            self.len_ = (tag & FIXSTR_LEN_MASK) as u32;
                             self.remaining_ = self.len_ as usize;
                             self.string_start_ = self.consumed_ + read;
                             self.stage_ = StrStage::Body;
@@ -323,33 +332,33 @@ impl MpStrDecodeState {
                                 return self.finish_body_(read);
                             }
                         }
-                        0xd9 => {
+                        TAG_STR8 => {
                             self.stage_ = StrStage::Header {
                                 kind_: LenBytes::One,
                                 pos_: 0,
                             };
                         }
-                        0xda => {
+                        TAG_STR16 => {
                             self.stage_ = StrStage::Header {
                                 kind_: LenBytes::Two,
                                 pos_: 0,
                             };
                         }
-                        0xdb => {
+                        TAG_STR32 => {
                             self.stage_ = StrStage::Header {
                                 kind_: LenBytes::Four,
                                 pos_: 0,
                             };
                         }
-                        _ => return Err(invalid_tag_(read - 1)),
+                        _ => return Err(invalid_tag_(read - TAG_LEN as usize)),
                     }
                 }
                 StrStage::Header { kind_, pos_ } => {
                     let mut pos = pos_;
                     while pos < kind_.count_() {
                         let Some(&byte) = rx.get(read) else { break };
-                        self.len_ = (self.len_ << 8) | byte as u32;
-                        read += 1;
+                        self.len_ = (self.len_ << BITS_PER_BYTE) | byte as u32;
+                        read += TAG_LEN as usize;
                         pos += 1;
                     }
                     if pos == kind_.count_() {
@@ -468,16 +477,18 @@ impl<'buf> MpBorrowingStrDecodeState<'buf> {
             MpDecodeError::new_(MpDecodeKind::UnexpectedEof, 0, 0)
         })?;
         let (len, content_start) = match tag {
-            0xa0..=0xbf => ((tag & 0x1f) as usize, 1usize),
-            0xd9 => {
+            TAG_FIXSTR_MIN..=TAG_FIXSTR_MAX => {
+                ((tag & FIXSTR_LEN_MASK) as usize, TAG_LEN as usize)
+            }
+            TAG_STR8 => {
                 let (next, len) = read_u8_(rx, 1)?;
                 (len as usize, next)
             }
-            0xda => {
+            TAG_STR16 => {
                 let (next, len) = read_u16_(rx, 1)?;
                 (len as usize, next)
             }
-            0xdb => {
+            TAG_STR32 => {
                 let (next, len) = read_u32_(rx, 1)?;
                 (len as usize, next)
             }
@@ -589,35 +600,35 @@ impl MpBytesDecodeState {
             match self.stage_ {
                 BinStage::Tag => {
                     let Some(&tag) = rx.get(read) else { break };
-                    read += 1;
+                    read += TAG_LEN as usize;
                     match tag {
-                        0xc4 => {
+                        TAG_BIN8 => {
                             self.stage_ = BinStage::Header {
                                 kind_: LenBytes::One,
                                 pos_: 0,
                             };
                         }
-                        0xc5 => {
+                        TAG_BIN16 => {
                             self.stage_ = BinStage::Header {
                                 kind_: LenBytes::Two,
                                 pos_: 0,
                             };
                         }
-                        0xc6 => {
+                        TAG_BIN32 => {
                             self.stage_ = BinStage::Header {
                                 kind_: LenBytes::Four,
                                 pos_: 0,
                             };
                         }
-                        _ => return Err(invalid_tag_(read - 1)),
+                        _ => return Err(invalid_tag_(read - TAG_LEN as usize)),
                     }
                 }
                 BinStage::Header { kind_, pos_ } => {
                     let mut pos = pos_;
                     while pos < kind_.count_() {
                         let Some(&byte) = rx.get(read) else { break };
-                        self.len_ = (self.len_ << 8) | byte as u32;
-                        read += 1;
+                        self.len_ = (self.len_ << BITS_PER_BYTE) | byte as u32;
+                        read += TAG_LEN as usize;
                         pos += 1;
                     }
                     if pos == kind_.count_() {
@@ -744,10 +755,10 @@ impl MpVecU64DecodeState {
             match self.stage_ {
                 ArrayStage::Tag => {
                     let Some(&tag) = rx.get(read) else { break };
-                    read += 1;
+                    read += TAG_LEN as usize;
                     match tag {
-                        0x90..=0x9f => {
-                            self.len_ = (tag & 0x0f) as u32;
+                        TAG_FIXARRAY_MIN..=TAG_FIXARRAY_MAX => {
+                            self.len_ = (tag & FIXARRAY_LEN_MASK) as u32;
                             self.index_ = 0;
                             self.stage_ = if self.len_ == 0 {
                                 ArrayStage::Done
@@ -763,27 +774,27 @@ impl MpVecU64DecodeState {
                                 });
                             }
                         }
-                        0xdc => {
+                        TAG_ARRAY16 => {
                             self.stage_ = ArrayStage::Header {
                                 kind_: LenBytes::Two,
                                 pos_: 0,
                             };
                         }
-                        0xdd => {
+                        TAG_ARRAY32 => {
                             self.stage_ = ArrayStage::Header {
                                 kind_: LenBytes::Four,
                                 pos_: 0,
                             };
                         }
-                        _ => return Err(invalid_tag_(read - 1)),
+                        _ => return Err(invalid_tag_(read - TAG_LEN as usize)),
                     }
                 }
                 ArrayStage::Header { kind_, pos_ } => {
                     let mut pos = pos_;
                     while pos < kind_.count_() {
                         let Some(&byte) = rx.get(read) else { break };
-                        self.len_ = (self.len_ << 8) | byte as u32;
-                        read += 1;
+                        self.len_ = (self.len_ << BITS_PER_BYTE) | byte as u32;
+                        read += TAG_LEN as usize;
                         pos += 1;
                     }
                     if pos == kind_.count_() {
