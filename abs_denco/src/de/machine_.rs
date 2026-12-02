@@ -1,0 +1,31 @@
+use super::status_::DecodeMachineStatus;
+
+/// 流式解码状态机。
+///
+/// `feed` 接收的输入切片是短命的（例如 ring buffer 借出的段），状态机**不得**
+/// 保存它。需要输出借用输入缓存的场景请用
+/// [`TrBorrowingDecodeMachine`]。
+pub trait TrDecodeMachine {
+    /// 推进解码，消费 `rx` 的前缀。
+    fn feed(&mut self, rx: &[u8]) -> DecodeMachineStatus;
+
+    /// 在空输入上推进一次，用于查询当前状态。
+    fn status(&mut self) -> DecodeMachineStatus {
+        self.feed(&[0u8; 0usize])
+    }
+}
+
+/// 零拷贝解码状态机。
+///
+/// `feed` 接收的切片活到 `'buf`，状态机可以保存它，供 `Output` 直接借用。
+/// 这要求调用方提供稳定的输入缓存（mmap、驱动方缓冲、整条消息），并且在输出
+/// 使用结束前不覆盖/释放该缓存。
+pub trait TrBorrowingDecodeMachine<'buf> {
+    /// 推进解码，消费 `rx` 的前缀；`rx` 的切片可以保存到 `'buf`。
+    fn feed(&mut self, rx: &'buf [u8]) -> DecodeMachineStatus;
+
+    /// 在空输入上推进一次，用于查询当前状态。
+    fn status(&mut self) -> DecodeMachineStatus {
+        self.feed(&[0u8; 0usize])
+    }
+}
