@@ -364,3 +364,204 @@ struct ArenaStrDecoder<'alloc>;    // Output = &'alloc str（impl 要求 'alloc:
 3. 混合输出（同一 `Output` 可能借用输入或 arena）是否真实需要？若需要，
    `Output` 类型带双 lifetime、trait 只带单 `'out`（§6.6 已验证）。
 4. `TrFormat` 是否完全从 encoder/decoder trait 移除，只保留在格式层。
+
+## 八、在格式 crate 落地的就绪评估（第四轮）
+
+**结论**：驱动边界已经够用，但还不足以直接铺满所有基本类型。建议先做一个
+MessagePack 纵向切片（scalars + str + bytes + array/map + 一条错误路径 + 一条
+零拷贝路径），验证后再铺开。铺开前需要先定三件事。
+
+### 8.1 三个阻塞项
+
+1. **错误模型**：`EncodeMachineStatus` 没有失败变体，`DecodeMachineStatus::Failure`
+   只有 `read`/`sum`、没有错误种类。JSON 的 `NaN`/`Infinity`、数字溢出、非法
+   UTF-8、类型不匹配、深度超限都无法表达。需要给 machine trait 加关联
+   `Error`（`Failure { error, .. }`）或让 `feed` 返回 `Result<Status, Error>`；
+   在此之前格式 crate 只能把错误压成偏移量，后面必然返工。
+2. **组合层**：`TrEncoder<T>` / `TrDecoder<T>` 是面向驱动的“单值对象”，不是
+   类型级 trait。`Vec<T>` / `BTreeMap<K,V>` 的机器需要从 `&T` 构造元素
+   encoder/decoder，但 trait 只有 `machine()`，没有构造/工厂接口。可以写死
+   `JsonVecU64Encoder` 这样的单态实现，但组合数会爆炸，而且每个格式 crate
+   会各自发明元素 trait。要么在 `abs_denco` 补回 `2026-12-01` 指南里的
+   `EncodeValue`/`DecodeValue` + `FormatEncode`/`FormatDecode` + ctx 层，
+   要么明确“组合层由各格式 crate 自己拥有”（后者会导致跨格式分叉）。
+3. **`T` 与 allocator 约定**：`TrDecoder<str>` + `Output = String` 可行，
+   `TrDecoder<[u8]>` + `Output = Vec<u8>` 可行；但 `TrDecoder<Vec<u8>>` 的
+   `Output` 不能是 `&[u8]`（不满足 `Borrow<Vec<u8>>`）。若同一逻辑类型要同时
+   支持 owned / 借用 / arena 输出，`T` 应取“所有输出都能 Borrow 的视图类型”
+   （`str`、`[u8]`、`[T]`）；`Vec<T, &A>` 通过 `Borrow<[T]>` 仍然可用。map 没有
+   对应的 unsized 视图，只能让 `T = BTreeMap<K,V,A>`（allocator 进 T）。
+   这个约定必须写进文档，否则第一批 impl 会各写各的。
+
+### 8.2 不阻塞、但会影响第一批实现
+
+* **JSON 零拷贝字符串**：有转义时无法产出 `&'buf str`。零拷贝 JSON `str`
+   decoder 需要在“遇到转义报错 / 回退 arena / hybrid `Output`（双 lifetime）”
+  之间做选择；MessagePack 的 str 是原始 UTF-8，没有这个问题。
+* **配置**：命名/位置结构体、pretty、深度/长度上限、未知字段策略。基本类型
+  阶段主要是深度/长度上限；配置放在具体 encoder/decoder 类型里即可。
+* **driver 公开化**：`abs_denco` 现在的三个驱动在 `#[cfg(test)]` 的
+  `example_` 里，格式 crate 测试要么复制一份，要么把驱动提到公共模块。
+* **`TrFormat`**：目前是空 marker，组合层不做的话它没有实际作用。
+
+### 8.3 建议顺序
+
+1. 先定错误模型（§8.1.1）和 `T`/Output/allocator 约定（§8.1.3）。
+2. 决定组合层归属（§8.1.2）——推荐补回共享的类型级/格式层，而不是让
+   `json_denco` / `mp_denco` 各自发明。
+3. 在 `mp_denco` 做纵向切片：`u64`/`i64`/`f64`/`bool`/`str`/`[u8]`、
+   `Vec<u64>`、`BTreeMap<String, u64>`，加一条解码错误路径和一条零拷贝 str 路径；
+   用本地 driver 测试。
+4. 再做 JSON：转义、`NaN` 错误、命名/位置模式；JSON 是错误模型和 hybrid 输出的
+   压力测试。
+5. 最后做 derive/struct；derive 依赖 `T` 约定与类型级 trait。
+
+## 九、错误模型与输出 handle（第五轮，修订 2）
+
+### 9.1 错误的来源分层
+
+| 来源 | 例子 | 应该由谁产生/持有 |
+| --- | --- | --- |
+| IO / 设备 | `fill_buf` 失败、`Drained`、取消 | 驱动 |
+| 格式 / 协议 | JSON `NaN`、非法转义、数字溢出、类型不匹配 | 状态机（格式层） |
+| 契约破坏 | `read > 窗口`、零进度、未完成就取结果 | 驱动 |
+| 配置 / 用法 | 深度超限、不支持的字段模式 | 状态机或调用方 |
+
+`TrEncoder` / `TrDecoder` 只是状态机的资源提供者，本身不“遇到”错误；错误由
+`feed` 推进时产生。但失败偏移是**所有格式都需要**的通用信息，因此不能只交给
+驱动去猜，必须成为状态机错误类型的硬约束。
+
+### 9.2 `TrDecodeError`：失败偏移是通用契约
+
+```rust
+/// 解码状态机失败时必须提供的定位信息。
+pub trait TrDecodeError: core::error::Error {
+    /// 失败判定发生前，本次 `feed` 已从 `rx` 消费的字节数。
+    /// 失败所在的字节不计入，因此它同时是 `rx` 中非法输入的偏移量。
+    fn read(&self) -> usize;
+
+    /// 自解码开始到失败判定为止累计消费的字节数，包含本次的 `read`。
+    fn sum(&self) -> usize;
+}
+
+pub trait TrDecodeMachine {
+    type Error: TrDecodeError;
+
+    /// 成功：`rx` 的前缀被消费；失败：机器状态作废，驱动丢弃 decoder。
+    fn feed(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error>;
+}
+
+pub enum DecodeMachineStatus {
+    Progress { read: usize, needed: usize },
+    Success { read: usize, sum: usize },
+}
+```
+
+`TrBorrowingDecodeMachine<'buf>` 的 `Error` 同样约束为 `TrDecodeError`：
+
+```rust
+pub trait TrBorrowingDecodeMachine<'buf> {
+    type Error: TrDecodeError;
+    fn feed(&mut self, rx: &'buf [u8]) -> Result<DecodeMachineStatus, Self::Error>;
+}
+```
+
+约定：
+
+* 失败时机器**不消费**导致失败的那个字节；`read` 指向它，驱动可以安全地提交
+  `rx[..read]`、报告 `sum`（= 之前累计 + `read`）；
+* EOF 也算失败：`read` = 已收到的前缀长度，`sum` 含义相同；
+* `DecodeMachineStatus` 不再有 `Failure` 变体，`Result::Err` 承担失败；
+* 每个格式的错误类型（`JsonError` / `MpError`）实现 `TrDecodeError`，携带这两个
+  字段；也可以在 `abs_denco` 提供共享包装：
+
+```rust
+pub struct DecodeError<TyKind> {
+    pub kind: TyKind,
+    pub read: usize,
+    pub sum: usize,
+}
+
+impl<TyKind: core::error::Error> TrDecodeError for DecodeError<TyKind> { ... }
+```
+
+各格式既可以复用 `DecodeError<JsonErrorKind>`，也可以自定义错误类型实现该 trait。
+测试用的 infallible 解码器可以提供一个 `impl TrDecodeError for core::convert::Infallible`
+（`read`/`sum` 返回 0），避免为 mock 写样板。
+
+### 9.3 `type Error` 在 encoder/decoder 上只是类型投影
+
+```rust
+pub trait TrDecoder<T: ?Sized> {
+    type Error: TrDecodeError;
+    type Machine<'a>: TrDecodeMachine<Error = Self::Error> where Self: 'a;
+    type Output: Borrow<T>;
+
+    fn machine(&mut self) -> Self::Machine<'_>;
+    fn try_into_output(self) -> Result<Self::Output, Self>;
+}
+```
+
+它不持有错误实例，只为驱动提供可命名的错误类型。原因是机器是 `D::Machine<'_>`，
+其错误类型 `<D::Machine<'_> as TrDecodeMachine>::Error` 里的 `'_` 是函数内部的
+借用生命周期，写不进驱动返回类型；decoder 上的 `type Error` + `Machine<'a>:
+TrDecodeMachine<Error = Self::Error>` 把这个投影固定下来。encoder 侧同理。
+
+### 9.4 编码侧是否对称？
+
+解码的 `read`/`sum` 是硬需求。编码侧同样可能出现“写了一半才发现错误”（例如
+JSON 字符串含非法字符、`NaN`），驱动的输出偏移也有诊断/截断价值。建议对称定义：
+
+```rust
+pub trait TrEncodeError: core::error::Error {
+    /// 失败判定前，本次 `feed` 已写入 `tx` 的字节数。
+    fn written(&self) -> usize;
+    /// 自编码开始到失败判定为止累计写入的字节数，包含本次的 `written`。
+    fn sum(&self) -> usize;
+}
+
+pub trait TrEncodeMachine {
+    type Error: TrEncodeError;
+    fn feed(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, Self::Error>;
+}
+```
+
+`Infallible` 同样可以补一个 `TrEncodeError` 实现。若认为编码错误极少、暂时不需要
+输出偏移，也可以先只给解码加约束，编码的 `Error` 不设 `TrEncodeError` bound；
+但两边形状会不对称，后续补 bound 是 breaking change。
+
+### 9.5 上一版为什么被否决
+
+* `type Error` + `take_error` + `Failure` 状态：错误实例住在被动对象里，机器要写回
+  对象私有槽，耦合且不可测；
+* 错误挂在机器上但用 `Failure` 状态 + 侧信道：等价于把 `Result` 拆成两半，驱动要
+  做 `drop(machine)` → `take_error()` 的额外步骤；
+* 错误挂在 `TrFormat` / ctx 上：需要额外的格式上下文参数；格式机器本身已经知道
+  自己的格式，没有必要再引入一层；
+* 只让驱动记录偏移：失败偏移由机器最清楚，交给驱动推断会在异步段/短读场景下
+  失真，故改为 `TrDecodeError` 硬约束。
+
+### 9.6 `Output: Borrow<T>` 就是 handle 的 bound
+
+`Borrow<T>` 不要求 `Output = T`，也不强制 copy/move `T`。它接受：
+
+* `Output = T`（owned 标量）；
+* `Output = &'alloc mut T`（placement 写入 arena 后的可变句柄）；
+* `Output = bumpalo::boxed::Box<'alloc, T>`（bumpalo 的 Box 已实现
+  `Borrow<T>` / `BorrowMut<T>`，见 bumpalo `src/boxed.rs`）；
+* `Output = Box<T, A>`、`Output = String`（`T = str`）、`Output = Vec<u8>`（`T = [u8]`）。
+
+驱动拿到的是 handle 本身，`T` 留在 arena/堆上，不需要再搬一次。只有“泛型代码需要
+可变访问”时才需要 `BorrowMut<T>`；具体 handle 类型在调用点已知，直接用它的
+`&mut *handle` 即可，所以 trait 上保留 `Borrow<T>`（也用它容纳共享零拷贝
+`&'buf str`）。外部 handle 若没实现 `Borrow<T>`，在本地 newtype 上补一个 impl。
+
+### 9.7 第一阶段 probe 的范围
+
+* 位置：`json_denco/tests/probe_.rs`（集成测试，删掉即可，不污染公开 API）。
+* 类型：`u64`、`str`（owned + 借用两种 decoder）、`[u8]`（JSON 里按数字数组处理）、
+  写死的 `JsonVecU64Encoder/Decoder`。
+* 驱动：本地 encode-to-Vec + decode-from-slice + 零拷贝 decode；`feed` 返回
+  `Result`，`Err` 时直接上报；解码错误通过 `read()` / `sum()` 报告精确偏移。
+* 测试：四类往返；错误路径（数字溢出、未闭合字符串）；零拷贝指针相等。
+* 明确不做：JSON 转义完整性、`\uXXXX`、嵌套容器、derive。
