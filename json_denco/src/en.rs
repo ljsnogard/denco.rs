@@ -1,146 +1,506 @@
 //! JSON 基础类型编码器。
 //!
-//! 当前实现先把一个值的 JSON 字节预生成到 [`JsonEncoder`] 里，再由
-//! [`JsonSinkMachine`] 按 `feed` 的输出缓冲分片写出。这是阶段性实现，
-//! 后续可以替换成逐 token 推进的状态机而不影响对外 trait。
-
-use core::marker::PhantomData;
+//! 每个类型有自己的编码状态机；容器只持有子状态机和游标，不预生成整个值。
+//! `u64` 的十进制数字按位计算（不缓冲），`str` 直接对准值切片写出（不缓冲），
+//! 数组由父状态机反复调用子状态机的 `feed` 推进。
 
 use abs_denco::en::{EncodeMachineStatus, TrEncodeMachine, TrEncoder};
 
 use crate::error_::{JsonEncodeError, JsonEncodeKind};
 
-/// JSON 基础类型编码器。
-///
-/// `T` 是值的逻辑类型，因此同一个类型可以服务 `u64`、`str`、`[u8]` 等；
-/// 具体构造函数见 [`JsonEncoder::<u64>::new`] 等。
-pub struct JsonEncoder<T: ?Sized> {
-    bytes_: Vec<u8>,
-    error_: Option<JsonEncodeKind>,
-    marker_: PhantomData<fn() -> *const T>,
+const POW10: [u64; 20] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+    10_000_000_000_000_000,
+    100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+    10_000_000_000_000_000_000,
+];
+
+fn digits_len_(value: u64) -> u8 {
+    let mut len = 1u8;
+    let mut rest = value;
+    while rest >= 10 {
+        rest /= 10;
+        len += 1;
+    }
+    len
 }
 
-impl<T: ?Sized> JsonEncoder<T> {
-    fn from_parts_(bytes: Vec<u8>, error: Option<JsonEncodeKind>) -> Self {
-        JsonEncoder {
-            bytes_: bytes,
-            error_: error,
-            marker_: PhantomData,
-        }
-    }
-}
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// u64
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
 /// `u64` 的 JSON 编码器。
-pub type JsonU64Encoder = JsonEncoder<u64>;
-
-/// `str` 的 JSON 编码器。
-pub type JsonStrEncoder = JsonEncoder<str>;
-
-/// `[u8]` 的 JSON 编码器（按数字数组编码）。
-pub type JsonBytesEncoder = JsonEncoder<[u8]>;
-
-/// `[u64]` 的 JSON 编码器。
-pub type JsonVecU64Encoder = JsonEncoder<[u64]>;
+pub struct JsonU64Encoder {
+    state_: JsonU64EncodeState,
+}
 
 impl JsonU64Encoder {
-    /// 编码一个 `u64`。
+    /// 构造一个 `u64` 编码器。
     pub fn new(value: u64) -> Self {
-        Self::from_parts_(value.to_string().into_bytes(), None)
-    }
-}
-
-impl JsonStrEncoder {
-    /// 编码一个字符串。
-    ///
-    /// 本实现不支持转义：遇到 `"`、`\` 或控制字符时记录
-    /// [`JsonEncodeKind::InvalidString`]，并只保留已确认合法的前缀（含开引号）。
-    pub fn new(value: &str) -> Self {
-        let mut bytes = Vec::new();
-        bytes.push(b'"');
-        let mut error = None;
-        for &byte in value.as_bytes() {
-            if byte == b'"' || byte == b'\\' || byte < 0x20 {
-                error = Some(JsonEncodeKind::InvalidString);
-                break;
-            }
-            bytes.push(byte);
+        JsonU64Encoder {
+            state_: JsonU64EncodeState::new_(value),
         }
-        if error.is_none() {
-            bytes.push(b'"');
-        }
-        Self::from_parts_(bytes, error)
     }
 }
 
-impl JsonBytesEncoder {
-    /// 编码一个字节数组（JSON 没有二进制类型，按数字数组写出）。
-    pub fn new(value: &[u8]) -> Self {
-        let values: Vec<u64> = value.iter().map(|value| *value as u64).collect();
-        Self::from_parts_(encode_array_(&values), None)
-    }
-}
-
-impl JsonVecU64Encoder {
-    /// 编码一个 `u64` 数组。
-    pub fn new(value: &[u64]) -> Self {
-        Self::from_parts_(encode_array_(value), None)
-    }
-}
-
-fn encode_array_(values: &[u64]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.push(b'[');
-    for (index, value) in values.iter().enumerate() {
-        if index > 0 {
-            out.push(b',');
-        }
-        out.extend_from_slice(value.to_string().as_bytes());
-    }
-    out.push(b']');
-    out
-}
-
-/// 由 [`JsonEncoder`] 产生的编码状态机。
+/// [`JsonU64Encoder`] 持有的编码状态。
 ///
-/// 通常不需要直接构造；通过 [`TrEncoder::machine`] 获取。
-pub struct JsonSinkMachine<'a, T: ?Sized> {
-    enc_: &'a mut JsonEncoder<T>,
-    pos_: usize,
+/// 不保存数字字节；`feed` 按位从 `value_` 计算出下一个十进制数字。
+pub struct JsonU64EncodeState {
+    value_: u64,
+    len_: u8,
+    pos_: u8,
 }
 
-impl<T: ?Sized> TrEncodeMachine for JsonSinkMachine<'_, T> {
+impl JsonU64EncodeState {
+    fn new_(value: u64) -> Self {
+        JsonU64EncodeState {
+            value_: value,
+            len_: digits_len_(value),
+            pos_: 0,
+        }
+    }
+
+    fn feed_(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, JsonEncodeError> {
+        let mut written = 0usize;
+        while (self.pos_ as usize) < (self.len_ as usize) && written < tx.len() {
+            let exponent = self.len_ - 1 - self.pos_;
+            let digit = (self.value_ / POW10[exponent as usize]) % 10;
+            tx[written] = b'0' + digit as u8;
+            written += 1;
+            self.pos_ += 1;
+        }
+        if self.pos_ == self.len_ {
+            Ok(EncodeMachineStatus::Success {
+                written,
+                sum: self.pos_ as usize,
+            })
+        } else {
+            Ok(EncodeMachineStatus::Progress {
+                written,
+                needed: (self.len_ - self.pos_) as usize,
+            })
+        }
+    }
+}
+
+impl TrEncodeMachine for &mut JsonU64EncodeState {
     type Error = JsonEncodeError;
 
     fn feed(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, Self::Error> {
-        let remaining = self.enc_.bytes_.len() - self.pos_;
-        let written = core::cmp::min(remaining, tx.len());
-        tx[..written].copy_from_slice(&self.enc_.bytes_[self.pos_..self.pos_ + written]);
-        self.pos_ += written;
-        if self.pos_ < self.enc_.bytes_.len() {
-            return Ok(EncodeMachineStatus::Progress {
-                written,
-                needed: self.enc_.bytes_.len() - self.pos_,
-            });
+        (*self).feed_(tx)
+    }
+}
+
+impl TrEncoder<u64> for JsonU64Encoder {
+    type Error = JsonEncodeError;
+    type Machine<'a> = &'a mut JsonU64EncodeState where Self: 'a;
+
+    fn machine(&mut self) -> Self::Machine<'_> {
+        &mut self.state_
+    }
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// str
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// `str` 的 JSON 编码器。
+pub struct JsonStrEncoder<'v> {
+    state_: JsonStrEncodeState<'v>,
+}
+
+impl<'v> JsonStrEncoder<'v> {
+    /// 构造一个字符串编码器。
+    pub fn new(value: &'v str) -> Self {
+        JsonStrEncoder {
+            state_: JsonStrEncodeState {
+                value_: value.as_bytes(),
+                pos_: 0,
+                stage_: StrStage::Open,
+                total_: 0,
+            },
         }
-        if let Some(kind) = self.enc_.error_.take() {
-            // 前缀已经全部写出；本次有效写入量就是 written。
-            return Err(JsonEncodeError::new_(kind, written, self.pos_));
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StrStage {
+    Open,
+    Body,
+    Close,
+    Done,
+}
+
+/// [`JsonStrEncoder`] 持有的编码状态。
+///
+/// 不保存字符串字节；`feed` 直接把 `value_` 的切片写进 `tx`。
+pub struct JsonStrEncodeState<'v> {
+    value_: &'v [u8],
+    pos_: usize,
+    stage_: StrStage,
+    total_: usize,
+}
+
+impl<'v> JsonStrEncodeState<'v> {
+    fn feed_(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, JsonEncodeError> {
+        let total_base = self.total_;
+        let mut written = 0usize;
+        loop {
+            match self.stage_ {
+                StrStage::Open => {
+                    if written == tx.len() {
+                        break;
+                    }
+                    tx[written] = b'"';
+                    written += 1;
+                    self.stage_ = StrStage::Body;
+                }
+                StrStage::Body => {
+                    while self.pos_ < self.value_.len() {
+                        if written == tx.len() {
+                            break;
+                        }
+                        let byte = self.value_[self.pos_];
+                        if byte == b'"' || byte == b'\\' || byte < 0x20 {
+                            return Err(JsonEncodeError::new_(
+                                JsonEncodeKind::InvalidString,
+                                written,
+                                total_base + written,
+                            ));
+                        }
+                        tx[written] = byte;
+                        written += 1;
+                        self.pos_ += 1;
+                    }
+                    if self.pos_ < self.value_.len() {
+                        break;
+                    }
+                    self.stage_ = StrStage::Close;
+                }
+                StrStage::Close => {
+                    if written == tx.len() {
+                        break;
+                    }
+                    tx[written] = b'"';
+                    written += 1;
+                    self.stage_ = StrStage::Done;
+                }
+                StrStage::Done => {
+                    self.total_ += written;
+                    return Ok(EncodeMachineStatus::Success {
+                        written,
+                        sum: self.total_,
+                    });
+                }
+            }
         }
-        Ok(EncodeMachineStatus::Success {
+        self.total_ += written;
+        Ok(EncodeMachineStatus::Progress {
             written,
-            sum: self.pos_,
+            needed: 1,
         })
     }
 }
 
-impl<T: ?Sized> TrEncoder<T> for JsonEncoder<T> {
+impl<'v> TrEncodeMachine for &mut JsonStrEncodeState<'v> {
     type Error = JsonEncodeError;
-    type Machine<'a> = JsonSinkMachine<'a, T> where Self: 'a;
+
+    fn feed(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, Self::Error> {
+        (*self).feed_(tx)
+    }
+}
+
+impl<'v> TrEncoder<str> for JsonStrEncoder<'v> {
+    type Error = JsonEncodeError;
+    type Machine<'a> = &'a mut JsonStrEncodeState<'v> where Self: 'a;
 
     fn machine(&mut self) -> Self::Machine<'_> {
-        JsonSinkMachine {
-            enc_: self,
-            pos_: 0,
+        &mut self.state_
+    }
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// [u8] / [u64] 的公共数组阶段
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArrayStage {
+    Open,
+    Element,
+    Comma,
+    Close,
+    Done,
+}
+
+fn feed_array_prefix_(
+    stage: &mut ArrayStage,
+    tx: &mut [u8],
+    written: &mut usize,
+    close: bool,
+) -> bool {
+    if *written == tx.len() {
+        return false;
+    }
+    match stage {
+        ArrayStage::Open => {
+            tx[*written] = b'[';
+            *written += 1;
+            *stage = if close {
+                ArrayStage::Close
+            } else {
+                ArrayStage::Element
+            };
+            true
         }
+        ArrayStage::Comma => {
+            tx[*written] = b',';
+            *written += 1;
+            *stage = ArrayStage::Element;
+            true
+        }
+        ArrayStage::Close => {
+            tx[*written] = b']';
+            *written += 1;
+            *stage = ArrayStage::Done;
+            true
+        }
+        _ => true,
+    }
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// [u8]
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// `[u8]` 的 JSON 编码器（数字数组）。
+pub struct JsonBytesEncoder<'v> {
+    state_: JsonBytesEncodeState<'v>,
+}
+
+impl<'v> JsonBytesEncoder<'v> {
+    /// 构造一个字节数组编码器。
+    pub fn new(value: &'v [u8]) -> Self {
+        JsonBytesEncoder {
+            state_: JsonBytesEncodeState {
+                values_: value,
+                index_: 0,
+                stage_: ArrayStage::Open,
+                child_: None,
+                total_: 0,
+            },
+        }
+    }
+}
+
+/// [`JsonBytesEncoder`] 持有的编码状态。
+pub struct JsonBytesEncodeState<'v> {
+    values_: &'v [u8],
+    index_: usize,
+    stage_: ArrayStage,
+    child_: Option<JsonU64EncodeState>,
+    total_: usize,
+}
+
+impl<'v> JsonBytesEncodeState<'v> {
+    fn feed_(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, JsonEncodeError> {
+        let mut written = 0usize;
+        loop {
+            if !feed_array_prefix_(
+                &mut self.stage_,
+                tx,
+                &mut written,
+                self.values_.is_empty(),
+            ) {
+                break;
+            }
+            match self.stage_ {
+                ArrayStage::Element => {
+                    if self.child_.is_none() {
+                        let value = self.values_[self.index_] as u64;
+                        self.child_ = Some(JsonU64EncodeState::new_(value));
+                    }
+                    let outcome = match self.child_.as_mut() {
+                        Some(child) => child.feed_(&mut tx[written..]),
+                        None => break,
+                    };
+                    match outcome {
+                        Ok(EncodeMachineStatus::Progress { written: w, needed: _ }) => {
+                            written += w;
+                            break;
+                        }
+                        Ok(EncodeMachineStatus::Success { written: w, sum: _ }) => {
+                            written += w;
+                            self.index_ += 1;
+                            self.child_ = None;
+                            self.stage_ = if self.index_ == self.values_.len() {
+                                ArrayStage::Close
+                            } else {
+                                ArrayStage::Comma
+                            };
+                        }
+                        Err(err) => {
+                            return Err(err.shift_(written, self.total_ + written));
+                        }
+                    }
+                }
+                ArrayStage::Done => {
+                    self.total_ += written;
+                    return Ok(EncodeMachineStatus::Success {
+                        written,
+                        sum: self.total_,
+                    });
+                }
+                _ => continue,
+            }
+        }
+        self.total_ += written;
+        Ok(EncodeMachineStatus::Progress {
+            written,
+            needed: 1,
+        })
+    }
+}
+
+impl<'v> TrEncodeMachine for &mut JsonBytesEncodeState<'v> {
+    type Error = JsonEncodeError;
+
+    fn feed(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, Self::Error> {
+        (*self).feed_(tx)
+    }
+}
+
+impl<'v> TrEncoder<[u8]> for JsonBytesEncoder<'v> {
+    type Error = JsonEncodeError;
+    type Machine<'a> = &'a mut JsonBytesEncodeState<'v> where Self: 'a;
+
+    fn machine(&mut self) -> Self::Machine<'_> {
+        &mut self.state_
+    }
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// [u64]
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// `[u64]` 的 JSON 编码器。
+pub struct JsonVecU64Encoder<'v> {
+    state_: JsonVecU64EncodeState<'v>,
+}
+
+impl<'v> JsonVecU64Encoder<'v> {
+    /// 构造一个 `u64` 数组编码器。
+    pub fn new(value: &'v [u64]) -> Self {
+        JsonVecU64Encoder {
+            state_: JsonVecU64EncodeState {
+                values_: value,
+                index_: 0,
+                stage_: ArrayStage::Open,
+                child_: None,
+                total_: 0,
+            },
+        }
+    }
+}
+
+/// [`JsonVecU64Encoder`] 持有的编码状态。
+pub struct JsonVecU64EncodeState<'v> {
+    values_: &'v [u64],
+    index_: usize,
+    stage_: ArrayStage,
+    child_: Option<JsonU64EncodeState>,
+    total_: usize,
+}
+
+impl<'v> JsonVecU64EncodeState<'v> {
+    fn feed_(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, JsonEncodeError> {
+        let mut written = 0usize;
+        loop {
+            if !feed_array_prefix_(
+                &mut self.stage_,
+                tx,
+                &mut written,
+                self.values_.is_empty(),
+            ) {
+                break;
+            }
+            match self.stage_ {
+                ArrayStage::Element => {
+                    if self.child_.is_none() {
+                        let value = self.values_[self.index_];
+                        self.child_ = Some(JsonU64EncodeState::new_(value));
+                    }
+                    let outcome = match self.child_.as_mut() {
+                        Some(child) => child.feed_(&mut tx[written..]),
+                        None => break,
+                    };
+                    match outcome {
+                        Ok(EncodeMachineStatus::Progress { written: w, needed: _ }) => {
+                            written += w;
+                            break;
+                        }
+                        Ok(EncodeMachineStatus::Success { written: w, sum: _ }) => {
+                            written += w;
+                            self.index_ += 1;
+                            self.child_ = None;
+                            self.stage_ = if self.index_ == self.values_.len() {
+                                ArrayStage::Close
+                            } else {
+                                ArrayStage::Comma
+                            };
+                        }
+                        Err(err) => {
+                            return Err(err.shift_(written, self.total_ + written));
+                        }
+                    }
+                }
+                ArrayStage::Done => {
+                    self.total_ += written;
+                    return Ok(EncodeMachineStatus::Success {
+                        written,
+                        sum: self.total_,
+                    });
+                }
+                _ => continue,
+            }
+        }
+        self.total_ += written;
+        Ok(EncodeMachineStatus::Progress {
+            written,
+            needed: 1,
+        })
+    }
+}
+
+impl<'v> TrEncodeMachine for &mut JsonVecU64EncodeState<'v> {
+    type Error = JsonEncodeError;
+
+    fn feed(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, Self::Error> {
+        (*self).feed_(tx)
+    }
+}
+
+impl<'v> TrEncoder<[u64]> for JsonVecU64Encoder<'v> {
+    type Error = JsonEncodeError;
+    type Machine<'a> = &'a mut JsonVecU64EncodeState<'v> where Self: 'a;
+
+    fn machine(&mut self) -> Self::Machine<'_> {
+        &mut self.state_
     }
 }

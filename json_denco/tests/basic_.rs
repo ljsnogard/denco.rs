@@ -26,6 +26,7 @@ use json_denco::{
 #[derive(Debug)]
 enum DriveError<TyErr> {
     Machine(TyErr),
+    UnexpectedEof,
     Stalled,
     Incomplete,
 }
@@ -37,6 +38,7 @@ where
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Machine(err) => write!(f, "状态机错误：{err}"),
+            Self::UnexpectedEof => f.write_str("输入已结束但状态机仍未完成"),
             Self::Stalled => f.write_str("状态机在非空输入上没有推进"),
             Self::Incomplete => f.write_str("状态机成功但解码器给不出结果"),
         }
@@ -62,7 +64,7 @@ where
 {
     let mut machine = encoder.machine();
     let mut out = Vec::new();
-    let mut buff = [0u8; 64];
+    let mut buff = [0u8; 1];
     loop {
         match machine.feed(&mut buff) {
             Ok(EncodeMachineStatus::Progress { written, needed: _ }) => {
@@ -95,7 +97,11 @@ where
     let mut machine = decoder.machine();
     let mut offset = 0usize;
     let outcome = loop {
-        let rest = &input[offset..];
+        let end = core::cmp::min(offset + 1, input.len());
+        let rest = &input[offset..end];
+        if rest.is_empty() {
+            break Err(DriveError::UnexpectedEof);
+        }
         match machine.feed(rest) {
             Ok(DecodeMachineStatus::Progress { read, needed: _ }) => {
                 if read == 0 {
@@ -168,7 +174,8 @@ fn round_trip_u64_and_vec_() {
     let mut encoder = JsonU64Encoder::new(42);
     let encoded = encode_to_vec_(&mut encoder).unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(encoded.as_slice(), b"42");
-    let decoded = decode_from_slice_(JsonU64Decoder::new(), &encoded)
+    // 顶层 u64 的帧边界由调用方提供：这里用一个分隔符让状态机知道数字结束。
+    let decoded = decode_from_slice_(JsonU64Decoder::new(), b"42 ")
         .unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(decoded, 42);
 
@@ -249,7 +256,7 @@ fn encode_error_reports_written_prefix_() {
         panic!("期望状态机错误，得到 {err:?}");
     };
     assert_eq!(err.sum(), 3, "开引号 + `ab` 已经写出");
-    assert_eq!(err.written(), 3, "本次 feed 写出了 3 个有效字节");
+    assert_eq!(err.written(), 0, "1 字节输出时，失败的那次 feed 没有写出字节");
 }
 
 /// 验证解码错误携带失败偏移。
@@ -268,6 +275,6 @@ fn decode_error_reports_offset_() {
     let DriveError::Machine(err) = err else {
         panic!("期望状态机错误，得到 {err:?}");
     };
-    assert_eq!(err.read(), 19, "前 19 位是合法前缀");
-    assert_eq!(err.sum(), 19);
+    assert_eq!(err.read(), 0, "1 字节输入时，溢出字节是本段的第 0 个字节");
+    assert_eq!(err.sum(), 19, "累计前 19 位是合法前缀");
 }

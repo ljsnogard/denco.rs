@@ -38,6 +38,15 @@ impl JsonEncodeError {
     pub const fn kind(&self) -> JsonEncodeKind {
         self.kind_
     }
+
+    /// 父状态机上抛子状态机错误时，把「父已写出的前缀」加到偏移上。
+    pub(crate) fn shift_(self, written: usize, sum: usize) -> Self {
+        JsonEncodeError {
+            kind_: self.kind_,
+            written_: self.written_ + written,
+            sum_: self.sum_ + sum,
+        }
+    }
 }
 
 impl fmt::Display for JsonEncodeError {
@@ -95,6 +104,15 @@ impl JsonDecodeError {
     /// 错误种类。
     pub const fn kind(&self) -> JsonDecodeKind {
         self.kind_
+    }
+
+    /// 父状态机上抛子状态机错误时，把「父已消费的前缀」加到偏移上。
+    pub(crate) fn shift_(self, read: usize, sum: usize) -> Self {
+        JsonDecodeError {
+            kind_: self.kind_,
+            read_: self.read_ + read,
+            sum_: self.sum_ + sum,
+        }
     }
 }
 

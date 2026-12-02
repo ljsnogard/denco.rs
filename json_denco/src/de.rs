@@ -1,7 +1,9 @@
 //! JSON 基础类型解码器。
 //!
-//! 当前实现按“整条消息一次 `feed`”解析，不做跨段增量解析；这是阶段性实现，
-//! trait 形状与错误偏移已经按正式契约设计，后续可以替换为增量状态机。
+//! 每个类型有自己的解码状态机；容器只持有子状态机和游标，不把整个值解析完
+//! 再返回。`u64` 遇到第一个非数字字节就 `Success`（不消费该字节），由父机器
+//! 或调用方决定它是 `,`、`]` 还是非法分隔符。没有 `feed_eof`：帧边界由调用方
+//! 负责。
 
 use abs_denco::de::{
     DecodeMachineStatus, TrBorrowingDecodeMachine, TrBorrowingDecoder, TrDecodeMachine,
@@ -11,209 +13,23 @@ use abs_denco::de::{
 use crate::error_::{JsonDecodeError, JsonDecodeKind};
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
-// 解析辅助
-// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
-
-fn parse_u64_(rx: &[u8], start: usize) -> Result<(usize, u64), JsonDecodeError> {
-    let mut index = start;
-    let mut value = 0u64;
-    while let Some(&byte) = rx.get(index) {
-        if !byte.is_ascii_digit() {
-            break;
-        }
-        let digit = (byte - b'0') as u64;
-        value = value
-            .checked_mul(10)
-            .and_then(|current| current.checked_add(digit))
-            .ok_or_else(|| {
-                JsonDecodeError::new_(JsonDecodeKind::NumberOverflow, index, index)
-            })?;
-        index += 1;
-    }
-    if index == start {
-        return if start >= rx.len() {
-            Err(JsonDecodeError::new_(
-                JsonDecodeKind::UnexpectedEof,
-                start,
-                start,
-            ))
-        } else {
-            Err(JsonDecodeError::new_(
-                JsonDecodeKind::InvalidSyntax,
-                start,
-                start,
-            ))
-        };
-    }
-    Ok((index, value))
-}
-
-fn parse_array_u64_(rx: &[u8]) -> Result<(usize, Vec<u64>), JsonDecodeError> {
-    let mut index = 0usize;
-    if rx.get(index) != Some(&b'[') {
-        return Err(JsonDecodeError::new_(
-            JsonDecodeKind::InvalidSyntax,
-            index,
-            index,
-        ));
-    }
-    index += 1;
-    let mut values = Vec::new();
-    loop {
-        if rx.get(index) == Some(&b']') {
-            index += 1;
-            return Ok((index, values));
-        }
-        let (next, value) = parse_u64_(rx, index)?;
-        values.push(value);
-        index = next;
-        match rx.get(index) {
-            Some(b',') => index += 1,
-            Some(b']') => {
-                index += 1;
-                return Ok((index, values));
-            }
-            Some(_) => {
-                return Err(JsonDecodeError::new_(
-                    JsonDecodeKind::InvalidSyntax,
-                    index,
-                    index,
-                ));
-            }
-            None => {
-                return Err(JsonDecodeError::new_(
-                    JsonDecodeKind::UnexpectedEof,
-                    index,
-                    index,
-                ));
-            }
-        }
-    }
-}
-
-fn parse_str_(rx: &[u8]) -> Result<(usize, String), JsonDecodeError> {
-    let mut index = 0usize;
-    if rx.get(index) != Some(&b'"') {
-        return Err(JsonDecodeError::new_(
-            JsonDecodeKind::InvalidSyntax,
-            index,
-            index,
-        ));
-    }
-    index += 1;
-    let mut out = String::new();
-    loop {
-        match rx.get(index) {
-            None => {
-                return Err(JsonDecodeError::new_(
-                    JsonDecodeKind::UnexpectedEof,
-                    index,
-                    index,
-                ));
-            }
-            Some(&b'"') => return Ok((index + 1, out)),
-            Some(&b'\\') => {
-                index += 1;
-                match rx.get(index) {
-                    Some(&b'"') => out.push('"'),
-                    Some(&b'\\') => out.push('\\'),
-                    Some(&b'n') => out.push('\n'),
-                    Some(&b't') => out.push('\t'),
-                    Some(_) => {
-                        return Err(JsonDecodeError::new_(
-                            JsonDecodeKind::InvalidSyntax,
-                            index,
-                            index,
-                        ));
-                    }
-                    None => {
-                        return Err(JsonDecodeError::new_(
-                            JsonDecodeKind::UnexpectedEof,
-                            index,
-                            index,
-                        ));
-                    }
-                }
-                index += 1;
-            }
-            Some(&byte) if byte < 0x20 => {
-                return Err(JsonDecodeError::new_(
-                    JsonDecodeKind::InvalidSyntax,
-                    index,
-                    index,
-                ));
-            }
-            Some(&byte) => {
-                out.push(byte as char);
-                index += 1;
-            }
-        }
-    }
-}
-
-fn parse_borrowed_str_(
-    rx: &[u8],
-) -> Result<(usize, &str), JsonDecodeError> {
-    let mut index = 0usize;
-    if rx.get(index) != Some(&b'"') {
-        return Err(JsonDecodeError::new_(
-            JsonDecodeKind::InvalidSyntax,
-            index,
-            index,
-        ));
-    }
-    index += 1;
-    let start = index;
-    loop {
-        match rx.get(index) {
-            None => {
-                return Err(JsonDecodeError::new_(
-                    JsonDecodeKind::UnexpectedEof,
-                    index,
-                    index,
-                ));
-            }
-            Some(&b'"') => {
-                let text = core::str::from_utf8(&rx[start..index]).map_err(|_| {
-                    JsonDecodeError::new_(JsonDecodeKind::InvalidSyntax, index, index)
-                })?;
-                return Ok((index + 1, text));
-            }
-            Some(&b'\\') => {
-                return Err(JsonDecodeError::new_(
-                    JsonDecodeKind::UnsupportedEscape,
-                    index,
-                    index,
-                ));
-            }
-            Some(&byte) if byte < 0x20 => {
-                return Err(JsonDecodeError::new_(
-                    JsonDecodeKind::InvalidSyntax,
-                    index,
-                    index,
-                ));
-            }
-            Some(_) => index += 1,
-        }
-    }
-}
-
-// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 // u64
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
 /// `u64` 的 JSON 解码器。
 pub struct JsonU64Decoder {
-    value_: u64,
-    done_: bool,
+    state_: JsonU64DecodeState,
 }
 
 impl JsonU64Decoder {
     /// 构造一个空的 `u64` 解码器。
     pub fn new() -> Self {
         JsonU64Decoder {
-            value_: 0,
-            done_: false,
+            state_: JsonU64DecodeState {
+                value_: 0,
+                consumed_: 0,
+                done_: false,
+            },
         }
     }
 }
@@ -224,34 +40,86 @@ impl Default for JsonU64Decoder {
     }
 }
 
-/// [`JsonU64Decoder`] 的解码状态机。
-pub struct JsonU64Machine<'a> {
-    dec_: &'a mut JsonU64Decoder,
+/// [`JsonU64Decoder`] 持有的解码状态。
+pub struct JsonU64DecodeState {
+    value_: u64,
+    consumed_: usize,
+    done_: bool,
 }
 
-impl TrDecodeMachine for JsonU64Machine<'_> {
+impl JsonU64DecodeState {
+    fn value_(&self) -> u64 {
+        self.value_
+    }
+
+    fn feed_(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, JsonDecodeError> {
+        let mut read = 0usize;
+        loop {
+            match rx.get(read) {
+                Some(&byte) if byte.is_ascii_digit() => {
+                    let digit = (byte - b'0') as u64;
+                    let Some(next) = self
+                        .value_
+                        .checked_mul(10)
+                        .and_then(|current| current.checked_add(digit))
+                    else {
+                        return Err(JsonDecodeError::new_(
+                            JsonDecodeKind::NumberOverflow,
+                            read,
+                            self.consumed_ + read,
+                        ));
+                    };
+                    self.value_ = next;
+                    read += 1;
+                }
+                Some(_) => {
+                    if self.consumed_ == 0 && read == 0 {
+                        return Err(JsonDecodeError::new_(
+                            JsonDecodeKind::InvalidSyntax,
+                            0,
+                            0,
+                        ));
+                    }
+                    // 不消费这个字节；调用方决定它是不是合法分隔符。
+                    self.consumed_ += read;
+                    self.done_ = true;
+                    return Ok(DecodeMachineStatus::Success {
+                        read,
+                        sum: self.consumed_,
+                    });
+                }
+                None => {
+                    if self.consumed_ == 0 && read == 0 {
+                        return Ok(DecodeMachineStatus::Progress { read: 0, needed: 1 });
+                    }
+                    self.consumed_ += read;
+                    return Ok(DecodeMachineStatus::Progress { read, needed: 1 });
+                }
+            }
+        }
+    }
+}
+
+impl TrDecodeMachine for &mut JsonU64DecodeState {
     type Error = JsonDecodeError;
 
     fn feed(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
-        let (read, value) = parse_u64_(rx, 0)?;
-        self.dec_.value_ = value;
-        self.dec_.done_ = true;
-        Ok(DecodeMachineStatus::Success { read, sum: read })
+        (*self).feed_(rx)
     }
 }
 
 impl TrDecoder<u64> for JsonU64Decoder {
     type Error = JsonDecodeError;
-    type Machine<'a> = JsonU64Machine<'a>;
+    type Machine<'a> = &'a mut JsonU64DecodeState where Self: 'a;
     type Output = u64;
 
     fn machine(&mut self) -> Self::Machine<'_> {
-        JsonU64Machine { dec_: self }
+        &mut self.state_
     }
 
     fn try_into_output(self) -> Result<Self::Output, Self> {
-        if self.done_ {
-            Ok(self.value_)
+        if self.state_.done_ {
+            Ok(self.state_.value_())
         } else {
             Err(self)
         }
@@ -264,16 +132,19 @@ impl TrDecoder<u64> for JsonU64Decoder {
 
 /// `str` 的 owned JSON 解码器。
 pub struct JsonStrDecoder {
-    value_: String,
-    done_: bool,
+    state_: JsonStrDecodeState,
 }
 
 impl JsonStrDecoder {
     /// 构造一个空的字符串解码器。
     pub fn new() -> Self {
         JsonStrDecoder {
-            value_: String::new(),
-            done_: false,
+            state_: JsonStrDecodeState {
+                value_: String::new(),
+                stage_: StrStage::Open,
+                total_: 0,
+                done_: false,
+            },
         }
     }
 }
@@ -284,34 +155,143 @@ impl Default for JsonStrDecoder {
     }
 }
 
-/// [`JsonStrDecoder`] 的解码状态机。
-pub struct JsonStrMachine<'a> {
-    dec_: &'a mut JsonStrDecoder,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StrStage {
+    Open,
+    Body,
+    Escape,
+    Done,
 }
 
-impl TrDecodeMachine for JsonStrMachine<'_> {
+/// [`JsonStrDecoder`] 持有的解码状态。
+///
+/// 输出 `String` 属于 decoder；状态机只把 chunk 追加进去，不额外复制。
+pub struct JsonStrDecodeState {
+    value_: String,
+    stage_: StrStage,
+    total_: usize,
+    done_: bool,
+}
+
+impl JsonStrDecodeState {
+    fn feed_(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, JsonDecodeError> {
+        let total_base = self.total_;
+        let mut read = 0usize;
+        loop {
+            match self.stage_ {
+                StrStage::Open => match rx.get(read) {
+                    Some(&b'"') => {
+                        read += 1;
+                        self.stage_ = StrStage::Body;
+                    }
+                    Some(_) => {
+                        return Err(JsonDecodeError::new_(
+                            JsonDecodeKind::InvalidSyntax,
+                            read,
+                            total_base + read,
+                        ));
+                    }
+                    None => break,
+                },
+                StrStage::Body => match rx.get(read) {
+                    None => break,
+                    Some(&b'"') => {
+                        read += 1;
+                        self.stage_ = StrStage::Done;
+                        self.total_ += read;
+                        self.done_ = true;
+                        return Ok(DecodeMachineStatus::Success {
+                            read,
+                            sum: self.total_,
+                        });
+                    }
+                    Some(&b'\\') => {
+                        read += 1;
+                        self.stage_ = StrStage::Escape;
+                    }
+                    Some(&byte) if byte < 0x20 => {
+                        return Err(JsonDecodeError::new_(
+                            JsonDecodeKind::InvalidSyntax,
+                            read,
+                            total_base + read,
+                        ));
+                    }
+                    Some(&byte) if byte.is_ascii() => {
+                        self.value_.push(byte as char);
+                        read += 1;
+                    }
+                    Some(_) => {
+                        return Err(JsonDecodeError::new_(
+                            JsonDecodeKind::InvalidSyntax,
+                            read,
+                            total_base + read,
+                        ));
+                    }
+                },
+                StrStage::Escape => match rx.get(read) {
+                    None => break,
+                    Some(&b'"') => {
+                        self.value_.push('"');
+                        read += 1;
+                        self.stage_ = StrStage::Body;
+                    }
+                    Some(&b'\\') => {
+                        self.value_.push('\\');
+                        read += 1;
+                        self.stage_ = StrStage::Body;
+                    }
+                    Some(&b'n') => {
+                        self.value_.push('\n');
+                        read += 1;
+                        self.stage_ = StrStage::Body;
+                    }
+                    Some(&b't') => {
+                        self.value_.push('\t');
+                        read += 1;
+                        self.stage_ = StrStage::Body;
+                    }
+                    Some(_) => {
+                        return Err(JsonDecodeError::new_(
+                            JsonDecodeKind::InvalidSyntax,
+                            read,
+                            total_base + read,
+                        ));
+                    }
+                },
+                StrStage::Done => {
+                    self.total_ += read;
+                    return Ok(DecodeMachineStatus::Success {
+                        read,
+                        sum: self.total_,
+                    });
+                }
+            }
+        }
+        self.total_ += read;
+        Ok(DecodeMachineStatus::Progress { read, needed: 1 })
+    }
+}
+
+impl TrDecodeMachine for &mut JsonStrDecodeState {
     type Error = JsonDecodeError;
 
     fn feed(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
-        let (read, value) = parse_str_(rx)?;
-        self.dec_.value_ = value;
-        self.dec_.done_ = true;
-        Ok(DecodeMachineStatus::Success { read, sum: read })
+        (*self).feed_(rx)
     }
 }
 
 impl TrDecoder<str> for JsonStrDecoder {
     type Error = JsonDecodeError;
-    type Machine<'a> = JsonStrMachine<'a>;
+    type Machine<'a> = &'a mut JsonStrDecodeState where Self: 'a;
     type Output = String;
 
     fn machine(&mut self) -> Self::Machine<'_> {
-        JsonStrMachine { dec_: self }
+        &mut self.state_
     }
 
-    fn try_into_output(self) -> Result<Self::Output, Self> {
-        if self.done_ {
-            Ok(self.value_)
+    fn try_into_output(mut self) -> Result<Self::Output, Self> {
+        if self.state_.done_ {
+            Ok(core::mem::take(&mut self.state_.value_))
         } else {
             Err(self)
         }
@@ -322,18 +302,22 @@ impl TrDecoder<str> for JsonStrDecoder {
 // str（零拷贝）
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
-/// `str` 的零拷贝 JSON 解码器：只接受无转义的字符串。
+/// `str` 的零拷贝 JSON 解码器。
+///
+/// 策略与 owned 版本不同：要求整条字符串在一次 `feed` 的稳定切片里出现，
+/// 这样输出可以直接借用输入。跨段字符串请用 [`JsonStrDecoder`]。
 pub struct JsonBorrowingStrDecoder<'buf> {
-    value_: Option<&'buf str>,
-    done_: bool,
+    state_: JsonBorrowingStrDecodeState<'buf>,
 }
 
 impl<'buf> JsonBorrowingStrDecoder<'buf> {
     /// 构造一个空的零拷贝字符串解码器。
     pub fn new() -> Self {
         JsonBorrowingStrDecoder {
-            value_: None,
-            done_: false,
+            state_: JsonBorrowingStrDecodeState {
+                value_: None,
+                done_: false,
+            },
         }
     }
 }
@@ -344,38 +328,101 @@ impl<'buf> Default for JsonBorrowingStrDecoder<'buf> {
     }
 }
 
-/// [`JsonBorrowingStrDecoder`] 的解码状态机。
-pub struct JsonBorrowingStrMachine<'a, 'buf> {
-    dec_: &'a mut JsonBorrowingStrDecoder<'buf>,
+/// [`JsonBorrowingStrDecoder`] 持有的解码状态。
+pub struct JsonBorrowingStrDecodeState<'buf> {
+    value_: Option<&'buf str>,
+    done_: bool,
 }
 
-impl<'buf, 'a> TrBorrowingDecodeMachine<'buf> for JsonBorrowingStrMachine<'a, 'buf> {
+impl<'buf> JsonBorrowingStrDecodeState<'buf> {
+    fn feed_(&mut self, rx: &'buf [u8]) -> Result<DecodeMachineStatus, JsonDecodeError> {
+        let mut index = 0usize;
+        if rx.first() != Some(&b'"') {
+            return Err(JsonDecodeError::new_(
+                JsonDecodeKind::InvalidSyntax,
+                0,
+                0,
+            ));
+        }
+        index += 1;
+        let start = index;
+        loop {
+            match rx.get(index) {
+                None => {
+                    return Err(JsonDecodeError::new_(
+                        JsonDecodeKind::UnexpectedEof,
+                        rx.len(),
+                        rx.len(),
+                    ));
+                }
+                Some(&b'"') => {
+                    let text = core::str::from_utf8(&rx[start..index]).map_err(|_| {
+                        JsonDecodeError::new_(JsonDecodeKind::InvalidSyntax, index, index)
+                    })?;
+                    self.value_ = Some(text);
+                    self.done_ = true;
+                    return Ok(DecodeMachineStatus::Success {
+                        read: index + 1,
+                        sum: index + 1,
+                    });
+                }
+                Some(&b'\\') => {
+                    return Err(JsonDecodeError::new_(
+                        JsonDecodeKind::UnsupportedEscape,
+                        index,
+                        index,
+                    ));
+                }
+                Some(&byte) if byte < 0x20 => {
+                    return Err(JsonDecodeError::new_(
+                        JsonDecodeKind::InvalidSyntax,
+                        index,
+                        index,
+                    ));
+                }
+                Some(_) => index += 1,
+            }
+        }
+    }
+}
+
+impl<'buf> TrBorrowingDecodeMachine<'buf> for &mut JsonBorrowingStrDecodeState<'buf> {
     type Error = JsonDecodeError;
 
     fn feed(&mut self, rx: &'buf [u8]) -> Result<DecodeMachineStatus, Self::Error> {
-        let (read, value) = parse_borrowed_str_(rx)?;
-        self.dec_.value_ = Some(value);
-        self.dec_.done_ = true;
-        Ok(DecodeMachineStatus::Success { read, sum: read })
+        (*self).feed_(rx)
     }
 }
 
 impl<'buf> TrBorrowingDecoder<'buf, str> for JsonBorrowingStrDecoder<'buf> {
     type Error = JsonDecodeError;
-    type Machine<'a> = JsonBorrowingStrMachine<'a, 'buf> where Self: 'a;
+    type Machine<'a> = &'a mut JsonBorrowingStrDecodeState<'buf> where Self: 'a;
     type Output = &'buf str;
 
     fn machine(&mut self) -> Self::Machine<'_> {
-        JsonBorrowingStrMachine { dec_: self }
+        &mut self.state_
     }
 
-    fn try_into_output(self) -> Result<Self::Output, Self> {
-        if self.done_ {
-            self.value_.ok_or(self)
+    fn try_into_output(mut self) -> Result<Self::Output, Self> {
+        if self.state_.done_ {
+            self.state_.value_.take().ok_or(self)
         } else {
             Err(self)
         }
     }
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 数组公共阶段
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArrayStage {
+    Open,
+    FirstOrEnd,
+    Element,
+    CommaOrEnd,
+    Done,
 }
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
@@ -384,16 +431,22 @@ impl<'buf> TrBorrowingDecoder<'buf, str> for JsonBorrowingStrDecoder<'buf> {
 
 /// `[u8]` 的 JSON 数字数组解码器。
 pub struct JsonBytesDecoder {
-    value_: Vec<u8>,
-    done_: bool,
+    state_: JsonBytesDecodeState,
 }
 
 impl JsonBytesDecoder {
     /// 构造一个空的字节数组解码器。
     pub fn new() -> Self {
         JsonBytesDecoder {
-            value_: Vec::new(),
-            done_: false,
+            state_: JsonBytesDecodeState {
+                values_: Vec::new(),
+                index_: 0,
+                stage_: ArrayStage::Open,
+                child_: None,
+                total_: 0,
+                element_start_: 0,
+                done_: false,
+            },
         }
     }
 }
@@ -404,41 +457,153 @@ impl Default for JsonBytesDecoder {
     }
 }
 
-/// [`JsonBytesDecoder`] 的解码状态机。
-pub struct JsonBytesMachine<'a> {
-    dec_: &'a mut JsonBytesDecoder,
+/// [`JsonBytesDecoder`] 持有的解码状态。
+pub struct JsonBytesDecodeState {
+    values_: Vec<u8>,
+    index_: usize,
+    stage_: ArrayStage,
+    child_: Option<JsonU64DecodeState>,
+    total_: usize,
+    element_start_: usize,
+    done_: bool,
 }
 
-impl TrDecodeMachine for JsonBytesMachine<'_> {
+impl JsonBytesDecodeState {
+    fn feed_(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, JsonDecodeError> {
+        let total_base = self.total_;
+        let mut read = 0usize;
+        loop {
+            match self.stage_ {
+                ArrayStage::Open => match rx.get(read) {
+                    Some(&b'[') => {
+                        read += 1;
+                        self.stage_ = ArrayStage::FirstOrEnd;
+                    }
+                    Some(_) => {
+                        return Err(JsonDecodeError::new_(
+                            JsonDecodeKind::InvalidSyntax,
+                            read,
+                            total_base + read,
+                        ));
+                    }
+                    None => break,
+                },
+                ArrayStage::FirstOrEnd => match rx.get(read) {
+                    Some(&b']') => {
+                        read += 1;
+                        self.stage_ = ArrayStage::Done;
+                        self.total_ += read;
+                        self.done_ = true;
+                        return Ok(DecodeMachineStatus::Success {
+                            read,
+                            sum: self.total_,
+                        });
+                    }
+                    Some(_) => self.stage_ = ArrayStage::Element,
+                    None => break,
+                },
+                ArrayStage::Element => {
+                    if self.child_.is_none() {
+                        self.element_start_ = read;
+                        self.child_ = Some(JsonU64DecodeState {
+                            value_: 0,
+                            consumed_: 0,
+                            done_: false,
+                        });
+                    }
+                    let outcome = match self.child_.as_mut() {
+                        Some(child) => child.feed_(&rx[read..]),
+                        None => break,
+                    };
+                    match outcome {
+                        Ok(DecodeMachineStatus::Progress { read: r, needed: _ }) => {
+                            read += r;
+                            self.total_ += read;
+                            return Ok(DecodeMachineStatus::Progress { read, needed: 1 });
+                        }
+                        Ok(DecodeMachineStatus::Success { read: r, sum: _ }) => {
+                            read += r;
+                            let value = match self.child_.take() {
+                                Some(child) => child.value_(),
+                                None => 0,
+                            };
+                            let byte = match u8::try_from(value) {
+                                Ok(byte) => byte,
+                                Err(_) => {
+                                    return Err(JsonDecodeError::new_(
+                                        JsonDecodeKind::NumberOverflow,
+                                        self.element_start_,
+                                        total_base + self.element_start_,
+                                    ));
+                                }
+                            };
+                            self.values_.push(byte);
+                            self.index_ += 1;
+                            self.stage_ = ArrayStage::CommaOrEnd;
+                        }
+                        Err(err) => {
+                            return Err(err.shift_(read, total_base + read));
+                        }
+                    }
+                }
+                ArrayStage::CommaOrEnd => match rx.get(read) {
+                    Some(&b',') => {
+                        read += 1;
+                        self.stage_ = ArrayStage::Element;
+                    }
+                    Some(&b']') => {
+                        read += 1;
+                        self.stage_ = ArrayStage::Done;
+                        self.total_ += read;
+                        self.done_ = true;
+                        return Ok(DecodeMachineStatus::Success {
+                            read,
+                            sum: self.total_,
+                        });
+                    }
+                    Some(_) => {
+                        return Err(JsonDecodeError::new_(
+                            JsonDecodeKind::InvalidSyntax,
+                            read,
+                            total_base + read,
+                        ));
+                    }
+                    None => break,
+                },
+                ArrayStage::Done => {
+                    self.total_ += read;
+                    return Ok(DecodeMachineStatus::Success {
+                        read,
+                        sum: self.total_,
+                    });
+                }
+            }
+        }
+        self.total_ += read;
+        Ok(DecodeMachineStatus::Progress { read, needed: 1 })
+    }
+}
+
+impl TrDecodeMachine for &mut JsonBytesDecodeState {
     type Error = JsonDecodeError;
 
     fn feed(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
-        let (read, values) = parse_array_u64_(rx)?;
-        let mut bytes = Vec::with_capacity(values.len());
-        for (index, value) in values.into_iter().enumerate() {
-            let byte = u8::try_from(value).map_err(|_| {
-                JsonDecodeError::new_(JsonDecodeKind::NumberOverflow, index, index)
-            })?;
-            bytes.push(byte);
-        }
-        self.dec_.value_ = bytes;
-        self.dec_.done_ = true;
-        Ok(DecodeMachineStatus::Success { read, sum: read })
+        (*self).feed_(rx)
     }
 }
 
 impl TrDecoder<[u8]> for JsonBytesDecoder {
     type Error = JsonDecodeError;
-    type Machine<'a> = JsonBytesMachine<'a>;
+    type Machine<'a> = &'a mut JsonBytesDecodeState where Self: 'a;
     type Output = Vec<u8>;
 
     fn machine(&mut self) -> Self::Machine<'_> {
-        JsonBytesMachine { dec_: self }
+        &mut self.state_
     }
 
-    fn try_into_output(self) -> Result<Self::Output, Self> {
-        if self.done_ {
-            Ok(self.value_)
+    fn try_into_output(mut self) -> Result<Self::Output, Self> {
+        if self.state_.done_ {
+            Ok(core::mem::take(&mut self.state_.values_))
         } else {
             Err(self)
         }
@@ -451,16 +616,21 @@ impl TrDecoder<[u8]> for JsonBytesDecoder {
 
 /// `[u64]` 的 JSON 数组解码器。
 pub struct JsonVecU64Decoder {
-    value_: Vec<u64>,
-    done_: bool,
+    state_: JsonVecU64DecodeState,
 }
 
 impl JsonVecU64Decoder {
     /// 构造一个空的 `u64` 数组解码器。
     pub fn new() -> Self {
         JsonVecU64Decoder {
-            value_: Vec::new(),
-            done_: false,
+            state_: JsonVecU64DecodeState {
+                values_: Vec::new(),
+                index_: 0,
+                stage_: ArrayStage::Open,
+                child_: None,
+                total_: 0,
+                done_: false,
+            },
         }
     }
 }
@@ -471,34 +641,141 @@ impl Default for JsonVecU64Decoder {
     }
 }
 
-/// [`JsonVecU64Decoder`] 的解码状态机。
-pub struct JsonVecU64Machine<'a> {
-    dec_: &'a mut JsonVecU64Decoder,
+/// [`JsonVecU64Decoder`] 持有的解码状态。
+pub struct JsonVecU64DecodeState {
+    values_: Vec<u64>,
+    index_: usize,
+    stage_: ArrayStage,
+    child_: Option<JsonU64DecodeState>,
+    total_: usize,
+    done_: bool,
 }
 
-impl TrDecodeMachine for JsonVecU64Machine<'_> {
+impl JsonVecU64DecodeState {
+    fn feed_(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, JsonDecodeError> {
+        let total_base = self.total_;
+        let mut read = 0usize;
+        loop {
+            match self.stage_ {
+                ArrayStage::Open => match rx.get(read) {
+                    Some(&b'[') => {
+                        read += 1;
+                        self.stage_ = ArrayStage::FirstOrEnd;
+                    }
+                    Some(_) => {
+                        return Err(JsonDecodeError::new_(
+                            JsonDecodeKind::InvalidSyntax,
+                            read,
+                            total_base + read,
+                        ));
+                    }
+                    None => break,
+                },
+                ArrayStage::FirstOrEnd => match rx.get(read) {
+                    Some(&b']') => {
+                        read += 1;
+                        self.stage_ = ArrayStage::Done;
+                        self.total_ += read;
+                        self.done_ = true;
+                        return Ok(DecodeMachineStatus::Success {
+                            read,
+                            sum: self.total_,
+                        });
+                    }
+                    Some(_) => self.stage_ = ArrayStage::Element,
+                    None => break,
+                },
+                ArrayStage::Element => {
+                    if self.child_.is_none() {
+                        self.child_ = Some(JsonU64DecodeState {
+                            value_: 0,
+                            consumed_: 0,
+                            done_: false,
+                        });
+                    }
+                    let outcome = match self.child_.as_mut() {
+                        Some(child) => child.feed_(&rx[read..]),
+                        None => break,
+                    };
+                    match outcome {
+                        Ok(DecodeMachineStatus::Progress { read: r, needed: _ }) => {
+                            read += r;
+                            self.total_ += read;
+                            return Ok(DecodeMachineStatus::Progress { read, needed: 1 });
+                        }
+                        Ok(DecodeMachineStatus::Success { read: r, sum: _ }) => {
+                            read += r;
+                            let value = match self.child_.take() {
+                                Some(child) => child.value_(),
+                                None => 0,
+                            };
+                            self.values_.push(value);
+                            self.index_ += 1;
+                            self.stage_ = ArrayStage::CommaOrEnd;
+                        }
+                        Err(err) => {
+                            return Err(err.shift_(read, total_base + read));
+                        }
+                    }
+                }
+                ArrayStage::CommaOrEnd => match rx.get(read) {
+                    Some(&b',') => {
+                        read += 1;
+                        self.stage_ = ArrayStage::Element;
+                    }
+                    Some(&b']') => {
+                        read += 1;
+                        self.stage_ = ArrayStage::Done;
+                        self.total_ += read;
+                        self.done_ = true;
+                        return Ok(DecodeMachineStatus::Success {
+                            read,
+                            sum: self.total_,
+                        });
+                    }
+                    Some(_) => {
+                        return Err(JsonDecodeError::new_(
+                            JsonDecodeKind::InvalidSyntax,
+                            read,
+                            total_base + read,
+                        ));
+                    }
+                    None => break,
+                },
+                ArrayStage::Done => {
+                    self.total_ += read;
+                    return Ok(DecodeMachineStatus::Success {
+                        read,
+                        sum: self.total_,
+                    });
+                }
+            }
+        }
+        self.total_ += read;
+        Ok(DecodeMachineStatus::Progress { read, needed: 1 })
+    }
+}
+
+impl TrDecodeMachine for &mut JsonVecU64DecodeState {
     type Error = JsonDecodeError;
 
     fn feed(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
-        let (read, values) = parse_array_u64_(rx)?;
-        self.dec_.value_ = values;
-        self.dec_.done_ = true;
-        Ok(DecodeMachineStatus::Success { read, sum: read })
+        (*self).feed_(rx)
     }
 }
 
 impl TrDecoder<[u64]> for JsonVecU64Decoder {
     type Error = JsonDecodeError;
-    type Machine<'a> = JsonVecU64Machine<'a>;
+    type Machine<'a> = &'a mut JsonVecU64DecodeState where Self: 'a;
     type Output = Vec<u64>;
 
     fn machine(&mut self) -> Self::Machine<'_> {
-        JsonVecU64Machine { dec_: self }
+        &mut self.state_
     }
 
-    fn try_into_output(self) -> Result<Self::Output, Self> {
-        if self.done_ {
-            Ok(self.value_)
+    fn try_into_output(mut self) -> Result<Self::Output, Self> {
+        if self.state_.done_ {
+            Ok(core::mem::take(&mut self.state_.values_))
         } else {
             Err(self)
         }
