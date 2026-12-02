@@ -14,13 +14,11 @@ use super::*;
 
 /// 驱动层错误：把 sans-io 状态机的状态与底层设备的错误统一成一种结果。
 ///
-/// 状态机本身不携带错误载荷（[`DecodeMachineStatus::Failure`] 只给出偏移量），
-/// 因此「输入非法」由驱动层包装；底层 IO 错误则原样保留在 [`Self::Io`] 中。
+/// 格式错误由状态机通过 `feed` 返回，并携带 `read`/`sum`；这里只负责包装。
 #[derive(Debug)]
-enum DecodeDriveError<TyIoErr> {
-    /// 状态机判定输入非法：`read` 是本次失败时读取的字节数（非法输入偏移），
-    /// `sum` 是自解码开始以来累计读取的字节数。
-    InvalidInput { read: usize, sum: usize },
+enum DecodeDriveError<TyDecErr, TyIoErr> {
+    /// 状态机报告解码错误；偏移量由错误自身携带。
+    Machine(TyDecErr),
     /// 输入已经结束，但状态机还没有完成解码。
     UnexpectedEof,
     /// 窗口里有数据，状态机却一个字节都没消费。
@@ -34,15 +32,18 @@ enum DecodeDriveError<TyIoErr> {
     Io(TyIoErr),
 }
 
-impl<TyIoErr> fmt::Display for DecodeDriveError<TyIoErr>
+impl<TyDecErr, TyIoErr> fmt::Display for DecodeDriveError<TyDecErr, TyIoErr>
 where
+    TyDecErr: TrDecodeError,
     TyIoErr: fmt::Display,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidInput { read, sum } => write!(
+            Self::Machine(err) => write!(
                 f,
-                "解码状态机在第 {read} 字节处拒绝输入（累计 {sum} 字节）"
+                "解码失败于偏移 {}（累计 {} 字节）：{err}",
+                err.read(),
+                err.sum()
             ),
             Self::UnexpectedEof => f.write_str("输入已结束，但解码尚未完成"),
             Self::Stalled => f.write_str("非空输入窗口上解码状态机没有任何推进"),
@@ -52,12 +53,14 @@ where
     }
 }
 
-impl<TyIoErr> std::error::Error for DecodeDriveError<TyIoErr>
+impl<TyDecErr, TyIoErr> std::error::Error for DecodeDriveError<TyDecErr, TyIoErr>
 where
+    TyDecErr: TrDecodeError + 'static,
     TyIoErr: std::error::Error + 'static,
 {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Machine(err) => Option::Some(err),
             Self::Io(err) => Option::Some(err),
             _ => Option::None,
         }
@@ -79,33 +82,30 @@ where
 ///
 /// # Errors
 ///
+/// * [`DecodeDriveError::Machine`]：状态机返回的解码错误，携带失败偏移；
 /// * [`DecodeDriveError::Io`]：`fill_buf` 失败；
 /// * [`DecodeDriveError::UnexpectedEof`]：读端结束但状态机未完成；
-/// * [`DecodeDriveError::InvalidInput`]：状态机判定输入非法；
 /// * [`DecodeDriveError::Stalled`]：非空窗口上状态机拒绝消费任何字节；
 /// * [`DecodeDriveError::Incomplete`]：状态机成功但解码器给不出输出。
 #[allow(unused)]
 fn decode_from_reader_<D, T, R>(
     mut decoder: D,
     buff_r: &mut R,
-) -> Result<D::Output, DecodeDriveError<std::io::Error>>
+) -> Result<D::Output, DecodeDriveError<D::Error, std::io::Error>>
 where
     D: TrDecoder<T>,
     T: ?Sized,
     R: std::io::BufRead,
 {
     let mut machine = decoder.machine();
-    let mut st = machine.status();
+    let mut st = match machine.status() {
+        Result::Ok(st) => st,
+        Result::Err(err) => return Result::Err(DecodeDriveError::Machine(err)),
+    };
     let outcome = loop {
         match &st {
             // 还没有解完，继续向设备借输入窗口
             DecodeMachineStatus::Progress { read: _, needed: _ } => {}
-            DecodeMachineStatus::Failure { read, sum } => {
-                break Result::Err(DecodeDriveError::InvalidInput {
-                    read: *read,
-                    sum: *sum,
-                });
-            }
             DecodeMachineStatus::Success { read: _, sum: _ } => break Result::Ok(()),
         }
         // 窗口的生命周期只到本次 feed 为止；`consume` 之后下一次 fill_buf
@@ -118,16 +118,29 @@ where
         if window_len == 0 {
             break Result::Err(DecodeDriveError::UnexpectedEof);
         }
-        st = machine.feed(window);
-        let read = st.read_count();
-        if read > window_len {
-            // 状态机谎报了消费量：继续 consume 会越过窗口边界。
-            break Result::Err(DecodeDriveError::Stalled);
-        }
-        // 只提交状态机实际消费的前缀，未消费的尾巴留在 buff_r 中。
-        buff_r.consume(read);
-        if read == 0 && matches!(&st, DecodeMachineStatus::Progress { .. }) {
-            break Result::Err(DecodeDriveError::Stalled);
+        match machine.feed(window) {
+            Result::Ok(next) => {
+                st = next;
+                let read = st.read_count();
+                if read > window_len {
+                    // 状态机谎报了消费量：继续 consume 会越过窗口边界。
+                    break Result::Err(DecodeDriveError::Stalled);
+                }
+                // 只提交状态机实际消费的前缀，未消费的尾巴留在 buff_r 中。
+                buff_r.consume(read);
+                if read == 0 && matches!(&st, DecodeMachineStatus::Progress { .. }) {
+                    break Result::Err(DecodeDriveError::Stalled);
+                }
+            }
+            Result::Err(err) => {
+                // 失败时错误声明的 read 是本次窗口里的合法前缀，先提交它。
+                let read = err.read();
+                if read > window_len {
+                    break Result::Err(DecodeDriveError::Stalled);
+                }
+                buff_r.consume(read);
+                break Result::Err(DecodeDriveError::Machine(err));
+            }
         }
     };
     // 状态机借用了 decoder，交出结果前必须先释放它。
@@ -158,6 +171,7 @@ where
 ///
 /// # Errors
 ///
+/// * [`DecodeDriveError::Machine`]：状态机返回的解码错误，携带失败偏移；
 /// * [`DecodeDriveError::Io`]：设备返回终止性错误（`err_tag().should_terminate()`）；
 ///   `Drained` / `Unsatisfied` 这类可重试错误会被驱动循环消化；
 /// * 其余同 [`decode_from_reader_`]。
@@ -166,7 +180,7 @@ async fn decode_from_buff_async_<D, T, R, C>(
     mut decoder: D,
     buff_r: &mut R,
     cancel: C,
-) -> Result<D::Output, DecodeDriveError<<R as TrBuffTryRead<u8>>::Err>>
+) -> Result<D::Output, DecodeDriveError<D::Error, <R as TrBuffTryRead<u8>>::Err>>
 where
     D: TrDecoder<T>,
     T: ?Sized,
@@ -174,16 +188,13 @@ where
     C: TrCancellationToken,
 {
     let mut machine = decoder.machine();
-    let mut st = machine.status();
+    let mut st = match machine.status() {
+        Result::Ok(st) => st,
+        Result::Err(err) => return Result::Err(DecodeDriveError::Machine(err)),
+    };
     let outcome = 'drive: loop {
         match &st {
             DecodeMachineStatus::Progress { read: _, needed: _ } => {}
-            DecodeMachineStatus::Failure { read, sum } => {
-                break Result::Err(DecodeDriveError::InvalidInput {
-                    read: *read,
-                    sum: *sum,
-                });
-            }
             DecodeMachineStatus::Success { read: _, sum: _ } => break Result::Ok(()),
         }
         // 按状态机给出的缺口借窗口；`needed == 0` 表示不确定需要多少，
@@ -204,19 +215,33 @@ where
             while let Option::Some(piece) = segm.first_segm_ref() {
                 let manual = piece.into_manual_commit();
                 let piece_len = manual.len();
-                st = machine.feed(&manual[..]);
-                let read = st.read_count();
-                if read > piece_len {
-                    // 状态机谎报了消费量；按 0 提交，段原样返回并回收 0。
-                    let _ = manual.commit(0usize);
-                    break 'drive Result::Err(DecodeDriveError::Stalled);
-                }
-                // 提交失败也不会越过段边界（上面已检查），段 drop 时回收 0。
-                let _ = manual.commit(read);
-                fed += piece_len;
-                consumed += read;
-                if !matches!(&st, DecodeMachineStatus::Progress { .. }) {
-                    break;
+                match machine.feed(&manual[..]) {
+                    Result::Ok(next) => {
+                        st = next;
+                        let read = st.read_count();
+                        if read > piece_len {
+                            // 状态机谎报了消费量；按 0 提交，段原样返回并回收 0。
+                            let _ = manual.commit(0usize);
+                            break 'drive Result::Err(DecodeDriveError::Stalled);
+                        }
+                        // 提交失败也不会越过段边界（上面已检查），段 drop 时回收 0。
+                        let _ = manual.commit(read);
+                        fed += piece_len;
+                        consumed += read;
+                        if !matches!(&st, DecodeMachineStatus::Progress { .. }) {
+                            break;
+                        }
+                    }
+                    Result::Err(err) => {
+                        // 失败时只提交错误声明的合法前缀。
+                        let read = err.read();
+                        if read > piece_len {
+                            let _ = manual.commit(0usize);
+                            break 'drive Result::Err(DecodeDriveError::Stalled);
+                        }
+                        let _ = manual.commit(read);
+                        break 'drive Result::Err(DecodeDriveError::Machine(err));
+                    }
                 }
             }
             if fed > 0 && consumed == 0 &&
@@ -234,7 +259,7 @@ where
             // 只在「仍然缺输入」时上报终止性错误。已经成功解出完整值时，
             // 随数据一起到来的错误（例如环形缓冲在 EOF 时交付最后一段并
             // 附带 `Closing`）不应吞掉结果；状态机已判失败时则以状态机的
-            // `InvalidInput` 为准。
+            // 错误为准。
             break 'drive Result::Err(DecodeDriveError::Io(err));
         }
         // 可重试错误（`Drained` / `Unsatisfied`）与「输入还不够」都回到
@@ -258,15 +283,15 @@ where
 ///
 /// # Errors
 ///
+/// * [`DecodeDriveError::Machine`]：状态机返回的解码错误，携带失败偏移；
 /// * [`DecodeDriveError::UnexpectedEof`]：输入耗尽但状态机未完成；
-/// * [`DecodeDriveError::InvalidInput`]：状态机判定输入非法；
 /// * [`DecodeDriveError::Stalled`]：非空窗口上状态机拒绝消费；
 /// * [`DecodeDriveError::Incomplete`]：状态机成功但解码器给不出输出。
 #[allow(unused)]
 fn decode_from_slice_<'buf, D, T>(
     mut decoder: D,
     input: &'buf [u8],
-) -> Result<D::Output, DecodeDriveError<Infallible>>
+) -> Result<D::Output, DecodeDriveError<D::Error, Infallible>>
 where
     D: TrBorrowingDecoder<'buf, T>,
     T: ?Sized,
@@ -275,27 +300,35 @@ where
     let mut offset = 0usize;
     let outcome = loop {
         let rest = &input[offset..];
-        let st = machine.feed(rest);
-        let read = st.read_count();
-        if read > rest.len() {
-            // 状态机谎报了消费量：继续偏移会越过输入边界。
-            break Result::Err(DecodeDriveError::Stalled);
-        }
-        match st {
-            DecodeMachineStatus::Progress { read: _, needed: _ } => {
-                if read == 0 {
-                    break Result::Err(if offset == input.len() {
-                        DecodeDriveError::UnexpectedEof
-                    } else {
-                        DecodeDriveError::Stalled
-                    });
+        match machine.feed(rest) {
+            Result::Ok(st) => {
+                let read = st.read_count();
+                if read > rest.len() {
+                    // 状态机谎报了消费量：继续偏移会越过输入边界。
+                    break Result::Err(DecodeDriveError::Stalled);
+                }
+                match st {
+                    DecodeMachineStatus::Progress { read: _, needed: _ } => {
+                        if read == 0 {
+                            break Result::Err(if offset == input.len() {
+                                DecodeDriveError::UnexpectedEof
+                            } else {
+                                DecodeDriveError::Stalled
+                            });
+                        }
+                        offset += read;
+                    }
+                    DecodeMachineStatus::Success { read: _, sum: _ } => break Result::Ok(()),
+                }
+            }
+            Result::Err(err) => {
+                let read = err.read();
+                if read > rest.len() {
+                    break Result::Err(DecodeDriveError::Stalled);
                 }
                 offset += read;
+                break Result::Err(DecodeDriveError::Machine(err));
             }
-            DecodeMachineStatus::Failure { read, sum } => {
-                break Result::Err(DecodeDriveError::InvalidInput { read, sum });
-            }
-            DecodeMachineStatus::Success { read: _, sum: _ } => break Result::Ok(()),
         }
     };
     // 状态机借用了 decoder，交出结果前必须先释放它。
@@ -342,6 +375,7 @@ impl MockDecoder {
 }
 
 impl TrDecoder<[u8]> for MockDecoder {
+    type Error = Infallible;
     type Machine<'a> = MockDecodeMachine<'a>;
     type Output = Vec<u8>;
 
@@ -367,13 +401,15 @@ struct MockDecodeMachine<'a> {
 }
 
 impl TrDecodeMachine for MockDecodeMachine<'_> {
-    fn feed(&mut self, rx: &[u8]) -> DecodeMachineStatus {
+    type Error = Infallible;
+
+    fn feed(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
         let mut read = 0usize;
         loop {
             match self.decoder_.stage_ {
                 MockStage::Header => {
                     let Option::Some(&len) = rx.get(read) else {
-                        return DecodeMachineStatus::Progress { read, needed: 1 };
+                        return Result::Ok(DecodeMachineStatus::Progress { read, needed: 1 });
                     };
                     read += 1;
                     self.decoder_.total_ += 1;
@@ -393,17 +429,17 @@ impl TrDecodeMachine for MockDecodeMachine<'_> {
                         self.decoder_.stage_ = MockStage::Done;
                     } else {
                         let missing = len_ - self.decoder_.body_.len();
-                        return DecodeMachineStatus::Progress {
+                        return Result::Ok(DecodeMachineStatus::Progress {
                             read,
                             needed: missing,
-                        };
+                        });
                     }
                 }
                 MockStage::Done => {
-                    return DecodeMachineStatus::Success {
+                    return Result::Ok(DecodeMachineStatus::Success {
                         read,
                         sum: self.decoder_.total_,
-                    };
+                    });
                 }
             }
         }
@@ -429,6 +465,7 @@ impl<'buf> MockBorrowingDecoder<'buf> {
 }
 
 impl<'buf> TrBorrowingDecoder<'buf, [u8]> for MockBorrowingDecoder<'buf> {
+    type Error = Infallible;
     type Machine<'a> = MockBorrowingMachine<'a, 'buf> where Self: 'a;
     type Output = &'buf [u8];
 
@@ -457,13 +494,15 @@ struct MockBorrowingMachine<'a, 'buf> {
 }
 
 impl<'buf, 'a> TrBorrowingDecodeMachine<'buf> for MockBorrowingMachine<'a, 'buf> {
-    fn feed(&mut self, rx: &'buf [u8]) -> DecodeMachineStatus {
+    type Error = Infallible;
+
+    fn feed(&mut self, rx: &'buf [u8]) -> Result<DecodeMachineStatus, Self::Error> {
         let mut read = 0usize;
         loop {
             match self.decoder_.stage_ {
                 MockStage::Header => {
                     let Option::Some(&len) = rx.get(read) else {
-                        return DecodeMachineStatus::Progress { read, needed: 1 };
+                        return Result::Ok(DecodeMachineStatus::Progress { read, needed: 1 });
                     };
                     read += 1;
                     self.decoder_.total_ += 1;
@@ -478,10 +517,10 @@ impl<'buf, 'a> TrBorrowingDecodeMachine<'buf> for MockBorrowingMachine<'a, 'buf>
                     let available = rx.len() - read;
                     if available < len_ {
                         // 零拷贝输出必须是连续切片；不做跨段拼接。
-                        return DecodeMachineStatus::Progress {
+                        return Result::Ok(DecodeMachineStatus::Progress {
                             read,
                             needed: len_ - available,
-                        };
+                        });
                     }
                     let start = read;
                     self.decoder_.body_ = Option::Some(&rx[start..start + len_]);
@@ -490,10 +529,10 @@ impl<'buf, 'a> TrBorrowingDecodeMachine<'buf> for MockBorrowingMachine<'a, 'buf>
                     self.decoder_.stage_ = MockStage::Done;
                 }
                 MockStage::Done => {
-                    return DecodeMachineStatus::Success {
+                    return Result::Ok(DecodeMachineStatus::Success {
                         read,
                         sum: self.decoder_.total_,
-                    };
+                    });
                 }
             }
         }

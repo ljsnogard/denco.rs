@@ -1,6 +1,9 @@
 use core::borrow::Borrow;
 
-use super::machine_::{TrBorrowingDecodeMachine, TrDecodeMachine};
+use super::{
+    error_::TrDecodeError,
+    machine_::{TrBorrowingDecodeMachine, TrDecodeMachine},
+};
 
 /// 流式 sans-io 解码器。
 ///
@@ -13,8 +16,14 @@ pub trait TrDecoder<T>
 where
     T: ?Sized,
 {
+    /// 解码失败时报告的错误；必须提供失败偏移。
+    ///
+    /// 这里只是类型投影，供驱动写出返回类型；错误实例由
+    /// [`TrDecodeMachine::feed`] 返回。
+    type Error: TrDecodeError;
+
     /// 与当前解码器绑定的状态机。
-    type Machine<'a>: TrDecodeMachine where Self: 'a;
+    type Machine<'a>: TrDecodeMachine<Error = Self::Error> where Self: 'a;
 
     /// 解码结果；可以是 owned 值，也可以是借用 decoder 类型上声明的外部 arena。
     type Output: Borrow<T>;
@@ -24,7 +33,8 @@ where
 
     /// 取出解码结果；尚未成功解码时把 decoder 原样返回。
     ///
-    /// 本方法按值消费 decoder，因此“第二次取走”在类型上不存在。
+    /// 本方法按值消费 decoder，因此“第二次取走”在类型上不存在。格式错误应通过
+    /// 状态机的 [`TrDecodeMachine::feed`] 返回，而不是在这里返回。
     ///
     /// # Errors
     ///
@@ -43,8 +53,13 @@ pub trait TrBorrowingDecoder<'buf, T>
 where
     T: ?Sized,
 {
+    /// 解码失败时报告的错误；必须提供失败偏移。
+    type Error: TrDecodeError;
+
     /// 与当前解码器绑定的状态机。
-    type Machine<'a>: TrBorrowingDecodeMachine<'buf> where Self: 'a;
+    type Machine<'a>: TrBorrowingDecodeMachine<'buf, Error = Self::Error>
+    where
+        Self: 'a;
 
     /// 解码结果，可以借用 `'buf` 的输入缓存。
     type Output: 'buf + Borrow<T>;
