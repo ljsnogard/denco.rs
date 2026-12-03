@@ -1,7 +1,7 @@
 //! MessagePack 基础类型解码器。
 //!
-//! 每个 Rust 基础类型一个文件；解码器拥有输出暂存位置与分配器，状态机只持有
-//! 解码器引用并推进解码阶段。
+//! 每个 Rust 基础类型一个文件；解码器拥有输出目标、分配器与解码状态，真正的
+//! `feed` 推进由 DecodeMachine 完成。
 
 mod borrowing_str_;
 mod bytes_;

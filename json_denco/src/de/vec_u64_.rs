@@ -3,19 +3,27 @@ use core::alloc::Allocator;
 
 use abs_denco::de::{DecodeMachineStatus, TrDecodeMachine, TrDecoder};
 
-use super::{array_prefix_::ArrayStage, u64_::U64Decoder};
+use super::{
+    array_prefix_::ArrayStage,
+    u64_::{U64DecodeMachine, U64DecodeState},
+};
 use crate::error_::{JsonDecodeError, JsonDecodeKind};
+
+/// `[u64]` JSON 数组解码的持久状态。
+struct VecU64DecodeState {
+    stage_: ArrayStage,
+    total_: usize,
+    done_: bool,
+    child_: Option<U64DecodeState>,
+}
 
 /// `[u64]` 的 JSON 数组解码器。
 ///
-/// 目标 `Vec<u64, A>` 由解码器持有，状态机只推进数组阶段。分配器默认是
-/// `Global`。
+/// 解码器持有目标 `Vec<u64, A>` 与解码状态，不实现推进逻辑；推进由
+/// [`VecU64DecodeMachine`] 完成。
 pub struct VecU64Decoder<A: Allocator = Global> {
     values_: Vec<u64, A>,
-    stage_: ArrayStage,
-    child_: Option<U64Decoder>,
-    total_: usize,
-    done_: bool,
+    state_: VecU64DecodeState,
 }
 
 impl VecU64Decoder {
@@ -30,22 +38,42 @@ impl<A: Allocator> VecU64Decoder<A> {
     pub fn new_in(alloc: A) -> Self {
         VecU64Decoder {
             values_: Vec::new_in(alloc),
-            stage_: ArrayStage::Open,
-            child_: None,
-            total_: 0,
-            done_: false,
+            state_: VecU64DecodeState {
+                stage_: ArrayStage::Open,
+                total_: 0,
+                done_: false,
+                child_: None,
+            },
         }
     }
+}
 
-    fn feed_(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, JsonDecodeError> {
-        let total_base = self.total_;
+impl<A: Allocator + Default> Default for VecU64Decoder<A> {
+    fn default() -> Self {
+        Self::new_in(A::default())
+    }
+}
+
+/// [`VecU64Decoder`] 的 sans-io 状态机。
+pub struct VecU64DecodeMachine<'a, A: Allocator = Global> {
+    values_: &'a mut Vec<u64, A>,
+    state_: &'a mut VecU64DecodeState,
+}
+
+impl<A: Allocator> TrDecodeMachine for VecU64DecodeMachine<'_, A> {
+    type Error = JsonDecodeError;
+
+    fn feed(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
+        let values = &mut *self.values_;
+        let state = &mut *self.state_;
+        let total_base = state.total_;
         let mut read = 0usize;
         loop {
-            match self.stage_ {
+            match state.stage_ {
                 ArrayStage::Open => match rx.get(read) {
                     Some(&b'[') => {
                         read += 1;
-                        self.stage_ = ArrayStage::FirstOrEnd;
+                        state.stage_ = ArrayStage::FirstOrEnd;
                     }
                     Some(_) => {
                         return Err(JsonDecodeError::new_(
@@ -59,39 +87,42 @@ impl<A: Allocator> VecU64Decoder<A> {
                 ArrayStage::FirstOrEnd => match rx.get(read) {
                     Some(&b']') => {
                         read += 1;
-                        self.stage_ = ArrayStage::Done;
-                        self.total_ += read;
-                        self.done_ = true;
+                        state.stage_ = ArrayStage::Done;
+                        state.total_ += read;
+                        state.done_ = true;
                         return Ok(DecodeMachineStatus::Success {
                             read,
-                            sum: self.total_,
+                            sum: state.total_,
                         });
                     }
-                    Some(_) => self.stage_ = ArrayStage::Element,
+                    Some(_) => state.stage_ = ArrayStage::Element,
                     None => break,
                 },
                 ArrayStage::Element => {
-                    if self.child_.is_none() {
-                        self.child_ = Some(U64Decoder::new());
+                    if state.child_.is_none() {
+                        state.child_ = Some(U64DecodeState::new_());
                     }
-                    let outcome = match self.child_.as_mut() {
-                        Some(child) => child.feed_(&rx[read..]),
+                    let outcome = match state.child_.as_mut() {
+                        Some(child) => {
+                            let mut machine = U64DecodeMachine { state_: child };
+                            machine.feed(&rx[read..])
+                        }
                         None => break,
                     };
                     match outcome {
                         Ok(DecodeMachineStatus::Progress { read: r, needed: _ }) => {
                             read += r;
-                            self.total_ += read;
+                            state.total_ += read;
                             return Ok(DecodeMachineStatus::Progress { read, needed: 1 });
                         }
                         Ok(DecodeMachineStatus::Success { read: r, sum: _ }) => {
                             read += r;
-                            let value = match self.child_.take() {
+                            let value = match state.child_.take() {
                                 Some(child) => child.value_(),
                                 None => 0,
                             };
-                            self.values_.push(value);
-                            self.stage_ = ArrayStage::CommaOrEnd;
+                            values.push(value);
+                            state.stage_ = ArrayStage::CommaOrEnd;
                         }
                         Err(err) => {
                             return Err(err.rebase_(read, total_base + read));
@@ -101,16 +132,16 @@ impl<A: Allocator> VecU64Decoder<A> {
                 ArrayStage::CommaOrEnd => match rx.get(read) {
                     Some(&b',') => {
                         read += 1;
-                        self.stage_ = ArrayStage::Element;
+                        state.stage_ = ArrayStage::Element;
                     }
                     Some(&b']') => {
                         read += 1;
-                        self.stage_ = ArrayStage::Done;
-                        self.total_ += read;
-                        self.done_ = true;
+                        state.stage_ = ArrayStage::Done;
+                        state.total_ += read;
+                        state.done_ = true;
                         return Ok(DecodeMachineStatus::Success {
                             read,
-                            sum: self.total_,
+                            sum: state.total_,
                         });
                     }
                     Some(_) => {
@@ -123,35 +154,16 @@ impl<A: Allocator> VecU64Decoder<A> {
                     None => break,
                 },
                 ArrayStage::Done => {
-                    self.total_ += read;
+                    state.total_ += read;
                     return Ok(DecodeMachineStatus::Success {
                         read,
-                        sum: self.total_,
+                        sum: state.total_,
                     });
                 }
             }
         }
-        self.total_ += read;
+        state.total_ += read;
         Ok(DecodeMachineStatus::Progress { read, needed: 1 })
-    }
-}
-
-impl<A: Allocator + Default> Default for VecU64Decoder<A> {
-    fn default() -> Self {
-        Self::new_in(A::default())
-    }
-}
-
-/// [`VecU64Decoder`] 的 sans-io 状态机。
-pub struct VecU64DecodeMachine<'a, A: Allocator = Global> {
-    decoder_: &'a mut VecU64Decoder<A>,
-}
-
-impl<A: Allocator> TrDecodeMachine for VecU64DecodeMachine<'_, A> {
-    type Error = JsonDecodeError;
-
-    fn feed(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
-        self.decoder_.feed_(rx)
     }
 }
 
@@ -164,11 +176,14 @@ impl<A: Allocator> TrDecoder<[u64]> for VecU64Decoder<A> {
     type Output = Vec<u64, A>;
 
     fn machine(&mut self) -> Self::Machine<'_> {
-        VecU64DecodeMachine { decoder_: self }
+        VecU64DecodeMachine {
+            values_: &mut self.values_,
+            state_: &mut self.state_,
+        }
     }
 
     fn try_into_output(self) -> Result<Self::Output, Self> {
-        if self.done_ {
+        if self.state_.done_ {
             Ok(self.values_)
         } else {
             Err(self)

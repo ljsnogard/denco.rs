@@ -23,7 +23,7 @@ pub(crate) enum ArrayStage {
 /// 返回 `true` 表示阶段已经推进到可以继续处理元素；返回 `false` 表示输出缓冲
 /// 已满，调用方应先刷出缓冲。`close` 表示数组为空，需要在 `Open` 之后直接
 /// 进入 `Close`。
-pub(crate) fn feed_prefix_(
+pub(crate) fn advance_prefix_(
     stage: &mut ArrayStage,
     tx: &mut [u8],
     written: &mut usize,

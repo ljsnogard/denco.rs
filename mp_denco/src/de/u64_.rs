@@ -16,19 +16,16 @@ enum U64Stage {
     Done,
 }
 
-/// `u64` 的 MessagePack 解码器。
-///
-/// 按 tag 选择 fixint / uint8 / uint16 / uint32 / uint64，payload 增量读取。
-pub struct U64Decoder {
+/// `u64` MessagePack 解码的持久状态。
+pub(crate) struct U64DecodeState {
     value_: u64,
     stage_: U64Stage,
     total_: usize,
 }
 
-impl U64Decoder {
-    /// 构造一个空的 `u64` 解码器。
-    pub fn new() -> Self {
-        U64Decoder {
+impl U64DecodeState {
+    pub(crate) fn new_() -> Self {
+        U64DecodeState {
             value_: 0,
             stage_: U64Stage::Tag,
             total_: 0,
@@ -39,48 +36,85 @@ impl U64Decoder {
         self.value_
     }
 
-    pub(crate) fn feed_(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, MpDecodeError> {
-        let total_base = self.total_;
+    fn done_(&self) -> bool {
+        self.stage_ == U64Stage::Done
+    }
+}
+
+/// `u64` 的 MessagePack 解码器。
+///
+/// 解码器只保存解码状态与最终值，不实现推进逻辑；推进由 [`U64DecodeMachine`]
+/// 完成。
+pub struct U64Decoder {
+    state_: U64DecodeState,
+}
+
+impl U64Decoder {
+    /// 构造一个空的 `u64` 解码器。
+    pub fn new() -> Self {
+        U64Decoder {
+            state_: U64DecodeState::new_(),
+        }
+    }
+}
+
+impl Default for U64Decoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// [`U64Decoder`] 的 sans-io 状态机。
+pub struct U64DecodeMachine<'a> {
+    pub(crate) state_: &'a mut U64DecodeState,
+}
+
+impl TrDecodeMachine for U64DecodeMachine<'_> {
+    type Error = MpDecodeError;
+
+    fn feed(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
+        let state = &mut *self.state_;
+        let total_base = state.total_;
         let mut read = 0usize;
         loop {
-            match self.stage_ {
+            match state.stage_ {
                 U64Stage::Tag => {
                     let Some(&tag) = rx.get(read) else { break };
                     match tag {
                         tag if tag <= FIXINT_MAX => {
-                            self.value_ = tag as u64;
+                            state.value_ = tag as u64;
                             read += TAG_LEN as usize;
-                            self.total_ += read;
-                            self.stage_ = U64Stage::Done;
+                            state.total_ += read;
+                            state.stage_ = U64Stage::Done;
                             return Ok(DecodeMachineStatus::Success {
                                 read,
-                                sum: self.total_,
+                                sum: state.total_,
                             });
                         }
                         TAG_UINT8 => {
                             read += TAG_LEN as usize;
-                            self.stage_ = U64Stage::Payload {
+                            state.stage_ = U64Stage::Payload {
                                 width_: WIDTH_1,
                                 pos_: 0,
                             };
                         }
                         TAG_UINT16 => {
                             read += TAG_LEN as usize;
-                            self.stage_ = U64Stage::Payload {
+                            state.stage_ = U64Stage::Payload {
                                 width_: WIDTH_2,
                                 pos_: 0,
                             };
                         }
                         TAG_UINT32 => {
                             read += TAG_LEN as usize;
-                            self.stage_ = U64Stage::Payload {
+                            state.stage_ = U64Stage::Payload {
                                 width_: WIDTH_4,
                                 pos_: 0,
                             };
                         }
                         TAG_UINT64 => {
                             read += TAG_LEN as usize;
-                            self.stage_ = U64Stage::Payload {
+                            state.stage_ = U64Stage::Payload {
                                 width_: WIDTH_8,
                                 pos_: 0,
                             };
@@ -94,59 +128,36 @@ impl U64Decoder {
                     let mut pos = pos_;
                     while pos < width_ {
                         let Some(&byte) = rx.get(read) else { break };
-                        self.value_ = (self.value_ << BITS_PER_BYTE) | byte as u64;
+                        state.value_ = (state.value_ << BITS_PER_BYTE) | byte as u64;
                         pos += 1;
                         read += TAG_LEN as usize;
                     }
                     if pos == width_ {
-                        self.total_ += read;
-                        self.stage_ = U64Stage::Done;
+                        state.total_ += read;
+                        state.stage_ = U64Stage::Done;
                         return Ok(DecodeMachineStatus::Success {
                             read,
-                            sum: self.total_,
+                            sum: state.total_,
                         });
                     }
-                    self.stage_ = U64Stage::Payload { width_, pos_: pos };
-                    self.total_ += read;
+                    state.stage_ = U64Stage::Payload { width_, pos_: pos };
+                    state.total_ += read;
                     return Ok(DecodeMachineStatus::Progress {
                         read,
                         needed: (width_ - pos) as usize,
                     });
                 }
                 U64Stage::Done => {
-                    self.total_ += read;
+                    state.total_ += read;
                     return Ok(DecodeMachineStatus::Success {
                         read,
-                        sum: self.total_,
+                        sum: state.total_,
                     });
                 }
             }
         }
-        self.total_ += read;
+        state.total_ += read;
         Ok(DecodeMachineStatus::Progress { read, needed: 1 })
-    }
-
-    fn done_(&self) -> bool {
-        self.stage_ == U64Stage::Done
-    }
-}
-
-impl Default for U64Decoder {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// [`U64Decoder`] 的 sans-io 状态机。
-pub struct U64DecodeMachine<'a> {
-    decoder_: &'a mut U64Decoder,
-}
-
-impl TrDecodeMachine for U64DecodeMachine<'_> {
-    type Error = MpDecodeError;
-
-    fn feed(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
-        self.decoder_.feed_(rx)
     }
 }
 
@@ -159,12 +170,14 @@ impl TrDecoder<u64> for U64Decoder {
     type Output = u64;
 
     fn machine(&mut self) -> Self::Machine<'_> {
-        U64DecodeMachine { decoder_: self }
+        U64DecodeMachine {
+            state_: &mut self.state_,
+        }
     }
 
     fn try_into_output(self) -> Result<Self::Output, Self> {
-        if self.done_() {
-            Ok(self.value_())
+        if self.state_.done_() {
+            Ok(self.state_.value_())
         } else {
             Err(self)
         }

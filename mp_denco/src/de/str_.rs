@@ -21,18 +21,68 @@ enum StrStage {
     Done,
 }
 
-/// `str` 的 owned MessagePack 解码器。
-///
-/// 目标字符串由解码器持有，状态机只保存阶段与进度。body 先追加到解码器的
-/// 字节缓冲，读完后再校验 UTF-8 并转成 [`String<A>`]。分配器默认是 `Global`。
-pub struct StrDecoder<A: Allocator = Global> {
-    bytes_: Option<Vec<u8, A>>,
-    value_: Option<String<A>>,
+/// `str` MessagePack 解码的持久状态。
+struct StrDecodeState {
     stage_: StrStage,
     len_: u32,
     remaining_: usize,
     total_: usize,
     string_start_: usize,
+}
+
+impl StrDecodeState {
+    fn new_() -> Self {
+        StrDecodeState {
+            stage_: StrStage::Tag,
+            len_: 0,
+            remaining_: 0,
+            total_: 0,
+            string_start_: 0,
+        }
+    }
+
+    fn done_(&self) -> bool {
+        self.stage_ == StrStage::Done
+    }
+}
+
+fn finish_body_<A: Allocator>(
+    bytes: &mut Option<Vec<u8, A>>,
+    value: &mut Option<String<A>>,
+    state: &mut StrDecodeState,
+    read: usize,
+) -> Result<DecodeMachineStatus, MpDecodeError> {
+    let total = state.total_ + read;
+    let Some(bytes) = bytes.take() else {
+        return Err(MpDecodeError::new_(MpDecodeKind::InvalidUtf8, read, total));
+    };
+    match String::from_utf8_in(bytes) {
+        Ok(text) => {
+            *value = Some(text);
+            state.stage_ = StrStage::Done;
+            state.total_ = total;
+            Ok(DecodeMachineStatus::Success { read, sum: total })
+        }
+        Err(err) => {
+            let invalid_abs = state.string_start_ + err.valid_up_to();
+            let read_err = invalid_abs.saturating_sub(state.total_);
+            Err(MpDecodeError::new_(
+                MpDecodeKind::InvalidUtf8,
+                read_err,
+                invalid_abs,
+            ))
+        }
+    }
+}
+
+/// `str` 的 owned MessagePack 解码器。
+///
+/// 解码器持有字节缓冲、最终字符串与解码状态，不实现推进逻辑；推进由
+/// [`StrDecodeMachine`] 完成。分配器默认是 `Global`。
+pub struct StrDecoder<A: Allocator = Global> {
+    bytes_: Option<Vec<u8, A>>,
+    value_: Option<String<A>>,
+    state_: StrDecodeState,
 }
 
 impl StrDecoder {
@@ -48,70 +98,62 @@ impl<A: Allocator> StrDecoder<A> {
         StrDecoder {
             bytes_: Some(Vec::new_in(alloc)),
             value_: None,
-            stage_: StrStage::Tag,
-            len_: 0,
-            remaining_: 0,
-            total_: 0,
-            string_start_: 0,
+            state_: StrDecodeState::new_(),
         }
     }
+}
 
-    fn finish_body_(&mut self, read: usize) -> Result<DecodeMachineStatus, MpDecodeError> {
-        let total = self.total_ + read;
-        let Some(bytes) = self.bytes_.take() else {
-            return Err(MpDecodeError::new_(MpDecodeKind::InvalidUtf8, read, total));
-        };
-        match String::from_utf8_in(bytes) {
-            Ok(text) => {
-                self.value_ = Some(text);
-                self.stage_ = StrStage::Done;
-                self.total_ = total;
-                Ok(DecodeMachineStatus::Success { read, sum: total })
-            }
-            Err(err) => {
-                let invalid_abs = self.string_start_ + err.valid_up_to();
-                let read_err = invalid_abs.saturating_sub(self.total_);
-                Err(MpDecodeError::new_(
-                    MpDecodeKind::InvalidUtf8,
-                    read_err,
-                    invalid_abs,
-                ))
-            }
-        }
+impl<A: Allocator + Default> Default for StrDecoder<A> {
+    fn default() -> Self {
+        Self::new_in(A::default())
     }
+}
 
-    fn feed_(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, MpDecodeError> {
-        let total_base = self.total_;
+/// [`StrDecoder`] 的 sans-io 状态机。
+pub struct StrDecodeMachine<'a, A: Allocator = Global> {
+    bytes_: &'a mut Option<Vec<u8, A>>,
+    value_: &'a mut Option<String<A>>,
+    state_: &'a mut StrDecodeState,
+}
+
+impl<A: Allocator> TrDecodeMachine for StrDecodeMachine<'_, A> {
+    type Error = MpDecodeError;
+
+    fn feed(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
+        let bytes = &mut *self.bytes_;
+        let value = &mut *self.value_;
+        let state = &mut *self.state_;
+        let total_base = state.total_;
         let mut read = 0usize;
         loop {
-            match self.stage_ {
+            match state.stage_ {
                 StrStage::Tag => {
                     let Some(&tag) = rx.get(read) else { break };
                     read += TAG_LEN as usize;
                     match tag {
                         TAG_FIXSTR_MIN..=TAG_FIXSTR_MAX => {
-                            self.len_ = (tag & FIXSTR_LEN_MASK) as u32;
-                            self.remaining_ = self.len_ as usize;
-                            self.string_start_ = total_base + read;
-                            self.stage_ = StrStage::Body;
-                            if self.remaining_ == 0 {
-                                return self.finish_body_(read);
+                            state.len_ = (tag & FIXSTR_LEN_MASK) as u32;
+                            state.remaining_ = state.len_ as usize;
+                            state.string_start_ = total_base + read;
+                            state.stage_ = StrStage::Body;
+                            if state.remaining_ == 0 {
+                                return finish_body_(bytes, value, state, read);
                             }
                         }
                         TAG_STR8 => {
-                            self.stage_ = StrStage::Header {
+                            state.stage_ = StrStage::Header {
                                 kind_: LenBytes::One,
                                 pos_: 0,
                             };
                         }
                         TAG_STR16 => {
-                            self.stage_ = StrStage::Header {
+                            state.stage_ = StrStage::Header {
                                 kind_: LenBytes::Two,
                                 pos_: 0,
                             };
                         }
                         TAG_STR32 => {
-                            self.stage_ = StrStage::Header {
+                            state.stage_ = StrStage::Header {
                                 kind_: LenBytes::Four,
                                 pos_: 0,
                             };
@@ -126,73 +168,50 @@ impl<A: Allocator> StrDecoder<A> {
                     let mut pos = pos_;
                     while pos < kind_.count_() {
                         let Some(&byte) = rx.get(read) else { break };
-                        self.len_ = (self.len_ << BITS_PER_BYTE) | byte as u32;
+                        state.len_ = (state.len_ << BITS_PER_BYTE) | byte as u32;
                         read += 1;
                         pos += 1;
                     }
                     if pos == kind_.count_() {
-                        self.remaining_ = self.len_ as usize;
-                        self.string_start_ = total_base + read;
-                        self.stage_ = StrStage::Body;
-                        if self.remaining_ == 0 {
-                            return self.finish_body_(read);
+                        state.remaining_ = state.len_ as usize;
+                        state.string_start_ = total_base + read;
+                        state.stage_ = StrStage::Body;
+                        if state.remaining_ == 0 {
+                            return finish_body_(bytes, value, state, read);
                         }
                     } else {
-                        self.stage_ = StrStage::Header { kind_, pos_: pos };
-                        self.total_ += read;
+                        state.stage_ = StrStage::Header { kind_, pos_: pos };
+                        state.total_ += read;
                         return Ok(DecodeMachineStatus::Progress { read, needed: 1 });
                     }
                 }
                 StrStage::Body => {
-                    let take = core::cmp::min(self.remaining_, rx.len() - read);
-                    if let Some(bytes) = self.bytes_.as_mut() {
-                        bytes.extend_from_slice(&rx[read..read + take]);
+                    let take = core::cmp::min(state.remaining_, rx.len() - read);
+                    if let Some(buf) = bytes.as_mut() {
+                        buf.extend_from_slice(&rx[read..read + take]);
                     }
-                    self.remaining_ -= take;
+                    state.remaining_ -= take;
                     read += take;
-                    if self.remaining_ == 0 {
-                        return self.finish_body_(read);
+                    if state.remaining_ == 0 {
+                        return finish_body_(bytes, value, state, read);
                     }
-                    self.total_ += read;
+                    state.total_ += read;
                     return Ok(DecodeMachineStatus::Progress {
                         read,
-                        needed: self.remaining_,
+                        needed: state.remaining_,
                     });
                 }
                 StrStage::Done => {
-                    self.total_ += read;
+                    state.total_ += read;
                     return Ok(DecodeMachineStatus::Success {
                         read,
-                        sum: self.total_,
+                        sum: state.total_,
                     });
                 }
             }
         }
-        self.total_ += read;
+        state.total_ += read;
         Ok(DecodeMachineStatus::Progress { read, needed: 1 })
-    }
-
-    fn done_(&self) -> bool {
-        self.stage_ == StrStage::Done
-    }
-}
-
-impl<A: Allocator + Default> Default for StrDecoder<A> {
-    fn default() -> Self {
-        Self::new_in(A::default())
-    }
-}
-
-/// [`StrDecoder`] 的 sans-io 状态机。
-pub struct StrDecodeMachine<'a, A: Allocator = Global> {
-    decoder_: &'a mut StrDecoder<A>,
-}
-
-impl<A: Allocator> TrDecodeMachine for StrDecodeMachine<'_, A> {
-    type Error = MpDecodeError;
-
-    fn feed(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
-        self.decoder_.feed_(rx)
     }
 }
 
@@ -205,11 +224,15 @@ impl<A: Allocator> TrDecoder<str> for StrDecoder<A> {
     type Output = String<A>;
 
     fn machine(&mut self) -> Self::Machine<'_> {
-        StrDecodeMachine { decoder_: self }
+        StrDecodeMachine {
+            bytes_: &mut self.bytes_,
+            value_: &mut self.value_,
+            state_: &mut self.state_,
+        }
     }
 
     fn try_into_output(mut self) -> Result<Self::Output, Self> {
-        if self.done_() {
+        if self.state_.done_() {
             self.value_.take().ok_or(self)
         } else {
             Err(self)

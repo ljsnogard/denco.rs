@@ -291,6 +291,79 @@ fn decode_error_reports_offset_() {
 }
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 状态机共享覆盖
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 第二个 `TrEncoder<str>`：包装 `StrEncoder`，但返回同一个 EncodeMachine。
+/// A second `TrEncoder<str>` that wraps `StrEncoder` and returns the same
+/// `EncodeMachine`.
+struct WrappedStrEncoder<'v>(StrEncoder<'v>);
+
+impl<'v> TrEncoder<str> for WrappedStrEncoder<'v> {
+    type Error = <StrEncoder<'v> as TrEncoder<str>>::Error;
+    type Machine<'a>
+        = <StrEncoder<'v> as TrEncoder<str>>::Machine<'a>
+    where
+        Self: 'a;
+
+    fn machine(&mut self) -> Self::Machine<'_> {
+        self.0.machine()
+    }
+}
+
+/// 第二个 `TrDecoder<str>`：包装 `StrDecoder`，但返回同一个 DecodeMachine。
+/// A second `TrDecoder<str>` that wraps `StrDecoder` and returns the same
+/// `DecodeMachine`.
+struct WrappedStrDecoder<A: Allocator>(StrDecoder<A>);
+
+impl<A: Allocator> TrDecoder<str> for WrappedStrDecoder<A> {
+    type Error = <StrDecoder<A> as TrDecoder<str>>::Error;
+    type Machine<'a>
+        = <StrDecoder<A> as TrDecoder<str>>::Machine<'a>
+    where
+        Self: 'a;
+    type Output = <StrDecoder<A> as TrDecoder<str>>::Output;
+
+    fn machine(&mut self) -> Self::Machine<'_> {
+        self.0.machine()
+    }
+
+    fn try_into_output(self) -> Result<Self::Output, Self> {
+        self.0.try_into_output().map_err(WrappedStrDecoder)
+    }
+}
+
+/// 验证同一 `T` 的不同 Encoder/Decoder 共用同一个 Machine 类型。
+/// Verify different encoders/decoders for the same `T` share one Machine type.
+///
+/// - 测试目标 / Goal：`WrappedStrEncoder` 与 `StrEncoder` 的 `Machine` 是同一
+///   类型；`WrappedStrDecoder` 与 `StrDecoder` 同理。
+///   / The wrapper encoder/decoder returns the exact same `Machine` type as the
+///   base encoder/decoder.
+/// - 测试手段 / Method：用两套 encoder 编码同一字符串、两套 decoder 解码同一
+///   字节，并比较结果。
+///   / Encode the same string with both encoders, decode with both decoders, and
+///   compare the results.
+/// - 判定标准 / Criteria：编码字节与解码文本完全一致，证明机器只是被复用。
+///   / The encoded bytes and decoded text are identical, proving the machine is
+///   reused.
+#[test]
+fn same_type_encoders_and_decoders_share_machines_() {
+    let mut base_encoder = StrEncoder::new("shared");
+    let base_bytes = encode_to_vec_(&mut base_encoder).unwrap_or_else(|err| panic!("{err}"));
+    let mut wrapped_encoder = WrappedStrEncoder(StrEncoder::new("shared"));
+    let wrapped_bytes = encode_to_vec_(&mut wrapped_encoder).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(base_bytes, wrapped_bytes);
+
+    let base_decoder =
+        decode_from_slice_(StrDecoder::new(), &base_bytes).unwrap_or_else(|err| panic!("{err}"));
+    let wrapped_decoder = decode_from_slice_(WrappedStrDecoder(StrDecoder::new()), &base_bytes)
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(&*base_decoder, "shared");
+    assert_eq!(&*wrapped_decoder, "shared");
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 // allocator 覆盖
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 

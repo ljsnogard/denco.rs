@@ -17,17 +17,21 @@ enum BinStage {
     Done,
 }
 
-/// `[u8]` 的 MessagePack `bin` 解码器。
-///
-/// 目标 `Vec<u8, A>` 由解码器持有，状态机只保存阶段与进度。分配器默认是
-/// `Global`，也可以借用或持有一个 arena。
-pub struct BytesDecoder<A: Allocator = Global> {
-    bytes_: Vec<u8, A>,
+/// `[u8]` MessagePack `bin` 解码的持久状态。
+struct BytesDecodeState {
     stage_: BinStage,
     len_: u32,
     remaining_: usize,
     total_: usize,
-    done_: bool,
+}
+
+/// `[u8]` 的 MessagePack `bin` 解码器。
+///
+/// 解码器持有目标 `Vec<u8, A>` 与解码状态，不实现推进逻辑；推进由
+/// [`BytesDecodeMachine`] 完成。分配器默认是 `Global`。
+pub struct BytesDecoder<A: Allocator = Global> {
+    bytes_: Vec<u8, A>,
+    state_: BytesDecodeState,
 }
 
 impl BytesDecoder {
@@ -42,47 +46,56 @@ impl<A: Allocator> BytesDecoder<A> {
     pub fn new_in(alloc: A) -> Self {
         BytesDecoder {
             bytes_: Vec::new_in(alloc),
-            stage_: BinStage::Tag,
-            len_: 0,
-            remaining_: 0,
-            total_: 0,
-            done_: false,
+            state_: BytesDecodeState {
+                stage_: BinStage::Tag,
+                len_: 0,
+                remaining_: 0,
+                total_: 0,
+            },
         }
     }
+}
 
-    fn finish_body_(&mut self, read: usize) -> Result<DecodeMachineStatus, MpDecodeError> {
-        self.done_ = true;
-        self.stage_ = BinStage::Done;
-        self.total_ += read;
-        Ok(DecodeMachineStatus::Success {
-            read,
-            sum: self.total_,
-        })
+impl<A: Allocator + Default> Default for BytesDecoder<A> {
+    fn default() -> Self {
+        Self::new_in(A::default())
     }
+}
 
-    fn feed_(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, MpDecodeError> {
-        let total_base = self.total_;
+/// [`BytesDecoder`] 的 sans-io 状态机。
+pub struct BytesDecodeMachine<'a, A: Allocator = Global> {
+    bytes_: &'a mut Vec<u8, A>,
+    state_: &'a mut BytesDecodeState,
+}
+
+impl<A: Allocator> TrDecodeMachine for BytesDecodeMachine<'_, A> {
+    type Error = MpDecodeError;
+
+    fn feed(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
+        let bytes = &mut *self.bytes_;
+        let state = &mut *self.state_;
+        let total_base = state.total_;
         let mut read = 0usize;
         loop {
-            match self.stage_ {
+            match state.stage_ {
                 BinStage::Tag => {
                     let Some(&tag) = rx.get(read) else { break };
                     read += TAG_LEN as usize;
                     match tag {
                         TAG_BIN8 => {
-                            self.stage_ = BinStage::Header {
+                            state.stage_ = BinStage::Header {
                                 kind_: LenBytes::One,
                                 pos_: 0,
                             };
                         }
                         TAG_BIN16 => {
-                            self.stage_ = BinStage::Header {
+                            state.stage_ = BinStage::Header {
                                 kind_: LenBytes::Two,
                                 pos_: 0,
                             };
                         }
                         TAG_BIN32 => {
-                            self.stage_ = BinStage::Header {
+                            state.stage_ = BinStage::Header {
                                 kind_: LenBytes::Four,
                                 pos_: 0,
                             };
@@ -97,66 +110,57 @@ impl<A: Allocator> BytesDecoder<A> {
                     let mut pos = pos_;
                     while pos < kind_.count_() {
                         let Some(&byte) = rx.get(read) else { break };
-                        self.len_ = (self.len_ << BITS_PER_BYTE) | byte as u32;
+                        state.len_ = (state.len_ << BITS_PER_BYTE) | byte as u32;
                         read += 1;
                         pos += 1;
                     }
                     if pos == kind_.count_() {
-                        self.remaining_ = self.len_ as usize;
-                        self.stage_ = BinStage::Body;
-                        if self.remaining_ == 0 {
-                            return self.finish_body_(read);
+                        state.remaining_ = state.len_ as usize;
+                        state.stage_ = BinStage::Body;
+                        if state.remaining_ == 0 {
+                            state.stage_ = BinStage::Done;
+                            state.total_ += read;
+                            return Ok(DecodeMachineStatus::Success {
+                                read,
+                                sum: state.total_,
+                            });
                         }
                     } else {
-                        self.stage_ = BinStage::Header { kind_, pos_: pos };
-                        self.total_ += read;
+                        state.stage_ = BinStage::Header { kind_, pos_: pos };
+                        state.total_ += read;
                         return Ok(DecodeMachineStatus::Progress { read, needed: 1 });
                     }
                 }
                 BinStage::Body => {
-                    let take = core::cmp::min(self.remaining_, rx.len() - read);
-                    self.bytes_.extend_from_slice(&rx[read..read + take]);
-                    self.remaining_ -= take;
+                    let take = core::cmp::min(state.remaining_, rx.len() - read);
+                    bytes.extend_from_slice(&rx[read..read + take]);
+                    state.remaining_ -= take;
                     read += take;
-                    if self.remaining_ == 0 {
-                        return self.finish_body_(read);
+                    if state.remaining_ == 0 {
+                        state.stage_ = BinStage::Done;
+                        state.total_ += read;
+                        return Ok(DecodeMachineStatus::Success {
+                            read,
+                            sum: state.total_,
+                        });
                     }
-                    self.total_ += read;
+                    state.total_ += read;
                     return Ok(DecodeMachineStatus::Progress {
                         read,
-                        needed: self.remaining_,
+                        needed: state.remaining_,
                     });
                 }
                 BinStage::Done => {
-                    self.total_ += read;
+                    state.total_ += read;
                     return Ok(DecodeMachineStatus::Success {
                         read,
-                        sum: self.total_,
+                        sum: state.total_,
                     });
                 }
             }
         }
-        self.total_ += read;
+        state.total_ += read;
         Ok(DecodeMachineStatus::Progress { read, needed: 1 })
-    }
-}
-
-impl<A: Allocator + Default> Default for BytesDecoder<A> {
-    fn default() -> Self {
-        Self::new_in(A::default())
-    }
-}
-
-/// [`BytesDecoder`] 的 sans-io 状态机。
-pub struct BytesDecodeMachine<'a, A: Allocator = Global> {
-    decoder_: &'a mut BytesDecoder<A>,
-}
-
-impl<A: Allocator> TrDecodeMachine for BytesDecodeMachine<'_, A> {
-    type Error = MpDecodeError;
-
-    fn feed(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
-        self.decoder_.feed_(rx)
     }
 }
 
@@ -169,11 +173,14 @@ impl<A: Allocator> TrDecoder<[u8]> for BytesDecoder<A> {
     type Output = Vec<u8, A>;
 
     fn machine(&mut self) -> Self::Machine<'_> {
-        BytesDecodeMachine { decoder_: self }
+        BytesDecodeMachine {
+            bytes_: &mut self.bytes_,
+            state_: &mut self.state_,
+        }
     }
 
     fn try_into_output(self) -> Result<Self::Output, Self> {
-        if self.done_ {
+        if self.state_.stage_ == BinStage::Done {
             Ok(self.bytes_)
         } else {
             Err(self)

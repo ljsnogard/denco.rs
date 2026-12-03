@@ -59,8 +59,8 @@ impl BinKind {
     }
 }
 
-/// `[u8]` 的 MessagePack `bin` 编码器。
-pub struct BytesEncoder<'v> {
+/// `[u8]` MessagePack `bin` 编码的持久状态。
+struct BytesEncodeState<'v> {
     value_: &'v [u8],
     len_: u32,
     kind_: BinKind,
@@ -70,11 +70,19 @@ pub struct BytesEncoder<'v> {
     total_: usize,
 }
 
+/// `[u8]` 的 MessagePack `bin` 编码器。
+///
+/// 编码器只保存值引用与编码状态，不实现推进逻辑；推进由
+/// [`BytesEncodeMachine`] 完成。
+pub struct BytesEncoder<'v> {
+    state_: BytesEncodeState<'v>,
+}
+
 impl<'v> BytesEncoder<'v> {
     /// 构造一个 `bin` 编码器。
     pub fn new(value: &'v [u8]) -> Self {
-        match checked_len_(value.len()) {
-            Ok(len) => BytesEncoder {
+        let state = match checked_len_(value.len()) {
+            Ok(len) => BytesEncodeState {
                 value_: value,
                 len_: len,
                 kind_: BinKind::of_(len),
@@ -83,7 +91,7 @@ impl<'v> BytesEncoder<'v> {
                 error_: None,
                 total_: 0,
             },
-            Err(kind) => BytesEncoder {
+            Err(kind) => BytesEncodeState {
                 value_: value,
                 len_: 0,
                 kind_: BinKind::Bin8,
@@ -92,30 +100,41 @@ impl<'v> BytesEncoder<'v> {
                 error_: Some(kind),
                 total_: 0,
             },
-        }
+        };
+        BytesEncoder { state_: state }
     }
+}
 
-    pub(crate) fn feed_(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, MpEncodeError> {
-        if let Some(kind) = self.error_ {
+/// [`BytesEncoder`] 的 sans-io 状态机。
+pub struct BytesEncodeMachine<'a, 'v> {
+    state_: &'a mut BytesEncodeState<'v>,
+}
+
+impl TrEncodeMachine for BytesEncodeMachine<'_, '_> {
+    type Error = MpEncodeError;
+
+    fn feed(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, Self::Error> {
+        let state = &mut *self.state_;
+        if let Some(kind) = state.error_ {
             return Err(MpEncodeError::new_(kind, 0, 0));
         }
         let mut written = 0usize;
         loop {
-            if self.header_pos_ < self.kind_.header_len_() {
+            if state.header_pos_ < state.kind_.header_len_() {
                 if written == tx.len() {
                     break;
                 }
-                tx[written] = self.kind_.header_byte_(self.len_, self.header_pos_);
+                tx[written] = state.kind_.header_byte_(state.len_, state.header_pos_);
                 written += 1;
-                self.header_pos_ += 1;
+                state.header_pos_ += 1;
                 continue;
             }
-            let remaining = self.value_.len() - self.body_pos_;
+            let remaining = state.value_.len() - state.body_pos_;
             if remaining == 0 {
-                self.total_ += written;
+                state.total_ += written;
                 return Ok(EncodeMachineStatus::Success {
                     written,
-                    sum: self.total_,
+                    sum: state.total_,
                 });
             }
             if written == tx.len() {
@@ -123,25 +142,12 @@ impl<'v> BytesEncoder<'v> {
             }
             let take = core::cmp::min(remaining, tx.len() - written);
             tx[written..written + take]
-                .copy_from_slice(&self.value_[self.body_pos_..self.body_pos_ + take]);
+                .copy_from_slice(&state.value_[state.body_pos_..state.body_pos_ + take]);
             written += take;
-            self.body_pos_ += take;
+            state.body_pos_ += take;
         }
-        self.total_ += written;
+        state.total_ += written;
         Ok(EncodeMachineStatus::Progress { written, needed: 1 })
-    }
-}
-
-/// [`BytesEncoder`] 的 sans-io 状态机。
-pub struct BytesEncodeMachine<'a, 'v> {
-    encoder_: &'a mut BytesEncoder<'v>,
-}
-
-impl TrEncodeMachine for BytesEncodeMachine<'_, '_> {
-    type Error = MpEncodeError;
-
-    fn feed(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, Self::Error> {
-        self.encoder_.feed_(tx)
     }
 }
 
@@ -153,6 +159,8 @@ impl<'v> TrEncoder<[u8]> for BytesEncoder<'v> {
         Self: 'a;
 
     fn machine(&mut self) -> Self::Machine<'_> {
-        BytesEncodeMachine { encoder_: self }
+        BytesEncodeMachine {
+            state_: &mut self.state_,
+        }
     }
 }

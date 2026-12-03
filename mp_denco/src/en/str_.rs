@@ -67,11 +67,8 @@ impl StrKind {
     }
 }
 
-/// `str` 的 MessagePack 编码器。
-///
-/// 不保存字符串字节；`feed` 直接把值切片写进输出缓冲，长度头按
-/// fixstr / str8 / str16 / str32 选择。
-pub struct StrEncoder<'v> {
+/// `str` MessagePack 编码的持久状态。
+struct StrEncodeState<'v> {
     value_: &'v [u8],
     len_: u32,
     kind_: StrKind,
@@ -81,12 +78,20 @@ pub struct StrEncoder<'v> {
     total_: usize,
 }
 
+/// `str` 的 MessagePack 编码器。
+///
+/// 编码器只保存值引用与编码状态，不实现推进逻辑；推进由 [`StrEncodeMachine`]
+/// 完成。
+pub struct StrEncoder<'v> {
+    state_: StrEncodeState<'v>,
+}
+
 impl<'v> StrEncoder<'v> {
     /// 构造一个字符串编码器。
     pub fn new(value: &'v str) -> Self {
         let value = value.as_bytes();
-        match checked_len_(value.len()) {
-            Ok(len) => StrEncoder {
+        let state = match checked_len_(value.len()) {
+            Ok(len) => StrEncodeState {
                 value_: value,
                 len_: len,
                 kind_: StrKind::of_(len),
@@ -95,7 +100,7 @@ impl<'v> StrEncoder<'v> {
                 error_: None,
                 total_: 0,
             },
-            Err(kind) => StrEncoder {
+            Err(kind) => StrEncodeState {
                 value_: value,
                 len_: 0,
                 kind_: StrKind::Fix,
@@ -104,30 +109,41 @@ impl<'v> StrEncoder<'v> {
                 error_: Some(kind),
                 total_: 0,
             },
-        }
+        };
+        StrEncoder { state_: state }
     }
+}
 
-    pub(crate) fn feed_(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, MpEncodeError> {
-        if let Some(kind) = self.error_ {
+/// [`StrEncoder`] 的 sans-io 状态机。
+pub struct StrEncodeMachine<'a, 'v> {
+    state_: &'a mut StrEncodeState<'v>,
+}
+
+impl TrEncodeMachine for StrEncodeMachine<'_, '_> {
+    type Error = MpEncodeError;
+
+    fn feed(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, Self::Error> {
+        let state = &mut *self.state_;
+        if let Some(kind) = state.error_ {
             return Err(MpEncodeError::new_(kind, 0, 0));
         }
         let mut written = 0usize;
         loop {
-            if self.header_pos_ < self.kind_.header_len_() {
+            if state.header_pos_ < state.kind_.header_len_() {
                 if written == tx.len() {
                     break;
                 }
-                tx[written] = self.kind_.header_byte_(self.len_, self.header_pos_);
+                tx[written] = state.kind_.header_byte_(state.len_, state.header_pos_);
                 written += 1;
-                self.header_pos_ += 1;
+                state.header_pos_ += 1;
                 continue;
             }
-            let remaining = self.value_.len() - self.body_pos_;
+            let remaining = state.value_.len() - state.body_pos_;
             if remaining == 0 {
-                self.total_ += written;
+                state.total_ += written;
                 return Ok(EncodeMachineStatus::Success {
                     written,
-                    sum: self.total_,
+                    sum: state.total_,
                 });
             }
             if written == tx.len() {
@@ -135,25 +151,12 @@ impl<'v> StrEncoder<'v> {
             }
             let take = core::cmp::min(remaining, tx.len() - written);
             tx[written..written + take]
-                .copy_from_slice(&self.value_[self.body_pos_..self.body_pos_ + take]);
+                .copy_from_slice(&state.value_[state.body_pos_..state.body_pos_ + take]);
             written += take;
-            self.body_pos_ += take;
+            state.body_pos_ += take;
         }
-        self.total_ += written;
+        state.total_ += written;
         Ok(EncodeMachineStatus::Progress { written, needed: 1 })
-    }
-}
-
-/// [`StrEncoder`] 的 sans-io 状态机。
-pub struct StrEncodeMachine<'a, 'v> {
-    encoder_: &'a mut StrEncoder<'v>,
-}
-
-impl TrEncodeMachine for StrEncodeMachine<'_, '_> {
-    type Error = MpEncodeError;
-
-    fn feed(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, Self::Error> {
-        self.encoder_.feed_(tx)
     }
 }
 
@@ -165,6 +168,8 @@ impl<'v> TrEncoder<str> for StrEncoder<'v> {
         Self: 'a;
 
     fn machine(&mut self) -> Self::Machine<'_> {
-        StrEncodeMachine { encoder_: self }
+        StrEncodeMachine {
+            state_: &mut self.state_,
+        }
     }
 }

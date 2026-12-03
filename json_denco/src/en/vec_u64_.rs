@@ -1,45 +1,72 @@
 use abs_denco::en::{EncodeMachineStatus, TrEncodeMachine, TrEncoder};
 
-use super::{array_prefix_::ArrayStage, array_prefix_::feed_prefix_, u64_::U64Encoder};
+use super::{
+    array_prefix_::{ArrayStage, advance_prefix_},
+    u64_::{U64EncodeMachine, U64EncodeState},
+};
 use crate::error_::JsonEncodeError;
 
-/// `[u64]` 的 JSON 编码器。
-///
-/// 数组元素由子 [`U64Encoder`] 推进；父编码器只保存数组游标与当前阶段。
-pub struct VecU64Encoder<'v> {
+/// `[u64]` JSON 数组编码的持久状态。
+struct VecU64EncodeState<'v> {
     values_: &'v [u64],
     index_: usize,
     stage_: ArrayStage,
-    child_: Option<U64Encoder>,
+    child_: Option<U64EncodeState>,
     total_: usize,
+}
+
+/// `[u64]` 的 JSON 编码器。
+///
+/// 编码器只保存输入引用与状态；推进由 [`VecU64EncodeMachine`] 完成。
+pub struct VecU64Encoder<'v> {
+    state_: VecU64EncodeState<'v>,
 }
 
 impl<'v> VecU64Encoder<'v> {
     /// 构造一个 `u64` 数组编码器。
     pub fn new(value: &'v [u64]) -> Self {
         VecU64Encoder {
-            values_: value,
-            index_: 0,
-            stage_: ArrayStage::Open,
-            child_: None,
-            total_: 0,
+            state_: VecU64EncodeState {
+                values_: value,
+                index_: 0,
+                stage_: ArrayStage::Open,
+                child_: None,
+                total_: 0,
+            },
         }
     }
+}
 
-    fn feed_(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, JsonEncodeError> {
+/// [`VecU64Encoder`] 的 sans-io 状态机。
+pub struct VecU64EncodeMachine<'a, 'v> {
+    state_: &'a mut VecU64EncodeState<'v>,
+}
+
+impl TrEncodeMachine for VecU64EncodeMachine<'_, '_> {
+    type Error = JsonEncodeError;
+
+    fn feed(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, Self::Error> {
+        let state = &mut *self.state_;
         let mut written = 0usize;
         loop {
-            if !feed_prefix_(&mut self.stage_, tx, &mut written, self.values_.is_empty()) {
+            if !advance_prefix_(
+                &mut state.stage_,
+                tx,
+                &mut written,
+                state.values_.is_empty(),
+            ) {
                 break;
             }
-            match self.stage_ {
+            match state.stage_ {
                 ArrayStage::Element => {
-                    if self.child_.is_none() {
-                        let value = self.values_[self.index_];
-                        self.child_ = Some(U64Encoder::new(value));
+                    if state.child_.is_none() {
+                        state.child_ = Some(U64EncodeState::new_(state.values_[state.index_]));
                     }
-                    let outcome = match self.child_.as_mut() {
-                        Some(child) => child.feed_(&mut tx[written..]),
+                    let outcome = match state.child_.as_mut() {
+                        Some(child) => {
+                            let mut machine = U64EncodeMachine { state_: child };
+                            machine.feed(&mut tx[written..])
+                        }
                         None => break,
                     };
                     match outcome {
@@ -52,44 +79,31 @@ impl<'v> VecU64Encoder<'v> {
                         }
                         Ok(EncodeMachineStatus::Success { written: w, sum: _ }) => {
                             written += w;
-                            self.index_ += 1;
-                            self.child_ = None;
-                            self.stage_ = if self.index_ == self.values_.len() {
+                            state.index_ += 1;
+                            state.child_ = None;
+                            state.stage_ = if state.index_ == state.values_.len() {
                                 ArrayStage::Close
                             } else {
                                 ArrayStage::Comma
                             };
                         }
                         Err(err) => {
-                            return Err(err.rebase_(written, self.total_ + written));
+                            return Err(err.rebase_(written, state.total_ + written));
                         }
                     }
                 }
                 ArrayStage::Done => {
-                    self.total_ += written;
+                    state.total_ += written;
                     return Ok(EncodeMachineStatus::Success {
                         written,
-                        sum: self.total_,
+                        sum: state.total_,
                     });
                 }
                 _ => continue,
             }
         }
-        self.total_ += written;
+        state.total_ += written;
         Ok(EncodeMachineStatus::Progress { written, needed: 1 })
-    }
-}
-
-/// [`VecU64Encoder`] 的 sans-io 状态机。
-pub struct VecU64EncodeMachine<'a, 'v> {
-    encoder_: &'a mut VecU64Encoder<'v>,
-}
-
-impl TrEncodeMachine for VecU64EncodeMachine<'_, '_> {
-    type Error = JsonEncodeError;
-
-    fn feed(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, Self::Error> {
-        self.encoder_.feed_(tx)
     }
 }
 
@@ -101,6 +115,8 @@ impl<'v> TrEncoder<[u64]> for VecU64Encoder<'v> {
         Self: 'a;
 
     fn machine(&mut self) -> Self::Machine<'_> {
-        VecU64EncodeMachine { encoder_: self }
+        VecU64EncodeMachine {
+            state_: &mut self.state_,
+        }
     }
 }

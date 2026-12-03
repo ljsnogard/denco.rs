@@ -14,18 +14,24 @@ enum StrStage {
     Done,
 }
 
+/// `str` JSON 解码的持久状态。
+struct StrDecodeState {
+    stage_: StrStage,
+    total_: usize,
+    done_: bool,
+}
+
 /// `str` 的 owned JSON 解码器。
 ///
-/// 目标字符串由解码器持有，状态机只保存阶段与进度。分配器按
-/// `&'alloc Arena` / `Arena` / `Global` 三级选择；默认是 `Global`。
+/// 解码器持有目标字符串与解码状态，不实现推进逻辑；推进由
+/// [`StrDecodeMachine`] 完成。分配器按 `&'alloc Arena` / `Arena` / `Global`
+/// 三级选择；默认是 `Global`。
 ///
 /// 当前实现只接受 ASCII 正文，其它字节按非法语法处理；完整 UTF-8 与 `\uXXXX`
 /// 转义留待后续按格式细节补齐。
 pub struct StrDecoder<A: Allocator = Global> {
     value_: String<A>,
-    stage_: StrStage,
-    total_: usize,
-    done_: bool,
+    state_: StrDecodeState,
 }
 
 impl StrDecoder {
@@ -43,21 +49,43 @@ impl<A: Allocator> StrDecoder<A> {
     pub fn new_in(alloc: A) -> Self {
         StrDecoder {
             value_: String::new_in(alloc),
-            stage_: StrStage::Open,
-            total_: 0,
-            done_: false,
+            state_: StrDecodeState {
+                stage_: StrStage::Open,
+                total_: 0,
+                done_: false,
+            },
         }
     }
+}
 
-    fn feed_(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, JsonDecodeError> {
-        let total_base = self.total_;
+impl<A: Allocator + Default> Default for StrDecoder<A> {
+    fn default() -> Self {
+        Self::new_in(A::default())
+    }
+}
+
+/// [`StrDecoder`] 的 sans-io 状态机。
+///
+/// 状态机借用解码器的目标字符串与状态，所有阶段推进都在这里完成。
+pub struct StrDecodeMachine<'a, A: Allocator = Global> {
+    value_: &'a mut String<A>,
+    state_: &'a mut StrDecodeState,
+}
+
+impl<A: Allocator> TrDecodeMachine for StrDecodeMachine<'_, A> {
+    type Error = JsonDecodeError;
+
+    fn feed(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
+        let value = &mut *self.value_;
+        let state = &mut *self.state_;
+        let total_base = state.total_;
         let mut read = 0usize;
         loop {
-            match self.stage_ {
+            match state.stage_ {
                 StrStage::Open => match rx.get(read) {
                     Some(&b'"') => {
                         read += 1;
-                        self.stage_ = StrStage::Body;
+                        state.stage_ = StrStage::Body;
                     }
                     Some(_) => {
                         return Err(JsonDecodeError::new_(
@@ -72,17 +100,17 @@ impl<A: Allocator> StrDecoder<A> {
                     None => break,
                     Some(&b'"') => {
                         read += 1;
-                        self.stage_ = StrStage::Done;
-                        self.total_ += read;
-                        self.done_ = true;
+                        state.stage_ = StrStage::Done;
+                        state.total_ += read;
+                        state.done_ = true;
                         return Ok(DecodeMachineStatus::Success {
                             read,
-                            sum: self.total_,
+                            sum: state.total_,
                         });
                     }
                     Some(&b'\\') => {
                         read += 1;
-                        self.stage_ = StrStage::Escape;
+                        state.stage_ = StrStage::Escape;
                     }
                     Some(&byte) if byte < 0x20 => {
                         return Err(JsonDecodeError::new_(
@@ -92,7 +120,7 @@ impl<A: Allocator> StrDecoder<A> {
                         ));
                     }
                     Some(&byte) if byte.is_ascii() => {
-                        self.value_.push(byte as char);
+                        value.push(byte as char);
                         read += 1;
                     }
                     Some(_) => {
@@ -106,24 +134,24 @@ impl<A: Allocator> StrDecoder<A> {
                 StrStage::Escape => match rx.get(read) {
                     None => break,
                     Some(&b'"') => {
-                        self.value_.push('"');
+                        value.push('"');
                         read += 1;
-                        self.stage_ = StrStage::Body;
+                        state.stage_ = StrStage::Body;
                     }
                     Some(&b'\\') => {
-                        self.value_.push('\\');
+                        value.push('\\');
                         read += 1;
-                        self.stage_ = StrStage::Body;
+                        state.stage_ = StrStage::Body;
                     }
                     Some(&b'n') => {
-                        self.value_.push('\n');
+                        value.push('\n');
                         read += 1;
-                        self.stage_ = StrStage::Body;
+                        state.stage_ = StrStage::Body;
                     }
                     Some(&b't') => {
-                        self.value_.push('\t');
+                        value.push('\t');
                         read += 1;
-                        self.stage_ = StrStage::Body;
+                        state.stage_ = StrStage::Body;
                     }
                     Some(_) => {
                         return Err(JsonDecodeError::new_(
@@ -134,35 +162,16 @@ impl<A: Allocator> StrDecoder<A> {
                     }
                 },
                 StrStage::Done => {
-                    self.total_ += read;
+                    state.total_ += read;
                     return Ok(DecodeMachineStatus::Success {
                         read,
-                        sum: self.total_,
+                        sum: state.total_,
                     });
                 }
             }
         }
-        self.total_ += read;
+        state.total_ += read;
         Ok(DecodeMachineStatus::Progress { read, needed: 1 })
-    }
-}
-
-impl<A: Allocator + Default> Default for StrDecoder<A> {
-    fn default() -> Self {
-        Self::new_in(A::default())
-    }
-}
-
-/// [`StrDecoder`] 的 sans-io 状态机。
-pub struct StrDecodeMachine<'a, A: Allocator = Global> {
-    decoder_: &'a mut StrDecoder<A>,
-}
-
-impl<A: Allocator> TrDecodeMachine for StrDecodeMachine<'_, A> {
-    type Error = JsonDecodeError;
-
-    fn feed(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
-        self.decoder_.feed_(rx)
     }
 }
 
@@ -175,11 +184,14 @@ impl<A: Allocator> TrDecoder<str> for StrDecoder<A> {
     type Output = String<A>;
 
     fn machine(&mut self) -> Self::Machine<'_> {
-        StrDecodeMachine { decoder_: self }
+        StrDecodeMachine {
+            value_: &mut self.value_,
+            state_: &mut self.state_,
+        }
     }
 
     fn try_into_output(self) -> Result<Self::Output, Self> {
-        if self.done_ {
+        if self.state_.done_ {
             Ok(self.value_)
         } else {
             Err(self)

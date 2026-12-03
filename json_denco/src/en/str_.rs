@@ -10,48 +10,67 @@ enum StrStage {
     Done,
 }
 
-/// `str` 的 JSON 编码器。
-///
-/// 不保存字符串字节；`feed` 直接把值切片写进输出缓冲。当前实现只接受无需转义
-/// 的字符串，遇到 `"`、`\` 或控制字符会通过 [`JsonEncodeKind::InvalidString`]
-/// 失败。
-pub struct StrEncoder<'v> {
+/// `str` JSON 编码的持久状态。
+struct StrEncodeState<'v> {
     value_: &'v [u8],
     pos_: usize,
     stage_: StrStage,
     total_: usize,
 }
 
+/// `str` 的 JSON 编码器。
+///
+/// 编码器只保存输入值引用与编码状态，不实现推进逻辑；推进由
+/// [`StrEncodeMachine`] 完成。
+pub struct StrEncoder<'v> {
+    state_: StrEncodeState<'v>,
+}
+
 impl<'v> StrEncoder<'v> {
     /// 构造一个字符串编码器。
     pub fn new(value: &'v str) -> Self {
         StrEncoder {
-            value_: value.as_bytes(),
-            pos_: 0,
-            stage_: StrStage::Open,
-            total_: 0,
+            state_: StrEncodeState {
+                value_: value.as_bytes(),
+                pos_: 0,
+                stage_: StrStage::Open,
+                total_: 0,
+            },
         }
     }
+}
 
-    fn feed_(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, JsonEncodeError> {
-        let total_base = self.total_;
+/// [`StrEncoder`] 的 sans-io 状态机。
+///
+/// 状态机借用编码器持有的 `StrEncodeState`；字符串切片、当前位置和阶段都由
+/// 编码器保存，推进逻辑全部在这里。
+pub struct StrEncodeMachine<'a, 'v> {
+    state_: &'a mut StrEncodeState<'v>,
+}
+
+impl TrEncodeMachine for StrEncodeMachine<'_, '_> {
+    type Error = JsonEncodeError;
+
+    fn feed(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, Self::Error> {
+        let state = &mut *self.state_;
+        let total_base = state.total_;
         let mut written = 0usize;
         loop {
-            match self.stage_ {
+            match state.stage_ {
                 StrStage::Open => {
                     if written == tx.len() {
                         break;
                     }
                     tx[written] = b'"';
                     written += 1;
-                    self.stage_ = StrStage::Body;
+                    state.stage_ = StrStage::Body;
                 }
                 StrStage::Body => {
-                    while self.pos_ < self.value_.len() {
+                    while state.pos_ < state.value_.len() {
                         if written == tx.len() {
                             break;
                         }
-                        let byte = self.value_[self.pos_];
+                        let byte = state.value_[state.pos_];
                         if byte == b'"' || byte == b'\\' || byte < 0x20 {
                             return Err(JsonEncodeError::new_(
                                 JsonEncodeKind::InvalidString,
@@ -61,12 +80,12 @@ impl<'v> StrEncoder<'v> {
                         }
                         tx[written] = byte;
                         written += 1;
-                        self.pos_ += 1;
+                        state.pos_ += 1;
                     }
-                    if self.pos_ < self.value_.len() {
+                    if state.pos_ < state.value_.len() {
                         break;
                     }
-                    self.stage_ = StrStage::Close;
+                    state.stage_ = StrStage::Close;
                 }
                 StrStage::Close => {
                     if written == tx.len() {
@@ -74,34 +93,19 @@ impl<'v> StrEncoder<'v> {
                     }
                     tx[written] = b'"';
                     written += 1;
-                    self.stage_ = StrStage::Done;
+                    state.stage_ = StrStage::Done;
                 }
                 StrStage::Done => {
-                    self.total_ += written;
+                    state.total_ += written;
                     return Ok(EncodeMachineStatus::Success {
                         written,
-                        sum: self.total_,
+                        sum: state.total_,
                     });
                 }
             }
         }
-        self.total_ += written;
+        state.total_ += written;
         Ok(EncodeMachineStatus::Progress { written, needed: 1 })
-    }
-}
-
-/// [`StrEncoder`] 的 sans-io 状态机。
-///
-/// 机器只持有编码器引用；字符串切片、当前位置与阶段都由编码器保存。
-pub struct StrEncodeMachine<'a, 'v> {
-    encoder_: &'a mut StrEncoder<'v>,
-}
-
-impl TrEncodeMachine for StrEncodeMachine<'_, '_> {
-    type Error = JsonEncodeError;
-
-    fn feed(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, Self::Error> {
-        self.encoder_.feed_(tx)
     }
 }
 
@@ -113,6 +117,8 @@ impl<'v> TrEncoder<str> for StrEncoder<'v> {
         Self: 'a;
 
     fn machine(&mut self) -> Self::Machine<'_> {
-        StrEncodeMachine { encoder_: self }
+        StrEncodeMachine {
+            state_: &mut self.state_,
+        }
     }
 }

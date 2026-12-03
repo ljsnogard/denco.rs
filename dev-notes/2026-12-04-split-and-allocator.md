@@ -1,9 +1,16 @@
 # 基础类型拆分、命名与 allocator 三级约定
 
+> **2026-12-04 第二轮修订**：第一版把 `feed_` 放在 Encoder/Decoder 里，只是让
+> Machine 转发，这是错误的。Encoder/Decoder 是调用方直接接触的对象，只保存
+> 输入/输出目标、allocator、配置与状态；**真正的状态推进必须在
+> EncodeMachine/DecodeMachine 中**。同一 `T`、同一算法的多个编码器/解码器应
+> 共用同一个 Machine 类型。下方相关段落已按此修正。
+
 **结论（2026-12-04）**：`json_denco` / `mp_denco` 已按 `en/`、`de/` 拆分到
 「一个基础类型一个文件」；公开的编码器/解码器/状态机类型不再带 `Json` / `Mp`
-前缀；需要分配输出的解码器改为 `A: Allocator = Global` 泛型，状态机退化为
-只持有解码器引用的薄视图。
+前缀；需要分配输出的解码器改为 `A: Allocator = Global` 泛型；Encoder/Decoder
+只保存资源与持久状态，`feed` 推进由 Machine 实现，Machine 借用这些资源与状态，
+因此同类型、同算法的多个 encoder/decoder 可以共用同一个 Machine。
 
 ---
 
@@ -33,15 +40,17 @@ mp_denco/src/
 | --- | --- | --- |
 | 公开编码器 | `XxxEncoder` | `U64Encoder`、`StrEncoder`、`BytesEncoder`、`VecU64Encoder` |
 | 公开解码器 | `XxxDecoder` | `U64Decoder`、`StrDecoder`、`BorrowingStrDecoder` |
-| 状态机视图 | `XxxEncodeMachine` / `XxxDecodeMachine` | `StrEncodeMachine`、`VecU64DecodeMachine` |
+| 状态机（推进器） | `XxxEncodeMachine` / `XxxDecodeMachine` | `StrEncodeMachine`、`VecU64DecodeMachine` |
 | 内部阶段枚举 | `XxxStage` | `StrStage`、`ArrayStage`、`U64Stage` |
 | 错误 | 保留 `Json` / `Mp` 前缀 | `JsonDecodeError`、`MpEncodeKind` |
 
 关键点：
 
-1. **Machine 是薄视图**，不是“状态袋”。`StrDecodeMachine<'a, A>` 只持有
-   `&'a mut StrDecoder<A>`；字符串目标、长度头进度、已读字节数、子状态都在
-   decoder 里。
+1. **Machine 负责推进，Encoder/Decoder 不实现 `feed`**。`StrDecodeMachine<'a, A>`
+   借用 decoder 的输出目标（`String<A>`）与状态（阶段、进度、子状态）；所有
+   阶段推进代码都在 machine 里。`StrEncoder` / `StrDecoder` 只保存资源与状态，
+   并返回同一个 machine 类型；因此同一 `T` 的多个编码器/解码器可以共用
+   `StrEncodeMachine` / `StrDecodeMachine`。
 2. **Machine 与 MachineState 不混用**。不再出现“叫 Machine 的 struct 其实是
    状态数据”的情况；阶段数据统一叫 `...Stage`，机器只实现
    `TrEncodeMachine` / `TrDecodeMachine`。
@@ -89,11 +98,14 @@ pub struct BytesDecoder<A: Allocator = Global> { values_: Vec<u8, A>, .. }
 `AllocFor` 仍可能在未来的“用户类型/容器层”需要（例如一个结构体里混用多种
 分配器），但基础类型层不再引入它。
 
-### 3.3 机器与输出的所有权
+### 3.3 机器、输出与状态的所有权
 
-- decoder 拥有输出暂存：`String<A>`、`Vec<u8, A>`、`Vec<u64, A>`；
-- machine 只借 decoder，`feed` 时把 chunk 直接写入 decoder 的目标；
-- `try_into_output(self)` 一次性把目标移出；borrowing 解码器则移动
+- decoder 拥有输出目标与持久状态：`String<A>` / `Vec<u8, A>` /
+  `Vec<u64, A>`、`...DecodeState`；
+- encoder 拥有输入引用与持久状态：`...EncodeState`；
+- machine 只借用这些字段，在 `feed` 中完成所有阶段推进；encoder/decoder 自身
+  没有 `feed` 方法；
+- `try_into_output(self)` 一次性把 decoder 的目标移出；borrowing 解码器则移动
   `Option<&'buf str>`；
 - 不再用无 allocator 的 `Vec<u8>` 作为中间缓冲；MP `str` 用
   `Vec<u8, A>` 收集 body，读完用 `abs_str::String::from_utf8_in` 转成
@@ -124,10 +136,12 @@ pub struct BytesDecoder<A: Allocator = Global> { values_: Vec<u8, A>, .. }
 ## 5. 验证
 
 - `cargo check --workspace --all-targets`：通过；
-- `cargo test --workspace`：通过（JSON 9 项、MP 7 项、abs_denco 2 项）；
+- `cargo test --workspace`：通过（JSON 10 项、MP 7 项、abs_denco 2 项）；
 - `cargo clippy --workspace --all-targets`：无代码告警（仅 `abs_denco` 旧的
   未使用依赖 manifest 告警）；
 - 集成测试用 `CountingAlloc` 覆盖 `&Arena`、`&mut Arena`、持有 `Arena` 三种
   分配器形态，并断言分配次数 ≥ 1；
+- JSON 测试新增 `WrappedStrEncoder` / `WrappedStrDecoder`，直接断言同一 `T`
+  的第二种 encoder/decoder 返回的 `Machine` 与基础实现是同一类型；
 - `format_use_imports.py --check` 对 `abs_denco` / `json_denco` / `mp_denco`
   源码全部合规。

@@ -43,55 +43,78 @@ impl U64Form {
     }
 }
 
-/// `u64` 的 MessagePack 编码器。
-///
-/// 按值选择 positive fixint / uint8 / uint16 / uint32 / uint64；不保存 payload
-/// 字节，`feed` 按 tag 宽度从数值右移取字节。
-pub struct U64Encoder {
+/// `u64` MessagePack 编码的持久状态。
+pub(crate) struct U64EncodeState {
     value_: u64,
     form_: U64Form,
     width_: u8,
     written_: u8,
 }
 
-impl U64Encoder {
-    /// 构造一个 `u64` 编码器。
-    pub fn new(value: u64) -> Self {
+impl U64EncodeState {
+    pub(crate) fn new_(value: u64) -> Self {
         let (form, width) = U64Form::of_(value);
-        U64Encoder {
+        U64EncodeState {
             value_: value,
             form_: form,
             width_: width,
             written_: 0,
         }
     }
+}
 
-    pub(crate) fn feed_(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, MpEncodeError> {
-        let total = TAG_LEN as usize + self.width_ as usize;
+/// `u64` 的 MessagePack 编码器。
+///
+/// 编码器只保存数值与编码状态，不实现推进逻辑；推进由 [`U64EncodeMachine`]
+/// 完成。
+pub struct U64Encoder {
+    state_: U64EncodeState,
+}
+
+impl U64Encoder {
+    /// 构造一个 `u64` 编码器。
+    pub fn new(value: u64) -> Self {
+        U64Encoder {
+            state_: U64EncodeState::new_(value),
+        }
+    }
+}
+
+/// [`U64Encoder`] 的 sans-io 状态机。
+pub struct U64EncodeMachine<'a> {
+    pub(crate) state_: &'a mut U64EncodeState,
+}
+
+impl TrEncodeMachine for U64EncodeMachine<'_> {
+    type Error = MpEncodeError;
+
+    fn feed(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, Self::Error> {
+        let state = &mut *self.state_;
+        let total = TAG_LEN as usize + state.width_ as usize;
         let mut written = 0usize;
-        if self.written_ == 0 {
+        if state.written_ == 0 {
             if tx.is_empty() {
                 return Ok(EncodeMachineStatus::Progress {
                     written: 0,
                     needed: total,
                 });
             }
-            tx[0] = if self.form_ == U64Form::Fix {
-                self.value_ as u8
+            tx[0] = if state.form_ == U64Form::Fix {
+                state.value_ as u8
             } else {
-                self.form_.tag_()
+                state.form_.tag_()
             };
             written = TAG_LEN as usize;
-            self.written_ = TAG_LEN;
+            state.written_ = TAG_LEN;
         }
-        while (self.written_ as usize) < total && written < tx.len() {
-            let payload_pos = self.written_ as usize - TAG_LEN as usize;
-            let shift = BITS_PER_BYTE * (self.width_ as u32 - 1 - payload_pos as u32);
-            tx[written] = (self.value_ >> shift) as u8;
+        while (state.written_ as usize) < total && written < tx.len() {
+            let payload_pos = state.written_ as usize - TAG_LEN as usize;
+            let shift = BITS_PER_BYTE * (state.width_ as u32 - 1 - payload_pos as u32);
+            tx[written] = (state.value_ >> shift) as u8;
             written += 1;
-            self.written_ += 1;
+            state.written_ += 1;
         }
-        if self.written_ as usize == total {
+        if state.written_ as usize == total {
             Ok(EncodeMachineStatus::Success {
                 written,
                 sum: total,
@@ -99,22 +122,9 @@ impl U64Encoder {
         } else {
             Ok(EncodeMachineStatus::Progress {
                 written,
-                needed: total - self.written_ as usize,
+                needed: total - state.written_ as usize,
             })
         }
-    }
-}
-
-/// [`U64Encoder`] 的 sans-io 状态机。
-pub struct U64EncodeMachine<'a> {
-    encoder_: &'a mut U64Encoder,
-}
-
-impl TrEncodeMachine for U64EncodeMachine<'_> {
-    type Error = MpEncodeError;
-
-    fn feed(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, Self::Error> {
-        self.encoder_.feed_(tx)
     }
 }
 
@@ -126,6 +136,8 @@ impl TrEncoder<u64> for U64Encoder {
         Self: 'a;
 
     fn machine(&mut self) -> Self::Machine<'_> {
-        U64EncodeMachine { encoder_: self }
+        U64EncodeMachine {
+            state_: &mut self.state_,
+        }
     }
 }
