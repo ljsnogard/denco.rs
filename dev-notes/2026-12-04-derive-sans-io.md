@@ -7,6 +7,13 @@
 > 新方案把状态机拆成「字节/token 层」和「复合 parser 层」，两者只通过语义原语
 > 通信。旧方案不再作为当前结论；下面只保留其失败原因作为设计约束。
 
+> **2026-12-04 第三轮修订**：字节级探针（`.tmp/derive_probe/byte_probe/`）
+> 已验证同一产品机接真实同步/异步驱动（含 1 字节窗口、MP 式无 end tag 容器）。
+> 据此确定：编码动作携带 `FieldRef`；`NeedField` 同时接受 key/StructEnd，
+> `NeedStructEnd` 保留但第一版不构造；Fixed = 声明顺序子序列；`TAG_WIDTH`
+> 用 parser 关联 const；`allow_empty` 在容器结束时检查；count 默认值按格式区分。
+> 详见 §2.6、§3.2、§4。
+
 **结论（2026-12-04）**：
 
 - 每个用户类型 × 每个方向（Encode / Decode）由宏生成一个**专属的复合状态机**
@@ -124,17 +131,31 @@ pub enum TokenEvent<'a> {
 
 pub enum DecodeAction {
     NeedStructBegin,
-    NeedField,                    // 期望一个 field key 或 StructEnd
-    NeedValue { kind: TokenKind }, // 已接受 field key，期望对应值
+    // 期望 field key 或 StructEnd：token 层按格式首字节派发；空容器也走这里。
+    NeedField,
+    // 已接受 field key，期望对应值。
+    NeedValue { kind: TokenKind },
+    // 只期望 StructEnd。保留给「parser 能确定不会再出现 key」的场景；第一版
+    // 生成物不构造它，避免把重复/逆序 key 降级成 token 层错误。
     NeedStructEnd,
     Done,
     SkipValue,                    // 未知字段：token 层跳过下一个值
 }
 
+/// 编码侧的字段身份：复合层一次给出 index/name/tag，token 层按 layout 选用。
+///
+/// 设计初版只带一个 `FieldKey` 变体，token 层无法在 Name/Tag/Index 之间切换；
+/// 这里改为显式给出全部身份，复合层仍然不知道 layout。
+pub struct FieldRef {
+    pub index: usize,
+    pub name: &'static str,
+    pub tag: u32,
+}
+
 pub enum EncodeAction<'v> {
     WriteStructBegin { count: usize }, // count = 实际写出的字段数
     WriteField {
-        key: FieldKey<'static>, // 来自 schema；token 层按 layout 选用
+        field: FieldRef, // 来自 schema；token 层按 layout 选用
         kind: TokenKind,
         value: ValueRef<'v>,
     },
@@ -243,6 +264,30 @@ loop {
 
 产品机不知道 `window` 从哪来；`feed` 是唯一推进入口。
 
+### 2.6 字节级探针结论
+
+`.tmp/derive_probe/byte_probe/` 用玩具格式（name/tag key、u64/str/bytes/null、
+可选 end tag）验证：
+
+- 同一个 `ToyDecodeMachine<'a, P>` / `ToyEncodeMachine<'a, 'v, G>` 实现真实
+  `TrDecodeMachine` / `TrEncodeMachine`，同步 `BufReader(1)` 与异步
+  `abs_buff` 驱动在 1 字节窗口下字节/输出完全一致。
+- Array + NullPlaceholder、MapName、MapTag u16/u32、count
+  Exact/Range/Ignore、allow_empty、Fixed/Any、未知/重复字段、显式 null 均通过。
+- MP 式「有 count、无 end tag」容器通过：token 层用 count 判定 entry 用尽并
+  合成 `StructEnd`。
+
+由此固定的实现约束：
+
+1. `NeedField` 必须允许 `StructEnd`；token 层按首字节派发 key/end。只按 layout
+   固定读 name/tag 会让空 map 失败。
+2. 位置容器（Array / MP array）的 count 是结构长度，token 层靠它决定何时结束；
+   `Ignore` 只跳过数值校验，不改变长度语义。MP map 的 count 同样是长度；
+   JSON 的 `StructBegin { count: None }` 走 end tag。
+3. 错误偏移：token 层错误用 `rebase_(feed 内前缀, total + 前缀)`；parser/语义
+   错误直接用本次 feed 已消费量构造，不能再 rebase 一次（否则 1 字节窗口下
+   `read` 会超过窗口）。
+
 ## 3. 生成算法
 
 ### 3.1 输入
@@ -298,7 +343,7 @@ Fields + FieldKey(k) ->
     用 k 匹配 schema：name/alias/tag/index；
     未知字段：按 config.unknown 决定 Fail 或 SkipValue；
     重复字段：按 config.duplicate 决定 Fail 或覆盖/忽略；
-    顺序：config.order == Fixed 时校验 k 是否等于期望的下一个位置；
+    顺序：config.order == Fixed 时校验 k 是否保持声明顺序（见下）；
     动作：NeedValue { kind: field.kind }，state = Value { field }
 Value { field } + Value { kind, value } ->
     校验 kind；写入 slot；seen[field] = true；
@@ -311,10 +356,17 @@ Fields + StructEnd ->
 
 - `match_key` 由宏生成：对 `Name`/alias 做字符串比较；对 `Tag` 做 `u64` 比较；
   对 `Index` 做下标比较。三种 key 可以同时支持，token 层决定实际发哪一种。
-- `order == Fixed` 时，parser 记录「期望的下一个字段下标」；位置模式下还能校验
-  index 连续性。`order == Any` 时只靠 `seen`。
-- `StructBegin { count }` 的 count 只用于可选校验；语义正确性由 `StructEnd` 的
-  required 检查兜底。
+- `order == Fixed` 表示**声明顺序的子序列**：只要求 key 的下标严格递增，允许
+  跳过 `Absent` 的 Optional 字段（`a`、`c` 出现而 `b` 缺失是合法编码）。
+  重复由 seen 检查兜底。不能实现成「下一个未出现下标」，否则 Fixed + Absent
+  的常规编码必然报错。
+- `StructEnd` 不在 parser 的 key 分支里单独建模：`NeedField` 同时接受
+  `FieldKey` 或 `StructEnd`，因此空容器/字段全部结束都能在同一状态收尾。
+  `NeedStructEnd` 仅作为「parser 能确定不会再出现 key」时的可选动作保留；
+  第一版生成物不用它，以免把重复/逆序 key 变成 token 层错误。
+- `StructBegin { count }` 的 count：framed 格式（JSON）只用于早期校验，语义
+  正确性由 `StructEnd` 的 required 检查兜底；unframed 格式（MP）是结构长度，
+  token 层据此合成 `StructEnd`。
 - 空结构体 / 全 Optional：`N` 可为 0，或 `StructEnd` 立即到达；上述转移自然
   支持：`Start -> StructBegin -> Fields -> StructEnd -> Done`，Required 为空即成功。
 - `SkipValue`：parser 对未知字段返回该动作；token 层解码/跳过一个值后回到
@@ -347,7 +399,7 @@ Start ->
     动作：WriteStructBegin { count }，state = Field { cursor: 0 }
 Field { cursor } ->
     从 cursor 开始找下一个 present 字段；
-    找到 j：动作：WriteField { key_j, kind_j, value_j }；
+    找到 j：动作：WriteField { field_j: FieldRef, kind_j, value_j }；
     找不到：动作：WriteStructEnd，state = End
 End -> 动作：Done，state = Done
 ```
@@ -367,13 +419,16 @@ StructEnd   -> state = Done
   - `#[denco(default)]`：默认恒计 1；若启用 `skip_default`，则 `value != default`
     才计 1（需要 `PartialEq`，后续配置）；
   - `Skipped`：计 0。
-- `WriteField` 的 `count` 是实际写出的字段数，不是声明字段数；空容器时 count 0。
+- `WriteStructBegin` 的 `count` 是实际写出的字段数，不是声明字段数；空容器时
+  count 0。
+- `FieldRef` 同时带 index/name/tag，token 层按 layout 选择写 name、tag 还是
+  位置值；复合层不读 layout，也不持有格式 codec。
 - 全 Optional 且全 None 时，动作序列是：
   `WriteStructBegin { count: 0 } -> ack -> WriteStructEnd -> ack -> Done`，
   没有字段级 ack；token 层写一个空 array/map。
 - `Null` 表示时，字段仍逐个写出，count = N，ack 序列是 N 个字段。
 - 位置模式下若存在「中间 Option 为 None」的洞：`Absent` 无法表示，配置必须
-  选择 `Null` 占位或 `TrailingOnly`/`Error` 策略（见 §4.5）。
+  选择 `Null` 占位或 `TrailingOnly`/`Error` 策略（见 §4.2）。
 
 ### 3.4 生成物的类型与命名
 
@@ -402,7 +457,7 @@ impl<M: TrMessageDecoder> TrDecodeMachine for JsonMessageDecoder<M> { ... }
   rebase、`needed`、`total`。
 - 编码产品机对 `EncodeAction<'v>` / `EncodeAck` 做同样的事。
 
-## 4. 配置模型（第一版提案，待确认）
+## 4. 配置模型（第一版）
 
 配置分三层：类型级（宏属性）、message 级（运行时语义策略）、格式级（运行时
 语法/布局）。第一版只实现最小集合，但模型要能容纳后续扩展。
@@ -425,10 +480,13 @@ pub enum TagWidth {
 
 - `StructLayout` 是格式级配置；`TagWidth` 是**类型级配置**（derive 属性，默认
   `u32`），不进入 `MessageConfig`。
+- 承载方式（已定）：用户类型层 parser 提供关联 const `const TAG_WIDTH: TagWidth`；
+  产品机对 parser 泛型，token 层读写 MapTag key 时直接使用 `M::TAG_WIDTH`，
+  不再从 `MessageConfig` 读另一个宽度。格式构造产品机时用同一个 const/类型
+  参数实例化，宽度不一致在类型层面不成立，而不是等运行时才发现。
 - JSON：`MapName`（对象）。
 - MP：`Array` / `MapName` / `MapTag` / `MapIndex` 都可能；由 `MpEncodeCtx` 的
-  预设选择。`MapTag` 的 wire key 只能是 `u16` 或 `u32`，由类型级 `TagWidth`
-  决定；格式 context 的 MapTag 宽度必须与 parser 的宽度一致。
+  预设选择。`MapTag` 的 wire key 只能是 `u16` 或 `u32`，由 `TAG_WIDTH` 决定。
 - parser 不关心 layout；token 层把 wire 上的 key 转成 `FieldKey`，位置模式转成
   `FieldKey::Index(i)`。
 
@@ -447,9 +505,9 @@ pub enum OptionRepr {
 }
 
 pub enum CountPolicy {
-    Exact,  // 容器条目数必须等于字段数（全 Required）
+    Exact,  // 容器条目数必须等于字段数（全 Required / MP Array）
     Range,  // required_count ..= total_count
-    Ignore, // token 层不校验，parser 自己检查
+    Ignore, // 不校验 count（JSON 无 count；framed map 的冗余 count）
 }
 
 pub enum HolePolicy {
@@ -461,8 +519,16 @@ pub enum HolePolicy {
 
 - `allow_empty`：全 Optional / 全 Skipped / 零字段时，空 array/map 是否合法。
   **由格式 context 显式配置**，不从 presence 自动推导；parser 的 required
-  检查仍是兜底。
-- `count` 只是 token 层的早期校验；`StructEnd` 时的 required 检查才是语义权威。
+  检查仍是兜底。检查时机是**容器真正结束时按实际 entry 数（0 个）判定**，
+  不是 header 的 count；framed 格式的 count 可能只是冗余提示，与实际条目数
+  不一致时不能据此误判。
+- `count` 的语义按框架分：
+  - framed（JSON 风格，有 end tag）：count 是早期校验；`StructEnd` 时的
+    required 检查才是语义权威；
+  - unframed（MP 风格，无 end tag）：count 就是容器长度，token 层必须用它
+    决定何时结束；`Ignore` 只跳过数值校验，不能跳过长度语义。
+- count 默认值（已定）：JSON 无 count（`Ignore`，`StructBegin { count: None }`）；
+  MP Array = `Exact`；MP Map = `Range`。
 - 空结构体 / 全 Optional：
   - `Absent` 编码：`present_count() == 0` → `WriteStructBegin { count: 0 }` +
     `WriteStructEnd`；
@@ -484,9 +550,10 @@ pub enum HolePolicy {
 - 格式级：`StructLayout` 决定 wire 上用 name / tag / index；token 层只负责读/写
   对应类型的 key，不参与“哪个字段匹配哪个 key”的判断。
 - `MapTag`：wire key 只能是 u16/u32；最终 tag 在宏展开时算好，写进 parser 的
-  schema 与 `EncodeAction`；token 层只把它当 u16/u32 读写。只要类型配置了
-  `TagWidth`（默认就有），parser 的 `match_key`/`on_event` 就包含 tag 分支；
-  运行时选择 Name/Index 时这些分支不会被触发，但状态机本身是 tag-aware 的。
+  schema 与 `EncodeAction`；token 层只按 `M::TAG_WIDTH` 读写 u16/u32。只要
+  类型配置了 `TagWidth`（默认就有），parser 的 `match_key`/`on_event` 就包含
+  tag 分支；运行时选择 Name/Index 时这些分支不会被触发，但状态机本身是
+  tag-aware 的。
 - 别名：解码接受别名；编码写规范 key。
 - enum：后续用 `VariantKey`（variant name/tag）扩展同一套 key 模型；不在本轮。
 
@@ -517,7 +584,7 @@ u32 下两者完整 FNV 值不同，不需要 rehash。
 
 ```rust
 pub enum OrderPolicy {
-    Fixed, // 必须按声明顺序；parser 校验期望下标
+    Fixed, // 声明顺序的子序列：允许跳过 Absent 字段，只拒绝逆序
     Any,   // 任意顺序；parser 用 seen 集合
 }
 
@@ -561,16 +628,18 @@ pub struct MessageConfig {
 | --- | --- | --- |
 | 字段名 / 别名 / tag / presence / kind | 类型级（宏） | parser/generator |
 | `layout` | 格式级 | token 层 |
-| `tag_width` | 类型级（宏属性） | parser schema / 格式 MapTag 匹配 |
-| `count` / `allow_empty` | 格式级（显式配置） | token 层 + parser 校验 |
+| `TAG_WIDTH` | 类型级（宏属性） | parser 关联 const；token 层按 layout 读它 |
+| `count` | 格式级（显式配置） | token 层（早期/长度校验） |
+| `allow_empty` | 格式级（显式配置） | token 层在容器结束时按 entries==0 检查 |
 | `option_repr` | message 级 | generator + token 层（null 写法） |
 | `order` / `unknown` / `duplicate` | message 级 | parser |
 | `positional_holes` | 格式级 | token 层/generator |
 | 字段 tag 计算 | 类型级（宏） | parser schema / `EncodeAction` |
 
-`TagWidth` 不在 `MessageConfig` 里；它在编译期决定 tag 值域与碰撞检查。格式
-context 的 MapTag 宽度必须在类型层面与 parser 的 `TAG_WIDTH` 匹配（第一版用
-const/类型参数做编译期检查），否则构造失败。
+`TagWidth` 不在 `MessageConfig` 里；它在编译期决定 tag 值域、碰撞检查与
+wire key 宽度。parser 提供关联 const `TAG_WIDTH`，产品机的 MapTag token 层
+直接读它；格式用同一个 const/类型参数实例化产品机，因此不存在「格式宽度与
+parser 宽度不一致」的运行时状态。
 
 产品机由格式 crate 构造，它同时持有 token 层和 parser，两者拿到同一个
 `MessageConfig`（由格式 context 统一生成），避免 layout 与 key/option 配置不一致。
@@ -601,12 +670,15 @@ const/类型参数做编译期检查），否则构造失败。
 3. **all-Optional / 空容器**：`Absent` 空容器的动作序列只有 begin/end；
    `Null` 空容器 count = N、N 个字段 ack；部分 Some 由 generator 的 present
    扫描跳过。
-4. **key 匹配归 parser**：token 层只读/写 key；`Fixed` 顺序由 parser 校验，
-   `Any` 用 seen 集合。
-5. **tag 归 parser**：`TagWidth` 是类型级配置；最终 tag 是宏展开常量，进入
-   parser 的 `match` 分支；token 层只读写 u16/u32。
-6. **第一版策略**：`unknown` / `duplicate` = `Error`；`count` / `allow_empty`
-   由格式显式配置；`OptionRepr` 默认 Map = `Absent`、Array = `NullPlaceholder`。
+4. **key 匹配归 parser**：token 层只读/写 key；`NeedField` 表示「key 或
+   StructEnd」，token 层按首字节派发。`Fixed` = 声明顺序子序列，允许跳过
+   `Absent` 字段；`Any` 用 seen 集合。
+5. **tag 归 parser**：`TAG_WIDTH` 是 parser 关联 const；最终 tag 是宏展开常量，
+   进入 parser 的 `match` 分支；token 层只按 `M::TAG_WIDTH` 读写 u16/u32。
+6. **第一版策略**：`unknown` / `duplicate` = `Error`；JSON 无 count
+   （`Ignore`）、MP Array = `Exact`、MP Map = `Range`；`allow_empty` 在容器
+   真正结束时按 `entries == 0` 检查；`OptionRepr` 默认 Map = `Absent`、
+   Array = `NullPlaceholder`。
 
 ## 6. 与现有实现的关系
 
@@ -622,14 +694,16 @@ const/类型参数做编译期检查），否则构造失败。
 
 1. 原语命名与可见性：`TrMessage*` / `TrToken*` 的最终名字。
 2. `StructBegin { count }` 用 `Option<usize>` 还是拆成两种事件。
-3. 未知字段跳过的 token 层能力（`SkipValue`）：第一版不做，只 `Error`；原语与
+3. `NeedStructEnd` 的具体使用时机：第一版生成物保留该动作但不构造；若后续
+   要用它做「字段已耗尽」的严格校验，需要接受重复/逆序 key 以 token 错误
+   呈现。
+4. 未知字段跳过的 token 层能力（`SkipValue`）：第一版不做，只 `Error`；原语与
    配置位保留。
-4. `OptionRepr::Null` 的槽类型与 null token 的 kind。
-5. 位置模式中间 Optional 的 `HolePolicy` 默认值（已定 Array = NullPlaceholder，
+5. `OptionRepr::Null` 的槽类型与 null token 的 kind。
+6. 位置模式中间 Optional 的 `HolePolicy` 默认值（已定 Array = NullPlaceholder，
    其它组合仍待定）。
-6. `TagWidth` 的第一版承载方式：derive 属性 `#[denco(tag_width = "u16" | "u32")]`
-   + parser 的 `TAG_WIDTH` const 与格式 MapTag 宽度做编译期匹配；具体语法待定。
 7. enum / 嵌套用户类型：事件流扁平化 + parser 栈/子机；本轮不做，但原语要能
    容纳 `VariantKey` 与嵌套 `StructBegin/StructEnd`。
-8. 产品机与 `TrEncoder`/`TrDecoder` 对象/machine 的分工：产品机作为 machine，
-   encoder/decoder 只负责构造与 `try_into_output`。
+8. 产品机与 `TrEncoder`/`TrDecoder` 对象/machine 的分工：字节级探针已确认
+   「产品机作为 machine、encoder/decoder 持有 parser/state/config」的形状可行；
+   剩余是公开类型路径与命名。
