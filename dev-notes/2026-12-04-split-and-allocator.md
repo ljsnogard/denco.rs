@@ -136,7 +136,7 @@ pub struct BytesDecoder<A: Allocator = Global> { values_: Vec<u8, A>, .. }
 ## 5. 验证
 
 - `cargo check --workspace --all-targets`：通过；
-- `cargo test --workspace`：通过（JSON 12 项、MP 9 项、abs_denco 2 项）；
+- `cargo test --workspace`：通过（JSON 14 项、MP 11 项、abs_denco 2 项）；
 - `cargo clippy --workspace --all-targets`：无代码告警（仅 `abs_denco` 旧的
   未使用依赖 manifest 告警）；
 - 集成测试用 `CountingAlloc` 覆盖 `&Arena`、`&mut Arena`、持有 `Arena` 三种
@@ -161,8 +161,9 @@ pub struct BytesDecoder<A: Allocator = Global> { values_: Vec<u8, A>, .. }
     `abs_buff::TrBuffWrite::write_async` + 段提交；
   - 两端都只调用同一个 `TrEncoder::machine` / `TrDecoder::machine` 返回的
     `feed`，没有为 sync/async 分叉状态机，也没有动态分派。
-- 覆盖 `str` 与 `[u64]`（JSON）／`str` 与 `[u64]`（MP）；`[u64]` 还覆盖了
-  父状态机反复推进子状态机的路径。
+- 覆盖当前所有已实现类型：`u64`、`str`、`[u8]`、`[u64]`（JSON 的 `[u8]` 是数字
+  数组，MP 的 `[u8]` 是 `bin`）；`[u64]` 还覆盖了父状态机反复推进子状态机的
+  路径。
 
 ### 运行时开销
 

@@ -18,8 +18,8 @@ use abs_denco::{
     en::{EncodeMachineStatus, TrEncodeError, TrEncodeMachine, TrEncoder},
 };
 use mp_denco::{
-    de::{StrDecoder, VecU64Decoder},
-    en::{StrEncoder, VecU64Encoder},
+    de::{BytesDecoder, StrDecoder, U64Decoder, VecU64Decoder},
+    en::{BytesEncoder, StrEncoder, U64Encoder, VecU64Encoder},
 };
 use std::{
     io::{BufReader, Write},
@@ -405,6 +405,94 @@ fn vec_u64_sync_async_share_machine_() {
     let mut async_reader = SliceBuffRead::new(sync_out.as_slice());
     let async_values = block_on_(decode_async_(
         VecU64Decoder::new(),
+        &mut async_reader,
+        NonCancellableToken::new(),
+    ))
+    .unwrap_or_else(|err| panic!("{err}"));
+
+    assert_eq!(&sync_values[..], &values);
+    assert_eq!(&async_values[..], &values);
+}
+
+/// 验证 MessagePack `u64` 标量在同步与异步驱动下共用同一状态机。
+/// Verify MessagePack `u64` shares one machine across both drivers.
+///
+/// - 测试目标 / Goal：长度前缀/固定宽度整数 tag 的推进不依赖 IO 模型。
+///   / Integer tag advancement is IO-agnostic.
+/// - 测试手段 / Method：两侧编解码 `42`（positive fixint）。
+///   / Encode/decode `42` (positive fixint) on both sides.
+/// - 判定标准 / Criteria：两侧字节与解码值都等于预期。
+///   / Both sides produce the expected bytes and value.
+#[test]
+fn u64_sync_async_share_machine_() {
+    let mut sync_encoder = U64Encoder::new(42);
+    let mut sync_out = Vec::new();
+    encode_sync_(&mut sync_encoder, &mut sync_out).unwrap_or_else(|err| panic!("{err}"));
+
+    let mut async_encoder = U64Encoder::new(42);
+    let mut async_buf = [0u8; 16];
+    let mut async_writer = SliceBuffWrite::new(&mut async_buf[..]);
+    let sum = block_on_(encode_async_(
+        &mut async_encoder,
+        &mut async_writer,
+        NonCancellableToken::new(),
+    ))
+    .unwrap_or_else(|err| panic!("{err}"));
+
+    assert_eq!(&async_buf[..sum], sync_out.as_slice());
+
+    let mut sync_reader = BufReader::with_capacity(1usize, sync_out.as_slice());
+    let sync_value =
+        decode_sync_(U64Decoder::new(), &mut sync_reader).unwrap_or_else(|err| panic!("{err}"));
+
+    let mut async_reader = SliceBuffRead::new(sync_out.as_slice());
+    let async_value = block_on_(decode_async_(
+        U64Decoder::new(),
+        &mut async_reader,
+        NonCancellableToken::new(),
+    ))
+    .unwrap_or_else(|err| panic!("{err}"));
+
+    assert_eq!(sync_value, 42);
+    assert_eq!(async_value, 42);
+}
+
+/// 验证 MessagePack `bin` 在同步与异步驱动下共用同一状态机。
+/// Verify MessagePack `bin` shares one machine across both drivers.
+///
+/// - 测试目标 / Goal：`bin` 长度头与 body 的增量推进不依赖 IO 模型。
+///   / `bin` header/body advancement is IO-agnostic.
+/// - 测试手段 / Method：两侧编解码 `[1,2,3]`。
+///   / Encode/decode `[1,2,3]` on both sides.
+/// - 判定标准 / Criteria：两侧字节与元素都等于预期。
+///   / Both sides produce the expected bytes and elements.
+#[test]
+fn bytes_sync_async_share_machine_() {
+    let values = [1u8, 2, 3];
+
+    let mut sync_encoder = BytesEncoder::new(&values);
+    let mut sync_out = Vec::new();
+    encode_sync_(&mut sync_encoder, &mut sync_out).unwrap_or_else(|err| panic!("{err}"));
+
+    let mut async_encoder = BytesEncoder::new(&values);
+    let mut async_buf = [0u8; 64];
+    let mut async_writer = SliceBuffWrite::new(&mut async_buf[..]);
+    let sum = block_on_(encode_async_(
+        &mut async_encoder,
+        &mut async_writer,
+        NonCancellableToken::new(),
+    ))
+    .unwrap_or_else(|err| panic!("{err}"));
+
+    assert_eq!(&async_buf[..sum], sync_out.as_slice());
+
+    let mut sync_reader = BufReader::with_capacity(1usize, sync_out.as_slice());
+    let sync_values =
+        decode_sync_(BytesDecoder::new(), &mut sync_reader).unwrap_or_else(|err| panic!("{err}"));
+
+    let mut async_reader = SliceBuffRead::new(sync_out.as_slice());
+    let async_values = block_on_(decode_async_(
+        BytesDecoder::new(),
         &mut async_reader,
         NonCancellableToken::new(),
     ))
