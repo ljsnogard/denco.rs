@@ -11,13 +11,7 @@ use abs_denco::de::{
 
 use crate::{
     error_::{MpDecodeError, MpDecodeKind},
-    tag_::{
-        BITS_PER_BYTE, FIXARRAY_LEN_MASK, FIXINT_MAX, FIXSTR_LEN_MASK,
-        TAG_ARRAY16, TAG_ARRAY32, TAG_BIN16, TAG_BIN32, TAG_BIN8,
-        TAG_FIXARRAY_MAX, TAG_FIXARRAY_MIN, TAG_FIXSTR_MAX, TAG_FIXSTR_MIN, TAG_LEN,
-        TAG_STR16, TAG_STR32, TAG_STR8, TAG_UINT16, TAG_UINT32, TAG_UINT64, TAG_UINT8,
-        WIDTH_1, WIDTH_2, WIDTH_4, WIDTH_8,
-    },
+    tag_::*,
 };
 
 fn invalid_tag_(read: usize) -> MpDecodeError {
@@ -69,15 +63,15 @@ enum U64Stage {
 }
 
 /// `u64` 的 MessagePack 解码器。
-pub struct MpU64Decoder {
-    state_: MpU64DecodeState,
+pub struct U64Decoder {
+    machine_: U64DecodeMachine,
 }
 
-impl MpU64Decoder {
+impl U64Decoder {
     /// 构造一个空的 `u64` 解码器。
     pub fn new() -> Self {
-        MpU64Decoder {
-            state_: MpU64DecodeState {
+        U64Decoder {
+            machine_: U64DecodeMachine {
                 value_: 0,
                 stage_: U64Stage::Tag,
                 consumed_: 0,
@@ -86,20 +80,20 @@ impl MpU64Decoder {
     }
 }
 
-impl Default for MpU64Decoder {
+impl Default for U64Decoder {
     fn default() -> Self {
         Self::new()
     }
 }
 
 /// [`MpU64Decoder`] 持有的解码状态。
-pub struct MpU64DecodeState {
+pub struct U64DecodeMachine {
     value_: u64,
     stage_: U64Stage,
     consumed_: usize,
 }
 
-impl MpU64DecodeState {
+impl U64DecodeMachine {
     fn value_(&self) -> u64 {
         self.value_
     }
@@ -191,7 +185,7 @@ impl MpU64DecodeState {
     }
 }
 
-impl TrDecodeMachine for &mut MpU64DecodeState {
+impl TrDecodeMachine for &mut U64DecodeMachine {
     type Error = MpDecodeError;
 
     fn feed(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
@@ -199,18 +193,18 @@ impl TrDecodeMachine for &mut MpU64DecodeState {
     }
 }
 
-impl TrDecoder<u64> for MpU64Decoder {
+impl TrDecoder<u64> for U64Decoder {
     type Error = MpDecodeError;
-    type Machine<'a> = &'a mut MpU64DecodeState where Self: 'a;
+    type Machine<'a> = &'a mut U64DecodeMachine where Self: 'a;
     type Output = u64;
 
     fn machine(&mut self) -> Self::Machine<'_> {
-        &mut self.state_
+        &mut self.machine_
     }
 
     fn try_into_output(self) -> Result<Self::Output, Self> {
-        if self.state_.stage_ == U64Stage::Done {
-            Ok(self.state_.value_())
+        if self.machine_.stage_ == U64Stage::Done {
+            Ok(self.machine_.value_())
         } else {
             Err(self)
         }
@@ -743,7 +737,7 @@ pub struct MpVecU64DecodeState {
     stage_: ArrayStage,
     len_: u32,
     index_: usize,
-    child_: Option<MpU64DecodeState>,
+    child_: Option<U64DecodeMachine>,
     consumed_: usize,
     done_: bool,
 }
@@ -829,7 +823,7 @@ impl MpVecU64DecodeState {
                         });
                     }
                     if self.child_.is_none() {
-                        self.child_ = Some(MpU64DecodeState {
+                        self.child_ = Some(U64DecodeMachine {
                             value_: 0,
                             stage_: U64Stage::Tag,
                             consumed_: 0,

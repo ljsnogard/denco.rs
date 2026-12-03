@@ -56,7 +56,7 @@ impl fmt::Display for MpEncodeError {
     }
 }
 
-impl std::error::Error for MpEncodeError {}
+impl core::error::Error for MpEncodeError {}
 
 impl TrEncodeError for MpEncodeError {
     fn written(&self) -> usize {
@@ -123,7 +123,7 @@ impl fmt::Display for MpDecodeError {
     }
 }
 
-impl std::error::Error for MpDecodeError {}
+impl core::error::Error for MpDecodeError {}
 
 impl TrDecodeError for MpDecodeError {
     fn read(&self) -> usize {

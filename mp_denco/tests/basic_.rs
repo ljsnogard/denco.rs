@@ -11,12 +11,8 @@ use abs_denco::{
 };
 use mp_denco::{
     MpDecodeKind,
-    de::{
-        MpBorrowingStrDecoder, MpBytesDecoder, MpStrDecoder, MpU64Decoder, MpVecU64Decoder,
-    },
-    en::{
-        MpBytesEncoder, MpStrEncoder, MpU64Encoder, MpVecU64Encoder,
-    },
+    de::{MpBorrowingStrDecoder, MpBytesDecoder, MpStrDecoder, U64Decoder, MpVecU64Decoder},
+    en::{MpBytesEncoder, MpStrEncoder, MpU64Encoder, MpVecU64Encoder},
 };
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
@@ -185,7 +181,7 @@ fn round_trip_u64_tags_() {
         let mut encoder = MpU64Encoder::new(*value);
         let encoded = encode_to_vec_(&mut encoder).unwrap_or_else(|err| panic!("{err}"));
         assert_eq!(encoded.as_slice(), *expected, "值 {value} 的 tag 选择");
-        let decoded = decode_from_slice_(MpU64Decoder::new(), &encoded)
+        let decoded = decode_from_slice_(U64Decoder::new(), &encoded)
             .unwrap_or_else(|err| panic!("{err}"));
         assert_eq!(decoded, *value);
     }
@@ -264,10 +260,10 @@ fn zero_copy_str_borrows_input_() {
 #[test]
 fn decode_error_reports_offset_() {
     // 截断：u64 状态机只会在拿不到 payload 时返回 Progress；输入耗尽由驱动报 EOF。
-    let err = decode_from_slice_(MpU64Decoder::new(), &[0xce, 0x00]).unwrap_err();
+    let err = decode_from_slice_(U64Decoder::new(), &[0xce, 0x00]).unwrap_err();
     assert!(matches!(err, DriveError::UnexpectedEof), "得到 {err:?}");
 
-    let err = decode_from_slice_(MpU64Decoder::new(), &[0xc1]).unwrap_err();
+    let err = decode_from_slice_(U64Decoder::new(), &[0xc1]).unwrap_err();
     let DriveError::Machine(err) = err else {
         panic!("期望状态机错误，得到 {err:?}");
     };

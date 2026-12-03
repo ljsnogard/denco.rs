@@ -12,9 +12,15 @@
 //!   [`de::JsonBorrowingStrDecoder`]、[`de::JsonBytesDecoder`]、
 //!   [`de::JsonVecU64Decoder`]。
 
+#![no_std]
+
+#[cfg(test)]
+extern crate std;
+
+
 mod error_;
 
 pub mod de;
 pub mod en;
 
-pub use error_::{JsonDecodeError, JsonDecodeKind, JsonEncodeError, JsonEncodeKind};
+pub use error_::{JsonDecodeError, JsonDecodeKind, JsonEncodeError, JsonEncodeErrKind};

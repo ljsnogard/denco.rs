@@ -11,6 +11,11 @@
 //! * [`de::MpU64Decoder`]、[`de::MpStrDecoder`]、[`de::MpBorrowingStrDecoder`]、
 //!   [`de::MpBytesDecoder`]、[`de::MpVecU64Decoder`]。
 
+#![no_std]
+
+#[cfg(test)]
+extern crate std;
+
 mod error_;
 mod tag_;
 

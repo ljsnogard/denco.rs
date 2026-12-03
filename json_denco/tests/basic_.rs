@@ -11,11 +11,11 @@ use abs_denco::{
 };
 use json_denco::{
     de::{
-        JsonBorrowingStrDecoder, JsonBytesDecoder, JsonStrDecoder, JsonU64Decoder,
-        JsonVecU64Decoder,
+        BorrowingStrDecoder, BytesDecoder, StrDecoder, U64Decoder,
+        VecU64Decoder,
     },
     en::{
-        JsonBytesEncoder, JsonStrEncoder, JsonU64Encoder, JsonVecU64Encoder,
+        JsonBytesEncoder, JsonStrEncoder, U64Encoder, JsonVecU64Encoder,
     },
 };
 
@@ -171,18 +171,18 @@ where
 ///   the originals.
 #[test]
 fn round_trip_u64_and_vec_() {
-    let mut encoder = JsonU64Encoder::new(42);
+    let mut encoder = U64Encoder::new(42);
     let encoded = encode_to_vec_(&mut encoder).unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(encoded.as_slice(), b"42");
     // 顶层 u64 的帧边界由调用方提供：这里用一个分隔符让状态机知道数字结束。
-    let decoded = decode_from_slice_(JsonU64Decoder::new(), b"42 ")
+    let decoded = decode_from_slice_(U64Decoder::new(), b"42 ")
         .unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(decoded, 42);
 
     let mut encoder = JsonVecU64Encoder::new(&[1, 2, 3]);
     let encoded = encode_to_vec_(&mut encoder).unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(encoded.as_slice(), b"[1,2,3]");
-    let decoded = decode_from_slice_(JsonVecU64Decoder::new(), &encoded)
+    let decoded = decode_from_slice_(VecU64Decoder::new(), &encoded)
         .unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(decoded, vec![1, 2, 3]);
 }
@@ -203,14 +203,14 @@ fn round_trip_str_and_bytes_() {
     let mut encoder = JsonStrEncoder::new("hello");
     let encoded = encode_to_vec_(&mut encoder).unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(encoded.as_slice(), b"\"hello\"");
-    let decoded = decode_from_slice_(JsonStrDecoder::new(), &encoded)
+    let decoded = decode_from_slice_(StrDecoder::new(), &encoded)
         .unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(decoded, "hello");
 
     let mut encoder = JsonBytesEncoder::new(&[1, 2, 3]);
     let encoded = encode_to_vec_(&mut encoder).unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(encoded.as_slice(), b"[1,2,3]");
-    let decoded = decode_from_slice_(JsonBytesDecoder::new(), &encoded)
+    let decoded = decode_from_slice_(BytesDecoder::new(), &encoded)
         .unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(decoded, vec![1, 2, 3]);
 }
@@ -228,7 +228,7 @@ fn round_trip_str_and_bytes_() {
 fn zero_copy_str_borrows_input_() {
     let mut encoder = JsonStrEncoder::new("hello");
     let encoded = encode_to_vec_(&mut encoder).unwrap_or_else(|err| panic!("{err}"));
-    let decoded = decode_borrowing_(JsonBorrowingStrDecoder::new(), &encoded)
+    let decoded = decode_borrowing_(BorrowingStrDecoder::new(), &encoded)
         .unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(decoded, "hello");
     assert_eq!(
@@ -270,7 +270,7 @@ fn encode_error_reports_written_prefix_() {
 ///   / `read() == 19` and `sum() == 19`.
 #[test]
 fn decode_error_reports_offset_() {
-    let err = decode_from_slice_(JsonU64Decoder::new(), b"18446744073709551616")
+    let err = decode_from_slice_(U64Decoder::new(), b"18446744073709551616")
         .unwrap_err();
     let DriveError::Machine(err) = err else {
         panic!("期望状态机错误，得到 {err:?}");

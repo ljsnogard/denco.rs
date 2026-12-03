@@ -9,7 +9,7 @@ use abs_denco::{
 
 /// JSON 编码错误种类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum JsonEncodeKind {
+pub enum JsonEncodeErrKind {
     /// 字符串里出现了本实现不支持转义的字符（`"`、`\`、控制字符）。
     InvalidString,
 }
@@ -20,13 +20,13 @@ pub enum JsonEncodeKind {
 /// 驱动通过 [`TrEncodeError::written`] / [`TrEncodeError::sum`] 知道有效前缀。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JsonEncodeError {
-    kind_: JsonEncodeKind,
+    kind_: JsonEncodeErrKind,
     written_: usize,
     sum_: usize,
 }
 
 impl JsonEncodeError {
-    pub(crate) fn new_(kind: JsonEncodeKind, written: usize, sum: usize) -> Self {
+    pub(crate) fn new_(kind: JsonEncodeErrKind, written: usize, sum: usize) -> Self {
         JsonEncodeError {
             kind_: kind,
             written_: written,
@@ -35,7 +35,7 @@ impl JsonEncodeError {
     }
 
     /// 错误种类。
-    pub const fn kind(&self) -> JsonEncodeKind {
+    pub const fn kind(&self) -> JsonEncodeErrKind {
         self.kind_
     }
 
@@ -59,7 +59,7 @@ impl fmt::Display for JsonEncodeError {
     }
 }
 
-impl std::error::Error for JsonEncodeError {}
+impl core::error::Error for JsonEncodeError {}
 
 impl TrEncodeError for JsonEncodeError {
     fn written(&self) -> usize {
@@ -126,7 +126,7 @@ impl fmt::Display for JsonDecodeError {
     }
 }
 
-impl std::error::Error for JsonDecodeError {}
+impl core::error::Error for JsonDecodeError {}
 
 impl TrDecodeError for JsonDecodeError {
     fn read(&self) -> usize {
