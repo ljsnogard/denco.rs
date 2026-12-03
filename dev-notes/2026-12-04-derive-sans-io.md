@@ -5,7 +5,7 @@
 > 约束被迫上移到 `TrEncodeCtx` 的 where 子句（E0276）；给 `StrEncoder` 加第二个
 > `TrEncoder<T>` 又暴露了驱动器 `T` 推断问题（E0283），而薄包装只是掩盖症状。
 > 新方案把状态机拆成「字节/token 层」和「复合 parser 层」，两者只通过语义原语
-> 通信。旧方案的内容不再作为当前结论，只保留在 git 历史中。
+> 通信。旧方案不再作为当前结论；下面只保留其失败原因作为设计约束。
 
 **结论（2026-12-04）**：
 
@@ -510,7 +510,7 @@ pub enum HolePolicy {
    变更。算法版本要写进文档，宏升级不能静默改变 tag。
 
 碰撞示例（u16）：`f999` 与 `f1194` 的 FNV-1a 32 低 16 位同为 `11782`；
-rehash 后第二个字段得到 `2680`（探针实测），最终 tag 为 `[11782, 2680, 60730]`。
+rehash 后第二个字段得到 `2680`，最终 tag 为 `[11782, 2680, 60730]`。
 u32 下两者完整 FNV 值不同，不需要 rehash。
 
 ### 4.4 顺序、未知字段、重复字段（message 级）
@@ -592,69 +592,38 @@ const/类型参数做编译期检查），否则构造失败。
 - parser 的 `present_count()` / `next` 扫描负责这个差异；token 层只按 action
   写/读。ack 数量由实际写出的字段决定，不由声明字段数决定。
 
-## 5. 探针结果
+## 5. 设计约束（已确认）
 
-`.tmp/derive_probe/` 下的探针（未提交，gitignore）：
+1. **窗口无关**：产品机的 `feed` 与窗口来源无关；1 字节窗口必须能推进；
+   同一产品机类型同时服务同步和异步 driver。
+2. **层内无 async/IO**：复合 parser/generator 与 token 层都不含 `async` /
+   `.await` / IO；driver 只借窗口、提交 `read` / `written`。
+3. **all-Optional / 空容器**：`Absent` 空容器的动作序列只有 begin/end；
+   `Null` 空容器 count = N、N 个字段 ack；部分 Some 由 generator 的 present
+   扫描跳过。
+4. **key 匹配归 parser**：token 层只读/写 key；`Fixed` 顺序由 parser 校验，
+   `Any` 用 seen 集合。
+5. **tag 归 parser**：`TagWidth` 是类型级配置；最终 tag 是宏展开常量，进入
+   parser 的 `match` 分支；token 层只读写 u16/u32。
+6. **第一版策略**：`unknown` / `duplicate` = `Error`；`count` / `allow_empty`
+   由格式显式配置；`OptionRepr` 默认 Map = `Absent`、Array = `NullPlaceholder`。
 
-### 5.1 `event_sm_probe.rs`：双层产品机
+## 6. 与现有实现的关系
 
-- Sample parser 的转移表：`StructBegin -> NeedField(id) -> U64 -> NeedField(name)
-  -> String -> NeedField(data) -> Bytes -> NeedStructEnd -> Done`；
-- 编码 generator 的动作序列；
-- 命名 / 位置两种 wire 布局；
-- 1 字节窗口编码/解码；
-- 同一产品机换 3/7 字节窗口、以及“窗口先入队再逐个 feed”的模拟异步来源；
-- token 错误重定位、parser 的 MessageError 定位、字段名不匹配。
-
-### 5.2 `config_sm_probe.rs`：全 Optional / 空容器 / 配置级状态机
-
-- `Absent` 空容器：动作序列 `["begin(0)", "end"]`，没有字段 ack；
-- `Null` 空容器：`begin(3)` + 3 个 `Value::Null` + `end`，3 个字段 ack；
-- 部分 Some + `Absent`：`begin(2)` + a/c 两个字段 + end，b 被 generator 扫描跳过；
-- parser：空容器直接 `StructEnd -> Done`；`Null` 值存 `Some(None)`；Any 顺序下
-  `FieldKey::Index/Tag/Name` 混合可接受；Fixed 顺序拒绝乱序；
-- 未知字段 → `UnknownField`；重复字段 → `DuplicateField`。
-
-### 5.3 `tag_collision_probe.rs`：tag 计算与碰撞解决
-
-- u16 碰撞对：`f999` / `f1194` 的 FNV-1a 32 低 16 位都是 `11782`；
-- 经 rehash 后第二字段变成 `2680`，最终 `[11782, 2680, 60730]`；
-- u32 下两者完整 FNV 不同，resolved 等于 naive，不发生 rehash；
-- 显式 tag 优先：`Some(7)` 被保留，计算 tag 避开 7；
-- 显式 tag 重复 → 编译期错误；显式 tag 超出 u16 值域 → 编译期错误；
-- 最终 tag 进入 parser 的 `match_key`，`FieldKey::Tag(tag)` 能命中正确字段。
-
-### 5.4 尚未验证
-
-- Array + `NullPlaceholder` 的字节层（null token 的实际编码/解码）；
-- `count` 显式配置（Exact / Range / Ignore）和空容器的 token 层校验；
-- MapTag 的 u16/u32 wire 读写；
-- 真实 `abs_buff` 异步 driver 接到双层产品机；
-- JSON / MP 的真实 token 层；
-- enum / 嵌套用户类型。
-
-## 6. 与现有代码的关系 / 迁移
-
-旧分支上的提交（单层 Packer/Reformer、`TrEncodeValue`/`TrDecodeValue`、
-`TrEncodeCtx`/`TrDecodeCtx`、薄包装）只作为探针保留，不作为最终 API。
-
-新方案需要：
-
-1. `abs_denco` 新增原语：`TokenKind`、`TokenEvent`、`DecodeAction`、`FieldKey`、
-   `Value`、`EncodeAction`、`EncodeAck`、`ValueRef`，以及 message 配置类型；
-2. `abs_denco` 新增用户类型层 trait：`TrMessageDecodable` /
-   `TrMessageDecoder`（名字待定）、`TrMessageEncodable` / `TrMessageEncoder`；
-3. 格式 crate 新增泛型产品机：`JsonMessageDecoder<M>` / `JsonMessageEncoder<M>`、
-   `MpMessageDecoder<M>` / `MpMessageEncoder<M>`，复用现有底层 codec；
-4. 宏只生成 parser/generator，不生成格式父机；
-5. 旧 ctx trait、`TrEncodeValue`/`TrDecodeValue`、薄包装删除或降为格式内部；
-6. driver 继续只接触产品机；同步/异步验收测试保留。
+- 旧单层方案（派生结构体持有字段子 codec 的 GAT 投影、`TrEncodeValue` /
+  `TrDecodeValue`、`TrEncodeCtx` / `TrDecodeCtx`、薄包装）不再作为目标 API。
+- 保留复用：`TrEncoder<T>` / `TrDecoder<T>`、`TrEncodeMachine` /
+  `TrDecodeMachine`、字节层错误偏移、现有 u64/str/bytes/数组 codec、
+  format-layer、同步/异步 driver。
+- 新增：原语类型、用户类型层 parser/generator trait、格式侧泛型产品机。
+- 迁移顺序：事件级/配置级状态机 → 字节级产品机 → JSON/MP token 层 → 宏生成。
 
 ## 7. 待定
 
 1. 原语命名与可见性：`TrMessage*` / `TrToken*` 的最终名字。
 2. `StructBegin { count }` 用 `Option<usize>` 还是拆成两种事件。
-3. 未知字段跳过的 token 层能力（`SkipValue`）；第一版是否只做 `Error`。
+3. 未知字段跳过的 token 层能力（`SkipValue`）：第一版不做，只 `Error`；原语与
+   配置位保留。
 4. `OptionRepr::Null` 的槽类型与 null token 的 kind。
 5. 位置模式中间 Optional 的 `HolePolicy` 默认值（已定 Array = NullPlaceholder，
    其它组合仍待定）。
@@ -662,5 +631,5 @@ const/类型参数做编译期检查），否则构造失败。
    + parser 的 `TAG_WIDTH` const 与格式 MapTag 宽度做编译期匹配；具体语法待定。
 7. enum / 嵌套用户类型：事件流扁平化 + parser 栈/子机；本轮不做，但原语要能
    容纳 `VariantKey` 与嵌套 `StructBegin/StructEnd`。
-8. 真实 `abs_buff` 异步 driver 的产品机适配（`TrEncoder`/`TrDecoder` 的对象/
-   machine 分工）。
+8. 产品机与 `TrEncoder`/`TrDecoder` 对象/machine 的分工：产品机作为 machine，
+   encoder/decoder 只负责构造与 `try_into_output`。
