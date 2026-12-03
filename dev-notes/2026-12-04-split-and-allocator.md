@@ -136,7 +136,7 @@ pub struct BytesDecoder<A: Allocator = Global> { values_: Vec<u8, A>, .. }
 ## 5. 验证
 
 - `cargo check --workspace --all-targets`：通过；
-- `cargo test --workspace`：通过（JSON 10 项、MP 7 项、abs_denco 2 项）；
+- `cargo test --workspace`：通过（JSON 12 项、MP 9 项、abs_denco 2 项）；
 - `cargo clippy --workspace --all-targets`：无代码告警（仅 `abs_denco` 旧的
   未使用依赖 manifest 告警）；
 - 集成测试用 `CountingAlloc` 覆盖 `&Arena`、`&mut Arena`、持有 `Arena` 三种
@@ -145,3 +145,54 @@ pub struct BytesDecoder<A: Allocator = Global> { values_: Vec<u8, A>, .. }
   的第二种 encoder/decoder 返回的 `Machine` 与基础实现是同一类型；
 - `format_use_imports.py --check` 对 `abs_denco` / `json_denco` / `mp_denco`
   源码全部合规。
+
+
+## 6. 同步/异步共用同一状态机的验证（第三轮）
+
+`6631305` 删除的 `abs_denco/src/codec.rs` 里有一个 `mod _example`，用同一个
+`MockDecoder` / `MockDecodeMachine` 分别被同步 `BufRead` 驱动和异步
+`TrBuffRead` 驱动，证明 sans-io 核心不依赖执行模型。现在 `json_denco` /
+`mp_denco` 已经用真实类型复现了这件事：
+
+- `json_denco/tests/sansio_.rs`、`mp_denco/tests/sansio_.rs` 各包含一套
+  同步/异步驱动：
+  - 同步：`std::io::BufRead::fill_buf` + `consume`，`std::io::Write`；
+  - 异步：`abs_buff::TrBuffRead::read_async` + 段提交，
+    `abs_buff::TrBuffWrite::write_async` + 段提交；
+  - 两端都只调用同一个 `TrEncoder::machine` / `TrDecoder::machine` 返回的
+    `feed`，没有为 sync/async 分叉状态机，也没有动态分派。
+- 覆盖 `str` 与 `[u64]`（JSON）／`str` 与 `[u64]`（MP）；`[u64]` 还覆盖了
+  父状态机反复推进子状态机的路径。
+
+### 运行时开销
+
+第一次测量发现一个实际问题：很多机器的 `Progress.needed` 固定返回 `1`，
+异步驱动于是每次只借 1 字节，1 KiB 字符串出现明显的逐字节轮询开销
+（临时 release 探针：20k 次 1 KiB 往返，sync ≈ 215 ms，async ≈ 1105 ms）。
+修正后：
+
+- JSON `str` 编码正文返回剩余正文 + 收尾引号；
+- MP `str` / `bin` 编码正文返回剩余正文；
+- JSON 字符串/数组解码与 MP 数组解码在「剩余量未知」时返回 `0`（不确定），
+  驱动按 `usize::MAX` 借窗口；
+- 异步编码驱动把 `needed == 0` 解释为「借尽可能大」，与解码驱动一致；
+- 数组编码器在元素正文长度未知时返回 `0`，避免固定 1 字节窗口。
+
+修正后的临时 release 探针（非正式基准，仅用于判断数量级）：
+
+| 场景 | sync | async |
+| --- | --- | --- |
+| 200k 次 5 字节 `"hello"` 编解码往返 | ≈ 66 ms | ≈ 49 ms |
+| 20k 次 1 KiB 字符串编解码往返 | ≈ 215 ms | ≈ 173 ms |
+
+两者使用同一状态机；异步侧没有中间 `Vec` 缓冲，直接写设备段，因此在这个
+纯内存探针里不慢于同步侧。真实 IO 的成本由系统调用主导，状态机与驱动层的
+分支开销可以忽略。正式基准应放到 `benches/`，用真实 socket/ring 再测。
+
+### 仍存在的边界
+
+- 异步编码驱动的 `commit_unchecked` 依赖 `abs_buff` 的段契约；如果设备返回
+  短段，驱动会多次循环，语义正确但需要真实设备测试。
+- 当前 `needed` 只是提示，不是正确性契约；状态机仍必须支持任意大小窗口
+  （包括 1 字节）。
+- 真实异步运行时下的取消、背压与零拷贝输出仍未覆盖。

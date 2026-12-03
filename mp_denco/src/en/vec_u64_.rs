@@ -195,7 +195,15 @@ impl TrEncodeMachine for VecU64EncodeMachine<'_, '_> {
             }
         }
         state.total_ += written;
-        Ok(EncodeMachineStatus::Progress { written, needed: 1 })
+        let needed = if state.stage_ == ArrayStage::Header
+            && state.header_pos_ < state.kind_.header_len_()
+        {
+            (state.kind_.header_len_() - state.header_pos_) as usize
+        } else {
+            // 元素正文长度由子 u64 编码器决定；使用 0 表示不确定。
+            0
+        };
+        Ok(EncodeMachineStatus::Progress { written, needed })
     }
 }
 

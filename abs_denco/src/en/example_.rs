@@ -2,11 +2,7 @@
 
 use core::{fmt, mem::MaybeUninit, ops::DerefMut, ptr::slice_from_raw_parts_mut};
 
-use abs_buff::{
-    Demand, TrBuffTryWrite, TrBuffWrite,
-    buffer::TrSegmMut,
-    error::TrTaggedError,
-};
+use abs_buff::{Demand, TrBuffTryWrite, TrBuffWrite, buffer::TrSegmMut, error::TrTaggedError};
 use abs_cancel::{TrCancellationToken, TrMayCancel};
 
 use super::*;
@@ -29,11 +25,7 @@ where
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Machine(err) => write!(
-                f,
-                "编码在累计写入 {} 字节后失败：{err}",
-                err.sum()
-            ),
+            Self::Machine(err) => write!(f, "编码在累计写入 {} 字节后失败：{err}", err.sum()),
             Self::Io(err) => write!(f, "底层设备错误：{err}"),
             Self::Contract => f.write_str("编码状态机违反了输出缓冲契约"),
         }
@@ -124,16 +116,19 @@ where
     loop {
         // 先根据编码状态机的状态，决定该继续编码还是返回编码成功
         if let Option::Some(needed) = st.needed_count() {
-            // 根据编码所需的最多字节数，向 buff 借用编码缓冲
-            let demand = Demand::no_more_than(needed);
+            // `needed == 0` 表示不确定还需要多少，此时向 buff 借尽可能大的窗口；
+            // 否则按提示借，避免无谓的小段轮询。
+            let demand = match needed {
+                0 => Demand::no_more_than(usize::MAX),
+                needed => Demand::no_more_than(needed),
+            };
             let mut x = buff_w
                 .write_async(&demand)
                 .may_cancel_with(cancel.child_token())
                 .await;
             if let Option::Some(segm) = x.as_mut().pick_left() {
                 // 从 buff 借出来的缓冲可能包含多段连续内存，尽量都喂给编码状态机
-                'segm_loop:
-                while let Option::Some(mut dst_segm) = segm.first_segm_mut() {
+                'segm_loop: while let Option::Some(mut dst_segm) = segm.first_segm_mut() {
                     let mut buff = dst_segm.into_manual_commit();
                     let tx = unsafe {
                         let p = &mut buff.deref_mut()[0] as *mut MaybeUninit<u8> as *mut u8;
@@ -162,13 +157,15 @@ where
                     }
                 }
             }
-            if let Option::Some(err) = x.pick_right() && err.err_tag().should_terminate() {
+            if let Option::Some(err) = x.pick_right()
+                && err.err_tag().should_terminate()
+            {
                 return Result::Err(EncodeDriveError::Io(err));
             }
         }
         // total_consumed 不为空，即编码已完成
         if let Option::Some(consumed) = st.total_consumed() {
-            return Result::Ok(consumed)
+            return Result::Ok(consumed);
         }
     }
 }

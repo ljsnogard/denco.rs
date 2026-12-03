@@ -171,7 +171,14 @@ impl<A: Allocator> TrDecodeMachine for StrDecodeMachine<'_, A> {
             }
         }
         state.total_ += read;
-        Ok(DecodeMachineStatus::Progress { read, needed: 1 })
+        let needed = match state.stage_ {
+            StrStage::Open | StrStage::Escape => 1,
+            // JSON 字符串没有长度前缀，正文剩余量未知；用 0 让驱动借尽可能
+            // 大的窗口，而不是逐字节轮询。
+            StrStage::Body => 0,
+            StrStage::Done => 0,
+        };
+        Ok(DecodeMachineStatus::Progress { read, needed })
     }
 }
 

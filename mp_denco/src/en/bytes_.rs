@@ -147,7 +147,12 @@ impl TrEncodeMachine for BytesEncodeMachine<'_, '_> {
             state.body_pos_ += take;
         }
         state.total_ += written;
-        Ok(EncodeMachineStatus::Progress { written, needed: 1 })
+        let needed = if state.header_pos_ < state.kind_.header_len_() {
+            (state.kind_.header_len_() - state.header_pos_) as usize
+        } else {
+            state.value_.len() - state.body_pos_
+        };
+        Ok(EncodeMachineStatus::Progress { written, needed })
     }
 }
 

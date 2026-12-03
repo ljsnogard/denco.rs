@@ -103,7 +103,13 @@ impl TrEncodeMachine for VecU64EncodeMachine<'_, '_> {
             }
         }
         state.total_ += written;
-        Ok(EncodeMachineStatus::Progress { written, needed: 1 })
+        // 元素正文长度由子 u64 编码器决定；父机器不知道确切剩余量，用 0
+        // 表示「不确定」，让异步驱动可以一次借出尽可能大的窗口。
+        let needed = match state.stage_ {
+            ArrayStage::Open | ArrayStage::Comma | ArrayStage::Close => 1,
+            ArrayStage::Element | ArrayStage::Done => 0,
+        };
+        Ok(EncodeMachineStatus::Progress { written, needed })
     }
 }
 

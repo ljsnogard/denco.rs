@@ -105,7 +105,13 @@ impl TrEncodeMachine for StrEncodeMachine<'_, '_> {
             }
         }
         state.total_ += written;
-        Ok(EncodeMachineStatus::Progress { written, needed: 1 })
+        let needed = match state.stage_ {
+            StrStage::Open => 1,
+            StrStage::Body => (state.value_.len() - state.pos_) + 1,
+            StrStage::Close => 1,
+            StrStage::Done => 0,
+        };
+        Ok(EncodeMachineStatus::Progress { written, needed })
     }
 }
 

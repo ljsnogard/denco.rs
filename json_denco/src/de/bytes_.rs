@@ -119,7 +119,12 @@ impl<A: Allocator> TrDecodeMachine for BytesDecodeMachine<'_, A> {
                         Ok(DecodeMachineStatus::Progress { read: r, needed: _ }) => {
                             read += r;
                             state.total_ += read;
-                            return Ok(DecodeMachineStatus::Progress { read, needed: 1 });
+                            let needed = if matches!(state.stage_, ArrayStage::Element) {
+                                0
+                            } else {
+                                1
+                            };
+                            return Ok(DecodeMachineStatus::Progress { read, needed });
                         }
                         Ok(DecodeMachineStatus::Success { read: r, sum: _ }) => {
                             read += r;
@@ -180,7 +185,12 @@ impl<A: Allocator> TrDecodeMachine for BytesDecodeMachine<'_, A> {
             }
         }
         state.total_ += read;
-        Ok(DecodeMachineStatus::Progress { read, needed: 1 })
+        let needed = if matches!(state.stage_, ArrayStage::Element) {
+            0
+        } else {
+            1
+        };
+        Ok(DecodeMachineStatus::Progress { read, needed })
     }
 }
 
