@@ -1,15 +1,25 @@
-//! 双层状态机的复合层：手写 `MaybeSample` parser / generator。
+//! 双层状态机：格式无关的复合层 + JSON 产品机。
 //!
-//! 本文件先只放格式无关的复合层（阶段 B 第一步）；下一步把 JSON token 层和
-//! 产品机接到同一组 parser / generator 上。这里不出现任何 JSON 字节、格式
-//! codec 或字段类型 → 子 codec 的投影。
+//! 复合层是手写的 `MaybeSample` parser / generator，只吃/吐语义原语；JSON
+//! 产品机负责对象框架（`{`、`,`、`:`、`}`）并把标量/字符串/字节数组交给现有
+//! `U64Decoder` / `StrDecoder` / `BytesDecoder` 叶子 codec。
 //!
-//! 覆盖：全 Optional、空容器、Any / Fixed 顺序、未知 / 重复字段、Absent 编码
-//! 的 present 扫描与 ack 序列。
+//! 当前覆盖解码方向：全 Optional、空容器、任意顺序、未知/重复字段、1 字节
+//! 同步 + 真实异步驱动、错误偏移。编码方向与 MP 在后续提交接入。
 
+use core::fmt;
 use std::alloc::Global;
 
+use abs_buff::{
+    Demand, SliceBuffRead, TrBuffRead, TrBuffTryRead, buffer::TrSegmRef, error::TrTaggedError,
+};
+use abs_cancel::{NonCancellableToken, TrCancellationToken, TrMayCancel};
+use abs_denco::de::{DecodeMachineStatus, TrDecodeError, TrDecodeMachine, TrDecoder};
 use abs_str::String;
+use json_denco::{
+    JsonDecodeKind,
+    de::{BytesDecoder, StrDecoder, U64Decoder},
+};
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 // 语义原语
@@ -363,6 +373,551 @@ impl<'v> MaybeEncodeGenerator<'v> {
 }
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 两层之间的 trait（测试本地；正式名字待定）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+trait ProbeDecodeParser {
+    type Output;
+
+    fn start_(&self) -> DecodeAction;
+
+    fn on_event_(&mut self, event: TokenEvent<'_>) -> Result<DecodeAction, MessageError>;
+
+    fn finish_(self) -> Result<Self::Output, Self>
+    where
+        Self: Sized;
+}
+
+impl ProbeDecodeParser for MaybeDecodeParser {
+    type Output = MaybeSample;
+
+    fn start_(&self) -> DecodeAction {
+        MaybeDecodeParser::start_(self)
+    }
+
+    fn on_event_(&mut self, event: TokenEvent<'_>) -> Result<DecodeAction, MessageError> {
+        MaybeDecodeParser::on_event_(self, event)
+    }
+
+    fn finish_(self) -> Result<Self::Output, Self> {
+        MaybeDecodeParser::finish_(self)
+    }
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 产品机错误
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ErrorKind {
+    Json(JsonDecodeKind),
+    Message(MessageError),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProbeError {
+    kind: ErrorKind,
+    read: usize,
+    sum: usize,
+}
+
+impl ProbeError {
+    fn new_(kind: ErrorKind, read: usize, sum: usize) -> Self {
+        ProbeError { kind, read, sum }
+    }
+}
+
+impl fmt::Display for ProbeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "JSON 产品机错误（{:?}），本次读取 {}，累计 {} 字节",
+            self.kind, self.read, self.sum
+        )
+    }
+}
+
+impl core::error::Error for ProbeError {}
+
+impl TrDecodeError for ProbeError {
+    fn read(&self) -> usize {
+        self.read
+    }
+
+    fn sum(&self) -> usize {
+        self.sum
+    }
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// JSON token 层：对象框架 + 叶子 codec
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    StructBegin,
+    FieldOrEnd { after_value: bool },
+    FieldName,
+    Colon { kind: TokenKind },
+    Value { kind: TokenKind },
+    Done,
+}
+
+enum LeafDecoder {
+    U64(U64Decoder),
+    Str(StrDecoder),
+    Bytes(BytesDecoder),
+}
+
+enum LeafOutput {
+    U64(u64),
+    Str(String<Global>),
+    Bytes(Vec<u8>),
+}
+
+impl LeafDecoder {
+    fn new_for_(kind: TokenKind) -> Self {
+        match kind {
+            TokenKind::U64 => LeafDecoder::U64(U64Decoder::new()),
+            TokenKind::String => LeafDecoder::Str(StrDecoder::new()),
+            TokenKind::Bytes => LeafDecoder::Bytes(BytesDecoder::new()),
+        }
+    }
+
+    fn feed_(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, json_denco::JsonDecodeError> {
+        match self {
+            LeafDecoder::U64(decoder) => decoder.machine().feed(rx),
+            LeafDecoder::Str(decoder) => decoder.machine().feed(rx),
+            LeafDecoder::Bytes(decoder) => decoder.machine().feed(rx),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn take_output_(self) -> Result<LeafOutput, Self> {
+        match self {
+            LeafDecoder::U64(decoder) => decoder
+                .try_into_output()
+                .map(LeafOutput::U64)
+                .map_err(LeafDecoder::U64),
+            LeafDecoder::Str(decoder) => decoder
+                .try_into_output()
+                .map(LeafOutput::Str)
+                .map_err(LeafDecoder::Str),
+            LeafDecoder::Bytes(decoder) => decoder
+                .try_into_output()
+                .map(LeafOutput::Bytes)
+                .map_err(LeafDecoder::Bytes),
+        }
+    }
+}
+
+struct JsonDecodeState {
+    stage: Stage,
+    active: Option<LeafDecoder>,
+    total: usize,
+}
+
+struct JsonMessageDecoder<'a, P: ProbeDecodeParser> {
+    parser: &'a mut P,
+    state: &'a mut JsonDecodeState,
+}
+
+impl<P: ProbeDecodeParser> JsonMessageDecoder<'_, P> {
+    fn progress_(&mut self, read: usize, needed: usize) -> DecodeMachineStatus {
+        self.state.total += read;
+        DecodeMachineStatus::Progress { read, needed }
+    }
+
+    fn json_error_(&self, read: usize) -> ProbeError {
+        ProbeError::new_(
+            ErrorKind::Json(JsonDecodeKind::InvalidSyntax),
+            read,
+            self.state.total + read,
+        )
+    }
+
+    fn advance_(&mut self, event: TokenEvent<'_>, read: usize) -> Result<DecodeAction, ProbeError> {
+        self.parser
+            .on_event_(event)
+            .map_err(|err| ProbeError::new_(ErrorKind::Message(err), read, self.state.total + read))
+    }
+
+    fn on_leaf_done_(&mut self, leaf: LeafDecoder, read: usize) -> Result<(), ProbeError> {
+        let output = match leaf.take_output_() {
+            Ok(output) => output,
+            Err(leaf) => {
+                self.state.active = Some(leaf);
+                return Err(self.json_error_(read));
+            }
+        };
+        match self.state.stage {
+            Stage::FieldName => {
+                let LeafOutput::Str(name) = output else {
+                    return Err(self.json_error_(read));
+                };
+                let action = self.advance_(TokenEvent::FieldKey(FieldKey::Name(&name)), read)?;
+                match action {
+                    DecodeAction::NeedValue { kind } => {
+                        self.state.stage = Stage::Colon { kind };
+                        Ok(())
+                    }
+                    _ => Err(self.json_error_(read)),
+                }
+            }
+            Stage::Value { kind } => {
+                let value = match (kind, output) {
+                    (TokenKind::U64, LeafOutput::U64(value)) => Value::U64(value),
+                    (TokenKind::String, LeafOutput::Str(value)) => Value::String(value),
+                    (TokenKind::Bytes, LeafOutput::Bytes(value)) => Value::Bytes(value),
+                    _ => return Err(self.json_error_(read)),
+                };
+                let action = self.advance_(TokenEvent::Value { kind, value }, read)?;
+                match action {
+                    DecodeAction::NeedField => {
+                        self.state.stage = Stage::FieldOrEnd { after_value: true };
+                        Ok(())
+                    }
+                    _ => Err(self.json_error_(read)),
+                }
+            }
+            _ => Err(self.json_error_(read)),
+        }
+    }
+}
+
+impl<P: ProbeDecodeParser> TrDecodeMachine for JsonMessageDecoder<'_, P> {
+    type Error = ProbeError;
+
+    fn feed(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
+        let mut read = 0usize;
+        loop {
+            if self.state.active.is_some() {
+                let status = self
+                    .state
+                    .active
+                    .as_mut()
+                    .expect("active 存在")
+                    .feed_(&rx[read..]);
+                match status {
+                    Ok(DecodeMachineStatus::Progress {
+                        read: leaf_read,
+                        needed,
+                    }) => {
+                        read += leaf_read;
+                        return Ok(self.progress_(read, needed));
+                    }
+                    Ok(DecodeMachineStatus::Success {
+                        read: leaf_read, ..
+                    }) => {
+                        read += leaf_read;
+                        let leaf = self.state.active.take().expect("active 存在");
+                        self.on_leaf_done_(leaf, read)?;
+                    }
+                    Err(err) => {
+                        let leaf_read = err.read();
+                        return Err(ProbeError::new_(
+                            ErrorKind::Json(err.kind()),
+                            read + leaf_read,
+                            self.state.total + read + leaf_read,
+                        ));
+                    }
+                }
+                continue;
+            }
+            match self.state.stage {
+                Stage::StructBegin => {
+                    let Some(&byte) = rx.get(read) else {
+                        return Ok(self.progress_(read, 1usize));
+                    };
+                    if byte != b'{' {
+                        return Err(self.json_error_(read));
+                    }
+                    read += 1usize;
+                    let _ = self.advance_(TokenEvent::StructBegin { count: None }, read)?;
+                    self.state.stage = Stage::FieldOrEnd { after_value: false };
+                }
+                Stage::FieldOrEnd { after_value } => {
+                    let Some(&byte) = rx.get(read) else {
+                        return Ok(self.progress_(read, 1usize));
+                    };
+                    match (after_value, byte) {
+                        (_, b'}') => {
+                            read += 1usize;
+                            let _ = self.advance_(TokenEvent::StructEnd, read)?;
+                            self.state.stage = Stage::Done;
+                        }
+                        (true, b',') => {
+                            read += 1usize;
+                            self.state.stage = Stage::FieldName;
+                        }
+                        (false, b'"') => {
+                            // 不消费引号，交给字段名的 StrDecoder。
+                            self.state.stage = Stage::FieldName;
+                        }
+                        _ => return Err(self.json_error_(read)),
+                    }
+                }
+                Stage::FieldName => {
+                    self.state.active = Some(LeafDecoder::Str(StrDecoder::new()));
+                }
+                Stage::Colon { kind } => {
+                    let Some(&byte) = rx.get(read) else {
+                        return Ok(self.progress_(read, 1usize));
+                    };
+                    if byte != b':' {
+                        return Err(self.json_error_(read));
+                    }
+                    read += 1usize;
+                    self.state.stage = Stage::Value { kind };
+                }
+                Stage::Value { kind } => {
+                    self.state.active = Some(LeafDecoder::new_for_(kind));
+                }
+                Stage::Done => {
+                    self.state.total += read;
+                    return Ok(DecodeMachineStatus::Success {
+                        read,
+                        sum: self.state.total,
+                    });
+                }
+            }
+        }
+    }
+}
+
+struct MaybeSampleDecoder {
+    parser: MaybeDecodeParser,
+    state: JsonDecodeState,
+}
+
+impl MaybeSampleDecoder {
+    fn new_() -> Self {
+        let parser = MaybeDecodeParser::new_(any_());
+        assert_eq!(
+            ProbeDecodeParser::start_(&parser),
+            DecodeAction::NeedStructBegin
+        );
+        MaybeSampleDecoder {
+            parser,
+            state: JsonDecodeState {
+                stage: Stage::StructBegin,
+                active: None,
+                total: 0usize,
+            },
+        }
+    }
+}
+
+impl TrDecoder<MaybeSample> for MaybeSampleDecoder {
+    type Error = ProbeError;
+    type Machine<'a> = JsonMessageDecoder<'a, MaybeDecodeParser>;
+    type Output = MaybeSample;
+
+    fn machine(&mut self) -> Self::Machine<'_> {
+        JsonMessageDecoder {
+            parser: &mut self.parser,
+            state: &mut self.state,
+        }
+    }
+
+    fn try_into_output(self) -> Result<Self::Output, Self> {
+        if self.state.stage != Stage::Done {
+            return Err(self);
+        }
+        let MaybeSampleDecoder { parser, state } = self;
+        match ProbeDecodeParser::finish_(parser) {
+            Ok(sample) => Ok(sample),
+            Err(parser) => Err(MaybeSampleDecoder { parser, state }),
+        }
+    }
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 同步 / 异步驱动
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+#[derive(Debug)]
+enum DriveError<TyMachineErr, TyIoErr> {
+    Machine(TyMachineErr),
+    Io(TyIoErr),
+    Contract,
+}
+
+impl<TyMachineErr, TyIoErr> fmt::Display for DriveError<TyMachineErr, TyIoErr>
+where
+    TyMachineErr: fmt::Display,
+    TyIoErr: fmt::Display,
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Machine(err) => write!(f, "状态机错误：{err}"),
+            Self::Io(err) => write!(f, "设备错误：{err}"),
+            Self::Contract => f.write_str("状态机违反了窗口消费契约"),
+        }
+    }
+}
+
+fn decode_sync_<D, T, R>(
+    mut decoder: D,
+    reader: &mut R,
+) -> Result<D::Output, DriveError<D::Error, std::io::Error>>
+where
+    D: TrDecoder<T>,
+    T: ?Sized,
+    R: std::io::BufRead,
+{
+    let mut machine = decoder.machine();
+    let outcome = loop {
+        let window = reader.fill_buf().map_err(DriveError::Io)?;
+        let window_len = window.len();
+        if window_len == 0usize {
+            break Err(DriveError::Contract);
+        }
+        match machine.feed(window) {
+            Ok(st) => {
+                let read = st.read_count();
+                if read > window_len {
+                    break Err(DriveError::Contract);
+                }
+                reader.consume(read);
+                if matches!(st, DecodeMachineStatus::Success { .. }) {
+                    break Ok(());
+                }
+                if read == 0usize {
+                    break Err(DriveError::Contract);
+                }
+            }
+            Err(err) => {
+                let read = err.read();
+                if read > window_len {
+                    break Err(DriveError::Contract);
+                }
+                reader.consume(read);
+                break Err(DriveError::Machine(err));
+            }
+        }
+    };
+    drop(machine);
+    match outcome {
+        Ok(()) => decoder.try_into_output().map_err(|_| DriveError::Contract),
+        Err(err) => Err(err),
+    }
+}
+
+async fn decode_async_<D, T, R, C>(
+    mut decoder: D,
+    reader: &mut R,
+    cancel: C,
+) -> Result<D::Output, DriveError<D::Error, <R as TrBuffTryRead<u8>>::Err>>
+where
+    D: TrDecoder<T>,
+    T: ?Sized,
+    R: TrBuffRead<u8>,
+    C: TrCancellationToken,
+{
+    let mut machine = decoder.machine();
+    let mut st = machine.status().map_err(DriveError::Machine)?;
+    let outcome = 'drive: loop {
+        if matches!(st, DecodeMachineStatus::Success { .. }) {
+            break Ok(());
+        }
+        // 强制 1 字节窗口：needed 只是提示，状态机必须支持任意窗口。
+        let demand = Demand::no_more_than(1usize);
+        let mut x = reader
+            .read_async(&demand)
+            .may_cancel_with(cancel.child_token())
+            .await;
+        if let Some(segm) = x.as_mut().pick_left() {
+            let mut fed = 0usize;
+            let mut consumed = 0usize;
+            while let Some(piece) = segm.first_segm_ref() {
+                let manual = piece.into_manual_commit();
+                let piece_len = manual.len();
+                match machine.feed(&manual[..]) {
+                    Ok(next) => {
+                        st = next;
+                        let read = st.read_count();
+                        if read > piece_len {
+                            let _ = manual.commit(0usize);
+                            break 'drive Err(DriveError::Contract);
+                        }
+                        let _ = manual.commit(read);
+                        fed += piece_len;
+                        consumed += read;
+                        if !matches!(st, DecodeMachineStatus::Progress { .. }) {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let read = err.read();
+                        if read > piece_len {
+                            let _ = manual.commit(0usize);
+                            break 'drive Err(DriveError::Contract);
+                        }
+                        let _ = manual.commit(read);
+                        break 'drive Err(DriveError::Machine(err));
+                    }
+                }
+            }
+            if fed > 0usize
+                && consumed == 0usize
+                && matches!(st, DecodeMachineStatus::Progress { .. })
+            {
+                break 'drive Err(DriveError::Contract);
+            }
+        }
+        if let Some(err) = x.pick_right()
+            && err.err_tag().should_terminate()
+            && matches!(st, DecodeMachineStatus::Progress { .. })
+        {
+            break 'drive Err(DriveError::Io(err));
+        }
+    };
+    drop(machine);
+    match outcome {
+        Ok(()) => decoder.try_into_output().map_err(|_| DriveError::Contract),
+        Err(err) => Err(err),
+    }
+}
+
+fn block_on_<F>(fut: F) -> F::Output
+where
+    F: core::future::Future,
+{
+    let mut fut = core::pin::pin!(fut);
+    let waker = core::task::Waker::noop();
+    let mut cx = core::task::Context::from_waker(waker);
+    for _ in 0usize..8192usize {
+        if let core::task::Poll::Ready(output) = fut.as_mut().poll(&mut cx) {
+            return output;
+        }
+    }
+    panic!("future 在 8192 次轮询内仍未就绪");
+}
+
+fn decode_sync_bytes_(bytes: &[u8]) -> Result<MaybeSample, ProbeError> {
+    let mut reader = std::io::BufReader::with_capacity(1usize, bytes);
+    match decode_sync_(MaybeSampleDecoder::new_(), &mut reader) {
+        Ok(sample) => Ok(sample),
+        Err(DriveError::Machine(err)) => Err(err),
+        Err(other) => panic!("同步解码出现设备/契约错误：{other:?}"),
+    }
+}
+
+fn decode_async_bytes_(bytes: &[u8]) -> Result<MaybeSample, ProbeError> {
+    let mut reader = SliceBuffRead::new(bytes);
+    match block_on_(decode_async_(
+        MaybeSampleDecoder::new_(),
+        &mut reader,
+        NonCancellableToken::new(),
+    )) {
+        Ok(sample) => Ok(sample),
+        Err(DriveError::Machine(err)) => Err(err),
+        Err(other) => panic!("异步解码出现设备/契约错误：{other:?}"),
+    }
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 // 测试
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
@@ -390,7 +945,10 @@ fn fixed_() -> ParserConfig {
 #[test]
 fn decode_empty_container_() {
     let mut parser = MaybeDecodeParser::new_(any_());
-    assert_eq!(parser.start_(), DecodeAction::NeedStructBegin);
+    assert_eq!(
+        ProbeDecodeParser::start_(&parser),
+        DecodeAction::NeedStructBegin
+    );
     assert_eq!(
         parser
             .on_event_(TokenEvent::StructBegin {
@@ -640,4 +1198,109 @@ fn encode_partial_() {
     assert_eq!(generator.next_(), EncodeAction::WriteStructEnd);
     generator.ack_(EncodeAck::StructEnd);
     assert_eq!(generator.next_(), EncodeAction::Done);
+}
+
+/// 验证完整 JSON 对象在 1 字节同步/异步驱动下得到同一输出。
+/// Verify a full JSON object decodes identically under 1-byte sync/async drivers.
+///
+/// - 测试目标 / Goal：同一个 `MaybeSampleDecoder` 产品机同时服务同步与异步驱动。
+///   / One `MaybeSampleDecoder` product machine serves both driver families.
+/// - 测试手段 / Method：输入 `{"id":42,"name":"hi","data":[1,2,3]}`；同步用
+///   `BufReader(1)`，异步用 `abs_buff` + 1 字节 demand。
+///   / Decode the object with `BufReader(1)` and with `abs_buff` at 1-byte demand.
+/// - 判定标准 / Criteria：两侧输出都等于完整 `MaybeSample`。
+///   / Both outputs equal the full `MaybeSample`.
+#[test]
+fn decode_json_full_sync_async_1byte_() {
+    let bytes = br#"{"id":42,"name":"hi","data":[1,2,3]}"#;
+    let expected = MaybeSample {
+        id: Some(42u64),
+        name: Some(String::from("hi")),
+        data: Some(vec![1u8, 2u8, 3u8]),
+    };
+    assert_eq!(decode_sync_bytes_(bytes).expect("同步全字段"), expected);
+    assert_eq!(decode_async_bytes_(bytes).expect("异步全字段"), expected);
+}
+
+/// 验证空 JSON 对象在 1 字节同步/异步驱动下都得到全 None。
+/// Verify an empty JSON object yields all `None` under both 1-byte drivers.
+///
+/// - 测试目标 / Goal：全 Optional 空容器的 token 层与 parser 协作。
+///   / Token layer + parser cooperation for a fully optional empty container.
+/// - 测试手段 / Method：输入 `{}`，分别走同步与异步驱动。
+///   / Decode `{}` through the sync and async drivers.
+/// - 判定标准 / Criteria：两侧都等于 `MaybeSample::empty_()`。
+///   / Both equal `MaybeSample::empty_()`.
+#[test]
+fn decode_json_empty_object_() {
+    assert_eq!(
+        decode_sync_bytes_(br#"{}"#).expect("同步空对象"),
+        MaybeSample::empty_()
+    );
+    assert_eq!(
+        decode_async_bytes_(br#"{}"#).expect("异步空对象"),
+        MaybeSample::empty_()
+    );
+}
+
+/// 验证 JSON 对象任意顺序/部分字段的 token 层与 parser。
+/// Verify partial fields in any order through the JSON token layer.
+///
+/// - 测试目标 / Goal：JSON 对象天然 Any；缺失字段保持 None。
+///   / JSON objects are `Any`; missing fields stay `None`.
+/// - 测试手段 / Method：输入 `{"data":[9],"id":7}`，走同步/异步驱动。
+///   / Decode `{"data":[9],"id":7}` with both drivers.
+/// - 判定标准 / Criteria：id 与 data 为 Some，name 为 None。
+///   / `id` and `data` are `Some`; `name` is `None`.
+#[test]
+fn decode_json_partial_any_order_() {
+    let bytes = br#"{"data":[9],"id":7}"#;
+    let expected = MaybeSample {
+        id: Some(7u64),
+        name: None,
+        data: Some(vec![9u8]),
+    };
+    assert_eq!(decode_sync_bytes_(bytes).expect("同步部分字段"), expected);
+    assert_eq!(decode_async_bytes_(bytes).expect("异步部分字段"), expected);
+}
+
+/// 验证未知字段与重复字段在 JSON 产品机里仍是语义错误。
+/// Verify unknown and duplicate fields remain semantic errors in the JSON machine.
+///
+/// - 测试目标 / Goal：token 层把名字交给 parser，parser 负责 key 语义。
+///   / The token layer passes names to the parser, which owns key semantics.
+/// - 测试手段 / Method：分别解码 `{"z":1}` 与 `{"id":1,"id":2}`。
+///   / Decode `{"z":1}` and `{"id":1,"id":2}`.
+/// - 判定标准 / Criteria：错误 kind 分别是 `UnknownField` / `DuplicateField`，
+///   且未知字段的绝对偏移是 4。
+///   / Kinds are `UnknownField` / `DuplicateField`; the unknown-field absolute
+///   offset is 4.
+#[test]
+fn decode_json_unknown_duplicate_() {
+    let unknown = decode_sync_bytes_(br#"{"z":1}"#).expect_err("未知字段");
+    assert_eq!(unknown.kind, ErrorKind::Message(MessageError::UnknownField));
+    assert_eq!(unknown.sum, 4usize);
+
+    let duplicate = decode_sync_bytes_(br#"{"id":1,"id":2}"#).expect_err("重复字段");
+    assert_eq!(
+        duplicate.kind,
+        ErrorKind::Message(MessageError::DuplicateField)
+    );
+}
+
+/// 验证叶子 codec 的错误 kind 与偏移能透传到产品机。
+/// Verify leaf-codec error kind and offset propagate through the product machine.
+///
+/// - 测试目标 / Goal：`U64Decoder` 的 `NumberOverflow` 不被产品机吞掉。
+///   / The product machine does not swallow `U64Decoder`'s `NumberOverflow`.
+/// - 测试手段 / Method：解码一个超过 u64 范围的数字。
+///   / Decode a number larger than `u64::MAX`.
+/// - 判定标准 / Criteria：错误 kind 是 `Json(NumberOverflow)`，偏移在数字内。
+///   / The kind is `Json(NumberOverflow)` and the offset lies inside the number.
+#[test]
+fn decode_json_number_overflow_() {
+    let err =
+        decode_sync_bytes_(br#"{"id":999999999999999999999999999999}"#).expect_err("数字溢出");
+    assert_eq!(err.kind, ErrorKind::Json(JsonDecodeKind::NumberOverflow));
+    assert!(err.sum >= 6usize && err.sum < 40usize);
 }
