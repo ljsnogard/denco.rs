@@ -404,3 +404,27 @@ fn array_child_error_uses_absolute_offset_() {
     assert_eq!(err.read(), 0);
     assert_eq!(err.sum(), 2);
 }
+
+/// 验证 MessagePack owned/borrowing 两条字符串路径都支持 UTF-8。
+/// Verify both MessagePack string paths support UTF-8.
+///
+/// - 测试目标 / Goal：sink 与 span 路径都按 UTF-8 处理。
+///   / Both sink and span paths handle UTF-8.
+/// - 测试手段 / Method：编码并分别解码 `"héllo"`。
+///   / Encode and decode `"héllo"` through both decoders.
+/// - 判定标准 / Criteria：两条路径都得到原字符串。
+///   / Both paths produce the original string.
+#[test]
+fn string_utf8_round_trip_() {
+    let text = "héllo";
+    let mut encoder = StrEncoder::new(text);
+    let encoded = encode_to_vec_(&mut encoder).unwrap_or_else(|err| panic!("{err}"));
+
+    let owned =
+        decode_from_slice_(StrDecoder::new(), &encoded).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(&*owned, text);
+
+    let borrowed = decode_borrowing_(BorrowingStrDecoder::new(), &encoded)
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(borrowed, text);
+}

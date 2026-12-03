@@ -1,122 +1,44 @@
 use abs_denco::en::{EncodeMachineStatus, TrEncodeMachine, TrEncoder};
 
-use super::len_::{be_byte_, checked_len_};
-use crate::{
-    error_::{MpEncodeError, MpEncodeKind},
-    tag_::{
-        FIXSTR_MAX_LEN, TAG_FIXSTR_MIN, TAG_LEN, TAG_STR8, TAG_STR16, TAG_STR32, WIDTH_1, WIDTH_2,
-        WIDTH_4,
-    },
-};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StrKind {
-    Fix,
-    Str8,
-    Str16,
-    Str32,
-}
-
-impl StrKind {
-    fn of_(len: u32) -> Self {
-        if len <= FIXSTR_MAX_LEN {
-            Self::Fix
-        } else if len <= u8::MAX as u32 {
-            Self::Str8
-        } else if len <= u16::MAX as u32 {
-            Self::Str16
-        } else {
-            Self::Str32
-        }
-    }
-
-    fn header_len_(self) -> u8 {
-        match self {
-            Self::Fix => TAG_LEN,
-            Self::Str8 => TAG_LEN + WIDTH_1,
-            Self::Str16 => TAG_LEN + WIDTH_2,
-            Self::Str32 => TAG_LEN + WIDTH_4,
-        }
-    }
-
-    fn header_byte_(self, len: u32, pos: u8) -> u8 {
-        match self {
-            Self::Fix => TAG_FIXSTR_MIN | len as u8,
-            Self::Str8 => {
-                if pos == 0 {
-                    TAG_STR8
-                } else {
-                    be_byte_(len, 0)
-                }
-            }
-            Self::Str16 => {
-                if pos == 0 {
-                    TAG_STR16
-                } else {
-                    be_byte_(len, 2 - pos)
-                }
-            }
-            Self::Str32 => {
-                if pos == 0 {
-                    TAG_STR32
-                } else {
-                    be_byte_(len, 4 - pos)
-                }
-            }
-        }
-    }
-}
+use crate::{error_::MpEncodeError, format_::EncodeFormat};
 
 /// `str` MessagePack 编码的持久状态。
 struct StrEncodeState<'v> {
     value_: &'v [u8],
-    len_: u32,
-    kind_: StrKind,
-    header_pos_: u8,
     body_pos_: usize,
-    error_: Option<MpEncodeKind>,
     total_: usize,
 }
 
 /// `str` 的 MessagePack 编码器。
 ///
-/// 编码器只保存值引用与编码状态，不实现推进逻辑；推进由 [`StrEncodeMachine`]
-/// 完成。
+/// 编码器只保存输入引用、body 游标与 format 状态；长度头/body 的 token 语义
+/// 由 format-layer 负责，推进由 [`StrEncodeMachine`] 完成。
 pub struct StrEncoder<'v> {
     state_: StrEncodeState<'v>,
+    format_: EncodeFormat,
 }
 
 impl<'v> StrEncoder<'v> {
     /// 构造一个字符串编码器。
     pub fn new(value: &'v str) -> Self {
         let value = value.as_bytes();
-        let state = match checked_len_(value.len()) {
-            Ok(len) => StrEncodeState {
+        let mut format = EncodeFormat::new_();
+        let _ = format.begin_str(value.len());
+        StrEncoder {
+            state_: StrEncodeState {
                 value_: value,
-                len_: len,
-                kind_: StrKind::of_(len),
-                header_pos_: 0,
                 body_pos_: 0,
-                error_: None,
                 total_: 0,
             },
-            Err(kind) => StrEncodeState {
-                value_: value,
-                len_: 0,
-                kind_: StrKind::Fix,
-                header_pos_: 0,
-                body_pos_: 0,
-                error_: Some(kind),
-                total_: 0,
-            },
-        };
-        StrEncoder { state_: state }
+            format_: format,
+        }
     }
 }
 
 /// [`StrEncoder`] 的 sans-io 状态机。
 pub struct StrEncodeMachine<'a, 'v> {
     state_: &'a mut StrEncodeState<'v>,
+    format_: &'a mut EncodeFormat,
 }
 
 impl TrEncodeMachine for StrEncodeMachine<'_, '_> {
@@ -124,18 +46,17 @@ impl TrEncodeMachine for StrEncodeMachine<'_, '_> {
 
     fn feed(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, Self::Error> {
         let state = &mut *self.state_;
-        if let Some(kind) = state.error_ {
+        let format = &mut *self.format_;
+        if let Some(kind) = format.error_() {
             return Err(MpEncodeError::new_(kind, 0, 0));
         }
         let mut written = 0usize;
         loop {
-            if state.header_pos_ < state.kind_.header_len_() {
-                if written == tx.len() {
+            if !format.header_done_() {
+                written += format.write_header(&mut tx[written..]);
+                if !format.header_done_() {
                     break;
                 }
-                tx[written] = state.kind_.header_byte_(state.len_, state.header_pos_);
-                written += 1;
-                state.header_pos_ += 1;
                 continue;
             }
             let remaining = state.value_.len() - state.body_pos_;
@@ -156,10 +77,10 @@ impl TrEncodeMachine for StrEncodeMachine<'_, '_> {
             state.body_pos_ += take;
         }
         state.total_ += written;
-        let needed = if state.header_pos_ < state.kind_.header_len_() {
-            (state.kind_.header_len_() - state.header_pos_) as usize
-        } else {
+        let needed = if format.header_done_() {
             state.value_.len() - state.body_pos_
+        } else {
+            format.header_needed_()
         };
         Ok(EncodeMachineStatus::Progress { written, needed })
     }
@@ -175,6 +96,7 @@ impl<'v> TrEncoder<str> for StrEncoder<'v> {
     fn machine(&mut self) -> Self::Machine<'_> {
         StrEncodeMachine {
             state_: &mut self.state_,
+            format_: &mut self.format_,
         }
     }
 }

@@ -5,7 +5,7 @@
 
 mod borrowing_str_;
 mod bytes_;
-mod len_;
+pub(crate) mod len_;
 mod str_;
 mod u64_;
 mod vec_u64_;

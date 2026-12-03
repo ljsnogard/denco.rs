@@ -21,6 +21,7 @@ extern crate alloc;
 extern crate std;
 
 mod error_;
+pub(crate) mod format_;
 mod tag_;
 
 pub mod de;

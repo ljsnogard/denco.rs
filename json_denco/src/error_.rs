@@ -7,7 +7,8 @@ use abs_denco::{de::TrDecodeError, en::TrEncodeError};
 /// JSON 编码错误种类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JsonEncodeKind {
-    /// 字符串里出现了本实现不支持转义的字符（`"`、`\`、控制字符）。
+    /// 字符串里出现了没有预定义转义的控制字符（`< 0x20`）；`"`、`\`、`\n`、
+    /// `\t` 已由 format-layer 转义。
     InvalidString,
 }
 

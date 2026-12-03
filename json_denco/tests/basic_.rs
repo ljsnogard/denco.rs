@@ -495,3 +495,75 @@ fn array_child_error_uses_absolute_offset_() {
     assert_eq!(err.read(), 0, "溢出位是当前窗口的第 0 个字节");
     assert_eq!(err.sum(), 20, "前 19 位合法数字 + `[` 共 20 字节");
 }
+
+/// 验证 JSON 字符串的转义由 format-layer 编码，并由 sink 路径解码。
+/// Verify JSON escapes are encoded by the format layer and decoded by the sink
+/// path.
+///
+/// - 测试目标 / Goal：owned `StrDecoder` 走 sink 路径，能处理 `\n`、`\t`、
+///   `\"`、`\\` 转义；编码器也写出对应转义。
+///   / The owned decoder handles escaped content via the sink path, and the
+///   encoder emits the corresponding escapes.
+/// - 测试手段 / Method：用 1 字节输出/输入编码再解码含控制字符的字符串。
+///   / Encode and decode a string with control characters using one-byte buffers.
+/// - 判定标准 / Criteria：解码结果等于原字符串。
+///   / The decoded text equals the original.
+#[test]
+fn string_escapes_round_trip_sink_() {
+    let text = "a\nb\t\"c\\d";
+    let mut encoder = StrEncoder::new(text);
+    let encoded = encode_to_vec_(&mut encoder).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(
+        encoded.as_slice(),
+        b"\"a\\nb\\t\\\"c\\\\d\"",
+        "format-layer 必须写出 JSON 转义"
+    );
+
+    let decoded =
+        decode_from_slice_(StrDecoder::new(), &encoded).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(&*decoded, text);
+}
+
+/// 验证 borrowing 解码器的 span 路径拒绝带转义的字符串。
+/// Verify the borrowing decoder's span path rejects escaped strings.
+///
+/// - 测试目标 / Goal：span 路径不能在无分配的前提下反转义，因此必须失败，而不是
+///   悄悄返回错误文本。
+///   / The span path cannot unescape without allocation, so it must fail instead
+///   of returning wrong text.
+/// - 测试手段 / Method：零拷贝解码 `"a\nb"`。
+///   / Zero-copy decode `"a\nb"`.
+/// - 判定标准 / Criteria：错误种类为 `UnsupportedEscape`。
+///   / The error kind is `UnsupportedEscape`.
+#[test]
+fn string_escape_borrowing_rejected_() {
+    let err = decode_borrowing_(BorrowingStrDecoder::new(), b"\"a\\nb\"").unwrap_err();
+    let DriveError::Machine(err) = err else {
+        panic!("期望状态机错误，得到 {err:?}");
+    };
+    assert_eq!(err.kind(), JsonDecodeKind::UnsupportedEscape);
+}
+
+/// 验证 JSON owned/borrowing 两条字符串路径都支持 UTF-8。
+/// Verify both JSON string paths support UTF-8.
+///
+/// - 测试目标 / Goal：sink 与 span 路径都按 UTF-8 处理，而不是只接受 ASCII。
+///   / Both sink and span paths handle UTF-8 rather than ASCII only.
+/// - 测试手段 / Method：编码并分别解码 `"héllo"`。
+///   / Encode and decode `"héllo"` through both decoders.
+/// - 判定标准 / Criteria：两条路径都得到原字符串。
+///   / Both paths produce the original string.
+#[test]
+fn string_utf8_round_trip_() {
+    let text = "héllo";
+    let mut encoder = StrEncoder::new(text);
+    let encoded = encode_to_vec_(&mut encoder).unwrap_or_else(|err| panic!("{err}"));
+
+    let owned =
+        decode_from_slice_(StrDecoder::new(), &encoded).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(&*owned, text);
+
+    let borrowed = decode_borrowing_(BorrowingStrDecoder::new(), &encoded)
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(borrowed, text);
+}

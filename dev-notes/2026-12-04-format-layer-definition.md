@@ -382,3 +382,51 @@ encoder/decoder 类型自证；真正需要 token 契约时，直接在具体格
 1. format-layer 的字符串/字节串接口：先做 sink，还是同时做 span+sink？
    这取决于下一轮 probe 对 borrowing decoder 的验证结果。
 2. 如果未来做模型 B，是否只做「结构层泛型化」，而不是叶子类型跨格式复用？
+
+
+## 10. 第一轮实施记录（2026-12-04）
+
+本轮已按模型 A 落地 **字符串 token** 的 format-layer，先验证 span/sink 两条路径。
+
+### 10.1 新增模块
+
+- `json_denco::format_`
+  - `EncodeFormat`：JSON 字符串开闭引号、`\n`/`\t`/`\"`/`\\` 转义、输出不足时的
+    pending 小 scratch；
+  - `DecodeFormat`：sink 路径 `read_str_into`（反转义 + UTF-8 校验）与 span 路径
+    `read_str_span`（无转义 + 稳定输入）。
+- `mp_denco::format_`
+  - `EncodeFormat`：fixstr/str8/str16/str32 长度头选择与增量写出；
+  - `DecodeFormat`：sink 路径 `read_str_into`（长度头 + body + UTF-8 校验）与
+    span 路径 `read_str_span`。
+
+两个模块都是 `pub(crate)`：本轮先把边界跑通，不承诺公共 API。
+
+### 10.2 与现有类型机器的接线
+
+- `json_denco::en::StrEncoder` / `mp_denco::en::StrEncoder` 各持有一个
+  `format_: EncodeFormat`；machine 同时借用输入状态与 format 状态。
+- `json_denco::de::StrDecoder` / `mp_denco::de::StrDecoder` 各持有一个
+  `format_: DecodeFormat`；sink 目标仍是 decoder 自己的 `Vec<u8, A>`。
+- `BorrowingStrDecoder` 走 `read_str_span`，不分配新目标。
+- 长度头、引号、转义、UTF-8 校验从类型机器/decoder 移入 format 模块；类型机器
+  只保留 `pos`、`stage`、`total` 等进度。
+
+### 10.3 已验证
+
+- JSON 字符串普通往返、1 字节输出/输入、转义编解码；
+- JSON borrowing 遇到转义返回 `UnsupportedEscape`；
+- JSON/MP owned 与 borrowing 两条路径都支持 UTF-8；
+- MP `str` 的 fixstr/str8/str16/str32 头选择仍通过既有测试；
+- 同步/异步驱动不需要任何修改，`sansio_` 测试仍通过。
+
+测试数量：JSON 13 basic + 4 sansio，MP 8 basic + 4 sansio，abs_denco 2。
+
+### 10.4 本轮未覆盖
+
+- `u64` / `[u8]` / `[u64]` 的 token 逻辑仍在各自机器里；下一步再把数组头、数字
+  格式、数字表示选择移入 format 层。
+- pretty/compact、字段模式、数字/字节数组表示策略尚未进入 `FormatCtx`。
+- JSON `\uXXXX`、代理对、完整 JSON 空白/数字语法尚未实现。
+- 跨窗口的 JSON span 路径仍不支持：borrowing decoder 仍要求整条字符串在一次
+  `feed` 中出现；跨窗口需要 sink 路径或新的 span 累积契约。

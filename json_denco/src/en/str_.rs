@@ -1,6 +1,9 @@
 use abs_denco::en::{EncodeMachineStatus, TrEncodeMachine, TrEncoder};
 
-use crate::error_::{JsonEncodeError, JsonEncodeKind};
+use crate::{
+    error_::JsonEncodeError,
+    format_::EncodeFormat,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StrStage {
@@ -20,10 +23,11 @@ struct StrEncodeState<'v> {
 
 /// `str` 的 JSON 编码器。
 ///
-/// 编码器只保存输入值引用与编码状态，不实现推进逻辑；推进由
-/// [`StrEncodeMachine`] 完成。
+/// 编码器只保存输入值引用、编码状态与 JSON format 状态；推进由
+/// [`StrEncodeMachine`] 完成。字符串的引号/转义由 format-layer 负责。
 pub struct StrEncoder<'v> {
     state_: StrEncodeState<'v>,
+    format_: EncodeFormat,
 }
 
 impl<'v> StrEncoder<'v> {
@@ -36,16 +40,18 @@ impl<'v> StrEncoder<'v> {
                 stage_: StrStage::Open,
                 total_: 0,
             },
+            format_: EncodeFormat::new_(),
         }
     }
 }
 
 /// [`StrEncoder`] 的 sans-io 状态机。
 ///
-/// 状态机借用编码器持有的 `StrEncodeState`；字符串切片、当前位置和阶段都由
-/// 编码器保存，推进逻辑全部在这里。
+/// 状态机借用编码器的输入状态与 format 状态；token 语法在 format-layer，
+/// 阶段推进在这里。
 pub struct StrEncodeMachine<'a, 'v> {
     state_: &'a mut StrEncodeState<'v>,
+    format_: &'a mut EncodeFormat,
 }
 
 impl TrEncodeMachine for StrEncodeMachine<'_, '_> {
@@ -53,46 +59,48 @@ impl TrEncodeMachine for StrEncodeMachine<'_, '_> {
 
     fn feed(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, Self::Error> {
         let state = &mut *self.state_;
+        let format = &mut *self.format_;
         let total_base = state.total_;
         let mut written = 0usize;
         loop {
             match state.stage_ {
                 StrStage::Open => {
-                    if written == tx.len() {
+                    let w = format.write_open(&mut tx[written..]);
+                    if w == 0 {
                         break;
                     }
-                    tx[written] = b'"';
-                    written += 1;
+                    written += w;
                     state.stage_ = StrStage::Body;
                 }
                 StrStage::Body => {
-                    while state.pos_ < state.value_.len() {
-                        if written == tx.len() {
-                            break;
-                        }
-                        let byte = state.value_[state.pos_];
-                        if byte == b'"' || byte == b'\\' || byte < 0x20 {
+                    let (consumed, w) = match format
+                        .write_body(&state.value_[state.pos_..], &mut tx[written..])
+                    {
+                        Ok(outcome) => outcome,
+                        Err(err) => {
+                            let written_err = written + err.written_;
                             return Err(JsonEncodeError::new_(
-                                JsonEncodeKind::InvalidString,
-                                written,
-                                total_base + written,
+                                err.kind_,
+                                written_err,
+                                total_base + written_err,
                             ));
                         }
-                        tx[written] = byte;
-                        written += 1;
-                        state.pos_ += 1;
+                    };
+                    written += w;
+                    state.pos_ += consumed;
+                    if state.pos_ == state.value_.len() {
+                        state.stage_ = StrStage::Close;
                     }
-                    if state.pos_ < state.value_.len() {
+                    if written == tx.len() || (consumed == 0 && w == 0) {
                         break;
                     }
-                    state.stage_ = StrStage::Close;
                 }
                 StrStage::Close => {
-                    if written == tx.len() {
+                    let w = format.write_close(&mut tx[written..]);
+                    if w == 0 {
                         break;
                     }
-                    tx[written] = b'"';
-                    written += 1;
+                    written += w;
                     state.stage_ = StrStage::Done;
                 }
                 StrStage::Done => {
@@ -107,7 +115,8 @@ impl TrEncodeMachine for StrEncodeMachine<'_, '_> {
         state.total_ += written;
         let needed = match state.stage_ {
             StrStage::Open => 1,
-            StrStage::Body => (state.value_.len() - state.pos_) + 1,
+            // 转义会放大输出，剩余输入量不是可靠的上界；0 表示不确定。
+            StrStage::Body => 0,
             StrStage::Close => 1,
             StrStage::Done => 0,
         };
@@ -125,6 +134,7 @@ impl<'v> TrEncoder<str> for StrEncoder<'v> {
     fn machine(&mut self) -> Self::Machine<'_> {
         StrEncodeMachine {
             state_: &mut self.state_,
+            format_: &mut self.format_,
         }
     }
 }
