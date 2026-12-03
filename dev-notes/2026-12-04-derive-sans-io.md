@@ -104,7 +104,7 @@ pub enum TokenKind {
 
 pub enum FieldKey<'k> {
     Name(&'k str), // 命名 map 的 key
-    Tag(u64),      // 数字 tag map 的 key（由字段名计算）
+    Tag(u32),      // 数字 tag map 的 key；值域按 TagWidth 为 u16/u32
     Index(usize),  // 位置/下标 key
 }
 
@@ -256,8 +256,8 @@ loop {
 - presence：`Required` / `Optional`（`Option<T>`、`#[denco(default)]`）/
   `Skipped`（`#[denco(skip)]`）；
 - kind：`u64` / `String` / `Vec<u8>` / 后续的其它 token kind；
-- 运行时 `MessageConfig`（layout / count / option_repr / order / unknown /
-  duplicate / positional_holes）。
+- 运行时 `MessageConfig`（layout / count / allow_empty / tag_width /
+  option_repr / order / unknown / duplicate / positional_holes）。
 
 ### 3.2 解码 parser 的生成
 
@@ -411,14 +411,19 @@ impl<M: TrMessageDecoder> TrDecodeMachine for JsonMessageDecoder<M> { ... }
 pub enum StructLayout {
     Array,    // 位置：无 key，按声明顺序
     MapName,  // key = 字段名（字符串）
-    MapTag,   // key = 字段 tag（整数，可由字段名计算）
+    MapTag,   // key = 字段 tag（u16 或 u32，由字段名计算）
     MapIndex, // key = 字段下标（整数）
+}
+
+pub enum TagWidth {
+    U16,
+    U32,
 }
 ```
 
 - JSON：`MapName`（对象）。
 - MP：`Array` / `MapName` / `MapTag` / `MapIndex` 都可能；由 `MpEncodeCtx` 的
-  预设选择。
+  预设选择。`MapTag` 的 wire key 只能是 `u16` 或 `u32`，由 `TagWidth` 决定。
 - parser 不关心 layout；token 层把 wire 上的 key 转成 `FieldKey`，位置模式转成
   `FieldKey::Index(i)`。
 
@@ -450,12 +455,15 @@ pub enum HolePolicy {
 ```
 
 - `allow_empty`：全 Optional / 全 Skipped / 零字段时，空 array/map 是否合法。
-  第一版可由宏根据 presence 推导，也允许配置覆盖。
+  **由格式 context 显式配置**，不从 presence 自动推导；parser 的 required
+  检查仍是兜底。
 - `count` 只是 token 层的早期校验；`StructEnd` 时的 required 检查才是语义权威。
 - 空结构体 / 全 Optional：
-  - 编码：`present_count() == 0` → `WriteStructBegin { count: 0 }` + `WriteStructEnd`；
-  - 解码：`StructBegin { count: 0 }` + `StructEnd` → 填默认/None，Required 为空则
-    `Done`。
+  - `Absent` 编码：`present_count() == 0` → `WriteStructBegin { count: 0 }` +
+    `WriteStructEnd`；
+  - `Null` 编码：count = N，逐个写 null；
+  - 解码：`StructBegin` + `StructEnd` → 填默认/None，Required 为空则 `Done`。
+- `OptionRepr` 默认：Map = `Absent`，Array = `NullPlaceholder`（已确认）。
 - `OptionRepr::Null` 时字段仍然逐个出现，count = N；`Absent` 时空字段不占 count。
 - 位置模式 + `Absent` + 中间字段为 None：位置会错位；用 `HolePolicy` 限制：
   - `TrailingOnly`：只允许尾部 Optional 缺失；
@@ -464,13 +472,15 @@ pub enum HolePolicy {
 
 ### 4.3 字段 key（类型级 + 格式级）
 
-- 类型级：每个字段在宏展开时确定规范名、别名列表、tag（默认由规范名计算，
-  可被 `#[denco(tag = ...)]` 覆盖）和下标。这些 key 全部放进 parser 的 schema。
+- 类型级：每个字段在宏展开时确定规范名、别名列表、tag（默认 FNV-1a 32，
+  按 `TagWidth` 截断到 u16/u32，可被 `#[denco(tag = ...)]` 覆盖）和下标。这些
+  key 全部放进 parser 的 schema。
 - 格式级：`StructLayout` 决定 wire 上用 name / tag / index 哪一种；token 层只
   负责读/写对应类型的 key，不参与“哪个字段匹配哪个 key”的判断。
-- `MapTag`：tag 由宏计算并随 `EncodeAction` 带给 token 层；解码时 token 层读出
-  `u64`，parser 用它匹配。宏对同一结构体内的 tag 碰撞做编译期检查，碰撞则编译
-  错误（或配置改用 `MapIndex`）。
+- `MapTag`：wire key 只能是 `u16` 或 `u32`；tag 由宏用 FNV-1a 32 计算并按
+  `TagWidth` 截断，随 `EncodeAction` 带给 token 层；解码时 token 层读出 u16/u32
+  并零扩展到 u32，parser 用 u32 匹配。宏对同一结构体内的 tag 碰撞做编译期检查，
+  碰撞则编译错误（或配置改用 `MapIndex`）。
 - 别名：解码接受别名；编码写规范 key。
 - enum：后续用 `VariantKey`（variant name/tag）扩展同一套 key 模型；不在本轮。
 
@@ -494,10 +504,10 @@ pub enum DuplicatePolicy {
 }
 ```
 
-- `OrderPolicy::Fixed` 在 map 布局下也可以实现（JSON 对象按固定顺序写/校验），
-  不是位置模式专属。
-- `UnknownPolicy::Skip` 需要 token 层具备“跳过一个任意值”的能力；第一版可以
-  只实现 `Error`，但原语和配置位保留。
+- 默认：Array = `Fixed`，Map = `Any`（已确认）；`Fixed` 在 map 布局下也可以
+  显式启用（JSON 对象按固定顺序写/校验），不是位置模式专属。
+- 第一版 `unknown` / `duplicate` 只实现 `Error`（已确认）；`Skip` / `First` /
+  `Last` 的原语与配置位保留，后续再实现。
 - 全 Optional + `Any` 时，parser 的 `StructEnd` 必须能接受任意子集；seen 集合
   自然支持。
 
@@ -510,6 +520,7 @@ pub struct MessageConfig {
     pub layout: StructLayout,
     pub count: CountPolicy,
     pub allow_empty: bool,
+    pub tag_width: TagWidth,
     pub positional_holes: HolePolicy,
     pub option_repr: OptionRepr,
     pub order: OrderPolicy,
@@ -521,8 +532,8 @@ pub struct MessageConfig {
 | 配置 | 归属 | 谁使用 |
 | --- | --- | --- |
 | 字段名 / 别名 / tag / presence / kind | 类型级（宏） | parser/generator |
-| `layout` | 格式级 | token 层 |
-| `count` / `allow_empty` | 格式级（可由类型推导） | token 层 + parser 校验 |
+| `layout` / `tag_width` | 格式级 | token 层 + parser schema |
+| `count` / `allow_empty` | 格式级（显式配置） | token 层 + parser 校验 |
 | `option_repr` | message 级 | generator + token 层（null 写法） |
 | `order` / `unknown` / `duplicate` | message 级 | parser |
 | `positional_holes` | 格式级 | token 层/generator |
@@ -592,8 +603,9 @@ pub struct MessageConfig {
 2. `StructBegin { count }` 用 `Option<usize>` 还是拆成两种事件。
 3. 未知字段跳过的 token 层能力（`SkipValue`）；第一版是否只做 `Error`。
 4. `OptionRepr::Null` 的槽类型与 null token 的 kind。
-5. 位置模式中间 Optional 的 `HolePolicy` 默认值。
-6. tag 函数与碰撞检查的具体算法。
+5. 位置模式中间 Optional 的 `HolePolicy` 默认值（已定 Array = NullPlaceholder，
+   其它组合仍待定）。
+6. `TagWidth` 如何传给宏做编译期碰撞检查（类型级属性 vs 格式类型参数）。
 7. enum / 嵌套用户类型：事件流扁平化 + parser 栈/子机；本轮不做，但原语要能
    容纳 `VariantKey` 与嵌套 `StructBegin/StructEnd`。
 8. 真实 `abs_buff` 异步 driver 的产品机适配（`TrEncoder`/`TrDecoder` 的对象/
