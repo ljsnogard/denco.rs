@@ -19,12 +19,18 @@
 5. **`Output` 的 bound 是 `Borrow<T>`，不是 `BorrowMut<T>`**：零拷贝的 `&'buf str`
    不满足 `BorrowMut<str>`（实测 E0277）。
 6. **不给 `TrEncoder` / `TrDecoder` 增加 `F: TrFormat`**：格式由具体类型 + 所属
-   crate 自证；`TrFormat` 留在格式层。
+   crate 自证；`TrFormat` marker 已在 2026-12-04 删除，format-layer 由具体
+   encoder/decoder 持有。
 
 **修订记录**：第一轮基于「decoder 可复用」建议 `take_output(&mut self)` 和自由
 泛型 `F`；第二轮澄清轻量一次性对象后废弃了这两条；本轮进一步发现「单 `'de` 同时
 承担 feed 与输出」会把 ring 场景卡死（E0621/E0499），因此改为「通用 trait + 零拷贝
 trait」两个入口。旧结论均已在正文标注废弃原因。
+
+> **2026-12-04 更新**：`TrFormat` 空 marker 已从 `abs_denco` 删除。格式由具体
+> crate 的 encoder/decoder 类型自证；format-layer 采用每个格式 crate 自己的
+> `FormatCtx`（模型 A），不在 `abs_denco` 抽通用 token trait。本节中「`TrFormat`
+> 保留给格式层」的旧结论仅作历史记录。
 
 ---
 
@@ -257,7 +263,8 @@ pub trait TrBorrowingDecoder<'buf, T: ?Sized> {
 `mp_denco::MpStrDecoder` 已经是不同类型。`TrDecoder<T>` 再加 `F: TrFormat` 只是把
 类型名里的信息重复一遍，却让 derive 状态机和所有用户 API 多一个参数。
 
-`TrFormat` 保留给格式层（`FormatEncode` / `FormatDecode` / `DecodeCtx<F>`）。
+`TrFormat` marker 已删除；format-layer 不再用空 marker 表示，而是每个格式
+crate 自己的具体 `FormatCtx`。
 
 若将来真的出现「同一具体类型服务多种格式」的需求，再加自由泛型参数；不要 GAT
 （`Format<'a>` 没有真实借用，`for<'a> ... = F` 还会强加 `E: 'static`，E0597；

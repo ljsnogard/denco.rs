@@ -82,13 +82,13 @@ decoder 一定拥有存储。
 | 4. Borrowed/Copied 字符串 | **已部分完成**：owned（模式 1/2）与 borrowing（模式 3）已经存在。真正未定的是模式 2 的 `Box`/`&mut T` handle 形态，以及 hybrid `Cow`/双 lifetime。问题应从「能否表达两种策略」改为「三种所有权模式 + hybrid 如何共存」。 |
 | 5. memchr/SWAR 跨窗口扫描 | 仍然有效，且是当前最大缺口：owned JSON `str` 只接受 ASCII，borrowing 版本要求整段字符串在一次 `feed`。需要 probe 跨窗口 `Escape` 状态与 `read`/`sum`。 |
 | 6. 整数溢出转 f64 / ParserNumber | 仍然有效。当前只有 `U64Decoder`，`TrDecoder<u64>` 无法表达「同一个数字 token 产出 u64 或 f64」；需要 probe「按 decoder 类型选择表示」还是「单一 Number decoder 输出枚举」。 |
-| 7. Position（line/column） | 仍然有效。当前错误只有 `read`/`sum`，位置信息未进入错误或 decoder 状态；需要 probe 最小扩展，且不能假设可以直接改 `TrDecodeError`。 |
+| 7. Position（line/column） | **已决定降级**：denco 主要面向网络应用，Position 不进入公共错误 trait；最多作为 format 层内部诊断状态。 |
 
 ### 2.5 约束与交付物
 
 | 提示词 | 现在的判断 |
 | --- | --- |
-| 「不改公共 trait；不改 json/mp 公共 API」 | 作为**本轮 probe 约束**可以保留；但不能把它当成设计边界。三种 decoder 模式、格式层注入方式、Position 都可能最终需要公共 API 变化。probe 用 `.tmp` 本地类型验证即可。 |
+| 「不改公共 trait；不改 json/mp 公共 API」 | 作为**本轮 probe 约束**可以保留；但不能把它当成设计边界。三种 decoder 模式、格式层注入方式可能最终需要公共 API 变化；Position 已决定不进入公共 trait。probe 用 `.tmp` 本地类型验证即可。 |
 | 「不为了性能做优化/基准」 | 仍然成立。同步/异步的运行时代价已单独验证；格式层 probe 只回答可表达性。 |
 | 交付物 dev-note + probe + 最终回复 | 仍然成立；dev-note 需按上面的边界修正，并明确「当前代码已覆盖/未覆盖」。 |
 | 本轮不覆盖 8–14 | 仍然基本成立；但「TokenBuf 生命周期最终定案」可以从 TODO 里降级：先确认 TokenBuf 是否真的需要。 |
@@ -108,7 +108,7 @@ decoder 一定拥有存储。
    - 4：三种字符串输出模式 + hybrid 的最小表达；
    - 5：跨窗口字符串扫描；
    - 6：数字表示选择（u64 vs f64 vs Number 枚举）；
-   - 7：Position 放 decoder 状态还是错误扩展。
+   - 7：Position 只做 format 内部可选状态，不扩展公共错误 trait。
 4. 不预设「TokenBuf 一定存在」；先证明它必要，再讨论生命周期。
 5. 保持 probe 不改公共 API，但把「可能需要改公共 API」的点单独列成待拍板清单。
 
@@ -121,5 +121,5 @@ decoder 一定拥有存储。
    format-layer probe 之后？
 3. 格式层的注入方式：具体 encoder/decoder 持有 formatter 对象并由 machine
    借用，是否作为唯一方案？
-4. `TrDecodeError` 的 Position 是扩展 trait 方法，还是让具体错误类型额外
-   提供 `line()`/`column()`，驱动按具体类型取？
+4. ~~`TrDecodeError` 的 Position 扩展~~：已决定不做；Position 最多是 format
+   内部诊断状态。

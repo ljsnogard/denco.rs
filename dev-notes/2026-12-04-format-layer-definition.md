@@ -180,8 +180,8 @@ match state.stage_ {
 - 类型 machine 知道当前 `read` / `sum` 或 `written` / `sum`，负责把 format
   错误重定位到自己的偏移（现有 `rebase_` 模式）；
 - `TrDecodeError` / `TrEncodeError` 仍是 machine 层契约；
-- Position（line/column）更适合放在 format-layer 的状态里（文本格式），但
-  是否进入 `TrDecodeError` 需要单独决定。
+- Position（line/column）最多作为 format-layer 的内部/可选诊断状态，**不进入**
+  公共错误 trait（2026-12-04 决定）。
 
 ### 5.5 TokenBuf 的归属
 
@@ -199,25 +199,74 @@ match state.stage_ {
 - 如果需要一个可增长的 TokenBuf，它属于 encoder/decoder（allocator-aware），
   不属于 machine，也不属于 format-layer 的输出存储。
 
-### 5.6 三种输出所有权与零拷贝
+### 5.6 三种输出所有权与 span/sink 两条路径
 
-format-layer 不决定输出模式，但会影响字符串 token 的读取方式：
+#### 先澄清术语
 
-- 模式 1/2（owned/arena handle）：decoder 提供 `String<A>` / `Vec<u8, A>` 目标；
-  format-layer 把解码后的 chunk 写入目标（或返回 span 由 machine 写入）；
-- 模式 3（零拷贝）：decoder 不提供目标，format-layer 必须能返回输入中的
-  borrowed span（例如 `&'buf str`）；
-- 混合（有转义回退到 owned/arena）：需要 format-layer 同时表达
-  `Borrowed(span)` 与 `Copied` 两条路径，decoder 决定最终 `Output`。
+「span + sink 两条路径」不是两种 decoder，而是 format-layer 解析字符串/字节串
+时可以采用的两种**产出方式**：
 
-因此 format-layer 的字符串接口至少要考虑：
+- **span（借用切片）**：format-layer 直接在输入窗口里定位 token 的正文，返回
+  一个 borrowed slice，例如 `&'buf str` / `&'buf [u8]`。不复制、不分配；前提是
+  输入寿命足够（borrowing decoder / 稳定缓存），且正文不需要转义。
+- **sink（写入目标）**：format-layer 把解码/反转义后的字节写入 decoder 提供的
+  目标；目标可以是 `String<Global>`、`String<&Arena>`、`Vec<u8, A>`、
+  `Box<T, &Arena>` 等。format-layer 只借用 sink，不拥有它。
+
+「owned/arena 写入」说的是 **decoder 的输出所有权模式**，不是 format-layer 的
+属性：
+
+- owned：decoder 自己持有 `String<Global>` / `Vec<u8, Global>`，format-layer
+  往这个目标写；
+- arena handle：decoder 持有 `String<&Arena>` / `Box<T, &Arena>` 等 handle，
+  format-layer 仍然只是往 handle 指向的目标写；arena 本身不在 decoder 里；
+- borrowing：decoder 不提供 sink，format-layer 只能返回 span。
+
+#### 为什么主要和字符串/字节串有关
+
+标量（`u64`/`f64`/`bool`）和容器头产出的是**小而定长的值/头**，可以直接由
+format-layer 返回一个数值/状态，machine 把它写进 `tx`，不需要「目标存储」。
+字符串和字节串不同：
+
+- 正文长度可能很大，不能整段塞进返回值；
+- 可能需要反转义/UTF-8 校验，不能总是借用；
+- 输出目的地由 decoder 的所有权模式决定：模式 1/2 要 sink，模式 3 要 span；
+- 混合模式（无转义借用、有转义回退到 sink）需要两条路径同时存在。
+
+所以 span/sink 不是「字符串专用设计」，而是**所有可能需要大块输出的 token**
+（字符串、字节串、将来的 raw span）共同的产出方式；只是当前基础类型里只有
+字符串/字节串会触发它。
+
+#### format-layer 的接口形状
+
+可以有两种表达：
 
 ```text
-read_str_span(rx) -> Borrowed(span) | NeedsEscape
-read_str_into(rx, sink) -> 写入目标
+// 方案 1：format-layer 返回 span 或「需要 sink」信号
+read_str_span(rx) -> Borrowed(span) | NeedsSink
+
+// 方案 2：format-layer 直接接收 sink
+read_str_into(rx, sink) -> 写入进度
 ```
 
-或者由 decoder 选择调用哪条路径；不能让 format-layer 自己持有输出目标。
+更实际的做法是**共享扫描逻辑，两个入口**：
+
+```text
+scan_str(rx) -> Borrowed(span) | Escaped { prefix_span, escape_state }
+```
+
+- 无转义：返回 `Borrowed`，模式 3 直接用；
+- 有转义：decoder 走 sink 路径，把 prefix 和后续反转义字节写入目标；
+- 流式窗口：span 不能跨窗口保存，只能走 sink；
+- borrowing decoder：尽量走 span，遇到转义则根据其 `Output` 是否支持回退决定
+  报错或改用 sink。
+
+关键约束：
+
+- format-layer **不拥有** sink、不创建 arena、不选择 owned/arena/borrow；
+- decoder/machine 决定走哪条路径，format-layer 只提供扫描/写入能力；
+- 这条边界也解释了为什么 borrowing decoder 必须等 format-layer 定义清楚之后
+  才能拍板：它决定了 span 路径是否是 format-layer 的一等能力。
 
 ## 6. 对现有代码的具体影响
 
@@ -231,8 +280,8 @@ read_str_into(rx, sink) -> 写入目标
 4. **容器头集中化**：JSON `[u8]` / `[u64]` 目前各自写 `[`/`,`/`]`，MP 各自写
    fixarray/array16/array32；这些应进 format-layer；
 5. **错误 kind 与偏移的重定位**：format-layer 返回 kind，machine 负责 rebase；
-6. **Position**：文本格式的 line/column 由 format-layer 状态维护，错误类型
-   决定是否暴露。
+6. **Position**：文本格式的 line/column 如需保留，只作为 format-layer 内部
+   诊断状态；不扩展 `TrDecodeError`。
 
 ### 6.2 不需要改的部分
 
@@ -267,17 +316,41 @@ mp_denco::format::MpFormat
 
 建议先做模型 A；模型 B 是后续优化，不是当前定义的一部分。
 
-## 7. 对 `TrFormat` marker 的处理
+### 6.4 模型 B 到底在什么情况下有价值？
 
-当前 `abs_denco::format::TrFormat` 是一个空 marker，`Json` / `MessagePack` 等
-是空 struct。它只能表达「格式身份」，不能表达 token 能力。
+上一版把模型 B 描述成「同一类型机器跨格式复用」，这个说法过于乐观，需要修正：
 
-建议：
+- **二进制 `u64`/`str` 与文本 `u64`/`str` 几乎不可能共用同一机器**。JSON 的
+  数字要处理十进制/溢出/转义，MessagePack 的整数要选 tag 和定宽 payload；
+  JSON 字符串要处理引号/转义/UTF-8，MP `str` 是长度前缀的原始字节。它们的
+  stage、错误、窗口边界都不同。
+- 因此，**叶子类型的 machine 不应该为了跨格式复用而泛型化**。
 
-- 短期保留它作为**格式身份标记**（或者删除，避免误以为它已经是 format-layer）；
-- 真正的 token 契约放在具体格式 crate 的 `FormatEncode` / `FormatDecode`；
-- 如果模型 B 落地，再把 token trait 提升到 `abs_denco`，并让 `TrFormat`
-  继承/组合这些能力 trait。
+模型 B 真正可能有价值的情形只有下面几类：
+
+1. **同族格式/扩展**：JSON 与 JSON5/NDJSON、同一二进制格式的不同版本、
+   同一格式的 compact/pretty 变体。它们的 token 语法接近或相同，共享实现有
+   明确收益。
+2. **仅结构层泛型化**：`struct`/`enum`/`Option`/`Vec` 的**遍历状态机**可以
+   与格式无关，只依赖 token 级能力（写容器头、写字段名、调用子机器）。
+   叶子 `u64`/`str` 仍然按格式各写各的。这不是「同一类型机器跨格式复用」，
+   而是「结构遍历层复用 + 叶子层格式特化」。
+3. **多个格式共享同一个底层 token 子集**：例如两个格式都用同一种 varint/
+   zigzag/长度头；可以把这小组 token 做成共享工具，但不应把整个 format-layer
+   抽象成通用模型。
+
+结论：模型 B 不是「让所有格式的 u64/str 共用机器」；如果将来要做，目标应是
+**结构层**或**同族格式**，而不是文本/二进制通吃。当前选模型 A 是合理的。
+
+## 7. `TrFormat` marker 已删除
+
+`abs_denco::format::TrFormat` 原来只是空 marker，`Json` / `MessagePack` 等是空
+struct；它只能表达「格式身份」，不能表达 token 能力，体积上也没有必要。
+
+**2026-12-04 决定：删除整个 `abs_denco::format` 模块。** 格式由具体 crate 的
+encoder/decoder 类型自证；真正需要 token 契约时，直接在具体格式 crate 里定义
+`FormatCtx`（模型 A）。如果未来真的需要跨格式共享，再加真正的 token trait，
+不要先留一个空 marker。
 
 ## 8. 对下一轮 probe 的影响
 
@@ -291,13 +364,21 @@ mp_denco::format::MpFormat
    - 有转义时能回退到 decoder 目标；
    - MP 的长度头/tag 不再散落在每个类型文件；
    - 同步/异步驱动不需要任何改动；
-4. 再评估是否需要 TokenBuf、Position、通用 trait。
+4. 再评估是否需要 TokenBuf、通用 trait；Position 已决定不进入公共错误 trait。
 
-## 9. 需要用户拍板
+## 9. 已拍板与仍待定
 
-1. 先做模型 A（每格式自己的 format 对象），还是直接做模型 B（abs_denco 通用
-   token trait）？
-2. format-layer 的字符串接口按「span + sink 两条路径」设计，还是先只做
-   owned/arena 写入，borrowing 继续由单独 decoder 实现？
-3. `TrFormat` marker 保留为身份标记，还是本轮删除？
-4. Position 先放 format 状态、不进入公共错误 trait，是否可以接受？
+已拍板：
+
+1. **模型 A**：每个格式 crate 自己的 `FormatCtx`；暂不做 `abs_denco` 通用 token
+   trait。
+2. **`TrFormat` marker 删除**：`abs_denco::format` 模块已移除。
+3. **Position 不进入公共错误 trait**：denco 主要面向网络应用，line/column 主要
+   服务文本调试；最多作为 format 层内部/可选诊断状态，不扩展
+   `TrDecodeError`。
+
+仍待定：
+
+1. format-layer 的字符串/字节串接口：先做 sink，还是同时做 span+sink？
+   这取决于下一轮 probe 对 borrowing decoder 的验证结果。
+2. 如果未来做模型 B，是否只做「结构层泛型化」，而不是叶子类型跨格式复用？
