@@ -321,6 +321,8 @@ JSON 字段名只处理 UTF-8 标识符，不做 `\uXXXX` 转义；MP 位置模�
 6. `b64bf02`：MP 位置模式上下文（array 头 + no-op 字段头/尾）+ 6 个单元测试。
 7. `f8b5218`：`#[derive(Encode, Decode)]` 宏；JSON/MP 双格式 1 字节往返与错误
    偏移测试（4 个测试）。
+8. `08ce2e3`：复用 JSON 测试的异步驱动，给宏生成物补 JSON/MP 异步往返测试
+   （共 5 个测试）。
 
 ### 10.1 实施中的修正
 
@@ -335,12 +337,12 @@ JSON 字段名只处理 UTF-8 标识符，不做 `\uXXXX` 转义；MP 位置模�
 
 ## 11. 验证结果（2026-12-04）
 
-- `cargo test --workspace`：通过（含 `derive_sansio_` 的 4 个测试、
+- `cargo test --workspace`：通过（含 `derive_sansio_` 的 5 个测试、
   `json_denco/tests/derive_probe_.rs` 的 3 个测试）。
 - `cargo clippy --workspace --all-targets`：通过；仅保留 `abs_denco` 原有的
   `abs_mm` 未使用依赖告警。
 - `cargo doc -p abs_denco -p json_denco -p mp_denco --no-deps`：通过。
 - `python3 ../format_use_imports.py --check abs_denco/src json_denco/src mp_denco/src`：
   全部合规。
-- 1 字节窗口：JSON/MP 的编码与解码都通过；异步驱动在手写 `Sample` 测试中通过
-  （宏生成物与手写物结构相同，均为同一个 machine）。
+- 1 字节窗口：JSON/MP 的编码与解码都通过；异步驱动同时覆盖手写 `Sample`
+  与宏生成物（JSON/MP 各一遍，异步字节与同步字节一致）。
