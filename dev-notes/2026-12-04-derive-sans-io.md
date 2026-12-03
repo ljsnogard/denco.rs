@@ -270,8 +270,8 @@ impl TrEncodable for Sample {
 
 | 适配项 | JSON | MP |
 | --- | --- | --- |
-| `begin_struct` | 写/读 `{` / `}` 对 | 写/读 array 或 map 头；位置/命名由 ctx 配置 |
-| `field_head` | 写/读 `, "name":`，解码校验名字 | 位置：0 字节；命名：写/读 key |
+| `begin_struct` | 写/读 `{` / `}` 对 | 第一版只做位置模式：写/读 array 头，并校验条目数 == 字段数 |
+| `field_head` | 写/读 `, "name":`，解码校验名字 | 位置模式：0 字节的 no-op token |
 | `u64` | 现有 `U64Encoder` / `U64Decoder` | 现有 `U64Encoder` / `U64Decoder` |
 | `abs_str::String<Global>` | 现有 `StrEncoder` / `StrDecoder` + trivial `TrEncoder<T>`/`TrDecoder<T>` impl | 同左 |
 | `Vec<u8, Global>` | 现有 `BytesEncoder` / `BytesDecoder` + trivial impl | 同左 |
@@ -299,17 +299,48 @@ JSON 字段名只处理 UTF-8 标识符，不做 `\uXXXX` 转义；MP 位置模�
    `String<&'a Arena>`），`TrDecodeCtx` 的闭集要按 allocator 参数化。
 3. 嵌套用户类型：`sub_ctx` 已预留；父机如何约束子类型的字段集合还没有结论
    （可能需要在 `TrEncodable` / `TrDecodable` 上加一个字段集参数）。
-4. `try_into_output` 在子机已 `Success` 后仍返回 `Err` 的契约破坏：目前倾向
-   生成代码显式 `panic!` 或由 ctx 提供 `contract_error`；后者要再加一个公共方法。
-5. JSON 空白、完整转义、`\uXXXX`；MP 的 str/bin 长度上限错误。
+4. MP 命名 map 模式：MP format 层目前只有 array 头，没有 fixmap/map16/map32；
+   补上 map 头后，`FieldHead` 才能写/读 key 并校验。
+5. MP 长度不匹配错误：目前复用 `MpDecodeKind::InvalidTag`；专门的
+   `LengthMismatch` 种类留待公共错误枚举评审。
+6. `try_into_output` 在子机已 `Success` 后仍返回 `Err` 的契约破坏：当前生成代码
+   显式 `panic!`；若要去掉 panic，需要 ctx 提供 `contract_error` 之类的公共方法。
+7. JSON 空白、完整转义、`\uXXXX`；MP 的 str/bin 长度上限错误。
 
-## 10. 实施顺序（每步一个可审的小提交）
+## 10. 实施记录（每步一个可审的小提交）
 
-1. 本文档。
-2. `abs_denco`：新增上述 trait 与 `abs_str`/`alloc` 依赖；用假的 ctx 做单元测试。
-3. JSON：`JsonEncodeCtx` / `JsonDecodeCtx` + 结构体 token machine + trivial
-   `TrEncoder<T>` / `TrDecoder<T>` impl；在 `json_denco/tests/` 手写等价
-   `Sample` 状态机，跑 1 字节同步往返与错误路径。
-4. MP：同上，位置/命名两种结构体模式至少各测一条。
-5. 异步：复用现有 `encode_async_` / `decode_async_` 驱动，跑同一组手写状态机。
-6. `denco_macro`：实现 `#[derive(Encode, Decode)]`，与手写实现逐字节对比。
+1. `c08fe3c`：设计文档。
+2. `ce5519b`：`abs_denco` 新增 `TrEncodable` / `TrEncodeCtx` / `TrEncodeValue` 与
+   解码侧对应 trait；`abs_str` 变为必需依赖，`str_alloc` 保留为兼容 feature。
+3. `81206a1`：JSON 编码上下文 + 字面量/字段头 token machine + 字段类型薄包装；
+   4 个单元测试覆盖 1 字节窗口。
+4. `1b44923`：JSON 解码上下文 + 字面量/字段头 token machine + 字段类型薄包装；
+   8 个 JSON 单元测试通过。
+5. `798164a`：手写 `Sample` 状态机集成测试；JSON 1 字节往返、错误重定位、
+   同步/异步共用同一状态机（3 个测试）。
+6. `b64bf02`：MP 位置模式上下文（array 头 + no-op 字段头/尾）+ 6 个单元测试。
+7. `f8b5218`：`#[derive(Encode, Decode)]` 宏；JSON/MP 双格式 1 字节往返与错误
+   偏移测试（4 个测试）。
+
+### 10.1 实施中的修正
+
+- **薄包装而不是二次 impl**：给 `StrEncoder` / `BytesEncoder` 再实现
+  `TrEncoder<String<Global>>` / `TrEncoder<Vec<u8, Global>>` 会让现有泛型测试
+  在 `str` 与 `String` 之间出现 E0283；改为在格式 ctx 里定义薄包装类型。
+- **MP 先做位置模式**：MP format 层没有 map 头；第一版用 array 头按字段顺序写值，
+  命名 map 模式留到 MP format 层补 map 头之后。
+- **生成代码的契约破坏**：子解码器 `Success` 后 `try_into_output` 仍失败时，
+  生成代码 `panic!`；这是内部契约破坏，不是格式错误。是否需要改成 ctx 提供的
+  错误构造，见 §9 第 6 条。
+
+## 11. 验证结果（2026-12-04）
+
+- `cargo test --workspace`：通过（含 `derive_sansio_` 的 4 个测试、
+  `json_denco/tests/derive_probe_.rs` 的 3 个测试）。
+- `cargo clippy --workspace --all-targets`：通过；仅保留 `abs_denco` 原有的
+  `abs_mm` 未使用依赖告警。
+- `cargo doc -p abs_denco -p json_denco -p mp_denco --no-deps`：通过。
+- `python3 ../format_use_imports.py --check abs_denco/src json_denco/src mp_denco/src`：
+  全部合规。
+- 1 字节窗口：JSON/MP 的编码与解码都通过；异步驱动在手写 `Sample` 测试中通过
+  （宏生成物与手写物结构相同，均为同一个 machine）。

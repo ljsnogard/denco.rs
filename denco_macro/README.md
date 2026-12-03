@@ -1,133 +1,96 @@
 # denco_macro
 
-`denco_macro` 为 `abs_denco` 提供两个派生宏：
+`denco_macro` 提供两个派生宏：
 
-- `#[derive(TrEncodable)]`：生成 `abs_denco::ser::TrEncodable` 实现；
-- `#[derive(TrDecodable)]`：生成 `abs_denco::de::TrDecodable` 实现。
+- `#[derive(Encode)]`：生成 `abs_denco::en::TrEncodable` 实现；
+- `#[derive(Decode)]`：生成 `abs_denco::de::TrDecodable` 实现。
 
-宏内部使用 [`zyn`](https://crates.io/crates/zyn) 的 `#[zyn::derive]`、模板与元素设施，
-生成代码的 future 类型复用 `gen_mcf2::gen_may_cancel_future`，因此与手写实现保持
-相同的取消语义。
+生成物是**格式无关**的用户类型层 Encoder/Decoder 对象：它们只依赖
+`TrEncodeCtx` / `TrDecodeCtx`，不出现 JSON / MessagePack 类型。具体格式由调用方
+传入的上下文决定：
+
+| 格式 | 编码上下文 | 解码上下文 | 结构体表示 |
+| --- | --- | --- | --- |
+| JSON | `json_denco::en::JsonEncodeCtx` | `json_denco::de::JsonDecodeCtx` | 命名对象 |
+| MessagePack | `mp_denco::en::MpEncodeCtx` | `mp_denco::de::MpDecodeCtx` | 位置 array（第一版） |
 
 ## 依赖
 
-派生代码会引用以下 crate，使用者的 `Cargo.toml` 中需要有它们：
+使用者的 `Cargo.toml` 需要：
 
 ```toml
 [dependencies]
 abs_denco = { path = "../abs_denco" }
-abs_cancel = { git = "https://gitee.com/lino_snsalias/cancel_rs.git" }
-gen_mcf2 = { git = "https://gitee.com/lino_snsalias/cancel_rs.git" }
+abs_str = { git = "https://gitee.com/lino_snsalias/abs_str-rs.git", default-features = false, features = ["str_alloc"] }
 denco_macro = { path = "../denco_macro" }
+json_denco = { path = "../json_denco" }   # 或 mp_denco
 ```
 
-`gen_mcf2` 会生成以 `abs_cancel::...` 书写的代码，`abs_cancel` 也必须作为直接依赖
-出现在使用者 crate 中。
+生成代码引用 `::abs_denco`，所以 `abs_denco` 必须以这个名字作为直接依赖。
 
 ## 基本用法
 
 ```rust
-use denco_macro::{TrDecodable, TrEncodable};
+use abs_str::String;
+use denco_macro::{Decode, Encode};
+use std::alloc::Global;
 
-#[derive(Debug, PartialEq, TrEncodable, TrDecodable)]
-struct Record {
+#[derive(Debug, PartialEq, Eq, Encode, Decode)]
+struct Sample {
     id: u64,
-    name: String,
+    name: String<Global>,
+    data: Vec<u8, Global>,
 }
 
-#[derive(Debug, PartialEq, TrEncodable, TrDecodable)]
-enum Shape {
-    Empty,
-    Number(u64),
-    Pair(u64, String),
-    Named { left: u64, right: String },
-}
+let sample = Sample {
+    id: 42,
+    name: String::from_str_in("hello", Global),
+    data: vec![1, 2, 3],
+};
+
+let encoder = Sample::encode(&sample, json_denco::en::JsonEncodeCtx::new());
+let decoder = Sample::decode(json_denco::de::JsonDecodeCtx::new());
 ```
 
-生成结果与手写实现一致：
+`encoder` 实现 `abs_denco::en::TrEncoder<Sample>`，`decoder` 实现
+`abs_denco::de::TrDecoder<Sample, Output = Sample>`；同步 / 异步驱动都只接触
+这两个基础 trait。
 
-- 命名字段结构体编码为结构体（MessagePack 下是命名映射）；
-- 元组结构体编码为 tuple struct；
-- newtype 结构体编码为 newtype struct；
-- 枚举采用外部标签表示：unit 变体是变体名，newtype 变体是 `{variant: value}`，
-  tuple 变体是 `{variant: [fields...]}`，struct 变体是
-  `{variant: {field: value, ...}}`；
-- 解码命名字段结构体时同时接受映射与位置数组；
-- 未知字段返回 `Error::unknown_field`，缺失字段返回 `Error::missing_field`。
+## 当前支持的字段类型
 
-字段类型只需要自己实现 `TrEncodable` / `TrDecodable`；派生宏不会为基本类型
-自动生成实现。
+派生宏不解析字段类型，字段类型必须能被对应格式上下文提供：
 
-## 辅助属性
+| 字段类型 | 编码子对象 | 解码子对象 |
+| --- | --- | --- |
+| `u64` | 现有 `U64Encoder` | 现有 `U64Decoder` |
+| `abs_str::String<Global>` | 薄包装 `StringEncoder` | 薄包装 `StringDecoder` |
+| `Vec<u8, Global>` | 薄包装 `VecBytesEncoder` | 薄包装 `VecBytesDecoder` |
 
-### 类型级
-
-| 属性 | 说明 |
-| --- | --- |
-| `#[denco(rename = "...")]` | 修改结构体/枚举的编码名 |
-| `#[denco(rename_all = "snake_case")]` | 批量重命名字段或枚举变体；支持 `lowercase`、`UPPERCASE`、`PascalCase`、`camelCase`、`snake_case`、`SCREAMING_SNAKE_CASE`、`kebab-case`、`SCREAMING-KEBAB-CASE` |
-| `#[denco(transparent)]` | 仅用于单字段 newtype 结构体：直接编码/解码内部值 |
-
-### 字段级
-
-| 属性 | 说明 |
-| --- | --- |
-| `#[denco(rename = "...")]` | 修改字段的编码名 |
-| `#[denco(alias = "...")]` | 解码时额外接受的字段名；可重复 |
-| `#[denco(skip)]` | 编码和解码都跳过；解码时使用 `Default::default()` |
-| `#[denco(skip_encoding)]` / `#[denco(skip_serializing)]` | 只跳过编码 |
-| `#[denco(skip_decoding)]` / `#[denco(skip_deserializing)]` | 只跳过解码；解码时使用默认值 |
-| `#[denco(default)]` | 映射缺字段时使用 `Default::default()` |
-
-`Option<T>` 字段在映射中缺失时默认得到 `None`（若字段类型本身有
-`TrDecodable` 实现）。
-
-### 变体级
-
-| 属性 | 说明 |
-| --- | --- |
-| `#[denco(rename = "...")]` | 修改变体名 |
-| `#[denco(alias = "...")]` | 解码时额外接受的变体名；可重复 |
-
-## 示例：重命名与默认值
-
-```rust
-use denco_macro::{TrDecodable, TrEncodable};
-
-#[derive(Debug, PartialEq, TrEncodable, TrDecodable)]
-#[denco(rename_all = "snake_case")]
-struct Config {
-    #[denco(rename = "identifier")]
-    user_id: u64,
-    #[denco(skip)]
-    cache: u64,
-    #[denco(default)]
-    retries: u64,
-}
-```
-
-编码后的键是 `identifier` 与 `retries`；`cache` 不会被编码，解码时取
-`Default::default()`；映射缺少 `retries` 时同样取默认值。
+`Vec<u8>` 默认 allocator 就是 `Global`，可以照常写 `Vec<u8>`；字符串不能用标准库
+`String`，必须用 `abs_str::String<Global>`。字段类型集合写在
+`TrEncodeCtx` / `TrDecodeCtx` 的 where 子句里；新增字段类型需要同时扩展
+`abs_denco` 的 trait 与格式 crate 的工厂。
 
 ## 生成代码的组织
 
-派生宏会在当前模块生成一组私有的辅助类型与函数，名称以
-`__DencoEncode{类型名}` / `__DencoDecode{类型名}` 为前缀。它们不会进入公开 API；
-关联类型里引用的是这些私有 future，因此使用者无需手动命名它们。
+派生宏在用户类型所在模块生成：
+
+- `#[doc(hidden)] pub struct __DencoEncode{Type}` / `__DencoDecode{Type}`；
+- 对应的 `...Machine` 与 `...Stage`；
+- `impl TrEncoder<Type>`、`impl TrEncodable`、`impl TrDecoder<Type>`、
+  `impl TrDecodable`。
+
+状态机按 `Begin -> Head(i) -> Value(i) -> ... -> End -> Done` 推进，每个字段一个
+子对象槽；没有递归 Visitor，也没有运行时分配。字段子对象在字段开始时懒创建、
+字段完成后立即 drop，可以跨多次 `feed` 存活。
 
 ## 已知限制
 
-- 暂不支持带生命周期参数的类型；借用型解码请手写实现。
-- 不支持 union。
-- 暂不支持跳过元组结构体或元组变体的单个字段；这类字段的位置语义会改变。
-- 暂不支持自定义 `#[denco(default = "path")]` 函数、`flatten`、`with` 等 serde
-  高级属性。
-- 辅助属性名固定为 `denco`；同一个类型同时派生两个宏时复用同一组属性。
-- 生成代码依赖 `gen_mcf2` 的 `#[gen_may_cancel_future]`，使用者需要让
-  `gen_mcf2` 与 `abs_cancel` 在作用域中可用。
-
-## 测试
-
-`denco_macro/tests/derive_.rs` 覆盖 unit/newtype/tuple/named 结构体、四种枚举
-变体、泛型、`rename_all`、`skip`、`default`、`alias`、`transparent`、空结构体，
-以及派生编码与 `rmp-serde` 命名字节的一致性。
+- 只支持具名字段结构体，至少一个字段；不支持 enum、tuple struct、unit struct。
+- 不支持泛型、生命周期或 const 参数。
+- 不支持 `Option`、`map`、未知字段跳过、按名乱序匹配、`#[denco(...)]` 属性。
+- 只做 owned 输出（`Global`）；arena / borrowing 需要后续的 allocator 投影。
+- 嵌套用户类型尚未接入；`TrEncodeCtx::sub_ctx` 已预留。
+- MP 只做位置 array 模式；命名 map 模式等待 MP format 层补 map 头。
+- JSON 字段名只按 UTF-8 原始字节写出，不做完整转义；空白跳过、`\uXXXX` 未做。
+- 子解码器在 `Success` 后仍无法取走输出时，生成代码会 `panic!`（内部契约破坏）。
