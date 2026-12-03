@@ -20,6 +20,21 @@ use super::{
 /// [`TrDecodeMachine`] 完成。机器借用解码器的目标缓冲与状态，因此同一 `T`、
 /// 同一种解码算法的多个解码器可以共用同一个 DecodeMachine。
 ///
+/// # 解码输出的三种所有权
+///
+/// 同一格式、同一 `T` 可以并存多种 decoder，区别是输出目标由谁持有：
+///
+/// 1. **decoder 自持**：decoder 分配并持有 `String` / `Vec`，成功后再把目标
+///    移出；
+/// 2. **arena + handle**：调用方传入 arena，decoder 只持有 arena 给出的
+///    handle（例如 `String<&'alloc Arena>`、`Vec<u8, &'alloc Arena>`、
+///    `Box<'alloc, T>`、`&'alloc mut T`），arena 本身不在 decoder 内；
+/// 3. **零拷贝**：decoder 不持有新目标，输出直接借用输入，对应
+///    [`TrBorrowingDecoder`]。
+///
+/// 「decoder 不自持 arena」是三种模式的共同前提；decoder 可以自持输出目标，
+/// 也可以只持 handle 或完全不持目标。机器只借用 decoder 的目标与状态。
+///
 /// # allocator 约定
 ///
 /// 具体解码器若需要为 `String` / `Vec` / 其它容器分配内存，应把分配器作为

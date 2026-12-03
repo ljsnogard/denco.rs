@@ -98,18 +98,40 @@ pub struct BytesDecoder<A: Allocator = Global> { values_: Vec<u8, A>, .. }
 `AllocFor` 仍可能在未来的“用户类型/容器层”需要（例如一个结构体里混用多种
 分配器），但基础类型层不再引入它。
 
-### 3.3 机器、输出与状态的所有权
+### 3.3 解码器的三种输出所有权
 
-- decoder 拥有输出目标与持久状态：`String<A>` / `Vec<u8, A>` /
-  `Vec<u64, A>`、`...DecodeState`；
+同一个格式、同一个 `T` 可以同时存在多种 decoder，区别在于输出目标由谁持有。
+decoder 必然**不自持 arena**，但可以：
+
+| 模式 | 谁持有输出目标 | 当前例子 | 输出 |
+| --- | --- | --- | --- |
+| 1. decoder 自持 | decoder 自己分配/持有 | `StrDecoder<Global>` | `String<Global>` |
+| 2. arena + handle | 调用方 arena 持有缓冲区，decoder 只持有 handle | `StrDecoder<&'a Arena>` | `String<&'a Arena>` |
+| 3. 零拷贝 | 谁也不持有新目标，直接借用输入 | `BorrowingStrDecoder<'buf>` | `&'buf str` |
+
+模式 2 里 decoder 持有的 `String<&'a Arena>` / `Vec<u8, &'a Arena>` 就是
+「arena 给出的 handle」；它内部的指针指向 arena，decoder/输出都不拥有 arena
+本身。未来如果某个类型用 bumpalo `Box`、`&'a mut T` 作为 handle，也属于模式 2，
+只是 handle 的具体类型不同。
+
+共同约定：
+
+- 每个 decoder 各自持有持久状态：`...DecodeState`；模式 3 的目标本身就是一个
+  `Option<&'buf str>` 之类的句柄；
 - encoder 拥有输入引用与持久状态：`...EncodeState`；
-- machine 只借用这些字段，在 `feed` 中完成所有阶段推进；encoder/decoder 自身
-  没有 `feed` 方法；
-- `try_into_output(self)` 一次性把 decoder 的目标移出；borrowing 解码器则移动
-  `Option<&'buf str>`；
-- 不再用无 allocator 的 `Vec<u8>` 作为中间缓冲；MP `str` 用
-  `Vec<u8, A>` 收集 body，读完用 `abs_str::String::from_utf8_in` 转成
-  `String<A>`，随后把 `String<A>` 交给输出。
+- machine 只借用这些字段（目标 + 状态），在 `feed` 中完成所有阶段推进；
+  encoder/decoder 自身没有 `feed` 方法；
+- `try_into_output(self)` 一次性把 decoder 的目标/handle 移出；模式 3 则移动
+  借用的输入切片；
+- 模式 1 用 `Global` 或任意自有 allocator；模式 2 必须把 arena 作为类型参数
+  传入，decoder 绝不能自己创建 arena；
+- 不再是「decoder 一律拥有输出目标」：模式 2/3 下 decoder 只持有 handle 或
+  完全不持有目标。`[u8]` / `[u64]` 目前只有模式 1/2，模式 3 的
+  `BorrowingBytesDecoder` / `BorrowingVecU64Decoder` 仍是 TODO。
+
+不使用无 allocator 的 `Vec<u8>` 作为中间缓冲；MP `str` 用 `Vec<u8, A>` 收集
+body，读完用 `abs_str::String::from_utf8_in` 转成 `String<A>`，再把
+`String<A>` handle 交给输出。
 
 ### 3.4 Encoder 侧
 
