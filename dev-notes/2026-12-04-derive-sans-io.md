@@ -1,348 +1,600 @@
-# 格式无关的 sans-io 用户类型 derive（第一轮决策）
+# 格式无关 derive：双层状态机
 
-**结论（2026-12-04）**：derive 宏命名为 `Encode` / `Decode`，生成的是**格式无关**的
-用户类型层 Encoder/Decoder 对象，以及类型级的 `TrEncodable` / `TrDecodable`
-构造 impl。格式差异全部由格式 crate 实现的上下文 `TrEncodeCtx` / `TrDecodeCtx`
-提供：结构体 token 机器、字段值工厂、错误重定位。字段值工厂按字段类型索引
-（`TrEncodeValue<T>` / `TrDecodeValue<T>`）。本轮只做 owned 输出，字段类型闭集为
-`u64` / `abs_str::String<Global>` / `Vec<u8, Global>`；JSON 与 MP 都要跑通同步
-1 字节窗口与异步驱动；derive 宏放在最后一步，先用等价手写实现验证形状。
+> **2026-12-04 第二轮修订**：本文旧版（单层 Packer/Reformer + `TrEncodeCtx` 闭集）
+> 已废弃。旧方案让派生结构体直接持有「字段类型 → 子 codec」的 GAT 投影，导致
+> 约束被迫上移到 `TrEncodeCtx` 的 where 子句（E0276）；给 `StrEncoder` 加第二个
+> `TrEncoder<T>` 又暴露了驱动器 `T` 推断问题（E0283），而薄包装只是掩盖症状。
+> 新方案把状态机拆成「字节/token 层」和「复合 parser 层」，两者只通过语义原语
+> 通信。旧方案的内容不再作为当前结论，只保留在 git 历史中。
+
+**结论（2026-12-04）**：
+
+- 每个用户类型 × 每个方向（Encode / Decode）由宏生成一个**专属的复合状态机**
+  （parser / generator）；它只处理语义原语，不碰字节，不知道 JSON/MP。
+- 每个格式 crate 提供一个**字节/token 层**，负责字节窗口 ↔ 语义 token 的转换；
+  它持有底层 `u64`/`str`/`bytes`/struct token 的 codec。
+- 两层拼成一个**产品机**，产品机才是 driver 看到的 sans-io machine；同步/异步
+  driver 只提供窗口，共用同一个产品机类型。
+- `TrEncoder<T>` / `TrDecoder<T>` 只属于字节层的单值 codec；复合层不引用它们，
+  因此基础类型可以自由实现多个 `TrEncoder<T>`。
+- 结构体布局、字段存在性、字段数校验、字段名/tag 校验全部由**配置**决定；
+  底层提供能力，是否使用由调用者配置选择。
 
 ---
 
-## 1. 背景与必须保持的边界
+## 1. 为什么旧方案不可行
 
-derive 不能知道 JSON / MP，这一点与 serde 一致。当前 `abs_denco` 的基础 trait
-`TrEncoder<T>` / `TrDecoder<T>` 是「面向驱动的单值对象」：
-
-- `TrEncoder<T>::machine(&mut self)` 只返回 machine，没有格式上下文参数；
-- `TrDecoder<T>` 有 `Output: Borrow<T>` 与一次性 `try_into_output`；
-- 组合层（如现有 `VecU64Encoder` / `VecU64Decoder`）靠自己持有具体格式的子对象，
-  因而天然绑死一个格式。
-
-用户类型 derive 需要的是：父状态机在不知道具体格式类型的前提下，为每个字段取得
-一个子 Encoder/Decoder，并在多次 `feed` 之间持有它。由此得到三个硬约束：
-
-1. 子对象类型必须可命名。不能用 `impl Trait` 返回值，也不能 `dyn`——`Machine<'a>`
-   是 GAT，已有 E0038 记录；且子对象要跨 `feed` 存活，不能是临时借用。
-2. 格式 crate 不能为未知用户类型实现 `TrEncoder<Sample>`（孤儿规则），所以派生
-   对象只能泛型于「格式上下文」，由用户把具体上下文传进来。
-3. 错误重定位必须由格式侧提供。现有 `JsonEncodeError::rebase_` /
-   `MpDecodeError::rebase_` 是 `pub(crate)`，derive 在用户 crate 里调不到；不能靠
-   父机自己拼错误。
-
-## 2. 候选方案与探针结果
-
-提示词列出的三个方向：
-
-1. Packer/Reformer 作为 `TrEncoder<T>` / `TrDecoder<T>` 的 subtrait，附带子对象工厂；
-2. 独立的类型层/值层 trait，由格式 crate 实现，derive 只引用它们；
-3. 给基础 trait 增加最小工厂 trait。
-
-**决策：采用第 2 个方向的变体**，理由：
-
-- 工厂必须知道「字段类型 → 子对象类型」，这是一次按类型索引的投影；放在
-  `TrEncoder<T>` 的方法上需要 HKT 或 dyn，已由约束 1 排除。
-- 第 3 个方向会污染基础 trait，而且仍解决不了字段类型索引问题。
-- 第 2 个方向可以让「值层工厂」由格式 crate 实现，把格式类型完全挡在 derive 之外。
-
-三个不提交的编译探针（`.tmp/derive_probe/`，被 gitignore）验证了形状：
-
-| 探针 | 内容 | 结果 |
-| --- | --- | --- |
-| `shape_probe.rs` | 手写三字段 `Sample` 的 Encoder/Decoder + 人造格式 + 1 字节窗口 + sync 往返 + 错误 rebase | 编译运行通过；错误 `sum` 精确指向坏字节 |
-| `value_trait_probe.rs` | 上下文用 `TrEncodeValue<T>` / `TrDecodeValue<T>` 按字段类型提供子对象 | 编译通过 |
-| `gat_bound_probe.rs` | 只把字段约束写在生成的 impl / GAT 上 | 失败 E0276：impl 不能比 trait 声明更严格 |
-
-E0276 是这轮最重要的负面结论：**字段类型支持集合必须出现在 trait 的声明里**，
-不能只写在 derive 生成物中。因此 `TrEncodeCtx` / `TrDecodeCtx` 用 where 子句列出
-本轮支持的字段类型；新增字段类型要改这个公共 trait，这是一个有意选择的闭集。
-
-## 3. 决策：trait 形状
-
-### 3.1 编码方向
+旧方案生成的派生结构体形如：
 
 ```rust
-// abs_denco::en
-
-/// 字段值工厂：把某个字段类型映射为格式相关的子 Encoder。
-pub trait TrEncodeValue<T: ?Sized, E: TrEncodeError> {
-    type Encoder<'v>: TrEncoder<T, Error = E>
-    where
-        T: 'v;
-    fn encode<'v>(&self, value: &'v T) -> Self::Encoder<'v>;
-}
-
-/// 用户类型层：为 `Self` 构造格式无关的 Encoder 对象。
-pub trait TrEncodable: Sized {
-    type Encoder<'v, C: TrEncodeCtx>: TrEncoder<Self>
-    where
-        Self: 'v;
-    fn encode<'v, C: TrEncodeCtx>(value: &'v Self, ctx: C) -> Self::Encoder<'v, C>;
-}
-
-/// 格式上下文：结构体 token + 字段值工厂 + 错误重定位。
-pub trait TrEncodeCtx: Sized
-where
-    Self: TrEncodeValue<u64, <Self as TrEncodeCtx>::Error>
-        + TrEncodeValue<abs_str::String<Global>, <Self as TrEncodeCtx>::Error>
-        + TrEncodeValue<Vec<u8, Global>, <Self as TrEncodeCtx>::Error>,
-{
-    type Error: TrEncodeError;
-
-    /// 结构体头部 token，可跨多次 `feed` 续写。
-    type BeginStruct: TrEncodeMachine<Error = Self::Error>;
-    fn begin_struct(&self, fields: usize) -> Self::BeginStruct;
-
-    /// 字段头 token（JSON 的 `, "name":`；MP 位置模式为空）。
-    type FieldHead: TrEncodeMachine<Error = Self::Error>;
-    fn field_head(&self, index: usize, name: &'static str) -> Self::FieldHead;
-
-    /// 结构体尾部 token。
-    type EndStruct: TrEncodeMachine<Error = Self::Error>;
-    fn end_struct(&self) -> Self::EndStruct;
-
-    /// 嵌套用户类型时创建独立上下文（复制配置、清空 token 状态）。
-    fn sub_ctx(&self) -> Self;
-
-    /// 把子 machine 的错误重定位到父输出坐标。
-    fn rebase_encode(
-        &self,
-        err: Self::Error,
-        parent_written: usize,
-        parent_sum: usize,
-    ) -> Self::Error;
+struct __DencoEncodeSample<'v, C: TrEncodeCtx> {
+    __field_0_: Option<<C as TrEncodeValue<u64, C::Error>>::Encoder<'v>>,
+    __field_1_: Option<<C as TrEncodeValue<String<Global>, C::Error>>::Encoder<'v>>,
 }
 ```
 
-### 3.2 解码方向
+- `TrEncodable::Encoder<'v, C>` 是对所有 `C: TrEncodeCtx` 声明的关联类型；
+- 结构体字段里的投影要求 `C: TrEncodeValue<FieldTy>`；
+- impl 不能给关联类型加更严的约束（E0276），约束只能上移到 `TrEncodeCtx`；
+- 给 `StrEncoder` 加 `TrEncoder<String>` 又让旧的通用 driver 推不出 `T`（E0283）。
 
-```rust
-// abs_denco::de
+根因不是编译器，而是**把字段子 codec 的类型放进了用户类型层的公共类型**。
+新的双层模型把子 codec 完全留在字节层，复合层只持有字段槽和 parser 状态，因此
+不会出现字段类型投影，也不需要闭集 where 子句。
 
-pub trait TrDecodeValue<T: Sized, E: TrDecodeError> {
-    /// `Output` 恰为字段类型，父机不需要做字段值转换。
-    type Decoder: TrDecoder<T, Error = E, Output = T>;
-    fn decode(&self) -> Self::Decoder;
-}
+## 2. 双层状态机
 
-pub trait TrDecodable: Sized {
-    type Decoder<C: TrDecodeCtx>: TrDecoder<Self>;
-    fn decode<C: TrDecodeCtx>(ctx: C) -> Self::Decoder<C>;
-}
+### 2.1 字节/token 层（格式相关）
 
-pub trait TrDecodeCtx: Sized
-where
-    Self: TrDecodeValue<u64, <Self as TrDecodeCtx>::Error>
-        + TrDecodeValue<abs_str::String<Global>, <Self as TrDecodeCtx>::Error>
-        + TrDecodeValue<Vec<u8, Global>, <Self as TrDecodeCtx>::Error>,
-{
-    type Error: TrDecodeError;
+职责：
 
-    type BeginStruct: TrDecodeMachine<Error = Self::Error>;
-    fn begin_struct(&self, fields: usize) -> Self::BeginStruct;
+- 解码：吃 `rx: &[u8]`，产出语义 token 事件；持有 token 的内部阶段（标签、
+  长度、转义、数字累积、容器标点）。
+- 编码：吃语义写出动作，产出 `tx: &mut [u8]`；持有 token 的写出进度。
 
-    type FieldHead: TrDecodeMachine<Error = Self::Error>;
-    fn field_head(&self, index: usize, name: &'static str) -> Self::FieldHead;
+它知道：
 
-    type EndStruct: TrDecodeMachine<Error = Self::Error>;
-    fn end_struct(&self) -> Self::EndStruct;
+- 本格式的语法（JSON 引号/逗号/冒号/空白，MP tag/长度头/array/map/bin）；
+- 本格式的 token 种类（u64 / str / bytes / struct begin/end / field key / …）；
+- 本格式的运行时配置（array 还是 map、字段 key 用名字还是 tag、字段数策略、
+  Option 表示为缺省还是 null、未知字段策略的语法部分）。
 
-    fn sub_ctx(&self) -> Self;
+它不知道：
 
-    fn rebase_decode(
-        &self,
-        err: Self::Error,
-        parent_read: usize,
-        parent_sum: usize,
-    ) -> Self::Error;
-}
-```
+- 用户类型有哪些字段、字段顺序、字段是 required 还是 optional；
+- 用户类型状态机的下一步期望（它从复合层的 action 得到）。
 
-### 3.3 命名对照
+### 2.2 复合 parser 层（用户类型专属、格式无关）
 
-| 概念 | 代码名 |
-| --- | --- |
-| derive 宏 | `#[derive(Encode, Decode)]` |
-| 用户类型层（编码） | `TrEncodable` / `TrDecodable` |
-| 格式上下文 | `TrEncodeCtx` / `TrDecodeCtx` |
-| 字段值工厂 | `TrEncodeValue<T>` / `TrDecodeValue<T>` |
-| 生成对象 | `__DencoEncodeSample` / `__DencoDecodeSample`（`#[doc(hidden)]`） |
-| JSON 上下文 | `JsonEncodeCtx` / `JsonDecodeCtx` |
-| MP 上下文 | `MpEncodeCtx` / `MpDecodeCtx` |
-| 错误重定位方法 | `rebase_encode` / `rebase_decode` |
-
-不把 Packer / Reformer 写进代码；它们只是概念名。
-
-## 4. 子对象构造与时序
-
-编码根对象：
+解码 parser 是一个确定的状态机：
 
 ```text
-Sample::encode(&sample, JsonEncodeCtx::new())
-  -> __DencoEncodeSample<'v, C>
-       ├─ value: &'v Sample
-       ├─ ctx: C（只含配置；token 状态在各 token machine 内）
-       ├─ 每个字段一个 Option<子 Encoder> 槽，懒创建
-       └─ machine() -> __DencoEncodeSampleMachine<'a, 'v, C>
-
-feed(tx):
-  Begin     -> ctx.begin_struct(3)          // token machine
-  Head(i)   -> ctx.field_head(i, "id")      // token machine
-  Value(i)  -> 子 Encoder.machine().feed()  // 子对象跨 feed 存活
-  End       -> ctx.end_struct()             // token machine
-  错误      -> ctx.rebase_encode(err, written, total + written)
-  needed    -> token 阶段给 1；子对象阶段给 0（不确定）
+δ_decode: State × TokenEvent -> (State, DecodeAction)
 ```
 
-解码根对象同理：`Sample::decode(JsonDecodeCtx::new())`，字段子 Decoder 完成后
-`try_into_output()` 直接得到字段类型（`Output = T`），存入字段槽；`End` 成功后
-组装 `Sample`。中途失败时已构造的槽自然 drop。
+编码 generator 是对偶：
 
-关键点：
+```text
+δ_encode: State × TokenAck -> (State, EncodeAction)
+```
 
-- 每个 token machine 和每个子对象都持有自己的 format 状态，父子 token 状态互不
-  覆盖（沿用现有 `VecU64Encoder` 的「父持子对象」模式）。
-- token machine 本身就是 `TrEncodeMachine` / `TrDecodeMachine`，父机直接 `feed`；
-  子对象是 Encoder/Decoder，父机每次 `feed` 调用 `.machine()` 后再推进。
-- 子对象在字段开始时创建，字段完成后立即 drop；同一时刻只有一个字段活跃。
-- 变长 token（JSON 字段名、MP 长度头）必须支持 1 字节窗口；状态机不能假设
-  `tx.len()` 足够。
+它知道：
 
-## 5. 生成代码结构
+- 字段 schema：字段顺序、字段名/tag/alias、字段 kind、required/optional/
+  skip/default；
+- 当前已接受的字段集合、当前字段值槽、当前阶段；
+- 运行时 message 配置（顺序、未知字段、重复字段、Option 表示等）。
 
-命名结构体 `Sample { id: u64, name: abs_str::String<Global>, data: Vec<u8, Global> }`：
+它不知道：
+
+- 任何字节、任何格式类型、任何底层 codec；
+- 窗口大小、同步/异步、IO。
+
+### 2.3 原语
+
+第一版原语（结构体）：
 
 ```rust
-#[doc(hidden)]
-pub struct __DencoEncodeSample<'v, C: TrEncodeCtx> {
-    value_: &'v Sample,
-    ctx_: C,
-    stage_: __DencoEncodeSampleStage,
-    id_: Option<<C as TrEncodeValue<u64, C::Error>>::Encoder<'v>>,
-    name_: Option<<C as TrEncodeValue<abs_str::String<Global>, C::Error>>::Encoder<'v>>,
-    data_: Option<<C as TrEncodeValue<Vec<u8, Global>, C::Error>>::Encoder<'v>>,
-    begin_: Option<C::BeginStruct>,
-    head_: Option<C::FieldHead>,
-    end_: Option<C::EndStruct>,
-    total_: usize,
+pub enum TokenKind {
+    U64,
+    String,
+    Bytes,
+    Null, // OptionRepr::Null 时才使用
 }
 
-#[doc(hidden)]
-enum __DencoEncodeSampleStage {
-    Begin,
-    Head(usize),
-    Value(usize),
+pub enum FieldKey<'k> {
+    Name(&'k str), // 命名 map 的 key
+    Tag(u64),      // 数字 tag map 的 key（由字段名计算）
+    Index(usize),  // 位置/下标 key
+}
+
+pub enum Value {
+    U64(u64),
+    String(String<Global>), // 第一版 owned
+    Bytes(Vec<u8, Global>),
+    Null,
+}
+
+pub enum TokenEvent<'a> {
+    StructBegin { count: Option<usize> }, // JSON 无 count；MP array/map 有
+    FieldKey(FieldKey<'a>),
+    Value { kind: TokenKind, value: Value },
+    StructEnd,
+}
+
+pub enum DecodeAction {
+    NeedStructBegin,
+    NeedField,                    // 期望一个 field key 或 StructEnd
+    NeedValue { kind: TokenKind }, // 已接受 field key，期望对应值
+    NeedStructEnd,
+    Done,
+    SkipValue,                    // 未知字段：token 层跳过下一个值
+}
+
+pub enum EncodeAction<'v> {
+    WriteStructBegin { count: usize }, // count = 实际写出的字段数
+    WriteField {
+        key: FieldKey<'static>, // 来自 schema；token 层按 layout 选用
+        kind: TokenKind,
+        value: ValueRef<'v>,
+    },
+    WriteStructEnd,
+    Done,
+}
+
+pub enum EncodeAck {
+    StructBegin,
+    Field,
+    StructEnd,
+}
+
+pub enum ValueRef<'v> {
+    U64(u64),
+    String(&'v str),
+    Bytes(&'v [u8]),
+    Null,
+}
+
+pub enum MessageError {
+    UnexpectedToken,
+    MissingField,
+    WrongType,
+    UnknownField,
+    DuplicateField,
+    CountMismatch,
+}
+```
+
+要点：
+
+- `FieldKey` 让同一个 parser 同时支持命名 map、数字 tag map、下标 map、位置
+  array；token 层按 layout 产出/读取实际 key。
+- tag 由宏在编译期按字段名计算，并放进 parser 的 schema；token 层只把 tag 当
+  `u64` 读写，不需要共享 tag 函数。宏负责检查同一结构体内的 tag 碰撞。
+- `StructBegin { count: Option<usize> }` 把「格式有没有长度头」显式化；parser
+  可以在有 count 时做校验，没有时依赖 `StructEnd`。
+- `SkipValue` 让「未知字段跳过」成为可选能力；是否使用由配置决定，第一版可以
+  先实现 `Error`。
+- `Value` / `ValueRef` 目前覆盖 owned；arena/borrow 时把 `String`/`Bytes`
+  换成 handle 类型，原语形状不变。`Null` 只在 `OptionRepr::Null` 时由 token 层
+  产出/写出。
+
+### 2.4 产品机
+
+产品机 = 字节层状态 + parser 状态 + 进度。
+
+解码：
+
+```text
+feed(rx):
+  loop {
+    如果 token 层有 active token：推进它；
+    token 完成 -> 产生 TokenEvent -> parser.on_event(event)? -> 得到 DecodeAction；
+    action 决定 token 层下一步读什么；
+    窗口耗尽 -> Progress { read, needed }；
+    parser Done -> Success { read, sum }。
+    错误：token 错误按 read rebase；parser 的 MessageError 由产品机带上绝对偏移。
+  }
+```
+
+编码：
+
+```text
+feed(tx):
+  loop {
+    如果 token 层有 active token：推进它；
+    token 完成 -> parser.ack(ack) -> 得到下一个 EncodeAction；
+    action 创建下一个 token；
+    窗口写满 -> Progress { written, needed }；
+    parser Done -> Success { written, sum }。
+    错误：token 错误按 written rebase。
+  }
+```
+
+- 产品机是 driver 唯一接触的 machine；它的 `feed` 里没有 `async`/`.await`/IO。
+- 同步/异步 driver 只负责窗口与提交 `read`/`written`；产品机类型完全相同。
+- `total` 由产品机跨 `feed` 累计；token 层的 `read`/`written` 是本次窗口内偏移，
+  错误 rebase 到绝对偏移。
+- 产品机的 `needed`：由 token 层给出；parser 不参与。
+
+### 2.5 同步/异步验收
+
+验收标准：同一个产品机类型，用两个 driver 跑同一组数据，字节/输出完全一致。
+
+```rust
+// 同步
+let mut machine = JsonMessageDecoder::<Sample>::new(config);
+loop {
+    let window = reader.fill_buf()?;
+    let st = machine.feed(window)?;
+    reader.consume(st.read_count());
+    if st.total_consumed().is_some() { break; }
+}
+
+// 异步
+let mut machine = JsonMessageDecoder::<Sample>::new(config);
+loop {
+    let window = reader.read_async(...).await?;
+    let st = machine.feed(window)?;
+    reader.commit(st.read_count());
+    if st.total_consumed().is_some() { break; }
+}
+```
+
+产品机不知道 `window` 从哪来；`feed` 是唯一推进入口。
+
+## 3. 生成算法
+
+### 3.1 输入
+
+宏拿到：
+
+- 结构体字段列表：`(index, ident, ty, attrs)`；
+- 字段名（可被 `#[denco(rename = ...)]` 覆盖）；
+- 别名列表（`#[denco(alias = ...)]`）；
+- tag（默认由规范字段名计算，可被 `#[denco(tag = ...)]` 覆盖）；
+- presence：`Required` / `Optional`（`Option<T>`、`#[denco(default)]`）/
+  `Skipped`（`#[denco(skip)]`）；
+- kind：`u64` / `String` / `Vec<u8>` / 后续的其它 token kind；
+- 运行时 `MessageConfig`（layout / count / option_repr / order / unknown /
+  duplicate / positional_holes）。
+
+### 3.2 解码 parser 的生成
+
+状态（第一版通用 seen-set 算法）：
+
+```rust
+enum State {
+    Start,
+    Fields,                 // 已接受 StructBegin，等待 field key 或 StructEnd
+    Value { field: usize }, // 已接受 field key，等待值
+    Done,
+}
+
+struct Parser {
+    state: State,
+    seen: [bool; N],        // 或 u64 位图（N <= 64）
+    slots: Slots,           // 每字段一个槽
+    config: MessageConfig,
+}
+```
+
+槽类型：
+
+- `Required T`：`Option<T>`；`StructEnd` 时仍为 `None` → 缺字段错误。
+- `Optional Option<T>`（`Absent`）：`Option<Option<T>>`；缺省 → `None`，
+  值 → `Some(Some(v))`，显式 null → `Some(None)`（若启用 `Null`）。
+- `#[denco(default)] T`：`Option<T>`；缺省 → `Some(T::default())`。
+- `Skipped`：直接 `T::default()`，不参与 seen 检查。
+
+转移：
+
+```text
+Start + StructBegin { count } -> Fields
+    动作：NeedField
+Fields + FieldKey(k) ->
+    用 k 匹配 schema：name/alias/tag/index；
+    未知字段：按 config.unknown 决定 Fail 或 SkipValue；
+    重复字段：按 config.duplicate 决定 Fail 或覆盖/忽略；
+    顺序：config.order == Fixed 时校验 k 是否等于期望的下一个位置；
+    动作：NeedValue { kind: field.kind }，state = Value { field }
+Value { field } + Value { kind, value } ->
+    校验 kind；写入 slot；seen[field] = true；
+    动作：NeedField，state = Fields
+Fields + StructEnd ->
+    检查所有 Required 字段已 seen；
+    对缺失的 Optional/Default/Skipped 填 None/default；
+    动作：Done，state = Done
+```
+
+- `match_key` 由宏生成：对 `Name`/alias 做字符串比较；对 `Tag` 做 `u64` 比较；
+  对 `Index` 做下标比较。三种 key 可以同时支持，token 层决定实际发哪一种。
+- `order == Fixed` 时，parser 记录「期望的下一个字段下标」；位置模式下还能校验
+  index 连续性。`order == Any` 时只靠 `seen`。
+- `StructBegin { count }` 的 count 只用于可选校验；语义正确性由 `StructEnd` 的
+  required 检查兜底。
+- 空结构体 / 全 Optional：`N` 可为 0，或 `StructEnd` 立即到达；上述转移自然
+  支持：`Start -> StructBegin -> Fields -> StructEnd -> Done`，Required 为空即成功。
+- `SkipValue`：parser 对未知字段返回该动作；token 层解码/跳过一个值后回到
+  `NeedField`。第一版可先只实现 `Error`。
+
+### 3.3 编码 generator 的生成
+
+状态：
+
+```rust
+enum State {
+    Start,
+    Field { cursor: usize }, // 下一个待写字段下标
     End,
     Done,
 }
 
-impl TrEncoder<Sample> for __DencoEncodeSample<'_, C> { /* Machine = ...Machine */ }
-impl TrEncodable for Sample {
-    type Encoder<'v, C: TrEncodeCtx> = __DencoEncodeSample<'v, C> where Self: 'v;
-    fn encode<'v, C: TrEncodeCtx>(value: &'v Self, ctx: C) -> Self::Encoder<'v, C> { ... }
+struct Generator<'v> {
+    value: &'v T,
+    state: State,
+    config: MessageConfig,
 }
 ```
 
-解码侧生成 `__DencoDecodeSample<C>`，字段槽是 `Option<FieldTy>`，子 Decoder 槽是
-`Option<<C as TrDecodeValue<FieldTy, C::Error>>::Decoder>`；`End` 后 `try_into_output`
-组装结构体，任何槽缺失时返回 `Err(self)`。
+`next()`：
 
-生成物必须是 `pub`（可加 `#[doc(hidden)]`）：它们出现在 `TrEncodable::Encoder` /
-`TrDecodable::Decoder` 的关联类型上，私有类型会触发 E0446。
+```text
+Start ->
+    count = present_count();       // 扫描全部字段
+    动作：WriteStructBegin { count }，state = Field { cursor: 0 }
+Field { cursor } ->
+    从 cursor 开始找下一个 present 字段；
+    找到 j：动作：WriteField { key_j, kind_j, value_j }；
+    找不到：动作：WriteStructEnd，state = End
+End -> 动作：Done，state = Done
+```
 
-## 6. 输出所有权（本轮）
+`ack()`：
 
-- 只做 owned：字段类型是 `u64`、`abs_str::String<Global>`、`Vec<u8, Global>`。
-  其中 `Vec<u8, Global>` 就是默认 allocator 的 `Vec<u8>`，用户可以照常写 `Vec<u8>`；
-  `String` 不能用标准库 `String`，必须用 `abs_str::String<Global>`。
-- `TrDecodeValue<T>` 的 `Decoder: TrDecoder<T, Output = T>` 让父机零转换；格式
-  crate 为 `abs_str::String<A>` / `Vec<u8, A>` 增加 `TrEncoder<T>` /
-  `TrDecoder<T>` 的 trivial impl（与现有 `TrDecoder<str>` / `TrDecoder<[u8]>` 并存，
-  `Output` 都是同一个值）。
-- 这意味着 `abs_denco` 要无条件依赖 `abs_str`（`default-features = false,
-  features = ["str_alloc"]`）并使用 `alloc`；这是本轮对 abs_denco 依赖面的唯一
-  新增。
-- arena handle、borrowing、混合输出都不在本轮；它们需要用户类型层的 allocator
-  投影，单独讨论。`enum` / `Option` / 泛型 / 未知字段跳过也不在本轮。
+```text
+StructBegin -> state = Field { cursor: 0 }
+Field       -> state = Field { cursor: current + 1 }
+StructEnd   -> state = Done
+```
 
-## 7. 格式 crate 的适配点
+- `present_count()` 由宏生成，按 presence 扫描：
+  - `Required`：恒计 1；
+  - `Option<T>` + `Absent`：`is_some()` 计 1；
+  - `Option<T>` + `Null`：恒计 1（None 写成 null）；
+  - `#[denco(default)]`：默认恒计 1；若启用 `skip_default`，则 `value != default`
+    才计 1（需要 `PartialEq`，后续配置）；
+  - `Skipped`：计 0。
+- `WriteField` 的 `count` 是实际写出的字段数，不是声明字段数；空容器时 count 0。
+- 全 Optional 且全 None 时，动作序列是：
+  `WriteStructBegin { count: 0 } -> ack -> WriteStructEnd -> ack -> Done`，
+  没有字段级 ack；token 层写一个空 array/map。
+- `Null` 表示时，字段仍逐个写出，count = N，ack 序列是 N 个字段。
+- 位置模式下若存在「中间 Option 为 None」的洞：`Absent` 无法表示，配置必须
+  选择 `Null` 占位或 `TrailingOnly`/`Error` 策略（见 §4.5）。
 
-| 适配项 | JSON | MP |
+### 3.4 生成物的类型与命名
+
+- `__DencoDecode{Type}`：parser 状态 + slots + `on_event` / `finish`。
+- `__DencoEncode{Type}`：generator 状态 + 用户值引用 + `next` / `ack`。
+- 生成的 parser/generator 是 `pub` + `#[doc(hidden)]`，因为它们出现在用户类型
+  层 trait 的关联类型上。
+- 宏不再生成持有格式子 codec 的父机；子 codec 由格式产品机持有。
+
+### 3.5 产品机的生成（格式侧，一次）
+
+每个格式 crate 写一次泛型产品机：
+
+```rust
+pub struct JsonMessageDecoder<M: TrMessageDecoder> {
+    token: JsonTokenState,  // 格式相关
+    parser: M,              // 用户类型专属
+    total: usize,
+}
+
+impl<M: TrMessageDecoder> TrDecodeMachine for JsonMessageDecoder<M> { ... }
+```
+
+- 产品机对 `M` 泛型，不随用户类型增长；用户类型只提供 parser。
+- 产品机负责：用 `DecodeAction` 驱动 token 层、把 token 事件交给 parser、错误
+  rebase、`needed`、`total`。
+- 编码产品机对 `EncodeAction<'v>` / `EncodeAck` 做同样的事。
+
+## 4. 配置模型（第一版提案，待确认）
+
+配置分三层：类型级（宏属性）、message 级（运行时语义策略）、格式级（运行时
+语法/布局）。第一版只实现最小集合，但模型要能容纳后续扩展。
+
+### 4.1 布局（格式级）
+
+```rust
+pub enum StructLayout {
+    Array,    // 位置：无 key，按声明顺序
+    MapName,  // key = 字段名（字符串）
+    MapTag,   // key = 字段 tag（整数，可由字段名计算）
+    MapIndex, // key = 字段下标（整数）
+}
+```
+
+- JSON：`MapName`（对象）。
+- MP：`Array` / `MapName` / `MapTag` / `MapIndex` 都可能；由 `MpEncodeCtx` 的
+  预设选择。
+- parser 不关心 layout；token 层把 wire 上的 key 转成 `FieldKey`，位置模式转成
+  `FieldKey::Index(i)`。
+
+### 4.2 字段存在性与空容器
+
+```rust
+pub enum FieldPresence {
+    Required,
+    Optional, // Option<T> / #[denco(default)]
+    Skipped,  // #[denco(skip)]
+}
+
+pub enum OptionRepr {
+    Absent, // None 不写 key / 不占位置
+    Null,   // None 写显式 null/nil
+}
+
+pub enum CountPolicy {
+    Exact,  // 容器条目数必须等于字段数（全 Required）
+    Range,  // required_count ..= total_count
+    Ignore, // token 层不校验，parser 自己检查
+}
+
+pub enum HolePolicy {
+    TrailingOnly,     // 只允许尾部 Optional 缺失
+    NullPlaceholder,  // 缺失写 null 占位
+    Error,            // 直接拒绝
+}
+```
+
+- `allow_empty`：全 Optional / 全 Skipped / 零字段时，空 array/map 是否合法。
+  第一版可由宏根据 presence 推导，也允许配置覆盖。
+- `count` 只是 token 层的早期校验；`StructEnd` 时的 required 检查才是语义权威。
+- 空结构体 / 全 Optional：
+  - 编码：`present_count() == 0` → `WriteStructBegin { count: 0 }` + `WriteStructEnd`；
+  - 解码：`StructBegin { count: 0 }` + `StructEnd` → 填默认/None，Required 为空则
+    `Done`。
+- `OptionRepr::Null` 时字段仍然逐个出现，count = N；`Absent` 时空字段不占 count。
+- 位置模式 + `Absent` + 中间字段为 None：位置会错位；用 `HolePolicy` 限制：
+  - `TrailingOnly`：只允许尾部 Optional 缺失；
+  - `NullPlaceholder`：缺失写 null，占位；
+  - `Error`：直接拒绝。
+
+### 4.3 字段 key（类型级 + 格式级）
+
+- 类型级：每个字段在宏展开时确定规范名、别名列表、tag（默认由规范名计算，
+  可被 `#[denco(tag = ...)]` 覆盖）和下标。这些 key 全部放进 parser 的 schema。
+- 格式级：`StructLayout` 决定 wire 上用 name / tag / index 哪一种；token 层只
+  负责读/写对应类型的 key，不参与“哪个字段匹配哪个 key”的判断。
+- `MapTag`：tag 由宏计算并随 `EncodeAction` 带给 token 层；解码时 token 层读出
+  `u64`，parser 用它匹配。宏对同一结构体内的 tag 碰撞做编译期检查，碰撞则编译
+  错误（或配置改用 `MapIndex`）。
+- 别名：解码接受别名；编码写规范 key。
+- enum：后续用 `VariantKey`（variant name/tag）扩展同一套 key 模型；不在本轮。
+
+### 4.4 顺序、未知字段、重复字段（message 级）
+
+```rust
+pub enum OrderPolicy {
+    Fixed, // 必须按声明顺序；parser 校验期望下标
+    Any,   // 任意顺序；parser 用 seen 集合
+}
+
+pub enum UnknownPolicy {
+    Error,
+    Skip, // parser 返回 SkipValue；token 层跳过一个值
+}
+
+pub enum DuplicatePolicy {
+    Error,
+    First,
+    Last,
+}
+```
+
+- `OrderPolicy::Fixed` 在 map 布局下也可以实现（JSON 对象按固定顺序写/校验），
+  不是位置模式专属。
+- `UnknownPolicy::Skip` 需要 token 层具备“跳过一个任意值”的能力；第一版可以
+  只实现 `Error`，但原语和配置位保留。
+- 全 Optional + `Any` 时，parser 的 `StructEnd` 必须能接受任意子集；seen 集合
+  自然支持。
+
+### 4.5 配置归属
+
+第一版用一个统一的运行时配置对象，产品机把它同时交给 token 层和 parser：
+
+```rust
+pub struct MessageConfig {
+    pub layout: StructLayout,
+    pub count: CountPolicy,
+    pub allow_empty: bool,
+    pub positional_holes: HolePolicy,
+    pub option_repr: OptionRepr,
+    pub order: OrderPolicy,
+    pub unknown: UnknownPolicy,
+    pub duplicate: DuplicatePolicy,
+}
+```
+
+| 配置 | 归属 | 谁使用 |
 | --- | --- | --- |
-| `begin_struct` | 写/读 `{` / `}` 对 | 第一版只做位置模式：写/读 array 头，并校验条目数 == 字段数 |
-| `field_head` | 写/读 `, "name":`，解码校验名字 | 位置模式：0 字节的 no-op token |
-| `u64` | 现有 `U64Encoder` / `U64Decoder` | 现有 `U64Encoder` / `U64Decoder` |
-| `abs_str::String<Global>` | 现有 `StrEncoder` / `StrDecoder` + trivial `TrEncoder<T>`/`TrDecoder<T>` impl | 同左 |
-| `Vec<u8, Global>` | 现有 `BytesEncoder` / `BytesDecoder` + trivial impl | 同左 |
-| rebase | 调 `JsonEncodeError::rebase_` / `JsonDecodeError::rebase_` | 调 `MpEncodeError::rebase_` / `MpDecodeError::rebase_` |
+| 字段名 / 别名 / tag / presence / kind | 类型级（宏） | parser/generator |
+| `layout` | 格式级 | token 层 |
+| `count` / `allow_empty` | 格式级（可由类型推导） | token 层 + parser 校验 |
+| `option_repr` | message 级 | generator + token 层（null 写法） |
+| `order` / `unknown` / `duplicate` | message 级 | parser |
+| `positional_holes` | 格式级 | token 层/generator |
+| 字段 tag 计算 | 类型级（宏） | parser schema / `EncodeAction` |
 
-JSON 字段名只处理 UTF-8 标识符，不做 `\uXXXX` 转义；MP 位置模式由
-`MpEncodeCtx::positional()` / `MpEncodeCtx::named()`（解码侧对应）选择。JSON 解码
-按固定字段顺序校验名字，不做按名匹配/跳过未知字段。
+产品机由格式 crate 构造，它同时持有 token 层和 parser，两者拿到同一个
+`MessageConfig`（由格式 context 统一生成），避免 layout 与 key/option 配置不一致。
+各字段的“归属”只是说明谁读取它，不代表分成多个对象。
 
-## 8. 后果
+### 4.6 空 tuple / 全 Option 的 ack 序列
 
-- `abs_denco` 新增公共项：`en::{TrEncodable, TrEncodeCtx, TrEncodeValue}`、
-  `de::{TrDecodable, TrDecodeCtx, TrDecodeValue}`；现有基础 trait 不改。
-- 每个格式 crate 新增上下文类型与结构体 token machine（token machine 需要
-  `pub` 才能出现在关联类型上，用 `#[doc(hidden)]` 隐藏）。
-- derive 生成物按字段数线性增长；每个字段一个 Option 槽 + 一个 stage 分支，
-  没有递归 Visitor，也没有运行时分配。
-- 字段类型集合是闭集；新增类型要同时改 `TrEncodeCtx` / `TrDecodeCtx` 的 where
-  子句和格式 crate 的工厂 impl。
+这是配置影响状态机复杂度的关键例子：
 
-## 9. 待定
+- `Absent` + 全 None：
+  - encode：`WriteStructBegin { count: 0 }` → `WriteStructEnd`；没有字段 ack；
+  - decode：`StructBegin { count: 0 }` → `StructEnd` → 全填 None。
+- `Null` + 全 None：
+  - encode：count = N，每个字段写一个 null；N 个字段 ack；
+  - decode：每个字段先 `FieldKey` 再 `Value::Null`，parser 存 `Some(None)`。
+- 部分 Some：
+  - `Absent`：count = Some 的个数；encode 跳过 None 字段，ack 只对应写出的字段；
+  - `Null`：count = N；所有字段都写。
+- parser 的 `present_count()` / `next` 扫描负责这个差异；token 层只按 action
+  写/读。ack 数量由实际写出的字段决定，不由声明字段数决定。
 
-1. `enum`、`Option`、map、未知字段跳过、按名乱序匹配。
-2. arena / borrowing / 混合输出：字段类型需要 allocator 投影（例如
-   `String<&'a Arena>`），`TrDecodeCtx` 的闭集要按 allocator 参数化。
-3. 嵌套用户类型：`sub_ctx` 已预留；父机如何约束子类型的字段集合还没有结论
-   （可能需要在 `TrEncodable` / `TrDecodable` 上加一个字段集参数）。
-4. MP 命名 map 模式：MP format 层目前只有 array 头，没有 fixmap/map16/map32；
-   补上 map 头后，`FieldHead` 才能写/读 key 并校验。
-5. MP 长度不匹配错误：目前复用 `MpDecodeKind::InvalidTag`；专门的
-   `LengthMismatch` 种类留待公共错误枚举评审。
-6. `try_into_output` 在子机已 `Success` 后仍返回 `Err` 的契约破坏：当前生成代码
-   显式 `panic!`；若要去掉 panic，需要 ctx 提供 `contract_error` 之类的公共方法。
-7. JSON 空白、完整转义、`\uXXXX`；MP 的 str/bin 长度上限错误。
+## 5. 探针结果
 
-## 10. 实施记录（每步一个可审的小提交）
+`.tmp/derive_probe/event_sm_probe.rs`（未提交，gitignore）已经验证：
 
-1. `c08fe3c`：设计文档。
-2. `ce5519b`：`abs_denco` 新增 `TrEncodable` / `TrEncodeCtx` / `TrEncodeValue` 与
-   解码侧对应 trait；`abs_str` 变为必需依赖，`str_alloc` 保留为兼容 feature。
-3. `81206a1`：JSON 编码上下文 + 字面量/字段头 token machine + 字段类型薄包装；
-   4 个单元测试覆盖 1 字节窗口。
-4. `1b44923`：JSON 解码上下文 + 字面量/字段头 token machine + 字段类型薄包装；
-   8 个 JSON 单元测试通过。
-5. `798164a`：手写 `Sample` 状态机集成测试；JSON 1 字节往返、错误重定位、
-   同步/异步共用同一状态机（3 个测试）。
-6. `b64bf02`：MP 位置模式上下文（array 头 + no-op 字段头/尾）+ 6 个单元测试。
-7. `f8b5218`：`#[derive(Encode, Decode)]` 宏；JSON/MP 双格式 1 字节往返与错误
-   偏移测试（4 个测试）。
-8. `08ce2e3`：复用 JSON 测试的异步驱动，给宏生成物补 JSON/MP 异步往返测试
-   （共 5 个测试）。
+- Sample parser 的转移表：`StructBegin -> NeedField(id) -> U64 -> NeedField(name)
+  -> String -> NeedField(data) -> Bytes -> NeedStructEnd -> Done`；
+- 编码 generator 的动作序列；
+- 命名 / 位置两种 wire 布局；
+- 1 字节窗口编码/解码；
+- 同一产品机换 3/7 字节窗口、以及“窗口先入队再逐个 feed”的模拟异步来源；
+- token 错误重定位、parser 的 MessageError 定位、字段名不匹配。
 
-### 10.1 实施中的修正
+尚未验证：
 
-- **薄包装而不是二次 impl**：给 `StrEncoder` / `BytesEncoder` 再实现
-  `TrEncoder<String<Global>>` / `TrEncoder<Vec<u8, Global>>` 会让现有泛型测试
-  在 `str` 与 `String` 之间出现 E0283；改为在格式 ctx 里定义薄包装类型。
-- **MP 先做位置模式**：MP format 层没有 map 头；第一版用 array 头按字段顺序写值，
-  命名 map 模式留到 MP format 层补 map 头之后。
-- **生成代码的契约破坏**：子解码器 `Success` 后 `try_into_output` 仍失败时，
-  生成代码 `panic!`；这是内部契约破坏，不是格式错误。是否需要改成 ctx 提供的
-  错误构造，见 §9 第 6 条。
+- 真实 `abs_buff` 异步 driver（下一步）；
+- 全 Optional / 空 tuple；
+- `MapTag` / 字段 tag 计算；
+- `Any` 乱序 / 未知字段跳过 / 重复字段；
+- `OptionRepr::Null`；
+- 位置模式中间 Optional 洞。
 
-## 11. 验证结果（2026-12-04）
+## 6. 与现有代码的关系 / 迁移
 
-- `cargo test --workspace`：通过（含 `derive_sansio_` 的 5 个测试、
-  `json_denco/tests/derive_probe_.rs` 的 3 个测试）。
-- `cargo clippy --workspace --all-targets`：通过；仅保留 `abs_denco` 原有的
-  `abs_mm` 未使用依赖告警。
-- `cargo doc -p abs_denco -p json_denco -p mp_denco --no-deps`：通过。
-- `python3 ../format_use_imports.py --check abs_denco/src json_denco/src mp_denco/src`：
-  全部合规。
-- 1 字节窗口：JSON/MP 的编码与解码都通过；异步驱动同时覆盖手写 `Sample`
-  与宏生成物（JSON/MP 各一遍，异步字节与同步字节一致）。
+旧分支上的提交（单层 Packer/Reformer、`TrEncodeValue`/`TrDecodeValue`、
+`TrEncodeCtx`/`TrDecodeCtx`、薄包装）只作为探针保留，不作为最终 API。
+
+新方案需要：
+
+1. `abs_denco` 新增原语：`TokenKind`、`TokenEvent`、`DecodeAction`、`FieldKey`、
+   `Value`、`EncodeAction`、`EncodeAck`、`ValueRef`，以及 message 配置类型；
+2. `abs_denco` 新增用户类型层 trait：`TrMessageDecodable` /
+   `TrMessageDecoder`（名字待定）、`TrMessageEncodable` / `TrMessageEncoder`；
+3. 格式 crate 新增泛型产品机：`JsonMessageDecoder<M>` / `JsonMessageEncoder<M>`、
+   `MpMessageDecoder<M>` / `MpMessageEncoder<M>`，复用现有底层 codec；
+4. 宏只生成 parser/generator，不生成格式父机；
+5. 旧 ctx trait、`TrEncodeValue`/`TrDecodeValue`、薄包装删除或降为格式内部；
+6. driver 继续只接触产品机；同步/异步验收测试保留。
+
+## 7. 待定
+
+1. 原语命名与可见性：`TrMessage*` / `TrToken*` 的最终名字。
+2. `StructBegin { count }` 用 `Option<usize>` 还是拆成两种事件。
+3. 未知字段跳过的 token 层能力（`SkipValue`）；第一版是否只做 `Error`。
+4. `OptionRepr::Null` 的槽类型与 null token 的 kind。
+5. 位置模式中间 Optional 的 `HolePolicy` 默认值。
+6. tag 函数与碰撞检查的具体算法。
+7. enum / 嵌套用户类型：事件流扁平化 + parser 栈/子机；本轮不做，但原语要能
+   容纳 `VariantKey` 与嵌套 `StructBegin/StructEnd`。
+8. 真实 `abs_buff` 异步 driver 的产品机适配（`TrEncoder`/`TrDecoder` 的对象/
+   machine 分工）。
