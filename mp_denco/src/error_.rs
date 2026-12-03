@@ -2,10 +2,7 @@
 
 use core::fmt;
 
-use abs_denco::{
-    de::TrDecodeError,
-    en::TrEncodeError,
-};
+use abs_denco::{de::TrDecodeError, en::TrEncodeError};
 
 /// MessagePack 编码错误种类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,13 +33,15 @@ impl MpEncodeError {
         self.kind_
     }
 
-    /// 父状态机上抛子状态机错误时，把「父已写出的前缀」加到偏移上。
-    pub(crate) fn shift_(self, written: usize, sum: usize) -> Self {
-        MpEncodeError {
-            kind_: self.kind_,
-            written_: self.written_ + written,
-            sum_: self.sum_ + sum,
-        }
+    /// 父状态机接住子状态机错误时，把它重定位到父的输出坐标。
+    ///
+    /// 子错误的 `written_` 是本次 `feed` 写入子 `tx` 的字节数；父已经处理过的
+    /// 前缀由 `parent_written` / `parent_sum` 给出。子错误的 `sum_` 不再累加，
+    /// 因为父的累计量已经包含子状态机在之前 `feed` 中写出的字节。
+    pub(crate) fn rebase_(mut self, parent_written: usize, parent_sum: usize) -> Self {
+        self.sum_ = parent_sum + self.written_;
+        self.written_ += parent_written;
+        self
     }
 }
 
@@ -103,13 +102,15 @@ impl MpDecodeError {
         self.kind_
     }
 
-    /// 父状态机上抛子状态机错误时，把「父已消费的前缀」加到偏移上。
-    pub(crate) fn shift_(self, read: usize, sum: usize) -> Self {
-        MpDecodeError {
-            kind_: self.kind_,
-            read_: self.read_ + read,
-            sum_: self.sum_ + sum,
-        }
+    /// 父状态机接住子状态机错误时，把它重定位到父的输入坐标。
+    ///
+    /// 子错误的 `read_` 是本次 `feed` 从子 `rx` 消费的字节数；父已经处理过的
+    /// 前缀由 `parent_read` / `parent_sum` 给出。子错误的 `sum_` 不再累加，
+    /// 因为父的累计量已经包含子状态机在之前 `feed` 中消费的字节。
+    pub(crate) fn rebase_(mut self, parent_read: usize, parent_sum: usize) -> Self {
+        self.sum_ = parent_sum + self.read_;
+        self.read_ += parent_read;
+        self
     }
 }
 

@@ -4,6 +4,16 @@ use super::{error_::TrEncodeError, machine_::TrEncodeMachine};
 ///
 /// 编码器只提供状态机，不直接接触 IO，也不持有错误实例；同一 `T` 的不同
 /// 格式/策略对应不同的编码器具体类型（例如 `mp_denco` / `json_denco` 各自的类型）。
+///
+/// # allocator 约定
+///
+/// 基础类型的编码通常直接借用调用方的值，不需要分配。若某种格式在编码时需要
+/// 暂存（例如需要转义的字符串片段、数字格式化缓冲），编码器应把分配器作为类型
+/// 参数，并遵循与 [`TrDecoder`](crate::de::TrDecoder) 相同的三级约定：
+/// `&'alloc Arena` 优先、持有 `Arena` 其次、`Global` 兜底。
+///
+/// 暂存缓冲属于编码器/上下文，不属于状态机；状态机只推进状态，不拥有可增长的
+/// `Vec`。
 pub trait TrEncoder<T>
 where
     T: ?Sized,
@@ -15,7 +25,9 @@ where
     type Error: TrEncodeError;
 
     /// 与当前编码器绑定的状态机。
-    type Machine<'a>: TrEncodeMachine<Error = Self::Error> where Self: 'a;
+    type Machine<'a>: TrEncodeMachine<Error = Self::Error>
+    where
+        Self: 'a;
 
     /// 获取与当前编码器绑定的状态机。
     fn machine(&mut self) -> Self::Machine<'_>;

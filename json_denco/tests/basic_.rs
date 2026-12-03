@@ -1,6 +1,17 @@
 //! JSON 基础类型的编解码集成测试。
 
-use core::fmt;
+use core::{
+    alloc::{AllocError, Allocator, Layout},
+    fmt,
+    ptr::NonNull,
+};
+use std::{
+    alloc::Global,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use abs_denco::{
     de::{
@@ -10,13 +21,9 @@ use abs_denco::{
     en::{EncodeMachineStatus, TrEncodeError, TrEncodeMachine, TrEncoder},
 };
 use json_denco::{
-    de::{
-        BorrowingStrDecoder, BytesDecoder, StrDecoder, U64Decoder,
-        VecU64Decoder,
-    },
-    en::{
-        JsonBytesEncoder, JsonStrEncoder, U64Encoder, JsonVecU64Encoder,
-    },
+    JsonDecodeKind,
+    de::{BorrowingStrDecoder, BytesDecoder, StrDecoder, U64Decoder, VecU64Decoder},
+    en::{BytesEncoder, StrEncoder, U64Encoder, VecU64Encoder},
 };
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
@@ -86,10 +93,7 @@ where
     }
 }
 
-fn decode_from_slice_<D, T>(
-    mut decoder: D,
-    input: &[u8],
-) -> Result<D::Output, DriveError<D::Error>>
+fn decode_from_slice_<D, T>(mut decoder: D, input: &[u8]) -> Result<D::Output, DriveError<D::Error>>
 where
     D: TrDecoder<T>,
     T: ?Sized,
@@ -117,7 +121,9 @@ where
     };
     drop(machine);
     match outcome {
-        Ok(()) => decoder.try_into_output().map_err(|_| DriveError::Incomplete),
+        Ok(()) => decoder
+            .try_into_output()
+            .map_err(|_| DriveError::Incomplete),
         Err(err) => Err(err),
     }
 }
@@ -149,7 +155,9 @@ where
     };
     drop(machine);
     match outcome {
-        Ok(()) => decoder.try_into_output().map_err(|_| DriveError::Incomplete),
+        Ok(()) => decoder
+            .try_into_output()
+            .map_err(|_| DriveError::Incomplete),
         Err(err) => Err(err),
     }
 }
@@ -161,7 +169,7 @@ where
 /// 验证 `u64` 与 `Vec<u64>` 的编码/解码往返。
 /// Verify the `u64` and `Vec<u64>` encode/decode round trip.
 ///
-/// - 测试目标 / Goal：`JsonU64Encoder` / `JsonVecU64Encoder` 与对应 decoder
+/// - 测试目标 / Goal：`U64Encoder` / `VecU64Encoder` 与对应 decoder
 ///   能在现有 trait 下完成编解码。
 ///   / The encoders and decoders round-trip under the current traits.
 /// - 测试手段 / Method：编码 42 和 `[1, 2, 3]`，再分别解回。
@@ -175,15 +183,15 @@ fn round_trip_u64_and_vec_() {
     let encoded = encode_to_vec_(&mut encoder).unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(encoded.as_slice(), b"42");
     // 顶层 u64 的帧边界由调用方提供：这里用一个分隔符让状态机知道数字结束。
-    let decoded = decode_from_slice_(U64Decoder::new(), b"42 ")
-        .unwrap_or_else(|err| panic!("{err}"));
+    let decoded =
+        decode_from_slice_(U64Decoder::new(), b"42 ").unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(decoded, 42);
 
-    let mut encoder = JsonVecU64Encoder::new(&[1, 2, 3]);
+    let mut encoder = VecU64Encoder::new(&[1, 2, 3]);
     let encoded = encode_to_vec_(&mut encoder).unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(encoded.as_slice(), b"[1,2,3]");
-    let decoded = decode_from_slice_(VecU64Decoder::new(), &encoded)
-        .unwrap_or_else(|err| panic!("{err}"));
+    let decoded =
+        decode_from_slice_(VecU64Decoder::new(), &encoded).unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(decoded, vec![1, 2, 3]);
 }
 
@@ -200,25 +208,25 @@ fn round_trip_u64_and_vec_() {
 ///   equal the originals.
 #[test]
 fn round_trip_str_and_bytes_() {
-    let mut encoder = JsonStrEncoder::new("hello");
+    let mut encoder = StrEncoder::new("hello");
     let encoded = encode_to_vec_(&mut encoder).unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(encoded.as_slice(), b"\"hello\"");
-    let decoded = decode_from_slice_(StrDecoder::new(), &encoded)
-        .unwrap_or_else(|err| panic!("{err}"));
-    assert_eq!(decoded, "hello");
+    let decoded =
+        decode_from_slice_(StrDecoder::new(), &encoded).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(&*decoded, "hello");
 
-    let mut encoder = JsonBytesEncoder::new(&[1, 2, 3]);
+    let mut encoder = BytesEncoder::new(&[1, 2, 3]);
     let encoded = encode_to_vec_(&mut encoder).unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(encoded.as_slice(), b"[1,2,3]");
-    let decoded = decode_from_slice_(BytesDecoder::new(), &encoded)
-        .unwrap_or_else(|err| panic!("{err}"));
+    let decoded =
+        decode_from_slice_(BytesDecoder::new(), &encoded).unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(decoded, vec![1, 2, 3]);
 }
 
 /// 验证零拷贝字符串解码器直接借用输入。
 /// Verify the zero-copy string decoder borrows the input directly.
 ///
-/// - 测试目标 / Goal：`JsonBorrowingStrDecoder` 的 `&str` 指向输入缓冲。
+/// - 测试目标 / Goal：`BorrowingStrDecoder` 的 `&str` 指向输入缓冲。
 ///   / The borrowing decoder's `&str` points into the input buffer.
 /// - 测试手段 / Method：编码 `"hello"`，零拷贝解码并比较指针。
 ///   / Encode `"hello"`, decode with the borrowing decoder, and compare pointers.
@@ -226,7 +234,7 @@ fn round_trip_str_and_bytes_() {
 ///   / The output is `"hello"` and its pointer equals the body's start.
 #[test]
 fn zero_copy_str_borrows_input_() {
-    let mut encoder = JsonStrEncoder::new("hello");
+    let mut encoder = StrEncoder::new("hello");
     let encoded = encode_to_vec_(&mut encoder).unwrap_or_else(|err| panic!("{err}"));
     let decoded = decode_borrowing_(BorrowingStrDecoder::new(), &encoded)
         .unwrap_or_else(|err| panic!("{err}"));
@@ -250,13 +258,17 @@ fn zero_copy_str_borrows_input_() {
 ///   / `sum() == 3` and `written() == 3`.
 #[test]
 fn encode_error_reports_written_prefix_() {
-    let mut encoder = JsonStrEncoder::new("ab\u{1}");
+    let mut encoder = StrEncoder::new("ab\u{1}");
     let err = encode_to_vec_(&mut encoder).unwrap_err();
     let DriveError::Machine(err) = err else {
         panic!("期望状态机错误，得到 {err:?}");
     };
     assert_eq!(err.sum(), 3, "开引号 + `ab` 已经写出");
-    assert_eq!(err.written(), 0, "1 字节输出时，失败的那次 feed 没有写出字节");
+    assert_eq!(
+        err.written(),
+        0,
+        "1 字节输出时，失败的那次 feed 没有写出字节"
+    );
 }
 
 /// 验证解码错误携带失败偏移。
@@ -270,11 +282,143 @@ fn encode_error_reports_written_prefix_() {
 ///   / `read() == 19` and `sum() == 19`.
 #[test]
 fn decode_error_reports_offset_() {
-    let err = decode_from_slice_(U64Decoder::new(), b"18446744073709551616")
-        .unwrap_err();
+    let err = decode_from_slice_(U64Decoder::new(), b"18446744073709551616").unwrap_err();
     let DriveError::Machine(err) = err else {
         panic!("期望状态机错误，得到 {err:?}");
     };
     assert_eq!(err.read(), 0, "1 字节输入时，溢出字节是本段的第 0 个字节");
     assert_eq!(err.sum(), 19, "累计前 19 位是合法前缀");
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// allocator 覆盖
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 测试用计数分配器：转发到 `Global`，并统计分配次数。
+///
+/// A counting allocator for tests: forwards to `Global` and counts allocations.
+#[derive(Clone, Default)]
+struct CountingAlloc {
+    allocs_: Arc<AtomicUsize>,
+}
+
+impl CountingAlloc {
+    fn new_() -> Self {
+        Self::default()
+    }
+
+    fn handle_(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.allocs_)
+    }
+
+    fn count_(&self) -> usize {
+        self.allocs_.load(Ordering::Relaxed)
+    }
+}
+
+// SAFETY: `allocate` 直接转发到 `Global`，并在成功后只增加一个原子计数；
+// `deallocate` 把调用方保证合法的块原样交回 `Global`。
+unsafe impl Allocator for CountingAlloc {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        let block = Global.allocate(layout)?;
+        self.allocs_.fetch_add(1, Ordering::Relaxed);
+        Ok(block)
+    }
+
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        // SAFETY: 由 `Allocator` 契约保证 `ptr` 来自本分配器且尚未释放。
+        unsafe { Global.deallocate(ptr, layout) }
+    }
+}
+
+/// 验证借用 arena 的字符串解码器确实使用该分配器，且输出可以活过解码器。
+/// Verify the borrowing-arena string decoder uses the arena and outlives the
+/// decoder.
+///
+/// - 测试目标 / Goal：`StrDecoder::new_in(&arena)` 产出的 `String<&Arena>`
+///   使用 arena 分配，并且 decoder 被 `try_into_output` 消费后仍可使用。
+///   / The decoder allocates through the arena and the output remains usable
+///   after the decoder is consumed.
+/// - 测试手段 / Method：用 `CountingAlloc` 解码 `"hello"`，统计分配次数。
+///   / Decode `"hello"` with `CountingAlloc` and observe the allocation count.
+/// - 判定标准 / Criteria：解码值正确，且分配次数至少为 1。
+///   / The decoded text is correct and the allocation count is at least one.
+#[test]
+fn str_decoder_uses_borrowed_arena_() {
+    let arena = CountingAlloc::new_();
+    let decoded = decode_from_slice_(StrDecoder::new_in(&arena), b"\"hello\"")
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(&*decoded, "hello");
+    assert!(arena.count_() >= 1, "解码器必须通过调用方提供的 arena 分配");
+}
+
+/// 验证 `&mut Arena` 形式也能作为解码器的分配器。
+/// Verify the `&mut Arena` form works as a decoder allocator.
+///
+/// - 测试目标 / Goal：`StrDecoder::new_in(&mut arena)` 可编译，输出借用该 arena。
+///   / The decoder accepts `&mut arena` and the output borrows it.
+/// - 测试手段 / Method：解码 `"mutable"`，drop 输出后读取计数。
+///   / Decode `"mutable"`, drop the output, then read the counter.
+/// - 判定标准 / Criteria：解码值正确，结束可变借用后计数至少为 1。
+///   / The text is correct and the count is at least one after the borrow ends.
+#[test]
+fn str_decoder_uses_mutable_arena_() {
+    let mut arena = CountingAlloc::new_();
+    let counter = arena.handle_();
+    let decoded = decode_from_slice_(StrDecoder::new_in(&mut arena), b"\"mutable\"")
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(&*decoded, "mutable");
+    drop(decoded);
+    assert!(
+        counter.load(Ordering::Relaxed) >= 1,
+        "解码器必须通过 &mut arena 分配"
+    );
+}
+
+/// 验证持有式 allocator 的字节数组解码器使用该分配器。
+/// Verify the owned-allocator byte-array decoder uses that allocator.
+///
+/// - 测试目标 / Goal：`BytesDecoder::new_in(alloc)` 产出的 `Vec<u8, A>`
+///   使用传入的 allocator。
+///   / The output `Vec<u8, A>` uses the supplied allocator.
+/// - 测试手段 / Method：把 `CountingAlloc` 移入 decoder，解码 `[1,2,3]`，
+///   通过 `Arc` 句柄观察分配次数。
+///   / Move `CountingAlloc` into the decoder, decode `[1,2,3]`, and observe the
+///   count through an `Arc` handle.
+/// - 判定标准 / Criteria：字节内容正确，且分配次数至少为 1。
+///   / The bytes are correct and the allocation count is at least one.
+#[test]
+fn bytes_decoder_uses_owned_allocator_() {
+    let alloc = CountingAlloc::new_();
+    let counter = alloc.handle_();
+    let decoded = decode_from_slice_(BytesDecoder::new_in(alloc), b"[1,2,3]")
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(&decoded[..], &[1, 2, 3]);
+    assert!(
+        counter.load(Ordering::Relaxed) >= 1,
+        "解码器必须使用移入的 allocator 分配"
+    );
+}
+
+/// 验证数组元素跨多次 feed 后，子状态机错误使用绝对累计偏移。
+/// Verify a child machine error uses the absolute offset after multiple feeds.
+///
+/// - 测试目标 / Goal：`BytesDecoder` 的子 `u64` 在第 20 位溢出时，错误的
+///   `sum` 是绝对偏移，而不是把父累计与子累计重复相加。
+///   / When the child u64 overflows at digit 20, the error `sum` is absolute
+///   rather than double-counting parent and child totals.
+/// - 测试手段 / Method：用 1 字节窗口解码 `[18446744073709551616]`。
+///   / Decode `[18446744073709551616]` with a one-byte window.
+/// - 判定标准 / Criteria：种类为 `NumberOverflow`，`read() == 0`，`sum() == 20`
+///   （`[` 占 0，前 19 位合法数字占 1..=19，溢出位在 20）。
+///   / The kind is `NumberOverflow`, `read() == 0`, and `sum() == 20`.
+#[test]
+fn array_child_error_uses_absolute_offset_() {
+    let err = decode_from_slice_(BytesDecoder::new(), b"[18446744073709551616]").unwrap_err();
+    let DriveError::Machine(err) = err else {
+        panic!("期望状态机错误，得到 {err:?}");
+    };
+    assert_eq!(err.kind(), JsonDecodeKind::NumberOverflow);
+    assert_eq!(err.read(), 0, "溢出位是当前窗口的第 0 个字节");
+    assert_eq!(err.sum(), 20, "前 19 位合法数字 + `[` 共 20 字节");
 }

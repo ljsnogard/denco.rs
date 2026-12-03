@@ -1,0 +1,108 @@
+use abs_denco::de::{DecodeMachineStatus, TrBorrowingDecodeMachine, TrBorrowingDecoder};
+
+use crate::error_::{JsonDecodeError, JsonDecodeKind};
+
+/// `str` 的零拷贝 JSON 解码器。
+///
+/// 要求整条字符串在一次 `feed` 的稳定切片里出现，这样输出可以直接借用输入。
+/// 跨段字符串请用 owned 的 [`StrDecoder`](super::StrDecoder)。
+pub struct BorrowingStrDecoder<'buf> {
+    value_: Option<&'buf str>,
+    done_: bool,
+}
+
+impl<'buf> BorrowingStrDecoder<'buf> {
+    /// 构造一个空的零拷贝字符串解码器。
+    pub fn new() -> Self {
+        BorrowingStrDecoder {
+            value_: None,
+            done_: false,
+        }
+    }
+
+    fn feed_(&mut self, rx: &'buf [u8]) -> Result<DecodeMachineStatus, JsonDecodeError> {
+        let mut index = 0usize;
+        if rx.first() != Some(&b'"') {
+            return Err(JsonDecodeError::new_(JsonDecodeKind::InvalidSyntax, 0, 0));
+        }
+        index += 1;
+        let start = index;
+        loop {
+            match rx.get(index) {
+                None => {
+                    return Err(JsonDecodeError::new_(
+                        JsonDecodeKind::UnexpectedEof,
+                        rx.len(),
+                        rx.len(),
+                    ));
+                }
+                Some(&b'"') => {
+                    let text = core::str::from_utf8(&rx[start..index]).map_err(|_| {
+                        JsonDecodeError::new_(JsonDecodeKind::InvalidSyntax, index, index)
+                    })?;
+                    self.value_ = Some(text);
+                    self.done_ = true;
+                    return Ok(DecodeMachineStatus::Success {
+                        read: index + 1,
+                        sum: index + 1,
+                    });
+                }
+                Some(&b'\\') => {
+                    return Err(JsonDecodeError::new_(
+                        JsonDecodeKind::UnsupportedEscape,
+                        index,
+                        index,
+                    ));
+                }
+                Some(&byte) if byte < 0x20 => {
+                    return Err(JsonDecodeError::new_(
+                        JsonDecodeKind::InvalidSyntax,
+                        index,
+                        index,
+                    ));
+                }
+                Some(_) => index += 1,
+            }
+        }
+    }
+}
+
+impl Default for BorrowingStrDecoder<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// [`BorrowingStrDecoder`] 的 sans-io 状态机。
+pub struct BorrowingStrDecodeMachine<'a, 'buf> {
+    decoder_: &'a mut BorrowingStrDecoder<'buf>,
+}
+
+impl<'buf> TrBorrowingDecodeMachine<'buf> for BorrowingStrDecodeMachine<'_, 'buf> {
+    type Error = JsonDecodeError;
+
+    fn feed(&mut self, rx: &'buf [u8]) -> Result<DecodeMachineStatus, Self::Error> {
+        self.decoder_.feed_(rx)
+    }
+}
+
+impl<'buf> TrBorrowingDecoder<'buf, str> for BorrowingStrDecoder<'buf> {
+    type Error = JsonDecodeError;
+    type Machine<'a>
+        = BorrowingStrDecodeMachine<'a, 'buf>
+    where
+        Self: 'a;
+    type Output = &'buf str;
+
+    fn machine(&mut self) -> Self::Machine<'_> {
+        BorrowingStrDecodeMachine { decoder_: self }
+    }
+
+    fn try_into_output(self) -> Result<Self::Output, Self> {
+        if self.done_ {
+            self.value_.ok_or(self)
+        } else {
+            Err(self)
+        }
+    }
+}

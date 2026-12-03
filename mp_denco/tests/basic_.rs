@@ -1,6 +1,17 @@
 //! MessagePack 基础类型的编解码集成测试。
 
-use core::fmt;
+use core::{
+    alloc::{AllocError, Allocator, Layout},
+    fmt,
+    ptr::NonNull,
+};
+use std::{
+    alloc::Global,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
 
 use abs_denco::{
     de::{
@@ -11,8 +22,8 @@ use abs_denco::{
 };
 use mp_denco::{
     MpDecodeKind,
-    de::{MpBorrowingStrDecoder, MpBytesDecoder, MpStrDecoder, U64Decoder, MpVecU64Decoder},
-    en::{MpBytesEncoder, MpStrEncoder, MpU64Encoder, MpVecU64Encoder},
+    de::{BorrowingStrDecoder, BytesDecoder, StrDecoder, U64Decoder, VecU64Decoder},
+    en::{BytesEncoder, StrEncoder, U64Encoder, VecU64Encoder},
 };
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
@@ -82,10 +93,7 @@ where
     }
 }
 
-fn decode_from_slice_<D, T>(
-    mut decoder: D,
-    input: &[u8],
-) -> Result<D::Output, DriveError<D::Error>>
+fn decode_from_slice_<D, T>(mut decoder: D, input: &[u8]) -> Result<D::Output, DriveError<D::Error>>
 where
     D: TrDecoder<T>,
     T: ?Sized,
@@ -113,7 +121,9 @@ where
     };
     drop(machine);
     match outcome {
-        Ok(()) => decoder.try_into_output().map_err(|_| DriveError::Incomplete),
+        Ok(()) => decoder
+            .try_into_output()
+            .map_err(|_| DriveError::Incomplete),
         Err(err) => Err(err),
     }
 }
@@ -145,7 +155,9 @@ where
     };
     drop(machine);
     match outcome {
-        Ok(()) => decoder.try_into_output().map_err(|_| DriveError::Incomplete),
+        Ok(()) => decoder
+            .try_into_output()
+            .map_err(|_| DriveError::Incomplete),
         Err(err) => Err(err),
     }
 }
@@ -157,8 +169,8 @@ where
 /// 验证 `u64` 的整数 tag 选择与往返。
 /// Verify the integer tag selection and round trip for `u64`.
 ///
-/// - 测试目标 / Goal：`MpU64Encoder` 按值选择 positive fixint / uint8 / uint16 /
-///   uint32 / uint64，`MpU64Decoder` 能解回原值。
+/// - 测试目标 / Goal：`U64Encoder` 按值选择 positive fixint / uint8 / uint16 /
+///   uint32 / uint64，`U64Decoder` 能解回原值。
 ///   / The encoder picks the right integer tag and the decoder round-trips it.
 /// - 测试手段 / Method：表驱动编码 0、127、128、300、70000、
 ///   `0x1_0000_0000`、`u64::MAX`，比对字节并解码。
@@ -173,16 +185,22 @@ fn round_trip_u64_tags_() {
         (128, &[0xcc, 0x80]),
         (300, &[0xcd, 0x01, 0x2c]),
         (70_000, &[0xce, 0x00, 0x01, 0x11, 0x70]),
-        (0x1_0000_0000, &[0xcf, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]),
-        (u64::MAX, &[0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+        (
+            0x1_0000_0000,
+            &[0xcf, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00],
+        ),
+        (
+            u64::MAX,
+            &[0xcf, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff],
+        ),
     ];
 
     for (value, expected) in cases {
-        let mut encoder = MpU64Encoder::new(*value);
+        let mut encoder = U64Encoder::new(*value);
         let encoded = encode_to_vec_(&mut encoder).unwrap_or_else(|err| panic!("{err}"));
         assert_eq!(encoded.as_slice(), *expected, "值 {value} 的 tag 选择");
-        let decoded = decode_from_slice_(U64Decoder::new(), &encoded)
-            .unwrap_or_else(|err| panic!("{err}"));
+        let decoded =
+            decode_from_slice_(U64Decoder::new(), &encoded).unwrap_or_else(|err| panic!("{err}"));
         assert_eq!(decoded, *value);
     }
 }
@@ -200,32 +218,32 @@ fn round_trip_u64_tags_() {
 ///   decoded values equal the originals.
 #[test]
 fn round_trip_str_bin_and_array_() {
-    let mut encoder = MpStrEncoder::new("hello");
+    let mut encoder = StrEncoder::new("hello");
     let encoded = encode_to_vec_(&mut encoder).unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(encoded.as_slice(), b"\xa5hello");
-    let decoded = decode_from_slice_(MpStrDecoder::new(), &encoded)
-        .unwrap_or_else(|err| panic!("{err}"));
-    assert_eq!(decoded, "hello");
+    let decoded =
+        decode_from_slice_(StrDecoder::new(), &encoded).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(&*decoded, "hello");
 
-    let mut encoder = MpBytesEncoder::new(&[1, 2, 3]);
+    let mut encoder = BytesEncoder::new(&[1, 2, 3]);
     let encoded = encode_to_vec_(&mut encoder).unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(encoded.as_slice(), &[0xc4, 0x03, 1, 2, 3]);
-    let decoded = decode_from_slice_(MpBytesDecoder::new(), &encoded)
-        .unwrap_or_else(|err| panic!("{err}"));
+    let decoded =
+        decode_from_slice_(BytesDecoder::new(), &encoded).unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(decoded, vec![1, 2, 3]);
 
-    let mut encoder = MpVecU64Encoder::new(&[1, 2, 3]);
+    let mut encoder = VecU64Encoder::new(&[1, 2, 3]);
     let encoded = encode_to_vec_(&mut encoder).unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(encoded.as_slice(), &[0x93, 1, 2, 3]);
-    let decoded = decode_from_slice_(MpVecU64Decoder::new(), &encoded)
-        .unwrap_or_else(|err| panic!("{err}"));
+    let decoded =
+        decode_from_slice_(VecU64Decoder::new(), &encoded).unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(decoded, vec![1, 2, 3]);
 }
 
 /// 验证零拷贝字符串解码器直接借用输入。
 /// Verify the zero-copy string decoder borrows the input directly.
 ///
-/// - 测试目标 / Goal：`MpBorrowingStrDecoder` 的 `&str` 指向输入缓冲。
+/// - 测试目标 / Goal：`BorrowingStrDecoder` 的 `&str` 指向输入缓冲。
 ///   / The borrowing decoder's `&str` points into the input buffer.
 /// - 测试手段 / Method：编码 `"hello"`，零拷贝解码并比较指针。
 ///   / Encode `"hello"`, decode with the borrowing decoder, and compare pointers.
@@ -233,9 +251,9 @@ fn round_trip_str_bin_and_array_() {
 ///   / The output is `"hello"` and its pointer equals the body's start.
 #[test]
 fn zero_copy_str_borrows_input_() {
-    let mut encoder = MpStrEncoder::new("hello");
+    let mut encoder = StrEncoder::new("hello");
     let encoded = encode_to_vec_(&mut encoder).unwrap_or_else(|err| panic!("{err}"));
-    let decoded = decode_borrowing_(MpBorrowingStrDecoder::new(), &encoded)
+    let decoded = decode_borrowing_(BorrowingStrDecoder::new(), &encoded)
         .unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(decoded, "hello");
     assert_eq!(
@@ -270,11 +288,119 @@ fn decode_error_reports_offset_() {
     assert_eq!(err.kind(), MpDecodeKind::InvalidTag);
     assert_eq!(err.read(), 0);
 
-    let err = decode_from_slice_(MpStrDecoder::new(), &[0xa1, 0xff]).unwrap_err();
+    let err = decode_from_slice_(StrDecoder::new(), &[0xa1, 0xff]).unwrap_err();
     let DriveError::Machine(err) = err else {
         panic!("期望状态机错误，得到 {err:?}");
     };
     assert_eq!(err.kind(), MpDecodeKind::InvalidUtf8);
     assert_eq!(err.read(), 0, "非法字节是本段的第 0 个字节");
     assert_eq!(err.sum(), 1, "header 已经消费了 1 字节");
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// allocator 覆盖
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 测试用计数分配器：转发到 `Global`，并统计分配次数。
+///
+/// A counting allocator for tests: forwards to `Global` and counts allocations.
+#[derive(Clone, Default)]
+struct CountingAlloc {
+    allocs_: Arc<AtomicUsize>,
+}
+
+impl CountingAlloc {
+    fn new_() -> Self {
+        Self::default()
+    }
+
+    fn handle_(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.allocs_)
+    }
+
+    fn count_(&self) -> usize {
+        self.allocs_.load(Ordering::Relaxed)
+    }
+}
+
+// SAFETY: `allocate` 直接转发到 `Global`，并在成功后只增加一个原子计数；
+// `deallocate` 把调用方保证合法的块原样交回 `Global`。
+unsafe impl Allocator for CountingAlloc {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        let block = Global.allocate(layout)?;
+        self.allocs_.fetch_add(1, Ordering::Relaxed);
+        Ok(block)
+    }
+
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        // SAFETY: 由 `Allocator` 契约保证 `ptr` 来自本分配器且尚未释放。
+        unsafe { Global.deallocate(ptr, layout) }
+    }
+}
+
+/// 验证借用 arena 的 MessagePack 字符串解码器使用该 arena。
+/// Verify the borrowing-arena MessagePack string decoder uses the arena.
+///
+/// - 测试目标 / Goal：`StrDecoder::new_in(&arena)` 产出的 `String<&Arena>`
+///   通过 arena 分配。
+///   / The decoder allocates the output through the arena.
+/// - 测试手段 / Method：用 `CountingAlloc` 解码 fixstr `"hello"`，统计分配次数。
+///   / Decode the fixstr `"hello"` with `CountingAlloc` and observe the count.
+/// - 判定标准 / Criteria：解码值正确，且分配次数至少为 1。
+///   / The decoded text is correct and the allocation count is at least one.
+#[test]
+fn str_decoder_uses_borrowed_arena_() {
+    let arena = CountingAlloc::new_();
+    let decoded = decode_from_slice_(StrDecoder::new_in(&arena), b"\xa5hello")
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(&*decoded, "hello");
+    assert!(arena.count_() >= 1, "解码器必须通过调用方提供的 arena 分配");
+}
+
+/// 验证持有式 allocator 的 MessagePack 数组解码器使用该分配器。
+/// Verify the owned-allocator MessagePack array decoder uses that allocator.
+///
+/// - 测试目标 / Goal：`VecU64Decoder::new_in(alloc)` 产出的 `Vec<u64, A>`
+///   使用传入的 allocator。
+///   / The output `Vec<u64, A>` uses the supplied allocator.
+/// - 测试手段 / Method：把 `CountingAlloc` 移入 decoder，解码 `[1,2,3]`，
+///   通过 `Arc` 句柄观察分配次数。
+///   / Move `CountingAlloc` into the decoder, decode `[1,2,3]`, and observe the
+///   count through an `Arc` handle.
+/// - 判定标准 / Criteria：元素正确，且分配次数至少为 1。
+///   / The elements are correct and the allocation count is at least one.
+#[test]
+fn array_decoder_uses_owned_allocator_() {
+    let alloc = CountingAlloc::new_();
+    let counter = alloc.handle_();
+    let decoded = decode_from_slice_(VecU64Decoder::new_in(alloc), &[0x93, 1, 2, 3])
+        .unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(&decoded[..], &[1, 2, 3]);
+    assert!(
+        counter.load(Ordering::Relaxed) >= 1,
+        "解码器必须使用移入的 allocator 分配"
+    );
+}
+
+/// 验证数组第二个元素的非法 tag 使用绝对累计偏移。
+/// Verify an invalid tag in the second array element uses the absolute offset.
+///
+/// - 测试目标 / Goal：`VecU64Decoder` 的子 `u64` 在第二个元素上失败时，
+///   `sum` 是绝对偏移，父累计不会与子累计重复相加。
+///   / When the child u64 fails on the second element, `sum` is absolute and
+///   does not double-count parent and child totals.
+/// - 测试手段 / Method：解码 `[0x92, 0x01, 0xc1]`（fixarray 长度 2，
+///   第一个元素是 fixint，第二个是非法 tag）。
+///   / Decode `[0x92, 0x01, 0xc1]`.
+/// - 判定标准 / Criteria：种类为 `InvalidTag`，`read() == 0`，`sum() == 2`。
+///   / The kind is `InvalidTag`, `read() == 0`, and `sum() == 2`.
+#[test]
+fn array_child_error_uses_absolute_offset_() {
+    let err = decode_from_slice_(VecU64Decoder::new(), &[0x92, 0x01, 0xc1]).unwrap_err();
+    let DriveError::Machine(err) = err else {
+        panic!("期望状态机错误，得到 {err:?}");
+    };
+    assert_eq!(err.kind(), MpDecodeKind::InvalidTag);
+    assert_eq!(err.read(), 0);
+    assert_eq!(err.sum(), 2);
 }

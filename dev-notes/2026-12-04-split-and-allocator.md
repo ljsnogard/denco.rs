@@ -1,0 +1,133 @@
+# 基础类型拆分、命名与 allocator 三级约定
+
+**结论（2026-12-04）**：`json_denco` / `mp_denco` 已按 `en/`、`de/` 拆分到
+「一个基础类型一个文件」；公开的编码器/解码器/状态机类型不再带 `Json` / `Mp`
+前缀；需要分配输出的解码器改为 `A: Allocator = Global` 泛型，状态机退化为
+只持有解码器引用的薄视图。
+
+---
+
+## 1. 拆分结果
+
+```text
+json_denco/src/
+  en/{mod,u64_,str_,bytes_,vec_u64_,array_prefix_}.rs
+  de/{mod,u64_,str_,borrowing_str_,bytes_,vec_u64_,array_prefix_}.rs
+mp_denco/src/
+  en/{mod,u64_,str_,bytes_,vec_u64_,len_}.rs
+  de/{mod,u64_,str_,borrowing_str_,bytes_,vec_u64_,len_}.rs
+```
+
+约定：
+
+- `mod.rs` 只做 `mod` 声明与逐项 `pub use`，不存放逻辑，不使用 `*` 导出；
+- 每个 Rust 基础类型（`u64`、`str`、`[u8]`、`[u64]`）各自一个文件；
+- 同格式、同编码方向共享的小工具（JSON 数组前缀、MP 长度头、MP tag 读取）
+  放在下划线结尾的私有 helper 文件，不塞回类型文件；
+- 旧单体 `en.rs` / `de.rs`（以及 WIP 的 `en_.rs` / `de_.rs`）已删除，避免
+  “两个实现同时存在”的歧义。
+
+## 2. 命名
+
+| 角色 | 命名 | 例子 |
+| --- | --- | --- |
+| 公开编码器 | `XxxEncoder` | `U64Encoder`、`StrEncoder`、`BytesEncoder`、`VecU64Encoder` |
+| 公开解码器 | `XxxDecoder` | `U64Decoder`、`StrDecoder`、`BorrowingStrDecoder` |
+| 状态机视图 | `XxxEncodeMachine` / `XxxDecodeMachine` | `StrEncodeMachine`、`VecU64DecodeMachine` |
+| 内部阶段枚举 | `XxxStage` | `StrStage`、`ArrayStage`、`U64Stage` |
+| 错误 | 保留 `Json` / `Mp` 前缀 | `JsonDecodeError`、`MpEncodeKind` |
+
+关键点：
+
+1. **Machine 是薄视图**，不是“状态袋”。`StrDecodeMachine<'a, A>` 只持有
+   `&'a mut StrDecoder<A>`；字符串目标、长度头进度、已读字节数、子状态都在
+   decoder 里。
+2. **Machine 与 MachineState 不混用**。不再出现“叫 Machine 的 struct 其实是
+   状态数据”的情况；阶段数据统一叫 `...Stage`，机器只实现
+   `TrEncodeMachine` / `TrDecodeMachine`。
+3. 只有错误类型保留格式前缀，因为同名的 `JsonDecodeError` / `MpDecodeError`
+   需要跨 crate 区分；编码器/解码器由所在 crate 自证格式。
+
+## 3. allocator 三级约定
+
+### 3.1 形态
+
+需要分配输出的基础类型（`str`、`[u8]`、`[u64]`）统一写成：
+
+```rust
+pub struct StrDecoder<A: Allocator = Global> { value_: String<A>, .. }
+pub struct BytesDecoder<A: Allocator = Global> { values_: Vec<u8, A>, .. }
+```
+
+按“借用优先、持有其次、Global 兜底”支持三种构造：
+
+| 形态 | 构造 | 输出 | 生命周期 |
+| --- | --- | --- | --- |
+| 借用 arena | `StrDecoder::new_in(&arena)` | `String<&'arena A>` | 输出 ≤ arena |
+| 借用可变 arena | `StrDecoder::new_in(&mut arena)` | `String<&'arena mut A>` | 输出独占 arena |
+| 持有分配器 | `StrDecoder::new_in(alloc)` | `String<A>` | 输出拥有分配器句柄 |
+| 默认回退 | `StrDecoder::new()` | `String<Global>` | 普通堆分配 |
+
+`&'a A` / `&'a mut A` 的 `Allocator` 实现由标准库 blanket 提供；解码器不要求
+`A: Clone`，也不调用 `A::default()`。`A = Global` 只是类型参数默认值，不是
+隐藏分配路径。
+
+### 3.2 为什么不用 `AllocFor` / `Ctx`
+
+上一版指南曾计划用 `AllocFor<'a, A>` 从 `DecodeCtx` 投影 allocator。本轮改为
+直接使用 `core::alloc::Allocator`，原因是：
+
+1. 标准库已经提供 `&A` / `&mut A` 的 `Allocator` blanket，`&'a impl Allocator`
+   本身就是 arena 抽象，不需要再包一层投影 trait；
+2. 解码器是“一次消息一个对象”，allocator 属于对象类型，直接放进类型参数后
+   输出类型 `String<A>` / `Vec<u8, A>` 可以自然携带它，不需要 `Ctx` 贯穿机器；
+3. 三级回退可以用 `A = Global` 默认参数表达，构造点仍然只有 `new` /
+   `new_in`，调用方无需理解额外 trait；
+4. 机器只持 decoder 引用，allocator 不进入 `TrDecodeMachine` 签名，驱动不必
+   命名分配器类型。
+
+`AllocFor` 仍可能在未来的“用户类型/容器层”需要（例如一个结构体里混用多种
+分配器），但基础类型层不再引入它。
+
+### 3.3 机器与输出的所有权
+
+- decoder 拥有输出暂存：`String<A>`、`Vec<u8, A>`、`Vec<u64, A>`；
+- machine 只借 decoder，`feed` 时把 chunk 直接写入 decoder 的目标；
+- `try_into_output(self)` 一次性把目标移出；borrowing 解码器则移动
+  `Option<&'buf str>`；
+- 不再用无 allocator 的 `Vec<u8>` 作为中间缓冲；MP `str` 用
+  `Vec<u8, A>` 收集 body，读完用 `abs_str::String::from_utf8_in` 转成
+  `String<A>`，随后把 `String<A>` 交给输出。
+
+### 3.4 Encoder 侧
+
+当前基础类型编码器都直接借用调用方的值切片，或按数值逐位写出，不需要暂存
+缓冲，因此没有 allocator 参数。约定仍然成立：一旦某个格式在编码时需要可增长
+暂存（例如复杂转义/格式化缓冲），编码器按同一三级方式增加
+`A: Allocator = Global`，缓冲归编码器，不归 machine。
+
+## 4. 未决与后续
+
+1. **JSON owned `str`**：当前只接受 ASCII 正文，非 ASCII 按非法语法处理；
+   下一轮补完整 UTF-8 与 `\uXXXX` 转义，届时需要决定是边解析边写
+   `String<A>`，还是用 `Vec<u8, A>` + 最终校验。
+2. **Borrowing 解码器**：JSON/MP 的 `BorrowingStrDecoder` 仍要求整条字符串在
+   一次 `feed` 的稳定切片里出现；跨段零拷贝需要更复杂的契约，暂不做。
+3. **错误偏移**：子机器错误的 `shift_` 已改为 `rebase_`：父只重定位子错误本次
+   `feed` 的 `read` / `written`，不再重复累加子状态机的历史累计量；JSON 数组
+   溢出与 MP 数组非法 tag 已有绝对偏移回归测试。
+4. **`Vec<T, A>` 的默认构造**：`Default` 只对 `A: Default` 提供，避免为借用
+   arena 伪造默认值。
+5. **编码器暂存**：如果后续实现 JSON 转义输出缓冲，再引入
+   `EncodeBuffer<A>`，并把“缓冲属于 encoder”写进对应类型的文档。
+
+## 5. 验证
+
+- `cargo check --workspace --all-targets`：通过；
+- `cargo test --workspace`：通过（JSON 9 项、MP 7 项、abs_denco 2 项）；
+- `cargo clippy --workspace --all-targets`：无代码告警（仅 `abs_denco` 旧的
+  未使用依赖 manifest 告警）；
+- 集成测试用 `CountingAlloc` 覆盖 `&Arena`、`&mut Arena`、持有 `Arena` 三种
+  分配器形态，并断言分配次数 ≥ 1；
+- `format_use_imports.py --check` 对 `abs_denco` / `json_denco` / `mp_denco`
+  源码全部合规。

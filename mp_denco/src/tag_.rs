@@ -44,6 +44,3 @@ pub(crate) const WIDTH_8: u8 = 8;
 
 // -- 位运算 --
 pub(crate) const BITS_PER_BYTE: u32 = 8;
-pub(crate) const SHIFT_8: u32 = BITS_PER_BYTE;
-pub(crate) const SHIFT_16: u32 = BITS_PER_BYTE * 2;
-pub(crate) const SHIFT_24: u32 = BITS_PER_BYTE * 3;

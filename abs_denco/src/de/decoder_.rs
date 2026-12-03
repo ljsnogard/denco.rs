@@ -12,6 +12,30 @@ use super::{
 /// 的句柄。
 ///
 /// 需要输出直接借用输入缓存的零拷贝场景请用 [`TrBorrowingDecoder`]。
+///
+/// # allocator 约定
+///
+/// 具体解码器若需要为 `String` / `Vec` / 其它容器分配内存，应把分配器作为
+/// 类型参数，默认值取 `Global`：
+///
+/// ```text
+/// pub struct StrDecoder<A: Allocator = Global> { ... }
+/// ```
+///
+/// 按“借用优先、持有其次、Global 兜底”的顺序支持三种形态：
+///
+/// 1. `A = &'alloc Arena` 或 `&'alloc mut Arena`：解码器借用外部 arena，输出
+///    `String<&'alloc Arena>` / `String<&'alloc mut Arena>`，与 arena 同寿。
+///    这是流式/arena 场景的零额外分配形式；
+/// 2. `A = Arena`：解码器直接持有分配器句柄，输出 `String<A>`；适用于可移动、
+///    可共享的 arena 句柄（例如 bump 分配器的轻量句柄）；
+/// 3. `A = Global`：不提供 arena 时的默认回退。
+///
+/// 分配器属于**解码器类型**，不进入本 trait 的签名。驱动只通过
+/// [`Self::Output`](TrDecoder::Output) 使用结果，不需要命名分配器类型。
+///
+/// 解码器还拥有输出的暂存位置（例如字符串的 `String<A>`）；状态机只应持有
+/// 进度与必要的游标，不应在机器里另攒一份输出缓冲。
 pub trait TrDecoder<T>
 where
     T: ?Sized,
@@ -23,7 +47,9 @@ where
     type Error: TrDecodeError;
 
     /// 与当前解码器绑定的状态机。
-    type Machine<'a>: TrDecodeMachine<Error = Self::Error> where Self: 'a;
+    type Machine<'a>: TrDecodeMachine<Error = Self::Error>
+    where
+        Self: 'a;
 
     /// 解码结果；可以是 owned 值，也可以是借用 decoder 类型上声明的外部 arena。
     type Output: Borrow<T>;
@@ -39,7 +65,9 @@ where
     /// # Errors
     ///
     /// 状态机尚未到达 `Success` 时返回 `Err(self)`。
-    fn try_into_output(self) -> Result<Self::Output, Self> where Self: Sized;
+    fn try_into_output(self) -> Result<Self::Output, Self>
+    where
+        Self: Sized;
 }
 
 /// 零拷贝 sans-io 解码器。
@@ -72,5 +100,7 @@ where
     /// # Errors
     ///
     /// 状态机尚未到达 `Success` 时返回 `Err(self)`。
-    fn try_into_output(self) -> Result<Self::Output, Self> where Self: Sized;
+    fn try_into_output(self) -> Result<Self::Output, Self>
+    where
+        Self: Sized;
 }
