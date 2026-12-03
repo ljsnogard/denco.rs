@@ -10,6 +10,13 @@ use json_denco::{de::JsonDecodeCtx, en::JsonEncodeCtx};
 use mp_denco::{de::MpDecodeCtx, en::MpEncodeCtx};
 use std::{alloc::Global, vec::Vec};
 
+#[path = "../../json_denco/tests/support/mod.rs"]
+mod support;
+
+use abs_buff::{SliceBuffRead, SliceBuffWrite};
+use abs_cancel::NonCancellableToken;
+use support::{decode_async_, encode_async_};
+
 /// 派生宏测试用的用户类型：字段覆盖本轮闭集。
 #[derive(Debug, PartialEq, Eq, Encode, Decode)]
 struct Sample {
@@ -164,4 +171,76 @@ fn derive_mp_length_mismatch_is_rebased_() {
     let err =
         decode_1byte_(Sample::decode(MpDecodeCtx::new()), &bytes).expect_err("长度不匹配必须失败");
     assert_eq!(err.sum(), 1usize);
+}
+
+fn block_on_<F>(fut: F) -> F::Output
+where
+    F: core::future::Future,
+{
+    let mut fut = core::pin::pin!(fut);
+    let waker = core::task::Waker::noop();
+    let mut cx = core::task::Context::from_waker(waker);
+    for _ in 0..1024usize {
+        if let core::task::Poll::Ready(output) = fut.as_mut().poll(&mut cx) {
+            return output;
+        }
+    }
+    panic!("future 在 1024 次轮询内仍未就绪");
+}
+
+/// 验证派生宏生成的 JSON/MP 状态机同时服务同步与异步驱动。
+/// Verify the derived JSON/MP machines serve both sync and async drivers.
+///
+/// - 测试目标 / Goal：同一份派生代码不需要为异步复制；异步驱动只是换一个
+///   窗口来源。
+///   / The same derived code serves async drivers; only the window source changes.
+/// - 测试手段 / Method：同步 1 字节编码后，用 `SliceBuffWrite` /
+///   `SliceBuffRead` 异步再跑一遍 JSON 与 MP。
+///   / Encode with a 1-byte sync window, then run JSON and MP again through
+///   `SliceBuffWrite` / `SliceBuffRead`.
+/// - 判定标准 / Criteria：异步字节等于同步字节，异步解码结果等于原值。
+///   / Async bytes equal sync bytes and async decoding returns the original.
+#[test]
+fn derive_sync_async_share_machine_() {
+    let sample = sample_();
+    let sync_json = encode_1byte_(&mut Sample::encode(&sample, JsonEncodeCtx::new()));
+    let sync_mp = encode_1byte_(&mut Sample::encode(&sample, MpEncodeCtx::new()));
+
+    let mut json_encoder = Sample::encode(&sample, JsonEncodeCtx::new());
+    let mut json_buf = [0u8; 64usize];
+    let mut json_writer = SliceBuffWrite::new(&mut json_buf[..]);
+    let json_sum = block_on_(encode_async_(
+        &mut json_encoder,
+        &mut json_writer,
+        NonCancellableToken::new(),
+    ))
+    .unwrap_or_else(|err| panic!("{err:?}"));
+    assert_eq!(&json_buf[..json_sum], sync_json.as_slice());
+    let mut json_reader = SliceBuffRead::new(sync_json.as_slice());
+    let json_decoded = block_on_(decode_async_(
+        Sample::decode(JsonDecodeCtx::new()),
+        &mut json_reader,
+        NonCancellableToken::new(),
+    ))
+    .unwrap_or_else(|err| panic!("{err:?}"));
+    assert_eq!(json_decoded, sample);
+
+    let mut mp_encoder = Sample::encode(&sample, MpEncodeCtx::new());
+    let mut mp_buf = [0u8; 64usize];
+    let mut mp_writer = SliceBuffWrite::new(&mut mp_buf[..]);
+    let mp_sum = block_on_(encode_async_(
+        &mut mp_encoder,
+        &mut mp_writer,
+        NonCancellableToken::new(),
+    ))
+    .unwrap_or_else(|err| panic!("{err:?}"));
+    assert_eq!(&mp_buf[..mp_sum], sync_mp.as_slice());
+    let mut mp_reader = SliceBuffRead::new(sync_mp.as_slice());
+    let mp_decoded = block_on_(decode_async_(
+        Sample::decode(MpDecodeCtx::new()),
+        &mut mp_reader,
+        NonCancellableToken::new(),
+    ))
+    .unwrap_or_else(|err| panic!("{err:?}"));
+    assert_eq!(mp_decoded, sample);
 }
