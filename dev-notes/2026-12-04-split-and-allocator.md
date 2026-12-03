@@ -111,8 +111,10 @@ decoder 必然**不自持 arena**，但可以：
 
 模式 2 里 decoder 持有的 `String<&'a Arena>` / `Vec<u8, &'a Arena>` 就是
 「arena 给出的 handle」；它内部的指针指向 arena，decoder/输出都不拥有 arena
-本身。未来如果某个类型用 bumpalo `Box`、`&'a mut T` 作为 handle，也属于模式 2，
-只是 handle 的具体类型不同。
+本身。`allocator_api` 稳定后，`Box<T, &'a Arena>`（以及标准库容器带
+`&'a Arena` allocator 参数）也是现成的 handle；bumpalo 的 `Box<'a, T>`、
+`&'a mut T`、bumplist_alloc 的 `Box<'a, T>` 都只是同一模式的不同 handle
+形态。
 
 共同约定：
 
