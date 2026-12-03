@@ -11,8 +11,9 @@ use crate::{
     de::len_::{LenBytes, invalid_tag_, read_u8_, read_u16_, read_u32_, take_},
     error_::{MpDecodeError, MpDecodeKind, MpEncodeKind},
     tag_::{
-        BITS_PER_BYTE, FIXSTR_LEN_MASK, FIXSTR_MAX_LEN, TAG_FIXSTR_MAX, TAG_FIXSTR_MIN, TAG_LEN,
-        TAG_STR8, TAG_STR16, TAG_STR32, WIDTH_1, WIDTH_2, WIDTH_4,
+        BITS_PER_BYTE, FIXINT_MAX, FIXSTR_LEN_MASK, FIXSTR_MAX_LEN, TAG_FIXSTR_MAX,
+        TAG_FIXSTR_MIN, TAG_LEN, TAG_STR8, TAG_STR16, TAG_STR32, TAG_UINT8, TAG_UINT16,
+        TAG_UINT32, TAG_UINT64, WIDTH_0, WIDTH_1, WIDTH_2, WIDTH_4, WIDTH_8,
     },
 };
 
@@ -82,12 +83,51 @@ fn be_byte_(value: u32, pos: u8) -> u8 {
     (value >> (BITS_PER_BYTE * pos as u32)) as u8
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum U64Form {
+    Fix,
+    U8,
+    U16,
+    U32,
+    U64,
+}
+
+impl U64Form {
+    fn of_(value: u64) -> (Self, u8) {
+        if value <= FIXINT_MAX as u64 {
+            (Self::Fix, WIDTH_0)
+        } else if value <= u8::MAX as u64 {
+            (Self::U8, WIDTH_1)
+        } else if value <= u16::MAX as u64 {
+            (Self::U16, WIDTH_2)
+        } else if value <= u32::MAX as u64 {
+            (Self::U32, WIDTH_4)
+        } else {
+            (Self::U64, WIDTH_8)
+        }
+    }
+
+    fn tag_(self) -> u8 {
+        match self {
+            Self::Fix => 0,
+            Self::U8 => TAG_UINT8,
+            Self::U16 => TAG_UINT16,
+            Self::U32 => TAG_UINT32,
+            Self::U64 => TAG_UINT64,
+        }
+    }
+}
+
 /// MessagePack `str` 编码的 format 状态。
 pub(crate) struct EncodeFormat {
     len_: u32,
     kind_: StrKind,
     header_pos_: u8,
     error_: Option<MpEncodeKind>,
+    u64_value_: u64,
+    u64_form_: U64Form,
+    u64_width_: u8,
+    u64_written_: u8,
 }
 
 impl EncodeFormat {
@@ -97,7 +137,55 @@ impl EncodeFormat {
             kind_: StrKind::Fix,
             header_pos_: 0,
             error_: None,
+            u64_value_: 0,
+            u64_form_: U64Form::Fix,
+            u64_width_: WIDTH_0,
+            u64_written_: 0,
         }
+    }
+
+    /// 开始一个 `u64` token，选择 fixint/uint8/uint16/uint32/uint64。
+    pub(crate) fn begin_u64(&mut self, value: u64) {
+        let (form, width) = U64Form::of_(value);
+        self.u64_value_ = value;
+        self.u64_form_ = form;
+        self.u64_width_ = width;
+        self.u64_written_ = 0;
+    }
+
+    /// 继续写 `u64` token，返回本次写出的字节数。
+    pub(crate) fn write_u64(&mut self, tx: &mut [u8]) -> usize {
+        let total = TAG_LEN as usize + self.u64_width_ as usize;
+        let mut written = 0usize;
+        if self.u64_written_ == 0 {
+            if tx.is_empty() {
+                return 0;
+            }
+            tx[0] = if self.u64_form_ == U64Form::Fix {
+                self.u64_value_ as u8
+            } else {
+                self.u64_form_.tag_()
+            };
+            written = TAG_LEN as usize;
+            self.u64_written_ = TAG_LEN;
+        }
+        while (self.u64_written_ as usize) < total && written < tx.len() {
+            let payload_pos = self.u64_written_ as usize - TAG_LEN as usize;
+            let shift =
+                BITS_PER_BYTE * (self.u64_width_ as u32 - 1 - payload_pos as u32);
+            tx[written] = (self.u64_value_ >> shift) as u8;
+            written += 1;
+            self.u64_written_ += 1;
+        }
+        written
+    }
+
+    pub(crate) fn u64_done_(&self) -> bool {
+        self.u64_written_ as usize == TAG_LEN as usize + self.u64_width_ as usize
+    }
+
+    pub(crate) fn u64_needed_(&self) -> usize {
+        TAG_LEN as usize + self.u64_width_ as usize - self.u64_written_ as usize
     }
 
     /// 开始一个 `str` token；长度超出 32 位时记录错误。
@@ -161,7 +249,20 @@ pub(crate) enum StrScan {
     Done { read: usize, sum: usize },
 }
 
-/// MessagePack `str` 解码的 format 状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NumStage {
+    Tag,
+    Payload { width_: u8, pos_: u8 },
+    Done,
+}
+
+/// `u64` 解码的 format 进度。
+pub(crate) enum NumScan {
+    NeedMore { read: usize, needed: usize },
+    Done { read: usize, sum: usize },
+}
+
+/// MessagePack `str`/`u64` 解码的 format 状态。
 pub(crate) struct DecodeFormat {
     stage_: StrStage,
     len_: u32,
@@ -169,6 +270,10 @@ pub(crate) struct DecodeFormat {
     consumed_: usize,
     string_start_: usize,
     done_: bool,
+    num_value_: u64,
+    num_stage_: NumStage,
+    num_consumed_: usize,
+    num_done_: bool,
 }
 
 impl DecodeFormat {
@@ -180,11 +285,119 @@ impl DecodeFormat {
             consumed_: 0,
             string_start_: 0,
             done_: false,
+            num_value_: 0,
+            num_stage_: NumStage::Tag,
+            num_consumed_: 0,
+            num_done_: false,
         }
     }
 
     pub(crate) fn done_(&self) -> bool {
         self.done_
+    }
+
+    pub(crate) fn num_done_(&self) -> bool {
+        self.num_done_
+    }
+
+    pub(crate) fn num_value_(&self) -> u64 {
+        self.num_value_
+    }
+
+    /// 读取一个 MessagePack 无符号整数 token。
+    pub(crate) fn read_u64(
+        &mut self,
+        rx: &[u8],
+        base: usize,
+    ) -> Result<NumScan, MpDecodeError> {
+        let mut read = 0usize;
+        loop {
+            match self.num_stage_ {
+                NumStage::Tag => {
+                    let Some(&tag) = rx.get(read) else { break };
+                    match tag {
+                        tag if tag <= FIXINT_MAX => {
+                            self.num_value_ = tag as u64;
+                            read += TAG_LEN as usize;
+                            self.num_consumed_ += read;
+                            self.num_stage_ = NumStage::Done;
+                            self.num_done_ = true;
+                            return Ok(NumScan::Done {
+                                read,
+                                sum: base + self.num_consumed_,
+                            });
+                        }
+                        TAG_UINT8 => {
+                            read += TAG_LEN as usize;
+                            self.num_stage_ = NumStage::Payload {
+                                width_: WIDTH_1,
+                                pos_: 0,
+                            };
+                        }
+                        TAG_UINT16 => {
+                            read += TAG_LEN as usize;
+                            self.num_stage_ = NumStage::Payload {
+                                width_: WIDTH_2,
+                                pos_: 0,
+                            };
+                        }
+                        TAG_UINT32 => {
+                            read += TAG_LEN as usize;
+                            self.num_stage_ = NumStage::Payload {
+                                width_: WIDTH_4,
+                                pos_: 0,
+                            };
+                        }
+                        TAG_UINT64 => {
+                            read += TAG_LEN as usize;
+                            self.num_stage_ = NumStage::Payload {
+                                width_: WIDTH_8,
+                                pos_: 0,
+                            };
+                        }
+                        _ => {
+                            return Err(invalid_tag_(
+                                read,
+                                base + self.num_consumed_ + read,
+                            ));
+                        }
+                    }
+                }
+                NumStage::Payload { width_, pos_ } => {
+                    let mut pos = pos_;
+                    while pos < width_ {
+                        let Some(&byte) = rx.get(read) else { break };
+                        self.num_value_ = (self.num_value_ << BITS_PER_BYTE) | byte as u64;
+                        pos += 1;
+                        read += TAG_LEN as usize;
+                    }
+                    if pos == width_ {
+                        self.num_consumed_ += read;
+                        self.num_stage_ = NumStage::Done;
+                        self.num_done_ = true;
+                        return Ok(NumScan::Done {
+                            read,
+                            sum: base + self.num_consumed_,
+                        });
+                    }
+                    self.num_stage_ = NumStage::Payload { width_, pos_: pos };
+                    self.num_consumed_ += read;
+                    return Ok(NumScan::NeedMore {
+                        read,
+                        needed: (width_ - pos) as usize,
+                    });
+                }
+                NumStage::Done => {
+                    self.num_consumed_ += read;
+                    return Ok(NumScan::Done {
+                        read,
+                        sum: base + self.num_consumed_,
+                    });
+                }
+            }
+        }
+        self.num_consumed_ += read;
+        Ok(NumScan::NeedMore { read, needed: 1 })
     }
 
     /// sink 路径：把 body 字节写进 `out`，完成时校验 UTF-8。

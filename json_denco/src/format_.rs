@@ -17,6 +17,39 @@ use crate::error_::{JsonDecodeError, JsonDecodeKind, JsonEncodeKind};
 // 编码
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
+const POW10: [u64; 20] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+    10_000_000_000_000_000,
+    100_000_000_000_000_000,
+    1_000_000_000_000_000_000,
+    10_000_000_000_000_000_000,
+];
+
+fn digits_len_(value: u64) -> u8 {
+    let mut len = 1u8;
+    let mut rest = value;
+    while rest >= 10 {
+        rest /= 10;
+        len += 1;
+    }
+    len
+}
+
 /// 编码格式错误：只携带格式 kind 和本次调用已写出的字节数。
 pub(crate) struct EncodeFormatError {
     pub(crate) kind_: JsonEncodeKind,
@@ -31,6 +64,9 @@ pub(crate) struct EncodeFormat {
     pending_: [u8; 6usize],
     pending_len_: usize,
     pending_pos_: usize,
+    num_value_: u64,
+    num_len_: u8,
+    num_pos_: u8,
 }
 
 impl EncodeFormat {
@@ -39,7 +75,38 @@ impl EncodeFormat {
             pending_: [0u8; 6usize],
             pending_len_: 0,
             pending_pos_: 0,
+            num_value_: 0,
+            num_len_: 1,
+            num_pos_: 0,
         }
+    }
+
+    /// 开始一个十进制 `u64` token。
+    pub(crate) fn begin_u64(&mut self, value: u64) {
+        self.num_value_ = value;
+        self.num_len_ = digits_len_(value);
+        self.num_pos_ = 0;
+    }
+
+    /// 继续写 `u64` token 的数字，返回本次写出的字节数。
+    pub(crate) fn write_u64(&mut self, tx: &mut [u8]) -> usize {
+        let mut written = 0usize;
+        while (self.num_pos_ as usize) < (self.num_len_ as usize) && written < tx.len() {
+            let exponent = self.num_len_ - 1 - self.num_pos_;
+            let digit = (self.num_value_ / POW10[exponent as usize]) % 10;
+            tx[written] = b'0' + digit as u8;
+            written += 1;
+            self.num_pos_ += 1;
+        }
+        written
+    }
+
+    pub(crate) fn u64_done_(&self) -> bool {
+        self.num_pos_ == self.num_len_
+    }
+
+    pub(crate) fn u64_needed_(&self) -> usize {
+        (self.num_len_ - self.num_pos_) as usize
     }
 
     /// 写出 JSON 字符串的开引号；返回写出字节数。
@@ -141,12 +208,29 @@ pub(crate) enum StrScan {
     Done { read: usize, sum: usize },
 }
 
-/// JSON 字符串解码的 format 状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NumStage {
+    Start,
+    Digits,
+    Done,
+}
+
+/// `u64` 解码的 format 进度。
+pub(crate) enum NumScan {
+    NeedMore { read: usize, needed: usize },
+    Done { read: usize, sum: usize },
+}
+
+/// JSON 字符串/数字解码的 format 状态。
 pub(crate) struct DecodeFormat {
     stage_: StrStage,
     consumed_: usize,
     string_start_: usize,
     done_: bool,
+    num_value_: u64,
+    num_stage_: NumStage,
+    num_consumed_: usize,
+    num_done_: bool,
 }
 
 impl DecodeFormat {
@@ -156,11 +240,82 @@ impl DecodeFormat {
             consumed_: 0,
             string_start_: 0,
             done_: false,
+            num_value_: 0,
+            num_stage_: NumStage::Start,
+            num_consumed_: 0,
+            num_done_: false,
         }
     }
 
     pub(crate) fn done_(&self) -> bool {
         self.done_
+    }
+
+    pub(crate) fn num_done_(&self) -> bool {
+        self.num_done_
+    }
+
+    pub(crate) fn num_value_(&self) -> u64 {
+        self.num_value_
+    }
+
+    /// 读取一个十进制 `u64` token。
+    pub(crate) fn read_u64(&mut self, rx: &[u8], base: usize) -> Result<NumScan, JsonDecodeError> {
+        let mut read = 0usize;
+        loop {
+            match self.num_stage_ {
+                NumStage::Start => match rx.get(read) {
+                    Some(&byte) if byte.is_ascii_digit() => {
+                        self.num_stage_ = NumStage::Digits;
+                    }
+                    Some(_) => {
+                        return Err(JsonDecodeError::new_(
+                            JsonDecodeKind::InvalidSyntax,
+                            read,
+                            base + self.num_consumed_ + read,
+                        ));
+                    }
+                    None => break,
+                },
+                NumStage::Digits => match rx.get(read) {
+                    Some(&byte) if byte.is_ascii_digit() => {
+                        let digit = (byte - b'0') as u64;
+                        let Some(next) = self
+                            .num_value_
+                            .checked_mul(10)
+                            .and_then(|current| current.checked_add(digit))
+                        else {
+                            return Err(JsonDecodeError::new_(
+                                JsonDecodeKind::NumberOverflow,
+                                read,
+                                base + self.num_consumed_ + read,
+                            ));
+                        };
+                        self.num_value_ = next;
+                        read += 1;
+                    }
+                    Some(_) => {
+                        self.num_consumed_ += read;
+                        self.num_stage_ = NumStage::Done;
+                        self.num_done_ = true;
+                        return Ok(NumScan::Done {
+                            read,
+                            sum: base + self.num_consumed_,
+                        });
+                    }
+                    None => break,
+                },
+                NumStage::Done => {
+                    self.num_consumed_ += read;
+                    return Ok(NumScan::Done {
+                        read,
+                        sum: base + self.num_consumed_,
+                    });
+                }
+            }
+        }
+        self.num_consumed_ += read;
+        Ok(NumScan::NeedMore { read, needed: 1 })
     }
 
     /// sink 路径：把反转义后的字节写进 `out`。

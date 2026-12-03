@@ -2,7 +2,7 @@ use abs_denco::en::{EncodeMachineStatus, TrEncodeMachine, TrEncoder};
 
 use super::{
     len_::{be_byte_, checked_len_},
-    u64_::{U64EncodeMachine, U64EncodeState},
+    u64_::U64Encoder,
 };
 use crate::{
     error_::{MpEncodeError, MpEncodeKind},
@@ -73,7 +73,7 @@ struct VecU64EncodeState<'v> {
     header_pos_: u8,
     index_: usize,
     stage_: ArrayStage,
-    child_: Option<U64EncodeState>,
+    child_: Option<U64Encoder>,
     error_: Option<MpEncodeKind>,
     total_: usize,
 }
@@ -158,11 +158,11 @@ impl TrEncodeMachine for VecU64EncodeMachine<'_, '_> {
                         continue;
                     }
                     if state.child_.is_none() {
-                        state.child_ = Some(U64EncodeState::new_(state.values_[state.index_]));
+                        state.child_ = Some(U64Encoder::new(state.values_[state.index_]));
                     }
                     let outcome = match state.child_.as_mut() {
                         Some(child) => {
-                            let mut machine = U64EncodeMachine { state_: child };
+                            let mut machine = child.machine();
                             machine.feed(&mut tx[written..])
                         }
                         None => break,

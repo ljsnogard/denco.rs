@@ -2,7 +2,7 @@ use abs_denco::en::{EncodeMachineStatus, TrEncodeMachine, TrEncoder};
 
 use super::{
     array_prefix_::{ArrayStage, advance_prefix_},
-    u64_::{U64EncodeMachine, U64EncodeState},
+    u64_::U64Encoder,
 };
 use crate::error_::JsonEncodeError;
 
@@ -11,7 +11,7 @@ struct BytesEncodeState<'v> {
     values_: &'v [u8],
     index_: usize,
     stage_: ArrayStage,
-    child_: Option<U64EncodeState>,
+    child_: Option<U64Encoder>,
     total_: usize,
 }
 
@@ -62,11 +62,11 @@ impl TrEncodeMachine for BytesEncodeMachine<'_, '_> {
                 ArrayStage::Element => {
                     if state.child_.is_none() {
                         let value = state.values_[state.index_] as u64;
-                        state.child_ = Some(U64EncodeState::new_(value));
+                        state.child_ = Some(U64Encoder::new(value));
                     }
                     let outcome = match state.child_.as_mut() {
                         Some(child) => {
-                            let mut machine = U64EncodeMachine { state_: child };
+                            let mut machine = child.machine();
                             machine.feed(&mut tx[written..])
                         }
                         None => break,

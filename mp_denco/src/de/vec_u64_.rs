@@ -5,7 +5,7 @@ use abs_denco::de::{DecodeMachineStatus, TrDecodeMachine, TrDecoder};
 
 use super::{
     len_::{LenBytes, invalid_tag_},
-    u64_::{U64DecodeMachine, U64DecodeState},
+    u64_::U64Decoder,
 };
 use crate::{
     error_::MpDecodeError,
@@ -28,7 +28,7 @@ struct VecU64DecodeState {
     stage_: ArrayStage,
     len_: u32,
     index_: usize,
-    child_: Option<U64DecodeState>,
+    child_: Option<U64Decoder>,
     total_: usize,
 }
 
@@ -167,11 +167,11 @@ impl<A: Allocator> TrDecodeMachine for VecU64DecodeMachine<'_, A> {
                         });
                     }
                     if state.child_.is_none() {
-                        state.child_ = Some(U64DecodeState::new_());
+                        state.child_ = Some(U64Decoder::new());
                     }
                     let outcome = match state.child_.as_mut() {
                         Some(child) => {
-                            let mut machine = U64DecodeMachine { state_: child };
+                            let mut machine = child.machine();
                             machine.feed(&rx[read..])
                         }
                         None => break,
@@ -189,10 +189,11 @@ impl<A: Allocator> TrDecodeMachine for VecU64DecodeMachine<'_, A> {
                         }
                         Ok(DecodeMachineStatus::Success { read: r, sum: _ }) => {
                             read += r;
-                            let value = match state.child_.take() {
-                                Some(child) => child.value_(),
-                                None => 0,
-                            };
+                            let value = state
+                                .child_
+                                .take()
+                                .and_then(|child| child.try_into_output().ok())
+                                .unwrap_or(0);
                             values.push(value);
                             state.index_ += 1;
                         }

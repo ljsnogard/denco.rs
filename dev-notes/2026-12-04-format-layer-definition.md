@@ -384,33 +384,39 @@ encoder/decoder 类型自证；真正需要 token 契约时，直接在具体格
 2. 如果未来做模型 B，是否只做「结构层泛型化」，而不是叶子类型跨格式复用？
 
 
-## 10. 第一轮实施记录（2026-12-04）
+## 10. 实施记录（2026-12-04）
 
-本轮已按模型 A 落地 **字符串 token** 的 format-layer，先验证 span/sink 两条路径。
+本轮已按模型 A 落地 **字符串 token** 的 format-layer（span/sink 两条路径），并继续把
+`u64` token 迁入 format-layer。
 
 ### 10.1 新增模块
 
 - `json_denco::format_`
   - `EncodeFormat`：JSON 字符串开闭引号、`\n`/`\t`/`\"`/`\\` 转义、输出不足时的
-    pending 小 scratch；
-  - `DecodeFormat`：sink 路径 `read_str_into`（反转义 + UTF-8 校验）与 span 路径
-    `read_str_span`（无转义 + 稳定输入）。
+    pending 小 scratch；`u64` 十进制 token 的逐位写出；
+  - `DecodeFormat`：sink 路径 `read_str_into`（反转义 + UTF-8 校验）、span 路径
+    `read_str_span`（无转义 + 稳定输入），以及 `u64` 十进制扫描/溢出判定。
 - `mp_denco::format_`
   - `EncodeFormat`：fixstr/str8/str16/str32 长度头选择与增量写出；
-  - `DecodeFormat`：sink 路径 `read_str_into`（长度头 + body + UTF-8 校验）与
-    span 路径 `read_str_span`。
+    `u64` 的 fixint/uint8/16/32/64 tag/payload 选择与增量写出；
+  - `DecodeFormat`：sink 路径 `read_str_into`（长度头 + body + UTF-8 校验）、
+    span 路径 `read_str_span`，以及 `u64` tag/payload 扫描。
 
 两个模块都是 `pub(crate)`：本轮先把边界跑通，不承诺公共 API。
 
 ### 10.2 与现有类型机器的接线
 
-- `json_denco::en::StrEncoder` / `mp_denco::en::StrEncoder` 各持有一个
-  `format_: EncodeFormat`；machine 同时借用输入状态与 format 状态。
-- `json_denco::de::StrDecoder` / `mp_denco::de::StrDecoder` 各持有一个
-  `format_: DecodeFormat`；sink 目标仍是 decoder 自己的 `Vec<u8, A>`。
+- `json_denco::en::StrEncoder` / `mp_denco::en::StrEncoder` / 各自的
+  `U64Encoder` 都持有一个 `format_: EncodeFormat`；machine 同时借用输入状态与
+  format 状态。
+- `json_denco::de::StrDecoder` / `mp_denco::de::StrDecoder` / 各自的
+  `U64Decoder` 都持有一个 `format_: DecodeFormat`；sink 目标仍是 decoder 自己的
+  `Vec<u8, A>`。
 - `BorrowingStrDecoder` 走 `read_str_span`，不分配新目标。
-- 长度头、引号、转义、UTF-8 校验从类型机器/decoder 移入 format 模块；类型机器
-  只保留 `pos`、`stage`、`total` 等进度。
+- 长度头、引号、转义、UTF-8 校验、数字格式化/扫描从类型机器/decoder 移入
+  format 模块；类型机器只保留 `pos`、`stage`、`total` 等进度。
+- 数组父状态现在持有子 `U64Encoder` / `U64Decoder`，子对象各自带 format
+  状态；父机器通过子 `machine()` 反复推进子状态机。
 
 ### 10.3 已验证
 
@@ -424,8 +430,8 @@ encoder/decoder 类型自证；真正需要 token 契约时，直接在具体格
 
 ### 10.4 本轮未覆盖
 
-- `u64` / `[u8]` / `[u64]` 的 token 逻辑仍在各自机器里；下一步再把数组头、数字
-  格式、数字表示选择移入 format 层。
+- `u64` token 已迁入 format-layer；JSON/MP 的数组 header、JSON 的 `[`/`,`/`]`、
+  MP 的 fixarray/array16/array32、MP `bin` header 仍在各自类型机器里，下一次继续。
 - pretty/compact、字段模式、数字/字节数组表示策略尚未进入 `FormatCtx`。
 - JSON `\uXXXX`、代理对、完整 JSON 空白/数字语法尚未实现。
 - 跨窗口的 JSON span 路径仍不支持：borrowing decoder 仍要求整条字符串在一次
