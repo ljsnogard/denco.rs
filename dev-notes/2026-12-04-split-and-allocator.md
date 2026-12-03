@@ -160,7 +160,7 @@ body，读完用 `abs_str::String::from_utf8_in` 转成 `String<A>`，再把
 ## 5. 验证
 
 - `cargo check --workspace --all-targets`：通过；
-- `cargo test --workspace`：通过（JSON 19 项、MP 14 项、abs_denco 2 项）；
+- `cargo test --workspace`：通过（JSON 22 项、MP 17 项、abs_denco 2 项）；
 - `cargo clippy --workspace --all-targets`：无代码告警（仅 `abs_denco` 旧的
   未使用依赖 manifest 告警）；
 - 集成测试用 `CountingAlloc` 覆盖 `&Arena`、`&mut Arena`、持有 `Arena` 三种

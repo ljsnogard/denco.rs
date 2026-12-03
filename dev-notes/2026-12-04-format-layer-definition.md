@@ -427,7 +427,7 @@ encoder/decoder 类型自证；真正需要 token 契约时，直接在具体格
 - MP `str` 的 fixstr/str8/str16/str32 头选择仍通过既有测试；
 - 同步/异步驱动不需要任何修改，`sansio_` 测试仍通过。
 
-测试数量：JSON 15 basic + 4 sansio，MP 10 basic + 4 sansio，abs_denco 2。
+测试数量：JSON 15 basic + 4 sansio + 3 async_runtime，MP 10 basic + 4 sansio + 3 async_runtime，abs_denco 2。
 
 ### 10.4 本轮未覆盖
 
@@ -485,3 +485,52 @@ encoder/decoder 类型自证；真正需要 token 契约时，直接在具体格
 跨窗口 span 契约已经验证：borrowing decoder 明确拒绝跨窗口，owned/arena sink
 路径正常处理跨窗口。将来若要“跨窗口且零拷贝”，需要 arena/累积缓冲方案，不能
 伪装成输入借用。
+
+
+## 12. 真实异步运行时下的背压/取消测试（2026-12-04）
+
+### 12.1 设备与驱动
+
+测试使用 `tokio::io::duplex(capacity)` 作为真实异步设备：
+
+- 写端经 `buffex_tokio_adapt::BuffWrite`（环 4 KiB）适配成 `TrBuffWrite<u8>`；
+- 读端经 `BuffRead` 适配成 `TrBuffRead<u8>`；
+- 驱动仍是 `tests/support/mod.rs` 中的 `encode_async_` /
+  `decode_async_`，与 `sansio_.rs` 使用同一套 machine/format-layer；
+- 取消令牌来自 `cantok_rs::CancellationSource`，通过
+  `may_cancel_with` 进入 `read_async` / `write_async`。
+
+### 12.2 背压
+
+`duplex(32)` + 4 KiB 环 + 64 KiB 字符串：
+
+- 写端环很快被填满，`write_async` 因 duplex 容量有限而挂起；
+- 读端同时解码，设备排空后写端被唤醒；
+- 最终编码字节数正确（JSON 64 KiB + 2，MP 64 KiB + 5 的 str32 头），
+  解码文本等于原字符串；
+- 全程在 5 秒超时内完成。
+
+这验证了背压不是“死循环/空转”，而是真正的异步等待与恢复。
+
+### 12.3 取消
+
+两个取消用例：
+
+1. **写端背压等待时取消**：duplex 容量 16、无人读取，编码 1 MiB 字符串；
+   20ms 后取消，编码 future 返回 `Err`，不永久 park；
+2. **读端等待时取消**：duplex 保持打开但不发送数据，20ms 后取消解码，
+   解码 future 返回 `Err`。
+
+取消错误经驱动包装为 `DriveError::Io(..)`（设备错误标签由
+`abs_buff`/适配器给出）；测试只断言 `is_err()` 与超时，不依赖具体错误文本。
+两个用例都在 5 秒超时内返回。
+
+### 12.4 覆盖
+
+- JSON 与 MP 各 3 个 async_runtime 测试：
+  - `duplex_backpressure_roundtrip_`
+  - `encode_cancel_under_backpressure_`
+  - `decode_cancel_while_waiting_`
+- 所有测试使用 `#[tokio::test(flavor = "current_thread")]`，不依赖多线程调度；
+- 测试文件：`json_denco/tests/async_runtime_.rs`、`mp_denco/tests/async_runtime_.rs`，
+  共用驱动在各自 `tests/support/mod.rs`。
