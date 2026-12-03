@@ -23,7 +23,7 @@
    encoder/decoder 持有。
 
 **修订记录**：第一轮基于「decoder 可复用」建议 `take_output(&mut self)` 和自由
-泛型 `F`；第二轮澄清轻量一次性对象后废弃了这两条；本轮进一步发现「单 `'de` 同时
+泛型 `F`；第二轮澄清轻量一次性对象后废弃了这两条；第三轮讨论进一步发现「单 `'de` 同时
 承担 feed 与输出」会把 ring 场景卡死（E0621/E0499），因此改为「通用 trait + 零拷贝
 trait」两个入口。旧结论均已在正文标注废弃原因。
 
@@ -289,7 +289,7 @@ struct ArenaStrDecoder<'alloc>;    // Output = &'alloc str（impl 要求 'alloc:
 ```
 
 **结果**：编译运行通过。证明同一 `T`/格式下多 decoder 类型与统一 trait 兼容。
-（注：本轮已把单 `'de` 形状改成「通用 trait + 零拷贝 trait」，见 §四。）
+（注：当前设计已把单 `'de` 形状改成「通用 trait + 零拷贝 trait」，见 §四。）
 
 ### 6.2 `borrowed_stream_fail.rs`：零拷贝 + 局部读缓冲
 

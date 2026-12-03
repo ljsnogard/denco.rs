@@ -45,7 +45,7 @@ FormatDecode:
   skip_ws（文本格式）
 ```
 
-注意：这组方法只是**候选形状**，不是本轮最终 API。关键是它们都是 token 级操作，
+注意：这组方法只是**候选形状**，不是最终 API。关键是它们都是 token 级操作，
 不涉及 `T`、字段遍历、IO 或 allocator。
 
 ### 2.2 具体类型：每个格式一个实现
@@ -352,185 +352,52 @@ encoder/decoder 类型自证；真正需要 token 契约时，直接在具体格
 `FormatCtx`（模型 A）。如果未来真的需要跨格式共享，再加真正的 token trait，
 不要先留一个空 marker。
 
-## 8. 对下一轮 probe 的影响
+## 8. 已确定的契约
 
-下一轮不应该先假设 TokenBuf 存在，而应该：
+### 8.1 格式层的落点
 
-1. 用模型 A 为 JSON 和 MP 各写一个最小 `FormatCtx`；
-2. 让现有 `u64` / `str` / `[u8]` / `[u64]` machine 改成调用 format 方法；
-3. 验证：
-   - 1 字节窗口仍可推进；
-   - 无转义 JSON 字符串可返回 borrowed span；
-   - 有转义时能回退到 decoder 目标；
-   - MP 的长度头/tag 不再散落在每个类型文件；
-   - 同步/异步驱动不需要任何改动；
-4. 再评估是否需要 TokenBuf、通用 trait；Position 已决定不进入公共错误 trait。
+- 采用模型 A：每个格式 crate 自己定义 `FormatCtx`（`EncodeFormat` /
+  `DecodeFormat`），不在 `abs_denco` 抽通用 token trait。
+- 每个 encoder/decoder 持有自己的 format 状态；数组父对象持有子
+  `U64Encoder` / `U64Decoder`，子对象各自带 format 状态，避免父子 token
+  状态互相覆盖。
+- format 状态只包含 token 语法/配置；结构阶段、子机器和累计进度仍在类型
+  machine 中。
+- 当前 token 语法覆盖：JSON 的字符串/u64/`[`/`,`/`]`；MP 的
+  str/u64/array/bin 长度头与 tag。
+- `TrFormat` 空 marker 已删除；格式由具体 crate 的 encoder/decoder 类型自证。
 
-## 9. 已拍板与仍待定
+### 8.2 字符串 span/sink
 
-已拍板：
+- **span**：format 层在稳定输入中定位无转义字符串，返回 `&'buf str`；
+- **sink**：format 层把反转义/校验后的字节写入 decoder 提供的目标
+  （`String<A>`、`Vec<u8, A>`、arena handle 等）；
+- 标量/容器头返回小而定长的值/头，不需要目标存储；字符串/字节串/raw span 才
+  需要 span/sink 选择；
+- format 层不拥有 sink、不创建 arena、不选择 owned/arena/borrow；decoder 类型
+  决定走哪条路径。
 
-1. **模型 A**：每个格式 crate 自己的 `FormatCtx`；暂不做 `abs_denco` 通用 token
-   trait。
-2. **`TrFormat` marker 删除**：`abs_denco::format` 模块已移除。
-3. **Position 不进入公共错误 trait**：denco 主要面向网络应用，line/column 主要
-   服务文本调试；最多作为 format 层内部/可选诊断状态，不扩展
-   `TrDecodeError`。
+### 8.3 跨窗口 span
 
-仍待定：
-
-1. format-layer 的字符串/字节串接口：先做 sink，还是同时做 span+sink？
-   这取决于下一轮 probe 对 borrowing decoder 的验证结果。
-2. 如果未来做模型 B，是否只做「结构层泛型化」，而不是叶子类型跨格式复用？
-
-
-## 10. 实施记录（2026-12-04）
-
-本轮已按模型 A 落地 **字符串 token** 的 format-layer（span/sink 两条路径），并继续把
-`u64` token 迁入 format-layer。
-
-### 10.1 新增模块
-
-- `json_denco::format_`
-  - `EncodeFormat`：JSON 字符串开闭引号、`\n`/`\t`/`\"`/`\\` 转义、输出不足时的
-    pending 小 scratch；`u64` 十进制 token 的逐位写出；
-  - `DecodeFormat`：sink 路径 `read_str_into`（反转义 + UTF-8 校验）、span 路径
-    `read_str_span`（无转义 + 稳定输入），以及 `u64` 十进制扫描/溢出判定。
-- `mp_denco::format_`
-  - `EncodeFormat`：fixstr/str8/str16/str32 长度头、fixarray/array16/array32
-    长度头、bin8/16/32 长度头、`u64` 的 fixint/uint8/16/32/64 tag/payload；
-  - `DecodeFormat`：sink 路径 `read_str_into`（长度头 + body + UTF-8 校验）、
-    span 路径 `read_str_span`、`read_bin_into`、`read_array_header`，以及 `u64`
-    tag/payload 扫描。
-
-两个模块都是 `pub(crate)`：本轮先把边界跑通，不承诺公共 API。
-
-### 10.2 与现有类型机器的接线
-
-- `json_denco::en::StrEncoder` / `mp_denco::en::StrEncoder` / 各自的
-  `U64Encoder` 都持有一个 `format_: EncodeFormat`；machine 同时借用输入状态与
-  format 状态。
-- `json_denco::de::StrDecoder` / `mp_denco::de::StrDecoder` / 各自的
-  `U64Decoder` 都持有一个 `format_: DecodeFormat`；sink 目标仍是 decoder 自己的
-  `Vec<u8, A>`。
-- `BorrowingStrDecoder` 走 `read_str_span`，不分配新目标。
-- 长度头、引号、转义、UTF-8 校验、数字格式化/扫描从类型机器/decoder 移入
-  format 模块；类型机器只保留 `pos`、`stage`、`total` 等进度。
-- 数组父状态现在持有子 `U64Encoder` / `U64Decoder`，子对象各自带 format
-  状态；父机器通过子 `machine()` 反复推进子状态机。
-
-### 10.3 已验证
-
-- JSON 字符串普通往返、1 字节输出/输入、转义编解码；
-- JSON borrowing 遇到转义返回 `UnsupportedEscape`；
-- JSON/MP owned 与 borrowing 两条路径都支持 UTF-8；
-- MP `str` 的 fixstr/str8/str16/str32 头选择仍通过既有测试；
-- 同步/异步驱动不需要任何修改，`sansio_` 测试仍通过。
-
-测试数量：JSON 15 basic + 4 sansio + 3 async_runtime，MP 10 basic + 4 sansio + 3 async_runtime，abs_denco 2。
-
-### 10.4 本轮未覆盖
-
-- 当前已实现类型的 token 语法已全部迁入 format-layer：JSON 的字符串/u64/
-  `[`/`,`/`]`，MP 的 str/u64/array/bin 长度头与 tag。
-- 仍待迁移的是“格式配置/策略”而不是 token 语法：pretty/compact、字段模式、
-  数字/字节数组表示策略尚未进入 `FormatCtx`。
-- pretty/compact、字段模式、数字/字节数组表示策略尚未进入 `FormatCtx`。
-- JSON `\uXXXX`、代理对、完整 JSON 空白/数字语法尚未实现。
-- 跨窗口 span 契约已定义并测试，见第 11 节；结论是 borrowing decoder 不做窗口
-  累积，跨窗口改用 owned/arena sink 路径。
-
-
-## 11. 跨窗口 span 契约（2026-12-04）
-
-### 11.1 契约
-
-`TrBorrowingDecoder::Output` 是单个连续 `&'buf T`，而每次 `feed` 的切片是独立
-窗口。两个窗口的字节在内存上不连续，无法在不复制的前提下拼成一个 `&'buf str`。
-因此契约定为：
-
-- 一个 token 必须完整落在**一次** `feed` 的切片内；
-- 若 format 层发现 token 不完整（缺闭合引号、缺 body、缺长度头等），返回
-  `NotContiguous`；
+- `TrBorrowingDecoder::Output` 是单个连续 `&'buf T`；
+- 一个 token 必须完整落在一次 `feed` 的切片里；
+- token 跨窗口时 format 层返回 `NotContiguous`
+  （`JsonDecodeKind::NotContiguous` / `MpDecodeKind::NotContiguous`）；
 - borrowing decoder 不跨 `feed` 累积 span，不会把片段当成成功；
-- token 跨窗口时，调用方应改用 owned/arena decoder 的 sink 路径；
-- `NotContiguous` 是格式错误 kind：`JsonDecodeKind::NotContiguous` /
-  `MpDecodeKind::NotContiguous`。
+- 跨窗口由 owned/arena 的 sink 路径处理。若未来要“跨窗口且零拷贝”，需要
+  arena/累积缓冲，输出语义变成“借用 arena”，不再是“借用输入”。
 
-这不是实现缺陷，而是零拷贝输出的类型约束：`&'buf str` 不可能由两个不相邻的
-`&'buf [u8]` 拼成。若未来需要“跨窗口但最终仍借用”的输出，只能引入额外的稳定
-缓冲区（arena/累积缓冲），那时输出语义已不再是“借用输入”，而是“借用 arena”。
+### 8.4 错误与位置
 
-### 11.2 实现
+- format 层产生格式/token 错误 kind；类型 machine 负责把错误重定位到自己的
+  `read`/`sum` 或 `written`/`sum`；
+- `TrDecodeError` / `TrEncodeError` 仍是 machine 层契约；
+- Position（line/column）不进入公共错误 trait；最多作为 format 内部/可选诊断
+  状态。
 
-- JSON `DecodeFormat::read_str_span`：缺闭合引号 -> `NotContiguous`；
-- MP `DecodeFormat::read_str_span`：缺 tag/长度头/body -> `NotContiguous`，
-  长度字段溢出仍为 `LengthOverflow`；
-- `str_span_error_` 把 `UnexpectedEof` 映射为 `NotContiguous`，保留
-  非 EOF 的格式错误。
+## 9. 待定
 
-### 11.3 测试
-
-- JSON `borrowing_span_cross_window_contract_`：先喂 `"hel`，断言
-  `NotContiguous`，decoder 无法交出输出；
-- JSON `owned_sink_cross_window_contract_`：喂 `"hel` + `lo"`，sink 路径成功
-  得到 `"hello"`；
-- MP `borrowing_span_cross_window_contract_`：喂 `\xa5h`，断言
-  `NotContiguous`；
-- MP `owned_sink_cross_window_contract_`：喂 `\xa5hel` + `lo`，sink 路径成功；
-- 既有 `zero_copy_str_borrows_input_` 继续验证完整单窗口时输出指针等于输入正文。
-
-### 11.4 结论
-
-跨窗口 span 契约已经验证：borrowing decoder 明确拒绝跨窗口，owned/arena sink
-路径正常处理跨窗口。将来若要“跨窗口且零拷贝”，需要 arena/累积缓冲方案，不能
-伪装成输入借用。
-
-
-## 12. 真实异步运行时下的背压/取消测试（2026-12-04）
-
-### 12.1 设备与驱动
-
-测试使用 `tokio::io::duplex(capacity)` 作为真实异步设备：
-
-- 写端经 `buffex_tokio_adapt::BuffWrite`（环 4 KiB）适配成 `TrBuffWrite<u8>`；
-- 读端经 `BuffRead` 适配成 `TrBuffRead<u8>`；
-- 驱动仍是 `tests/support/mod.rs` 中的 `encode_async_` /
-  `decode_async_`，与 `sansio_.rs` 使用同一套 machine/format-layer；
-- 取消令牌来自 `cantok_rs::CancellationSource`，通过
-  `may_cancel_with` 进入 `read_async` / `write_async`。
-
-### 12.2 背压
-
-`duplex(32)` + 4 KiB 环 + 64 KiB 字符串：
-
-- 写端环很快被填满，`write_async` 因 duplex 容量有限而挂起；
-- 读端同时解码，设备排空后写端被唤醒；
-- 最终编码字节数正确（JSON 64 KiB + 2，MP 64 KiB + 5 的 str32 头），
-  解码文本等于原字符串；
-- 全程在 5 秒超时内完成。
-
-这验证了背压不是“死循环/空转”，而是真正的异步等待与恢复。
-
-### 12.3 取消
-
-两个取消用例：
-
-1. **写端背压等待时取消**：duplex 容量 16、无人读取，编码 1 MiB 字符串；
-   20ms 后取消，编码 future 返回 `Err`，不永久 park；
-2. **读端等待时取消**：duplex 保持打开但不发送数据，20ms 后取消解码，
-   解码 future 返回 `Err`。
-
-取消错误经驱动包装为 `DriveError::Io(..)`（设备错误标签由
-`abs_buff`/适配器给出）；测试只断言 `is_err()` 与超时，不依赖具体错误文本。
-两个用例都在 5 秒超时内返回。
-
-### 12.4 覆盖
-
-- JSON 与 MP 各 3 个 async_runtime 测试：
-  - `duplex_backpressure_roundtrip_`
-  - `encode_cancel_under_backpressure_`
-  - `decode_cancel_while_waiting_`
-- 所有测试使用 `#[tokio::test(flavor = "current_thread")]`，不依赖多线程调度；
-- 测试文件：`json_denco/tests/async_runtime_.rs`、`mp_denco/tests/async_runtime_.rs`，
-  共用驱动在各自 `tests/support/mod.rs`。
+- pretty/compact、字段模式、数字/字节数组表示策略如何进入 `FormatCtx`；
+- JSON `\uXXXX`、代理对、完整 whitespace 语法；
+- 跨窗口 arena span 的具体 arena/累积缓冲契约；
+- 模型 B 若将来落地，只考虑结构层泛型化或同族格式共享，不做叶子类型跨格式复用。
