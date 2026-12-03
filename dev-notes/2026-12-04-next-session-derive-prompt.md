@@ -18,7 +18,24 @@
   `mp_denco/tests/sansio_.rs`、`mp_denco/tests/async_runtime_.rs`
 - `denco_macro/src/lib.rs` 与 v0.1 归档中的 derive 实现，仅作参考
 
-## 2. 当前设计事实
+## 2. 当前设计事实与术语
+
+`dev-notes/v0.2-api-hierarchy.md` 把用户类型层定义为 **Packer（打包器）** 与
+**Reformer（重组器）**：
+
+- Packer：为一个 Rust 用户类型提供「打包到任意目标」的能力；
+- Reformer：从一个数据源提供「重组成指定 Rust 用户类型」的能力；
+- 它们是用户类型层的概念，不是某个具体格式的 encoder/decoder。
+
+本轮应把 Packer/Reformer 作为 `TrEncoder<T>` / `TrDecoder<T>` 的子类型或扩展
+trait 来实现；derive 生成的是用户类型层的 Packer/Reformer，而不是 JSON/MP 的
+低层 encoder/decoder。`TrEncoder<T>` / `TrDecoder<T>` 仍是单值 codec 的基础
+trait。
+
+serde 的类比：derive 生成 `Serialize` / `Deserialize`，它不知道 JSON、bincode
+还是 MessagePack；具体格式由 `Serializer` / `Deserializer` 提供。denco 的
+derive 同理：生成 Packer/Reformer，具体格式由 encoder/decoder + `FormatCtx`
+提供。derive 不认识 JSON/MP 不是缺陷，是必须保持的边界。
 
 - `TrEncoder<T>`：`type Error`、`type Machine<'a>: TrEncodeMachine`、
   `fn machine(&mut self)`。encoder/decoder 是调用方直接接触的对象，保存输入、
@@ -52,7 +69,7 @@ struct Sample {
 }
 ```
 
-生成的状态机必须：
+derive 生成的 Packer/Reformer 与 machine 必须：
 
 1. 能被 JSON 和 MessagePack 共用（derive 代码不出现 `Json`/`Mp` 字样）；
 2. 同步和异步驱动共用同一个 machine；
@@ -62,32 +79,46 @@ struct Sample {
 
 ## 4. 必须先解决的设计问题
 
-### 4.1 子 encoder/decoder 的构造
+### 4.1 Packer/Reformer 与子 encoder/decoder 的构造
 
-当前 `TrEncoder<T>` / `TrDecoder<T>` 只有 `machine()`，没有格式无关的「为字段
-类型创建子 encoder/decoder」入口。derive 需要：
+derive 生成 Packer/Reformer；它需要为每个字段创建子 codec：
 
 ```text
-struct encoder
-  field 0: 子 encoder for u64
-  field 1: 子 encoder for String
-  field 2: 子 encoder for Vec<u8>
+SamplePacker / SampleReformer
+  field 0: 子 packer/reformer for u64
+  field 1: 子 packer/reformer for String
+  field 2: 子 packer/reformer for Vec<u8>
 ```
 
-候选方向：
+问题不是「derive 不知道 JSON 还是 MP」——serde derive 也不知道，这是正确边界。
+问题是 Packer/Reformer 这一层如何以格式无关的方式取得「字段类型对应的子
+Packer/Reformer 工厂」：
 
-- 新增类型层 trait（例如 `TrEncodeValue` / `TrDecodeValue`）由 format crate
-  实现，提供构造子状态/子 machine 的方法；
-- 或给 `TrEncoder<T>` 增加关联工厂/构造 trait；
-- 或 derive 生成代码只依赖「字段类型 × 某个语义 trait」，由具体格式
-  encoder/decoder 实现该 trait。
+- Packer/Reformer 是否作为 `TrEncoder<T>` / `TrDecoder<T>` 的 subtrait
+  （例如 `TrPacker<T>: TrEncoder<T>`、`TrReformer<T>: TrDecoder<T>`）？
+- 子对象由谁创建：`TrPacker` / `TrReformer` 的关联工厂、独立的
+  `TrEncodeValue` / `TrDecodeValue` trait，还是格式 crate 提供的
+  `FormatCtx` 上的语义方法？
+- derive 生成的代码只依赖格式无关的 Packer/Reformer 契约；具体格式 crate
+  提供实现/适配器。
+- 需要保证子对象能返回各自的 machine，父 machine 反复 `feed` 推进。
 
-先写清 trait 形状和调用时序，再写代码。不要直接把 JSON/MP 类型写进 derive。
+候选方向（按优先级评估，不预设结论）：
+
+1. Packer/Reformer 作为 `TrEncoder<T>` / `TrDecoder<T>` 的 subtrait，附带
+   「为字段类型构造子对象」的关联能力；
+2. 独立的类型层 trait `TrEncodeValue` / `TrDecodeValue`，由格式 crate 实现，
+   derive 只引用它们；
+3. 给 `TrEncoder<T>` / `TrDecoder<T>` 增加最小工厂 trait；
+4. 如果以上都不可行，再讨论是否需要在 Packer/Reformer 层引入格式上下文。
+
+先写清 `TrPacker` / `TrReformer` 的 trait 形状、子对象构造时序和格式 crate 的
+适配点，再写代码。不要直接把 JSON/MP 类型写进 derive。
 
 ### 4.2 状态机组合
 
 - 结构体阶段：`Fields(index)` / `Done`；每个字段有子状态；
-- 字段子状态机由子 encoder/decoder 提供，父 machine 反复 `feed`；
+- 字段子状态机由子 Packer/Reformer（其底层仍是 encoder/decoder）提供，父 machine 反复 `feed`；
 - 不能递归调用 `encode()`/`decode()` 完成整值；
 - 父 machine 要能处理子 machine 的 `Progress`/`Success`、错误重定位和
   `needed` 提示；
@@ -102,7 +133,7 @@ struct encoder
 - 结构体 `Output` 是否可以是 `&'alloc mut Sample` / arena handle？先确定
   owned 路径，再讨论 arena/borrow。
 
-特别注意：**字段 decoder 的 `Output` 不一定等于用户字段类型**。例如
+特别注意：**字段 Reformer 的 `Output` 不一定等于用户字段类型**。例如
 
 ```text
 TrDecoder<str> 的 Output = abs_str::String<A>，不是 std::string::String
@@ -127,9 +158,10 @@ derive 必须解决「字段输出 → 用户字段类型」的转换/约束：
 
 ### 4.5 宏与 trait 的边界
 
-- `denco_macro` 生成什么：encoder/decoder 类型、machine 类型、状态枚举；
-- 还是生成 `TrEncodeValue`/`TrDecodeValue` 实现，由格式 crate 的通用 encoder
-  驱动；
+- `denco_macro` 生成 Packer/Reformer 类型与 machine 状态，还是只生成
+  `TrPacker` / `TrReformer` 的 impl；
+- Packer/Reformer 与 `TrEncoder<T>` / `TrDecoder<T>` 的关系：subtype、
+  companion trait，还是具体实现包装；
 - 生成类型如何命名、放在哪个模块、如何避免污染用户命名空间；
 - 是否要求用户类型实现某个 marker/访问 trait；
 - 泛型、生命周期、`?Sized` 字段、`Option` 暂不展开。
@@ -150,7 +182,9 @@ derive 必须解决「字段输出 → 用户字段类型」的转换/约束：
 ## 6. 交付物
 
 1. 设计 note：`dev-notes/<date>-derive-sans-io.md`，包含：
-   - 类型层 trait 形状与子 encoder/decoder 构造方式；
+   - Packer/Reformer 的 trait 形状，以及它们与 `TrEncoder<T>` /
+     `TrDecoder<T>` 的关系；
+   - 子 Packer/Reformer 的构造方式与格式 crate 适配点；
    - machine 组合与字段阶段；
    - 输出所有权方案（至少 owned）；
    - derive 生成代码的结构；
@@ -180,6 +214,11 @@ derive 必须解决「字段输出 → 用户字段类型」的转换/约束：
 
 ## 8. 关键提醒
 
-当前 `TrEncoder<T>`/`TrDecoder<T>` 是「单值对象」，不是类型级 trait；derive
-如果直接为 `Sample` 实现它们，仍缺少「格式无关地创建字段子对象」的能力。
-这是本轮最需要先定清楚的抽象，不要先写宏再补设计。
+derive 不应该知道 JSON/MP，这一点和 serde 一致。真正要先定清楚的是
+**Packer/Reformer 层**：
+
+- Packer/Reformer 作为 `TrEncoder<T>` / `TrDecoder<T>` 的子类型或扩展 trait；
+- 字段子 Packer/Reformer 的格式无关构造方式；
+- 格式 crate 如何提供具体实现/适配器，而不让 derive 引用格式类型。
+
+不要先写宏再补这层抽象；先把 Packer/Reformer 的 trait 形状和调用时序写清楚。
