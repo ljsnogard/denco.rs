@@ -287,6 +287,12 @@ loop {
 3. 错误偏移：token 层错误用 `rebase_(feed 内前缀, total + 前缀)`；parser/语义
    错误直接用本次 feed 已消费量构造，不能再 rebase 一次（否则 1 字节窗口下
    `read` 会超过窗口）。
+4. 产品机的 `total` 必须在**所有** Progress 返回路径上累加，包括格式框架自己
+   读 `{`/`,`/`:`/`}` 的 Progress；只累加 active token 的 Progress 会让后续
+   parser/token 错误偏移少算。JSON 探针用 1 字节窗口暴露过这个 off-by-one。
+5. 现有叶子 codec 可以直接当 token codec：token 层持有 `U64Decoder` /
+   `StrDecoder` / `BytesDecoder` 对象，每次 feed 调其 `machine()`，成功后
+   `try_into_output` 取 owned 输出；JSON 探针已验证（字段名也用 `StrDecoder`）。
 
 ## 3. 生成算法
 
