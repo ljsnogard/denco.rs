@@ -82,6 +82,8 @@ pub enum JsonDecodeKind {
     UnexpectedEof,
     /// 本实现不支持该转义。
     UnsupportedEscape,
+    /// 借用型 decoder 的 span 路径要求完整 token 在一次 `feed` 中出现。
+    NotContiguous,
 }
 
 /// JSON 解码错误：携带失败位置的 `read` / `sum`。

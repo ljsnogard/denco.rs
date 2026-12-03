@@ -62,22 +62,22 @@ pub(crate) struct EncodeFormatError {
 /// 输出缓冲。
 pub(crate) struct EncodeFormat {
     pending_: [u8; 6usize],
+    num_len_: u8,
+    num_pos_: u8,
     pending_len_: usize,
     pending_pos_: usize,
     num_value_: u64,
-    num_len_: u8,
-    num_pos_: u8,
 }
 
 impl EncodeFormat {
     pub(crate) fn new_() -> Self {
         EncodeFormat {
             pending_: [0u8; 6usize],
+            num_len_: 1,
+            num_pos_: 0,
             pending_len_: 0,
             pending_pos_: 0,
             num_value_: 0,
-            num_len_: 1,
-            num_pos_: 0,
         }
     }
 
@@ -107,6 +107,21 @@ impl EncodeFormat {
 
     pub(crate) fn u64_needed_(&self) -> usize {
         (self.num_len_ - self.num_pos_) as usize
+    }
+
+    /// 写出 JSON 数组的 `[`；返回写出字节数。
+    pub(crate) fn write_array_open(&self, tx: &mut [u8]) -> usize {
+        write_byte_(tx, b'[')
+    }
+
+    /// 写出 JSON 数组元素之间的 `,`；返回写出字节数。
+    pub(crate) fn write_comma(&self, tx: &mut [u8]) -> usize {
+        write_byte_(tx, b',')
+    }
+
+    /// 写出 JSON 数组的 `]`；返回写出字节数。
+    pub(crate) fn write_array_close(&self, tx: &mut [u8]) -> usize {
+        write_byte_(tx, b']')
     }
 
     /// 写出 JSON 字符串的开引号；返回写出字节数。
@@ -180,6 +195,14 @@ impl EncodeFormat {
     }
 }
 
+fn write_byte_(tx: &mut [u8], byte: u8) -> usize {
+    if tx.is_empty() {
+        return 0;
+    }
+    tx[0] = byte;
+    1
+}
+
 fn escape_for_(byte: u8) -> Option<[u8; 2]> {
     match byte {
         b'"' => Some(*b"\\\""),
@@ -249,6 +272,42 @@ impl DecodeFormat {
 
     pub(crate) fn done_(&self) -> bool {
         self.done_
+    }
+
+    /// 读取 JSON 数组的 `[`；返回新游标。
+    pub(crate) fn read_array_open(
+        &self,
+        rx: &[u8],
+        index: usize,
+        base: usize,
+    ) -> Result<Option<usize>, JsonDecodeError> {
+        match rx.get(index) {
+            Some(&b'[') => Ok(Some(index + 1)),
+            Some(_) => Err(JsonDecodeError::new_(
+                JsonDecodeKind::InvalidSyntax,
+                index,
+                base + index,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    /// 读取 JSON 数组的 `]`；返回新游标。
+    pub(crate) fn read_array_end(&self, rx: &[u8], index: usize) -> Option<usize> {
+        if rx.get(index) == Some(&b']') {
+            Some(index + 1)
+        } else {
+            None
+        }
+    }
+
+    /// 读取 JSON 数组元素之间的 `,`；返回新游标。
+    pub(crate) fn read_comma(&self, rx: &[u8], index: usize) -> Option<usize> {
+        if rx.get(index) == Some(&b',') {
+            Some(index + 1)
+        } else {
+            None
+        }
     }
 
     pub(crate) fn num_done_(&self) -> bool {
@@ -438,7 +497,7 @@ impl DecodeFormat {
             match rx.get(index) {
                 None => {
                     return Err(JsonDecodeError::new_(
-                        JsonDecodeKind::UnexpectedEof,
+                        JsonDecodeKind::NotContiguous,
                         rx.len(),
                         base + rx.len(),
                     ));

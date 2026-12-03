@@ -428,3 +428,56 @@ fn string_utf8_round_trip_() {
         .unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(borrowed, text);
 }
+
+/// 验证 MessagePack 跨窗口 span 契约。
+/// Verify the MessagePack cross-window span contract.
+///
+/// - 测试目标 / Goal：`str` 的长度头/body 跨两个 `feed` 时，borrowing decoder
+///   返回 `NotContiguous`，而不是把片段当成成功。
+///   / When the `str` header/body spans two `feed` calls, the borrowing decoder
+///   returns `NotContiguous` instead of treating the fragment as success.
+/// - 测试手段 / Method：先喂 fixstr 头和一个 body 字节，再检查错误。
+///   / Feed the fixstr header plus one body byte, then inspect the error.
+/// - 判定标准 / Criteria：错误种类为 `NotContiguous`，decoder 无法交出输出。
+///   / The error kind is `NotContiguous`, and the decoder cannot produce output.
+#[test]
+fn borrowing_span_cross_window_contract_() {
+    let mut decoder = BorrowingStrDecoder::new();
+    let err = {
+        let mut machine = decoder.machine();
+        machine.feed(b"\xa5h").unwrap_err()
+    };
+    assert_eq!(err.kind(), MpDecodeKind::NotContiguous);
+    assert!(decoder.try_into_output().is_err());
+}
+
+/// 验证 MessagePack owned sink 路径可以跨窗口完成同一个字符串。
+/// Verify the MessagePack owned sink path completes the same string across
+/// windows.
+///
+/// - 测试目标 / Goal：`StrDecoder` 的 sink 路径保存长度头/body 状态，两个片段
+///   能拼成完整字符串。
+///   / The sink path keeps header/body state and joins two fragments.
+/// - 测试手段 / Method：先喂 `\xa5hel`，再喂 `lo`。
+///   / Feed `\xa5hel`, then `lo`.
+/// - 判定标准 / Criteria：第二次返回 `Success`，输出为 `"hello"`。
+///   / The second call returns `Success` and the output is `"hello"`.
+#[test]
+fn owned_sink_cross_window_contract_() {
+    let mut decoder = StrDecoder::new();
+    {
+        let mut machine = decoder.machine();
+        assert!(matches!(
+            machine.feed(b"\xa5hel"),
+            Ok(DecodeMachineStatus::Progress { .. })
+        ));
+        assert!(matches!(
+            machine.feed(b"lo"),
+            Ok(DecodeMachineStatus::Success { .. })
+        ));
+    }
+    let text = decoder
+        .try_into_output()
+        .unwrap_or_else(|_| panic!("sink 路径应已成功"));
+    assert_eq!(&*text, "hello");
+}

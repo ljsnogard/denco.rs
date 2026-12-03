@@ -1,10 +1,7 @@
 use abs_denco::en::{EncodeMachineStatus, TrEncodeMachine, TrEncoder};
 
-use super::{
-    array_prefix_::{ArrayStage, advance_prefix_},
-    u64_::U64Encoder,
-};
-use crate::error_::JsonEncodeError;
+use super::{array_prefix_::ArrayStage, u64_::U64Encoder};
+use crate::{error_::JsonEncodeError, format_::EncodeFormat};
 
 /// `[u64]` JSON 数组编码的持久状态。
 struct VecU64EncodeState<'v> {
@@ -20,6 +17,7 @@ struct VecU64EncodeState<'v> {
 /// 编码器只保存输入引用与状态；推进由 [`VecU64EncodeMachine`] 完成。
 pub struct VecU64Encoder<'v> {
     state_: VecU64EncodeState<'v>,
+    format_: EncodeFormat,
 }
 
 impl<'v> VecU64Encoder<'v> {
@@ -33,6 +31,7 @@ impl<'v> VecU64Encoder<'v> {
                 child_: None,
                 total_: 0,
             },
+            format_: EncodeFormat::new_(),
         }
     }
 }
@@ -40,6 +39,7 @@ impl<'v> VecU64Encoder<'v> {
 /// [`VecU64Encoder`] 的 sans-io 状态机。
 pub struct VecU64EncodeMachine<'a, 'v> {
     state_: &'a mut VecU64EncodeState<'v>,
+    format_: &'a mut EncodeFormat,
 }
 
 impl TrEncodeMachine for VecU64EncodeMachine<'_, '_> {
@@ -47,17 +47,38 @@ impl TrEncodeMachine for VecU64EncodeMachine<'_, '_> {
 
     fn feed(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, Self::Error> {
         let state = &mut *self.state_;
+        let format = &mut *self.format_;
         let mut written = 0usize;
         loop {
-            if !advance_prefix_(
-                &mut state.stage_,
-                tx,
-                &mut written,
-                state.values_.is_empty(),
-            ) {
-                break;
-            }
             match state.stage_ {
+                ArrayStage::Open => {
+                    let w = format.write_array_open(&mut tx[written..]);
+                    if w == 0 {
+                        break;
+                    }
+                    written += w;
+                    state.stage_ = if state.values_.is_empty() {
+                        ArrayStage::Close
+                    } else {
+                        ArrayStage::Element
+                    };
+                }
+                ArrayStage::Comma => {
+                    let w = format.write_comma(&mut tx[written..]);
+                    if w == 0 {
+                        break;
+                    }
+                    written += w;
+                    state.stage_ = ArrayStage::Element;
+                }
+                ArrayStage::Close => {
+                    let w = format.write_array_close(&mut tx[written..]);
+                    if w == 0 {
+                        break;
+                    }
+                    written += w;
+                    state.stage_ = ArrayStage::Done;
+                }
                 ArrayStage::Element => {
                     if state.child_.is_none() {
                         state.child_ = Some(U64Encoder::new(state.values_[state.index_]));
@@ -99,7 +120,6 @@ impl TrEncodeMachine for VecU64EncodeMachine<'_, '_> {
                         sum: state.total_,
                     });
                 }
-                _ => continue,
             }
         }
         state.total_ += written;
@@ -123,6 +143,7 @@ impl<'v> TrEncoder<[u64]> for VecU64Encoder<'v> {
     fn machine(&mut self) -> Self::Machine<'_> {
         VecU64EncodeMachine {
             state_: &mut self.state_,
+            format_: &mut self.format_,
         }
     }
 }

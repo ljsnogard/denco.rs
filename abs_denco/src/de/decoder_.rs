@@ -98,6 +98,14 @@ where
 /// 可以保存 [`TrBorrowingDecodeMachine::feed`] 得到的切片，[`Self::Output`] 也
 /// 可以直接借用它；调用方必须在输出使用结束前保证输入不被覆盖或释放。
 ///
+/// # 跨窗口契约
+///
+/// 零拷贝输出是**单个连续** `&'buf T`，因此一个 token 必须完整落在一次 `feed`
+/// 的切片里。若 token 被拆到多个窗口，format 层会返回
+/// `NotContiguous`（具体错误类型由格式 crate 定义），而不是把片段当成成功；
+/// 调用方应改用 owned/arena decoder 的 sink 路径。borrowing decoder 不是
+/// “窗口累积器”，不要用多个 `feed` 去拼一个 span。
+///
 /// 流式设备（ring buffer、socket）请用 [`TrDecoder`]。
 pub trait TrBorrowingDecoder<'buf, T>
 where

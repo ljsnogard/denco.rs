@@ -426,7 +426,7 @@ encoder/decoder 类型自证；真正需要 token 契约时，直接在具体格
 - MP `str` 的 fixstr/str8/str16/str32 头选择仍通过既有测试；
 - 同步/异步驱动不需要任何修改，`sansio_` 测试仍通过。
 
-测试数量：JSON 13 basic + 4 sansio，MP 8 basic + 4 sansio，abs_denco 2。
+测试数量：JSON 15 basic + 4 sansio，MP 10 basic + 4 sansio，abs_denco 2。
 
 ### 10.4 本轮未覆盖
 
@@ -434,5 +434,51 @@ encoder/decoder 类型自证；真正需要 token 契约时，直接在具体格
   MP 的 fixarray/array16/array32、MP `bin` header 仍在各自类型机器里，下一次继续。
 - pretty/compact、字段模式、数字/字节数组表示策略尚未进入 `FormatCtx`。
 - JSON `\uXXXX`、代理对、完整 JSON 空白/数字语法尚未实现。
-- 跨窗口的 JSON span 路径仍不支持：borrowing decoder 仍要求整条字符串在一次
-  `feed` 中出现；跨窗口需要 sink 路径或新的 span 累积契约。
+- 跨窗口 span 契约已定义并测试，见第 11 节；结论是 borrowing decoder 不做窗口
+  累积，跨窗口改用 owned/arena sink 路径。
+
+
+## 11. 跨窗口 span 契约（2026-12-04）
+
+### 11.1 契约
+
+`TrBorrowingDecoder::Output` 是单个连续 `&'buf T`，而每次 `feed` 的切片是独立
+窗口。两个窗口的字节在内存上不连续，无法在不复制的前提下拼成一个 `&'buf str`。
+因此契约定为：
+
+- 一个 token 必须完整落在**一次** `feed` 的切片内；
+- 若 format 层发现 token 不完整（缺闭合引号、缺 body、缺长度头等），返回
+  `NotContiguous`；
+- borrowing decoder 不跨 `feed` 累积 span，不会把片段当成成功；
+- token 跨窗口时，调用方应改用 owned/arena decoder 的 sink 路径；
+- `NotContiguous` 是格式错误 kind：`JsonDecodeKind::NotContiguous` /
+  `MpDecodeKind::NotContiguous`。
+
+这不是实现缺陷，而是零拷贝输出的类型约束：`&'buf str` 不可能由两个不相邻的
+`&'buf [u8]` 拼成。若未来需要“跨窗口但最终仍借用”的输出，只能引入额外的稳定
+缓冲区（arena/累积缓冲），那时输出语义已不再是“借用输入”，而是“借用 arena”。
+
+### 11.2 实现
+
+- JSON `DecodeFormat::read_str_span`：缺闭合引号 -> `NotContiguous`；
+- MP `DecodeFormat::read_str_span`：缺 tag/长度头/body -> `NotContiguous`，
+  长度字段溢出仍为 `LengthOverflow`；
+- `str_span_error_` 把 `UnexpectedEof` 映射为 `NotContiguous`，保留
+  非 EOF 的格式错误。
+
+### 11.3 测试
+
+- JSON `borrowing_span_cross_window_contract_`：先喂 `"hel`，断言
+  `NotContiguous`，decoder 无法交出输出；
+- JSON `owned_sink_cross_window_contract_`：喂 `"hel` + `lo"`，sink 路径成功
+  得到 `"hello"`；
+- MP `borrowing_span_cross_window_contract_`：喂 `\xa5h`，断言
+  `NotContiguous`；
+- MP `owned_sink_cross_window_contract_`：喂 `\xa5hel` + `lo`，sink 路径成功；
+- 既有 `zero_copy_str_borrows_input_` 继续验证完整单窗口时输出指针等于输入正文。
+
+### 11.4 结论
+
+跨窗口 span 契约已经验证：borrowing decoder 明确拒绝跨窗口，owned/arena sink
+路径正常处理跨窗口。将来若要“跨窗口且零拷贝”，需要 arena/累积缓冲方案，不能
+伪装成输入借用。

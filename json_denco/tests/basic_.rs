@@ -567,3 +567,58 @@ fn string_utf8_round_trip_() {
         .unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(borrowed, text);
 }
+
+/// 验证跨窗口 span 契约：borrowing decoder 要求完整 token 在一个窗口内。
+/// Verify the cross-window span contract: the borrowing decoder requires the
+/// complete token in one window.
+///
+/// - 测试目标 / Goal：字符串被切到两个 `feed` 时，borrowing decoder 不会把
+///   不完整片段当成成功结果，而是返回 `NotContiguous`。
+///   / When a string is split across two `feed` calls, the borrowing decoder
+///   returns `NotContiguous` instead of treating the partial slice as success.
+/// - 测试手段 / Method：先喂 `"hel`，再尝试取输出。
+///   / Feed `"hel` first, then try to take the output.
+/// - 判定标准 / Criteria：第一次 `feed` 返回 `NotContiguous`，且 decoder 无法
+///   交出输出。
+///   / The first `feed` returns `NotContiguous`, and the decoder cannot produce
+///   an output.
+#[test]
+fn borrowing_span_cross_window_contract_() {
+    let mut decoder = BorrowingStrDecoder::new();
+    let err = {
+        let mut machine = decoder.machine();
+        machine.feed(b"\"hel").unwrap_err()
+    };
+    assert_eq!(err.kind(), JsonDecodeKind::NotContiguous);
+    assert!(decoder.try_into_output().is_err());
+}
+
+/// 验证 owned sink 路径可以跨窗口完成同一个字符串。
+/// Verify the owned sink path can complete the same string across windows.
+///
+/// - 测试目标 / Goal：`StrDecoder` 的 sink 路径保存跨窗口状态，两个片段能拼成
+///   完整字符串。
+///   / The sink path keeps cross-window state and joins two fragments.
+/// - 测试手段 / Method：先喂 `"hel`，再喂 `lo"`。
+///   / Feed `"hel`, then `lo"`.
+/// - 判定标准 / Criteria：第二次返回 `Success`，输出为 `"hello"`。
+///   / The second call returns `Success` and the output is `"hello"`.
+#[test]
+fn owned_sink_cross_window_contract_() {
+    let mut decoder = StrDecoder::new();
+    {
+        let mut machine = decoder.machine();
+        assert!(matches!(
+            machine.feed(b"\"hel"),
+            Ok(DecodeMachineStatus::Progress { .. })
+        ));
+        assert!(matches!(
+            machine.feed(b"lo\""),
+            Ok(DecodeMachineStatus::Success { .. })
+        ));
+    }
+    let text = decoder
+        .try_into_output()
+        .unwrap_or_else(|_| panic!("sink 路径应已成功"));
+    assert_eq!(&*text, "hello");
+}

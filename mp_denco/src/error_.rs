@@ -78,6 +78,8 @@ pub enum MpDecodeKind {
     LengthOverflow,
     /// 字符串不是合法 UTF-8。
     InvalidUtf8,
+    /// 借用型 decoder 的 span 路径要求完整 token 在一次 `feed` 中出现。
+    NotContiguous,
 }
 
 /// MessagePack 解码错误：携带失败位置的 `read` / `sum`。

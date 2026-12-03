@@ -4,7 +4,10 @@ use core::alloc::Allocator;
 use abs_denco::de::{DecodeMachineStatus, TrDecodeMachine, TrDecoder};
 
 use super::{array_prefix_::ArrayStage, u64_::U64Decoder};
-use crate::error_::{JsonDecodeError, JsonDecodeKind};
+use crate::{
+    error_::{JsonDecodeError, JsonDecodeKind},
+    format_::DecodeFormat,
+};
 
 /// `[u8]` JSON 数字数组解码的持久状态。
 struct BytesDecodeState {
@@ -23,6 +26,7 @@ struct BytesDecodeState {
 pub struct BytesDecoder<A: Allocator = Global> {
     values_: Vec<u8, A>,
     state_: BytesDecodeState,
+    format_: DecodeFormat,
 }
 
 impl BytesDecoder {
@@ -44,6 +48,7 @@ impl<A: Allocator> BytesDecoder<A> {
                 done_: false,
                 child_: None,
             },
+            format_: DecodeFormat::new_(),
         }
     }
 }
@@ -58,6 +63,7 @@ impl<A: Allocator + Default> Default for BytesDecoder<A> {
 pub struct BytesDecodeMachine<'a, A: Allocator = Global> {
     values_: &'a mut Vec<u8, A>,
     state_: &'a mut BytesDecodeState,
+    format_: &'a mut DecodeFormat,
 }
 
 impl<A: Allocator> TrDecodeMachine for BytesDecodeMachine<'_, A> {
@@ -66,27 +72,24 @@ impl<A: Allocator> TrDecodeMachine for BytesDecodeMachine<'_, A> {
     fn feed(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
         let values = &mut *self.values_;
         let state = &mut *self.state_;
+        let format = &mut *self.format_;
         let total_base = state.total_;
         let mut read = 0usize;
         loop {
             match state.stage_ {
-                ArrayStage::Open => match rx.get(read) {
-                    Some(&b'[') => {
-                        read += 1;
+                ArrayStage::Open => match format.read_array_open(rx, read, total_base)? {
+                    Some(next) => {
+                        read = next;
                         state.stage_ = ArrayStage::FirstOrEnd;
-                    }
-                    Some(_) => {
-                        return Err(JsonDecodeError::new_(
-                            JsonDecodeKind::InvalidSyntax,
-                            read,
-                            total_base + read,
-                        ));
                     }
                     None => break,
                 },
-                ArrayStage::FirstOrEnd => match rx.get(read) {
-                    Some(&b']') => {
-                        read += 1;
+                ArrayStage::FirstOrEnd => {
+                    if rx.get(read).is_none() {
+                        break;
+                    }
+                    if let Some(next) = format.read_array_end(rx, read) {
+                        read = next;
                         state.stage_ = ArrayStage::Done;
                         state.total_ += read;
                         state.done_ = true;
@@ -95,9 +98,8 @@ impl<A: Allocator> TrDecodeMachine for BytesDecodeMachine<'_, A> {
                             sum: state.total_,
                         });
                     }
-                    Some(_) => state.stage_ = ArrayStage::Element,
-                    None => break,
-                },
+                    state.stage_ = ArrayStage::Element;
+                }
                 ArrayStage::Element => {
                     if state.child_.is_none() {
                         // 记录元素的绝对起点；子状态机可能跨多次 feed，错误定位
@@ -149,13 +151,12 @@ impl<A: Allocator> TrDecodeMachine for BytesDecodeMachine<'_, A> {
                         }
                     }
                 }
-                ArrayStage::CommaOrEnd => match rx.get(read) {
-                    Some(&b',') => {
-                        read += 1;
+                ArrayStage::CommaOrEnd => {
+                    if let Some(next) = format.read_comma(rx, read) {
+                        read = next;
                         state.stage_ = ArrayStage::Element;
-                    }
-                    Some(&b']') => {
-                        read += 1;
+                    } else if let Some(next) = format.read_array_end(rx, read) {
+                        read = next;
                         state.stage_ = ArrayStage::Done;
                         state.total_ += read;
                         state.done_ = true;
@@ -163,16 +164,16 @@ impl<A: Allocator> TrDecodeMachine for BytesDecodeMachine<'_, A> {
                             read,
                             sum: state.total_,
                         });
-                    }
-                    Some(_) => {
+                    } else if rx.get(read).is_none() {
+                        break;
+                    } else {
                         return Err(JsonDecodeError::new_(
                             JsonDecodeKind::InvalidSyntax,
                             read,
                             total_base + read,
                         ));
                     }
-                    None => break,
-                },
+                }
                 ArrayStage::Done => {
                     state.total_ += read;
                     return Ok(DecodeMachineStatus::Success {
@@ -204,6 +205,7 @@ impl<A: Allocator> TrDecoder<[u8]> for BytesDecoder<A> {
         BytesDecodeMachine {
             values_: &mut self.values_,
             state_: &mut self.state_,
+            format_: &mut self.format_,
         }
     }
 

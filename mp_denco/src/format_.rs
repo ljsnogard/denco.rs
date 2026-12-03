@@ -7,13 +7,15 @@
 use alloc::vec::Vec;
 use core::alloc::Allocator;
 
+use abs_denco::de::TrDecodeError;
+
 use crate::{
     de::len_::{LenBytes, invalid_tag_, read_u8_, read_u16_, read_u32_, take_},
     error_::{MpDecodeError, MpDecodeKind, MpEncodeKind},
     tag_::{
-        BITS_PER_BYTE, FIXINT_MAX, FIXSTR_LEN_MASK, FIXSTR_MAX_LEN, TAG_FIXSTR_MAX,
-        TAG_FIXSTR_MIN, TAG_LEN, TAG_STR8, TAG_STR16, TAG_STR32, TAG_UINT8, TAG_UINT16,
-        TAG_UINT32, TAG_UINT64, WIDTH_0, WIDTH_1, WIDTH_2, WIDTH_4, WIDTH_8,
+        BITS_PER_BYTE, FIXINT_MAX, FIXSTR_LEN_MASK, FIXSTR_MAX_LEN, TAG_FIXSTR_MAX, TAG_FIXSTR_MIN,
+        TAG_LEN, TAG_STR8, TAG_STR16, TAG_STR32, TAG_UINT8, TAG_UINT16, TAG_UINT32, TAG_UINT64,
+        WIDTH_0, WIDTH_1, WIDTH_2, WIDTH_4, WIDTH_8,
     },
 };
 
@@ -171,8 +173,7 @@ impl EncodeFormat {
         }
         while (self.u64_written_ as usize) < total && written < tx.len() {
             let payload_pos = self.u64_written_ as usize - TAG_LEN as usize;
-            let shift =
-                BITS_PER_BYTE * (self.u64_width_ as u32 - 1 - payload_pos as u32);
+            let shift = BITS_PER_BYTE * (self.u64_width_ as u32 - 1 - payload_pos as u32);
             tx[written] = (self.u64_value_ >> shift) as u8;
             written += 1;
             self.u64_written_ += 1;
@@ -262,6 +263,14 @@ pub(crate) enum NumScan {
     Done { read: usize, sum: usize },
 }
 
+fn span_error_(err: MpDecodeError, base: usize) -> MpDecodeError {
+    if err.kind() == MpDecodeKind::UnexpectedEof {
+        MpDecodeError::new_(MpDecodeKind::NotContiguous, err.read(), base + err.read())
+    } else {
+        err.rebase_(0, base)
+    }
+}
+
 /// MessagePack `str`/`u64` 解码的 format 状态。
 pub(crate) struct DecodeFormat {
     stage_: StrStage,
@@ -305,11 +314,7 @@ impl DecodeFormat {
     }
 
     /// 读取一个 MessagePack 无符号整数 token。
-    pub(crate) fn read_u64(
-        &mut self,
-        rx: &[u8],
-        base: usize,
-    ) -> Result<NumScan, MpDecodeError> {
+    pub(crate) fn read_u64(&mut self, rx: &[u8], base: usize) -> Result<NumScan, MpDecodeError> {
         let mut read = 0usize;
         loop {
             match self.num_stage_ {
@@ -356,10 +361,7 @@ impl DecodeFormat {
                             };
                         }
                         _ => {
-                            return Err(invalid_tag_(
-                                read,
-                                base + self.num_consumed_ + read,
-                            ));
+                            return Err(invalid_tag_(read, base + self.num_consumed_ + read));
                         }
                     }
                 }
@@ -526,24 +528,24 @@ impl DecodeFormat {
     ) -> Result<(&'buf str, usize), MpDecodeError> {
         let tag = *rx
             .first()
-            .ok_or_else(|| MpDecodeError::new_(MpDecodeKind::UnexpectedEof, 0, base))?;
+            .ok_or_else(|| MpDecodeError::new_(MpDecodeKind::NotContiguous, 0, base))?;
         let (len, content_start) = match tag {
             TAG_FIXSTR_MIN..=TAG_FIXSTR_MAX => ((tag & FIXSTR_LEN_MASK) as usize, TAG_LEN as usize),
             TAG_STR8 => {
-                let (next, len) = read_u8_(rx, 1).map_err(|err| err.rebase_(0, base))?;
+                let (next, len) = read_u8_(rx, 1).map_err(|err| span_error_(err, base))?;
                 (len as usize, next)
             }
             TAG_STR16 => {
-                let (next, len) = read_u16_(rx, 1).map_err(|err| err.rebase_(0, base))?;
+                let (next, len) = read_u16_(rx, 1).map_err(|err| span_error_(err, base))?;
                 (len as usize, next)
             }
             TAG_STR32 => {
-                let (next, len) = read_u32_(rx, 1).map_err(|err| err.rebase_(0, base))?;
+                let (next, len) = read_u32_(rx, 1).map_err(|err| span_error_(err, base))?;
                 (len as usize, next)
             }
             _ => return Err(invalid_tag_(0, base)),
         };
-        let end = take_(rx, content_start, len).map_err(|err| err.rebase_(0, base))?;
+        let end = take_(rx, content_start, len).map_err(|err| span_error_(err, base))?;
         let text = core::str::from_utf8(&rx[content_start..end]).map_err(|err| {
             let invalid_abs = content_start + err.valid_up_to();
             MpDecodeError::new_(MpDecodeKind::InvalidUtf8, invalid_abs, base + invalid_abs)

@@ -1,10 +1,7 @@
 use abs_denco::en::{EncodeMachineStatus, TrEncodeMachine, TrEncoder};
 
-use super::{
-    array_prefix_::{ArrayStage, advance_prefix_},
-    u64_::U64Encoder,
-};
-use crate::error_::JsonEncodeError;
+use super::{array_prefix_::ArrayStage, u64_::U64Encoder};
+use crate::{error_::JsonEncodeError, format_::EncodeFormat};
 
 /// `[u8]` JSON 数组编码的持久状态。
 struct BytesEncodeState<'v> {
@@ -21,6 +18,7 @@ struct BytesEncodeState<'v> {
 /// 引用与状态；推进由 [`BytesEncodeMachine`] 完成。
 pub struct BytesEncoder<'v> {
     state_: BytesEncodeState<'v>,
+    format_: EncodeFormat,
 }
 
 impl<'v> BytesEncoder<'v> {
@@ -34,6 +32,7 @@ impl<'v> BytesEncoder<'v> {
                 child_: None,
                 total_: 0,
             },
+            format_: EncodeFormat::new_(),
         }
     }
 }
@@ -41,6 +40,7 @@ impl<'v> BytesEncoder<'v> {
 /// [`BytesEncoder`] 的 sans-io 状态机。
 pub struct BytesEncodeMachine<'a, 'v> {
     state_: &'a mut BytesEncodeState<'v>,
+    format_: &'a mut EncodeFormat,
 }
 
 impl TrEncodeMachine for BytesEncodeMachine<'_, '_> {
@@ -48,17 +48,38 @@ impl TrEncodeMachine for BytesEncodeMachine<'_, '_> {
 
     fn feed(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, Self::Error> {
         let state = &mut *self.state_;
+        let format = &mut *self.format_;
         let mut written = 0usize;
         loop {
-            if !advance_prefix_(
-                &mut state.stage_,
-                tx,
-                &mut written,
-                state.values_.is_empty(),
-            ) {
-                break;
-            }
             match state.stage_ {
+                ArrayStage::Open => {
+                    let w = format.write_array_open(&mut tx[written..]);
+                    if w == 0 {
+                        break;
+                    }
+                    written += w;
+                    state.stage_ = if state.values_.is_empty() {
+                        ArrayStage::Close
+                    } else {
+                        ArrayStage::Element
+                    };
+                }
+                ArrayStage::Comma => {
+                    let w = format.write_comma(&mut tx[written..]);
+                    if w == 0 {
+                        break;
+                    }
+                    written += w;
+                    state.stage_ = ArrayStage::Element;
+                }
+                ArrayStage::Close => {
+                    let w = format.write_array_close(&mut tx[written..]);
+                    if w == 0 {
+                        break;
+                    }
+                    written += w;
+                    state.stage_ = ArrayStage::Done;
+                }
                 ArrayStage::Element => {
                     if state.child_.is_none() {
                         let value = state.values_[state.index_] as u64;
@@ -101,7 +122,6 @@ impl TrEncodeMachine for BytesEncodeMachine<'_, '_> {
                         sum: state.total_,
                     });
                 }
-                _ => continue,
             }
         }
         state.total_ += written;
@@ -125,6 +145,7 @@ impl<'v> TrEncoder<[u8]> for BytesEncoder<'v> {
     fn machine(&mut self) -> Self::Machine<'_> {
         BytesEncodeMachine {
             state_: &mut self.state_,
+            format_: &mut self.format_,
         }
     }
 }

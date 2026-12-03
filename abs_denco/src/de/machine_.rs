@@ -25,6 +25,10 @@ pub trait TrDecodeMachine {
 /// `feed` 接收的切片活到 `'buf`，状态机可以保存它，供 `Output` 直接借用。
 /// 这要求调用方提供稳定的输入缓存（mmap、驱动方缓冲、整条消息），并且在输出
 /// 使用结束前不覆盖/释放该缓存。
+///
+/// 一个 token 必须完整落在一次 `feed` 的切片里；跨窗口时零拷贝输出无法拼成
+/// 连续 `&'buf T`，应返回格式层的 `NotContiguous` 错误，由调用方改用 sink
+/// 路径。
 pub trait TrBorrowingDecodeMachine<'buf> {
     /// 解码失败时报告的错误；必须提供本次读取量与累计读取量。
     type Error: TrDecodeError;
