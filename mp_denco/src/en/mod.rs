@@ -4,7 +4,6 @@
 //! `feed` 推进由 EncodeMachine 完成。
 
 mod bytes_;
-mod len_;
 mod str_;
 mod u64_;
 mod vec_u64_;

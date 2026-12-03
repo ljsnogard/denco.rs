@@ -397,10 +397,11 @@ encoder/decoder 类型自证；真正需要 token 契约时，直接在具体格
   - `DecodeFormat`：sink 路径 `read_str_into`（反转义 + UTF-8 校验）、span 路径
     `read_str_span`（无转义 + 稳定输入），以及 `u64` 十进制扫描/溢出判定。
 - `mp_denco::format_`
-  - `EncodeFormat`：fixstr/str8/str16/str32 长度头选择与增量写出；
-    `u64` 的 fixint/uint8/16/32/64 tag/payload 选择与增量写出；
+  - `EncodeFormat`：fixstr/str8/str16/str32 长度头、fixarray/array16/array32
+    长度头、bin8/16/32 长度头、`u64` 的 fixint/uint8/16/32/64 tag/payload；
   - `DecodeFormat`：sink 路径 `read_str_into`（长度头 + body + UTF-8 校验）、
-    span 路径 `read_str_span`，以及 `u64` tag/payload 扫描。
+    span 路径 `read_str_span`、`read_bin_into`、`read_array_header`，以及 `u64`
+    tag/payload 扫描。
 
 两个模块都是 `pub(crate)`：本轮先把边界跑通，不承诺公共 API。
 
@@ -430,8 +431,10 @@ encoder/decoder 类型自证；真正需要 token 契约时，直接在具体格
 
 ### 10.4 本轮未覆盖
 
-- `u64` token 已迁入 format-layer；JSON/MP 的数组 header、JSON 的 `[`/`,`/`]`、
-  MP 的 fixarray/array16/array32、MP `bin` header 仍在各自类型机器里，下一次继续。
+- 当前已实现类型的 token 语法已全部迁入 format-layer：JSON 的字符串/u64/
+  `[`/`,`/`]`，MP 的 str/u64/array/bin 长度头与 tag。
+- 仍待迁移的是“格式配置/策略”而不是 token 语法：pretty/compact、字段模式、
+  数字/字节数组表示策略尚未进入 `FormatCtx`。
 - pretty/compact、字段模式、数字/字节数组表示策略尚未进入 `FormatCtx`。
 - JSON `\uXXXX`、代理对、完整 JSON 空白/数字语法尚未实现。
 - 跨窗口 span 契约已定义并测试，见第 11 节；结论是 borrowing decoder 不做窗口

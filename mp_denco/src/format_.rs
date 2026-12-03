@@ -1,8 +1,10 @@
-//! MessagePack 的 format-layer：字符串 token 的字节表示与扫描。
+//! MessagePack 的 format-layer：标量/字符串/数组/二进制 token 的字节表示与扫描。
 //!
-//! 这一层只回答「MessagePack `str` token 长什么样」：fixstr/str8/str16/str32
-//! 的长度头与原始 UTF-8 body。它提供 sink 与 span 两条解码路径，但不拥有输出
-//! 目标、不创建 arena、不接触 IO/驱动/同步异步。
+//! 这一层回答「MessagePack token 长什么样」：fixstr/str8/str16/str32、
+//! fixarray/array16/array32、bin8/16/32 的长度头，以及 `u64` 的
+//! fixint/uint8/16/32/64 tag/payload。字符串提供 sink 与 span 两条解码路径。
+//!
+//! 它不拥有输出目标、不创建 arena、不接触 IO/驱动/同步异步。
 
 use alloc::vec::Vec;
 use core::alloc::Allocator;
@@ -13,9 +15,10 @@ use crate::{
     de::len_::{LenBytes, invalid_tag_, read_u8_, read_u16_, read_u32_, take_},
     error_::{MpDecodeError, MpDecodeKind, MpEncodeKind},
     tag_::{
-        BITS_PER_BYTE, FIXINT_MAX, FIXSTR_LEN_MASK, FIXSTR_MAX_LEN, TAG_FIXSTR_MAX, TAG_FIXSTR_MIN,
-        TAG_LEN, TAG_STR8, TAG_STR16, TAG_STR32, TAG_UINT8, TAG_UINT16, TAG_UINT32, TAG_UINT64,
-        WIDTH_0, WIDTH_1, WIDTH_2, WIDTH_4, WIDTH_8,
+        BITS_PER_BYTE, FIXARRAY_LEN_MASK, FIXARRAY_MAX_LEN, FIXINT_MAX, FIXSTR_LEN_MASK,
+        FIXSTR_MAX_LEN, TAG_ARRAY16, TAG_ARRAY32, TAG_BIN8, TAG_BIN16, TAG_BIN32, TAG_FIXARRAY_MAX,
+        TAG_FIXARRAY_MIN, TAG_FIXSTR_MAX, TAG_FIXSTR_MIN, TAG_LEN, TAG_STR8, TAG_STR16, TAG_STR32,
+        TAG_UINT8, TAG_UINT16, TAG_UINT32, TAG_UINT64, WIDTH_0, WIDTH_1, WIDTH_2, WIDTH_4, WIDTH_8,
     },
 };
 
@@ -120,7 +123,107 @@ impl U64Form {
     }
 }
 
-/// MessagePack `str` 编码的 format 状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArrayKind {
+    Fix,
+    Array16,
+    Array32,
+}
+
+impl ArrayKind {
+    fn of_(len: u32) -> Self {
+        if len <= FIXARRAY_MAX_LEN {
+            Self::Fix
+        } else if len <= u16::MAX as u32 {
+            Self::Array16
+        } else {
+            Self::Array32
+        }
+    }
+
+    fn header_len_(self) -> u8 {
+        match self {
+            Self::Fix => TAG_LEN,
+            Self::Array16 => TAG_LEN + WIDTH_2,
+            Self::Array32 => TAG_LEN + WIDTH_4,
+        }
+    }
+
+    fn header_byte_(self, len: u32, pos: u8) -> u8 {
+        match self {
+            Self::Fix => TAG_FIXARRAY_MIN | len as u8,
+            Self::Array16 => {
+                if pos == 0 {
+                    TAG_ARRAY16
+                } else {
+                    be_byte_(len, 2 - pos)
+                }
+            }
+            Self::Array32 => {
+                if pos == 0 {
+                    TAG_ARRAY32
+                } else {
+                    be_byte_(len, 4 - pos)
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BinKind {
+    Bin8,
+    Bin16,
+    Bin32,
+}
+
+impl BinKind {
+    fn of_(len: u32) -> Self {
+        if len <= u8::MAX as u32 {
+            Self::Bin8
+        } else if len <= u16::MAX as u32 {
+            Self::Bin16
+        } else {
+            Self::Bin32
+        }
+    }
+
+    fn header_len_(self) -> u8 {
+        match self {
+            Self::Bin8 => TAG_LEN + WIDTH_1,
+            Self::Bin16 => TAG_LEN + WIDTH_2,
+            Self::Bin32 => TAG_LEN + WIDTH_4,
+        }
+    }
+
+    fn header_byte_(self, len: u32, pos: u8) -> u8 {
+        match self {
+            Self::Bin8 => {
+                if pos == 0 {
+                    TAG_BIN8
+                } else {
+                    be_byte_(len, 0)
+                }
+            }
+            Self::Bin16 => {
+                if pos == 0 {
+                    TAG_BIN16
+                } else {
+                    be_byte_(len, 2 - pos)
+                }
+            }
+            Self::Bin32 => {
+                if pos == 0 {
+                    TAG_BIN32
+                } else {
+                    be_byte_(len, 4 - pos)
+                }
+            }
+        }
+    }
+}
+
+/// MessagePack `str`/`array`/`bin` 编码的 format 状态。
 pub(crate) struct EncodeFormat {
     len_: u32,
     kind_: StrKind,
@@ -130,6 +233,14 @@ pub(crate) struct EncodeFormat {
     u64_form_: U64Form,
     u64_width_: u8,
     u64_written_: u8,
+    arr_len_: u32,
+    arr_kind_: ArrayKind,
+    arr_header_pos_: u8,
+    arr_error_: Option<MpEncodeKind>,
+    bin_len_: u32,
+    bin_kind_: BinKind,
+    bin_header_pos_: u8,
+    bin_error_: Option<MpEncodeKind>,
 }
 
 impl EncodeFormat {
@@ -143,7 +254,97 @@ impl EncodeFormat {
             u64_form_: U64Form::Fix,
             u64_width_: WIDTH_0,
             u64_written_: 0,
+            arr_len_: 0,
+            arr_kind_: ArrayKind::Fix,
+            arr_header_pos_: 0,
+            arr_error_: None,
+            bin_len_: 0,
+            bin_kind_: BinKind::Bin8,
+            bin_header_pos_: 0,
+            bin_error_: None,
         }
+    }
+
+    /// 开始一个 `bin` token；长度超出 32 位时记录错误。
+    pub(crate) fn begin_bin(&mut self, len: usize) -> Result<(), MpEncodeKind> {
+        match u32::try_from(len) {
+            Ok(len) => {
+                self.bin_len_ = len;
+                self.bin_kind_ = BinKind::of_(len);
+                self.bin_header_pos_ = 0;
+                self.bin_error_ = None;
+                Ok(())
+            }
+            Err(_) => {
+                self.bin_error_ = Some(MpEncodeKind::LengthOverflow);
+                Err(MpEncodeKind::LengthOverflow)
+            }
+        }
+    }
+
+    pub(crate) fn bin_error_(&self) -> Option<MpEncodeKind> {
+        self.bin_error_
+    }
+
+    pub(crate) fn bin_header_done_(&self) -> bool {
+        self.bin_header_pos_ == self.bin_kind_.header_len_()
+    }
+
+    pub(crate) fn bin_header_needed_(&self) -> usize {
+        (self.bin_kind_.header_len_() - self.bin_header_pos_) as usize
+    }
+
+    pub(crate) fn write_bin_header(&mut self, tx: &mut [u8]) -> usize {
+        let mut written = 0usize;
+        while self.bin_header_pos_ < self.bin_kind_.header_len_() && written < tx.len() {
+            tx[written] = self
+                .bin_kind_
+                .header_byte_(self.bin_len_, self.bin_header_pos_);
+            written += 1;
+            self.bin_header_pos_ += 1;
+        }
+        written
+    }
+
+    /// 开始一个 `array` token；长度超出 32 位时记录错误。
+    pub(crate) fn begin_array(&mut self, len: usize) -> Result<(), MpEncodeKind> {
+        match u32::try_from(len) {
+            Ok(len) => {
+                self.arr_len_ = len;
+                self.arr_kind_ = ArrayKind::of_(len);
+                self.arr_header_pos_ = 0;
+                self.arr_error_ = None;
+                Ok(())
+            }
+            Err(_) => {
+                self.arr_error_ = Some(MpEncodeKind::LengthOverflow);
+                Err(MpEncodeKind::LengthOverflow)
+            }
+        }
+    }
+
+    pub(crate) fn array_error_(&self) -> Option<MpEncodeKind> {
+        self.arr_error_
+    }
+
+    pub(crate) fn array_header_done_(&self) -> bool {
+        self.arr_header_pos_ == self.arr_kind_.header_len_()
+    }
+
+    pub(crate) fn array_header_needed_(&self) -> usize {
+        (self.arr_kind_.header_len_() - self.arr_header_pos_) as usize
+    }
+
+    pub(crate) fn write_array_header(&mut self, tx: &mut [u8]) -> usize {
+        let mut written = 0usize;
+        while self.arr_header_pos_ < self.arr_kind_.header_len_() && written < tx.len() {
+            tx[written] = self
+                .arr_kind_
+                .header_byte_(self.arr_len_, self.arr_header_pos_);
+            written += 1;
+            self.arr_header_pos_ += 1;
+        }
+        written
     }
 
     /// 开始一个 `u64` token，选择 fixint/uint8/uint16/uint32/uint64。
@@ -271,7 +472,28 @@ fn span_error_(err: MpDecodeError, base: usize) -> MpDecodeError {
     }
 }
 
-/// MessagePack `str`/`u64` 解码的 format 状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BinStage {
+    Tag,
+    Header { kind_: LenBytes, pos_: u8 },
+    Body,
+    Done,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArrayHeaderStage {
+    Tag,
+    Header { kind_: LenBytes, pos_: u8 },
+    Done,
+}
+
+/// `array` 长度头解码的 format 进度。
+pub(crate) enum ArrayHeaderScan {
+    NeedMore { read: usize, needed: usize },
+    Done { len: u32, read: usize, sum: usize },
+}
+
+/// MessagePack `str`/`u64`/`array` 解码的 format 状态。
 pub(crate) struct DecodeFormat {
     stage_: StrStage,
     len_: u32,
@@ -283,6 +505,13 @@ pub(crate) struct DecodeFormat {
     num_stage_: NumStage,
     num_consumed_: usize,
     num_done_: bool,
+    arr_stage_: ArrayHeaderStage,
+    arr_len_: u32,
+    arr_consumed_: usize,
+    bin_stage_: BinStage,
+    bin_len_: u32,
+    bin_remaining_: usize,
+    bin_consumed_: usize,
 }
 
 impl DecodeFormat {
@@ -298,6 +527,13 @@ impl DecodeFormat {
             num_stage_: NumStage::Tag,
             num_consumed_: 0,
             num_done_: false,
+            arr_stage_: ArrayHeaderStage::Tag,
+            arr_len_: 0,
+            arr_consumed_: 0,
+            bin_stage_: BinStage::Tag,
+            bin_len_: 0,
+            bin_remaining_: 0,
+            bin_consumed_: 0,
         }
     }
 
@@ -311,6 +547,181 @@ impl DecodeFormat {
 
     pub(crate) fn num_value_(&self) -> u64 {
         self.num_value_
+    }
+
+    pub(crate) fn bin_done_(&self) -> bool {
+        self.bin_stage_ == BinStage::Done
+    }
+
+    /// sink 路径：读取 `bin` 的长度头/body，写入 `out`。
+    pub(crate) fn read_bin_into<A: Allocator>(
+        &mut self,
+        rx: &[u8],
+        out: &mut Vec<u8, A>,
+        base: usize,
+    ) -> Result<StrScan, MpDecodeError> {
+        let mut read = 0usize;
+        loop {
+            match self.bin_stage_ {
+                BinStage::Tag => {
+                    let Some(&tag) = rx.get(read) else { break };
+                    read += TAG_LEN as usize;
+                    match tag {
+                        TAG_BIN8 => {
+                            self.bin_stage_ = BinStage::Header {
+                                kind_: LenBytes::One,
+                                pos_: 0,
+                            };
+                        }
+                        TAG_BIN16 => {
+                            self.bin_stage_ = BinStage::Header {
+                                kind_: LenBytes::Two,
+                                pos_: 0,
+                            };
+                        }
+                        TAG_BIN32 => {
+                            self.bin_stage_ = BinStage::Header {
+                                kind_: LenBytes::Four,
+                                pos_: 0,
+                            };
+                        }
+                        _ => {
+                            let tag_pos = read - TAG_LEN as usize;
+                            return Err(invalid_tag_(tag_pos, base + self.bin_consumed_ + tag_pos));
+                        }
+                    }
+                }
+                BinStage::Header { kind_, pos_ } => {
+                    let mut pos = pos_;
+                    while pos < kind_.count_() {
+                        let Some(&byte) = rx.get(read) else { break };
+                        self.bin_len_ = (self.bin_len_ << BITS_PER_BYTE) | byte as u32;
+                        read += 1;
+                        pos += 1;
+                    }
+                    if pos == kind_.count_() {
+                        self.bin_remaining_ = self.bin_len_ as usize;
+                        self.bin_stage_ = BinStage::Body;
+                        if self.bin_remaining_ == 0 {
+                            self.bin_stage_ = BinStage::Done;
+                            self.bin_consumed_ += read;
+                            return Ok(StrScan::Done {
+                                read,
+                                sum: base + self.bin_consumed_,
+                            });
+                        }
+                    } else {
+                        self.bin_stage_ = BinStage::Header { kind_, pos_: pos };
+                        self.bin_consumed_ += read;
+                        return Ok(StrScan::NeedMore { read, needed: 1 });
+                    }
+                }
+                BinStage::Body => {
+                    let take = core::cmp::min(self.bin_remaining_, rx.len() - read);
+                    out.extend_from_slice(&rx[read..read + take]);
+                    self.bin_remaining_ -= take;
+                    read += take;
+                    if self.bin_remaining_ == 0 {
+                        self.bin_stage_ = BinStage::Done;
+                        self.bin_consumed_ += read;
+                        return Ok(StrScan::Done {
+                            read,
+                            sum: base + self.bin_consumed_,
+                        });
+                    }
+                    self.bin_consumed_ += read;
+                    return Ok(StrScan::NeedMore {
+                        read,
+                        needed: self.bin_remaining_,
+                    });
+                }
+                BinStage::Done => {
+                    self.bin_consumed_ += read;
+                    return Ok(StrScan::Done {
+                        read,
+                        sum: base + self.bin_consumed_,
+                    });
+                }
+            }
+        }
+        self.bin_consumed_ += read;
+        Ok(StrScan::NeedMore { read, needed: 1 })
+    }
+
+    /// 读取 `array` 长度头；只消费长度头，不消费元素。
+    pub(crate) fn read_array_header(
+        &mut self,
+        rx: &[u8],
+        base: usize,
+    ) -> Result<ArrayHeaderScan, MpDecodeError> {
+        let mut read = 0usize;
+        loop {
+            match self.arr_stage_ {
+                ArrayHeaderStage::Tag => {
+                    let Some(&tag) = rx.get(read) else { break };
+                    read += TAG_LEN as usize;
+                    match tag {
+                        TAG_FIXARRAY_MIN..=TAG_FIXARRAY_MAX => {
+                            self.arr_len_ = (tag & FIXARRAY_LEN_MASK) as u32;
+                            self.arr_consumed_ += read;
+                            self.arr_stage_ = ArrayHeaderStage::Done;
+                            return Ok(ArrayHeaderScan::Done {
+                                len: self.arr_len_,
+                                read,
+                                sum: base + self.arr_consumed_,
+                            });
+                        }
+                        TAG_ARRAY16 => {
+                            self.arr_stage_ = ArrayHeaderStage::Header {
+                                kind_: LenBytes::Two,
+                                pos_: 0,
+                            };
+                        }
+                        TAG_ARRAY32 => {
+                            self.arr_stage_ = ArrayHeaderStage::Header {
+                                kind_: LenBytes::Four,
+                                pos_: 0,
+                            };
+                        }
+                        _ => {
+                            let tag_pos = read - TAG_LEN as usize;
+                            return Err(invalid_tag_(tag_pos, base + self.arr_consumed_ + tag_pos));
+                        }
+                    }
+                }
+                ArrayHeaderStage::Header { kind_, pos_ } => {
+                    let mut pos = pos_;
+                    while pos < kind_.count_() {
+                        let Some(&byte) = rx.get(read) else { break };
+                        self.arr_len_ = (self.arr_len_ << BITS_PER_BYTE) | byte as u32;
+                        read += 1;
+                        pos += 1;
+                    }
+                    if pos == kind_.count_() {
+                        self.arr_consumed_ += read;
+                        self.arr_stage_ = ArrayHeaderStage::Done;
+                        return Ok(ArrayHeaderScan::Done {
+                            len: self.arr_len_,
+                            read,
+                            sum: base + self.arr_consumed_,
+                        });
+                    }
+                    self.arr_stage_ = ArrayHeaderStage::Header { kind_, pos_: pos };
+                    self.arr_consumed_ += read;
+                    return Ok(ArrayHeaderScan::NeedMore { read, needed: 1 });
+                }
+                ArrayHeaderStage::Done => {
+                    self.arr_consumed_ += read;
+                    return Ok(ArrayHeaderScan::Done {
+                        len: self.arr_len_,
+                        read,
+                        sum: base + self.arr_consumed_,
+                    });
+                }
+            }
+        }
+        self.arr_consumed_ += read;
+        Ok(ArrayHeaderScan::NeedMore { read, needed: 1 })
     }
 
     /// 读取一个 MessagePack 无符号整数 token。

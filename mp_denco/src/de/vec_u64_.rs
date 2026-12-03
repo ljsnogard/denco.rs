@@ -3,22 +3,15 @@ use core::alloc::Allocator;
 
 use abs_denco::de::{DecodeMachineStatus, TrDecodeMachine, TrDecoder};
 
-use super::{
-    len_::{LenBytes, invalid_tag_},
-    u64_::U64Decoder,
-};
+use super::u64_::U64Decoder;
 use crate::{
     error_::MpDecodeError,
-    tag_::{
-        BITS_PER_BYTE, FIXARRAY_LEN_MASK, TAG_ARRAY16, TAG_ARRAY32, TAG_FIXARRAY_MAX,
-        TAG_FIXARRAY_MIN, TAG_LEN,
-    },
+    format_::{ArrayHeaderScan, DecodeFormat},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ArrayStage {
-    Tag,
-    Header { kind_: LenBytes, pos_: u8 },
+    Header,
     Elements,
     Done,
 }
@@ -39,6 +32,7 @@ struct VecU64DecodeState {
 pub struct VecU64Decoder<A: Allocator = Global> {
     values_: Vec<u64, A>,
     state_: VecU64DecodeState,
+    format_: DecodeFormat,
 }
 
 impl VecU64Decoder {
@@ -54,12 +48,13 @@ impl<A: Allocator> VecU64Decoder<A> {
         VecU64Decoder {
             values_: Vec::new_in(alloc),
             state_: VecU64DecodeState {
-                stage_: ArrayStage::Tag,
+                stage_: ArrayStage::Header,
                 len_: 0,
                 index_: 0,
                 child_: None,
                 total_: 0,
             },
+            format_: DecodeFormat::new_(),
         }
     }
 }
@@ -74,6 +69,7 @@ impl<A: Allocator + Default> Default for VecU64Decoder<A> {
 pub struct VecU64DecodeMachine<'a, A: Allocator = Global> {
     values_: &'a mut Vec<u64, A>,
     state_: &'a mut VecU64DecodeState,
+    format_: &'a mut DecodeFormat,
 }
 
 impl<A: Allocator> TrDecodeMachine for VecU64DecodeMachine<'_, A> {
@@ -82,79 +78,37 @@ impl<A: Allocator> TrDecodeMachine for VecU64DecodeMachine<'_, A> {
     fn feed(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
         let values = &mut *self.values_;
         let state = &mut *self.state_;
+        let format = &mut *self.format_;
         let total_base = state.total_;
         let mut read = 0usize;
         loop {
             match state.stage_ {
-                ArrayStage::Tag => {
-                    let Some(&tag) = rx.get(read) else { break };
-                    read += TAG_LEN as usize;
-                    match tag {
-                        TAG_FIXARRAY_MIN..=TAG_FIXARRAY_MAX => {
-                            state.len_ = (tag & FIXARRAY_LEN_MASK) as u32;
+                ArrayStage::Header => {
+                    match format.read_array_header(&rx[read..], total_base)? {
+                        ArrayHeaderScan::NeedMore { read: r, needed } => {
+                            read += r;
+                            return Ok(DecodeMachineStatus::Progress { read, needed });
+                        }
+                        ArrayHeaderScan::Done { len, read: r, sum } => {
+                            read += r;
+                            state.total_ = sum;
+                            state.len_ = len;
                             state.index_ = 0;
-                            state.stage_ = if state.len_ == 0 {
+                            state.stage_ = if len == 0 {
                                 ArrayStage::Done
                             } else {
                                 ArrayStage::Elements
                             };
-                            if state.len_ == 0 {
-                                state.total_ += read;
+                            if len == 0 {
                                 return Ok(DecodeMachineStatus::Success {
                                     read,
                                     sum: state.total_,
                                 });
                             }
+                            // 长度头在本段已消费；下一段从元素开始，避免把
+                            // header 的 read 与元素偏移混在一起。
+                            return Ok(DecodeMachineStatus::Progress { read, needed: 1 });
                         }
-                        TAG_ARRAY16 => {
-                            state.stage_ = ArrayStage::Header {
-                                kind_: LenBytes::Two,
-                                pos_: 0,
-                            };
-                        }
-                        TAG_ARRAY32 => {
-                            state.stage_ = ArrayStage::Header {
-                                kind_: LenBytes::Four,
-                                pos_: 0,
-                            };
-                        }
-                        _ => {
-                            let tag_pos = read - TAG_LEN as usize;
-                            return Err(invalid_tag_(tag_pos, total_base + tag_pos));
-                        }
-                    }
-                }
-                ArrayStage::Header { kind_, pos_ } => {
-                    let mut pos = pos_;
-                    while pos < kind_.count_() {
-                        let Some(&byte) = rx.get(read) else { break };
-                        state.len_ = (state.len_ << BITS_PER_BYTE) | byte as u32;
-                        read += 1;
-                        pos += 1;
-                    }
-                    if pos == kind_.count_() {
-                        state.index_ = 0;
-                        state.stage_ = if state.len_ == 0 {
-                            ArrayStage::Done
-                        } else {
-                            ArrayStage::Elements
-                        };
-                        if state.len_ == 0 {
-                            state.total_ += read;
-                            return Ok(DecodeMachineStatus::Success {
-                                read,
-                                sum: state.total_,
-                            });
-                        }
-                    } else {
-                        state.stage_ = ArrayStage::Header { kind_, pos_: pos };
-                        state.total_ += read;
-                        let needed = if matches!(state.stage_, ArrayStage::Elements) {
-                            0
-                        } else {
-                            1
-                        };
-                        return Ok(DecodeMachineStatus::Progress { read, needed });
                     }
                 }
                 ArrayStage::Elements => {
@@ -180,12 +134,7 @@ impl<A: Allocator> TrDecodeMachine for VecU64DecodeMachine<'_, A> {
                         Ok(DecodeMachineStatus::Progress { read: r, needed: _ }) => {
                             read += r;
                             state.total_ += read;
-                            let needed = if matches!(state.stage_, ArrayStage::Elements) {
-                                0
-                            } else {
-                                1
-                            };
-                            return Ok(DecodeMachineStatus::Progress { read, needed });
+                            return Ok(DecodeMachineStatus::Progress { read, needed: 0 });
                         }
                         Ok(DecodeMachineStatus::Success { read: r, sum: _ }) => {
                             read += r;
@@ -212,12 +161,7 @@ impl<A: Allocator> TrDecodeMachine for VecU64DecodeMachine<'_, A> {
             }
         }
         state.total_ += read;
-        let needed = if matches!(state.stage_, ArrayStage::Elements) {
-            0
-        } else {
-            1
-        };
-        Ok(DecodeMachineStatus::Progress { read, needed })
+        Ok(DecodeMachineStatus::Progress { read, needed: 1 })
     }
 }
 
@@ -233,6 +177,7 @@ impl<A: Allocator> TrDecoder<[u64]> for VecU64Decoder<A> {
         VecU64DecodeMachine {
             values_: &mut self.values_,
             state_: &mut self.state_,
+            format_: &mut self.format_,
         }
     }
 
