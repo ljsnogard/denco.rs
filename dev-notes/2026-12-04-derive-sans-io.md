@@ -252,12 +252,14 @@ loop {
 - 结构体字段列表：`(index, ident, ty, attrs)`；
 - 字段名（可被 `#[denco(rename = ...)]` 覆盖）；
 - 别名列表（`#[denco(alias = ...)]`）；
-- tag（默认由规范字段名计算，可被 `#[denco(tag = ...)]` 覆盖）；
+- tag（默认 FNV-1a 32，按类型级 `TagWidth` 截断到 u16/u32，可被
+  `#[denco(tag = ...)]` 覆盖）；
 - presence：`Required` / `Optional`（`Option<T>`、`#[denco(default)]`）/
   `Skipped`（`#[denco(skip)]`）；
 - kind：`u64` / `String` / `Vec<u8>` / 后续的其它 token kind；
-- 运行时 `MessageConfig`（layout / count / allow_empty / tag_width /
-  option_repr / order / unknown / duplicate / positional_holes）。
+- 类型级 `TagWidth`（`u16` / `u32`，默认 `u32`），决定 tag 值域与碰撞检查；
+- 运行时 `MessageConfig`（layout / count / allow_empty / option_repr / order /
+  unknown / duplicate / positional_holes）。
 
 ### 3.2 解码 parser 的生成
 
@@ -405,7 +407,7 @@ impl<M: TrMessageDecoder> TrDecodeMachine for JsonMessageDecoder<M> { ... }
 配置分三层：类型级（宏属性）、message 级（运行时语义策略）、格式级（运行时
 语法/布局）。第一版只实现最小集合，但模型要能容纳后续扩展。
 
-### 4.1 布局（格式级）
+### 4.1 布局与 tag 宽度
 
 ```rust
 pub enum StructLayout {
@@ -421,9 +423,12 @@ pub enum TagWidth {
 }
 ```
 
+- `StructLayout` 是格式级配置；`TagWidth` 是**类型级配置**（derive 属性，默认
+  `u32`），不进入 `MessageConfig`。
 - JSON：`MapName`（对象）。
 - MP：`Array` / `MapName` / `MapTag` / `MapIndex` 都可能；由 `MpEncodeCtx` 的
-  预设选择。`MapTag` 的 wire key 只能是 `u16` 或 `u32`，由 `TagWidth` 决定。
+  预设选择。`MapTag` 的 wire key 只能是 `u16` 或 `u32`，由类型级 `TagWidth`
+  决定；格式 context 的 MapTag 宽度必须与 parser 的宽度一致。
 - parser 不关心 layout；token 层把 wire 上的 key 转成 `FieldKey`，位置模式转成
   `FieldKey::Index(i)`。
 
@@ -470,19 +475,43 @@ pub enum HolePolicy {
   - `NullPlaceholder`：缺失写 null，占位；
   - `Error`：直接拒绝。
 
-### 4.3 字段 key（类型级 + 格式级）
+### 4.3 字段 key 与 tag 碰撞解决（类型级）
 
-- 类型级：每个字段在宏展开时确定规范名、别名列表、tag（默认 FNV-1a 32，
-  按 `TagWidth` 截断到 u16/u32，可被 `#[denco(tag = ...)]` 覆盖）和下标。这些
-  key 全部放进 parser 的 schema。
-- 格式级：`StructLayout` 决定 wire 上用 name / tag / index 哪一种；token 层只
-  负责读/写对应类型的 key，不参与“哪个字段匹配哪个 key”的判断。
-- `MapTag`：wire key 只能是 `u16` 或 `u32`；tag 由宏用 FNV-1a 32 计算并按
-  `TagWidth` 截断，随 `EncodeAction` 带给 token 层；解码时 token 层读出 u16/u32
-  并零扩展到 u32，parser 用 u32 匹配。宏对同一结构体内的 tag 碰撞做编译期检查，
-  碰撞则编译错误（或配置改用 `MapIndex`）。
+- 类型级：每个字段在宏展开时确定规范名、别名列表、tag 和下标，全部进入 parser
+  的 schema。`TagWidth` 是类型级配置（第一版：
+  `#[denco(tag_width = "u16" | "u32")]`，默认 `u32`），决定 tag 值域与碰撞检查，
+  **不是** `MessageConfig` 的运行时字段。
+- 格式级：`StructLayout` 决定 wire 上用 name / tag / index；token 层只负责读/写
+  对应类型的 key，不参与“哪个字段匹配哪个 key”的判断。
+- `MapTag`：wire key 只能是 u16/u32；最终 tag 在宏展开时算好，写进 parser 的
+  schema 与 `EncodeAction`；token 层只把它当 u16/u32 读写。只要类型配置了
+  `TagWidth`（默认就有），parser 的 `match_key`/`on_event` 就包含 tag 分支；
+  运行时选择 Name/Index 时这些分支不会被触发，但状态机本身是 tag-aware 的。
 - 别名：解码接受别名；编码写规范 key。
 - enum：后续用 `VariantKey`（variant name/tag）扩展同一套 key 模型；不在本轮。
+
+#### 4.3.1 tag 计算与碰撞解决
+
+目标：同一结构体内的字段 tag 必须唯一，算法确定、可复现；用户不需要手工处理
+碰撞。
+
+1. **显式 tag 优先**：`#[denco(tag = N)]` 先占位；检查 N 在 `TagWidth` 值域内、
+   且不与其它显式 tag 重复。显式 tag 互相重复 → 编译错误（用户显式指定冲突，
+   不能静默改）。
+2. **计算 tag**：对没有显式 tag 的字段，按声明顺序：
+   - `candidate = truncate(FNV-1a32(canonical_name), TagWidth)`；
+   - 若与已分配 tag 冲突，进入 rehash：
+     `candidate = truncate(FNV-1a32(canonical_name || 0x1F || salt_be32), TagWidth)`；
+   - `salt` 从 1 开始递增，直到候选值不与任何已分配 tag 冲突；分配后固定。
+3. **值域耗尽**（例如 u16 下字段数 > 65536）→ 编译错误。
+4. 最终 tag 是宏展开时的常量；运行时不再计算 hash，token 层只读写 u16/u32。
+5. **确定性/兼容性**：tag 由规范字段名、声明顺序、显式 tag、`TagWidth` 和本
+   算法共同决定；改字段名/顺序/宽度/算法都会改变 wire tag，属于 wire 兼容性
+   变更。算法版本要写进文档，宏升级不能静默改变 tag。
+
+碰撞示例（u16）：`f999` 与 `f1194` 的 FNV-1a 32 低 16 位同为 `11782`；
+rehash 后第二个字段得到 `2680`（探针实测），最终 tag 为 `[11782, 2680, 60730]`。
+u32 下两者完整 FNV 值不同，不需要 rehash。
 
 ### 4.4 顺序、未知字段、重复字段（message 级）
 
@@ -520,7 +549,6 @@ pub struct MessageConfig {
     pub layout: StructLayout,
     pub count: CountPolicy,
     pub allow_empty: bool,
-    pub tag_width: TagWidth,
     pub positional_holes: HolePolicy,
     pub option_repr: OptionRepr,
     pub order: OrderPolicy,
@@ -532,12 +560,17 @@ pub struct MessageConfig {
 | 配置 | 归属 | 谁使用 |
 | --- | --- | --- |
 | 字段名 / 别名 / tag / presence / kind | 类型级（宏） | parser/generator |
-| `layout` / `tag_width` | 格式级 | token 层 + parser schema |
+| `layout` | 格式级 | token 层 |
+| `tag_width` | 类型级（宏属性） | parser schema / 格式 MapTag 匹配 |
 | `count` / `allow_empty` | 格式级（显式配置） | token 层 + parser 校验 |
 | `option_repr` | message 级 | generator + token 层（null 写法） |
 | `order` / `unknown` / `duplicate` | message 级 | parser |
 | `positional_holes` | 格式级 | token 层/generator |
 | 字段 tag 计算 | 类型级（宏） | parser schema / `EncodeAction` |
+
+`TagWidth` 不在 `MessageConfig` 里；它在编译期决定 tag 值域与碰撞检查。格式
+context 的 MapTag 宽度必须在类型层面与 parser 的 `TAG_WIDTH` 匹配（第一版用
+const/类型参数做编译期检查），否则构造失败。
 
 产品机由格式 crate 构造，它同时持有 token 层和 parser，两者拿到同一个
 `MessageConfig`（由格式 context 统一生成），避免 layout 与 key/option 配置不一致。
@@ -561,7 +594,9 @@ pub struct MessageConfig {
 
 ## 5. 探针结果
 
-`.tmp/derive_probe/event_sm_probe.rs`（未提交，gitignore）已经验证：
+`.tmp/derive_probe/` 下的探针（未提交，gitignore）：
+
+### 5.1 `event_sm_probe.rs`：双层产品机
 
 - Sample parser 的转移表：`StructBegin -> NeedField(id) -> U64 -> NeedField(name)
   -> String -> NeedField(data) -> Bytes -> NeedStructEnd -> Done`；
@@ -571,14 +606,32 @@ pub struct MessageConfig {
 - 同一产品机换 3/7 字节窗口、以及“窗口先入队再逐个 feed”的模拟异步来源；
 - token 错误重定位、parser 的 MessageError 定位、字段名不匹配。
 
-尚未验证：
+### 5.2 `config_sm_probe.rs`：全 Optional / 空容器 / 配置级状态机
 
-- 真实 `abs_buff` 异步 driver（下一步）；
-- 全 Optional / 空 tuple；
-- `MapTag` / 字段 tag 计算；
-- `Any` 乱序 / 未知字段跳过 / 重复字段；
-- `OptionRepr::Null`；
-- 位置模式中间 Optional 洞。
+- `Absent` 空容器：动作序列 `["begin(0)", "end"]`，没有字段 ack；
+- `Null` 空容器：`begin(3)` + 3 个 `Value::Null` + `end`，3 个字段 ack；
+- 部分 Some + `Absent`：`begin(2)` + a/c 两个字段 + end，b 被 generator 扫描跳过；
+- parser：空容器直接 `StructEnd -> Done`；`Null` 值存 `Some(None)`；Any 顺序下
+  `FieldKey::Index/Tag/Name` 混合可接受；Fixed 顺序拒绝乱序；
+- 未知字段 → `UnknownField`；重复字段 → `DuplicateField`。
+
+### 5.3 `tag_collision_probe.rs`：tag 计算与碰撞解决
+
+- u16 碰撞对：`f999` / `f1194` 的 FNV-1a 32 低 16 位都是 `11782`；
+- 经 rehash 后第二字段变成 `2680`，最终 `[11782, 2680, 60730]`；
+- u32 下两者完整 FNV 不同，resolved 等于 naive，不发生 rehash；
+- 显式 tag 优先：`Some(7)` 被保留，计算 tag 避开 7；
+- 显式 tag 重复 → 编译期错误；显式 tag 超出 u16 值域 → 编译期错误；
+- 最终 tag 进入 parser 的 `match_key`，`FieldKey::Tag(tag)` 能命中正确字段。
+
+### 5.4 尚未验证
+
+- Array + `NullPlaceholder` 的字节层（null token 的实际编码/解码）；
+- `count` 显式配置（Exact / Range / Ignore）和空容器的 token 层校验；
+- MapTag 的 u16/u32 wire 读写；
+- 真实 `abs_buff` 异步 driver 接到双层产品机；
+- JSON / MP 的真实 token 层；
+- enum / 嵌套用户类型。
 
 ## 6. 与现有代码的关系 / 迁移
 
@@ -605,7 +658,8 @@ pub struct MessageConfig {
 4. `OptionRepr::Null` 的槽类型与 null token 的 kind。
 5. 位置模式中间 Optional 的 `HolePolicy` 默认值（已定 Array = NullPlaceholder，
    其它组合仍待定）。
-6. `TagWidth` 如何传给宏做编译期碰撞检查（类型级属性 vs 格式类型参数）。
+6. `TagWidth` 的第一版承载方式：derive 属性 `#[denco(tag_width = "u16" | "u32")]`
+   + parser 的 `TAG_WIDTH` const 与格式 MapTag 宽度做编译期匹配；具体语法待定。
 7. enum / 嵌套用户类型：事件流扁平化 + parser 栈/子机；本轮不做，但原语要能
    容纳 `VariantKey` 与嵌套 `StructBegin/StructEnd`。
 8. 真实 `abs_buff` 异步 driver 的产品机适配（`TrEncoder`/`TrDecoder` 的对象/
