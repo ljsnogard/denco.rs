@@ -20,10 +20,25 @@
 //!   与 `Vec<Option<leaf>>`、`Option<leaf>`、`Option<Vec<leaf>>`；
 //!   `#[denco(default)]` / `#[denco(skip)]`；
 //! - enum：unit / newtype / tuple / struct 四种 variant；
-//! - 嵌套用户类型（阶段 D-③）。
+//! - 嵌套用户类型：struct 字段与 enum payload（newtype / tuple 元素 / struct
+//!   variant 字段）可以是另一个同样派生了本宏的用户类型；父机以泛型静态子机
+//!   组合（无 `dyn`、无堆分配），子机构造通过用户类型的 `denco_decoder` /
+//!   `denco_encoder` 入口完成，因此生成物始终无需被命名。
+//!
+//! # 暂不支持
+//!
+//! - `Option<用户类型>`（容器型 Option 需要 `NeedStructBeginOrNull` 与
+//!   `NeedSeqBeginOrNull` 的形状信息，derive 无法从类型路径区分 struct/enum）；
+//! - `Vec<用户类型>`（属 P2 的 `ElemKind` 扩展）；
+//! - tuple variant 元素为 `Vec`；
+//! - 泛型用户类型、tuple struct、union；
+//! - String 字段须写成路径最后一段为 `String` 的类型（`abs_str::String`）；
+//!   类型别名（如 `use ... as Alias`）在宏看来不是 `String`。
 //!
 //! 数值范围检查、wire 映射由格式 crate 的 token 层负责；本 crate 只产出
 //! `abs_denco::message` 的语义动作/事件。
+//!
+//! 生成物最多 64 个字段（seen 位图）。
 //!
 //! # 属性
 //!

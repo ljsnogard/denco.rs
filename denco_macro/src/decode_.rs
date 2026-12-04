@@ -7,19 +7,19 @@
 //! - 用户类型上生成 inherent
 //!   `pub fn denco_decoder(&MessageConfig) -> impl TrMessageDecoder<Output = Self>`。
 //!
-//! 已落地阶段 D-①（具名 struct 的 leaf / leaf 序列 / leaf Option 字段）与
-//! 阶段 D-②（enum 的 unit / newtype / tuple / struct 四种 variant）。嵌套用户
-//! 类型（阶段 D-③）在后续扩展。
+//! 已落地阶段 D-①（具名 struct 的 leaf / leaf 序列 / leaf Option 字段）、
+//! D-②（enum 的 unit / newtype / tuple / struct 四种 variant）与 D-③（嵌套
+//! 用户类型的静态子机组合）。
 
 use zyn::{
-    proc_macro2::TokenStream as TokenStream2,
+    proc_macro2::{Ident, TokenStream as TokenStream2},
     quote::{format_ident, quote},
-    syn::{Error, Result},
+    syn::{Error, Result, Type},
 };
 
 use crate::schema_::{
-    EnumSchema, FieldSchema, LeafKind, Presence, StructSchema, TypeSchema, TypeShape,
-    VariantSchema, VariantShape, WireShape,
+    EnumSchema, FieldSchema, LeafKind, Presence, StructSchema, TypeSchema, TypeShape, VariantShape,
+    WireShape,
 };
 
 /// 生成解码侧代码（trait impl + inherent 入口）。
@@ -28,6 +28,39 @@ pub(crate) fn expand_decode_(schema: &TypeSchema) -> Result<TokenStream2> {
         TypeShape::Struct(struct_schema) => expand_struct_decode_(schema, struct_schema),
         TypeShape::Enum(enum_schema) => expand_enum_decode_(schema, enum_schema),
     }
+}
+
+/// struct 的嵌套子 parser 槽信息。
+struct StructChildDec {
+    field_index: usize,
+    slot_ident: Ident,
+    generic_ident: Ident,
+    user_ty: Type,
+}
+
+/// 收集 struct 的嵌套用户类型字段（要求 Required/Default，暂不支持
+/// `Option<用户类型>`）。
+fn struct_children_decode_(fields: &[FieldSchema]) -> Result<Vec<StructChildDec>> {
+    let mut children = Vec::new();
+    for field in fields {
+        if field.wire != WireShape::UserType || field.presence == Presence::Skipped {
+            continue;
+        }
+        if field.presence == Presence::Optional {
+            return Err(Error::new_spanned(
+                &field.ty,
+                "denco derive 暂不支持 Option<用户类型> 字段（容器型 Option 需要额外形状信息）",
+            ));
+        }
+        let ordinal = children.len();
+        children.push(StructChildDec {
+            field_index: field.index,
+            slot_ident: format_ident!("__child_{}_", ordinal),
+            generic_ident: format_ident!("__C{}", ordinal),
+            user_ty: field.ty.clone(),
+        });
+    }
+    Ok(children)
 }
 
 /// 生成 struct 的 parser 状态机与 `denco_decoder` 入口。
@@ -49,16 +82,53 @@ fn expand_struct_decode_(
             "denco derive 目前最多支持 64 个字段（seen 位图）",
         ));
     }
-    for field in fields {
-        if field.wire == WireShape::UserType {
-            return Err(Error::new_spanned(
-                &field.ty,
-                "denco derive 暂不支持嵌套用户类型字段（阶段 D-③ 实现）",
-            ));
-        }
-    }
+    let children = struct_children_decode_(fields)?;
+    let generic_params: Vec<TokenStream2> = children
+        .iter()
+        .map(|child| {
+            let generic = &child.generic_ident;
+            let user_ty = &child.user_ty;
+            quote! {
+                #generic: ::abs_denco::message::TrMessageDecoder<Output = #user_ty>
+            }
+        })
+        .collect();
+    let generic_idents: Vec<&Ident> = children.iter().map(|child| &child.generic_ident).collect();
+    let child_params: Vec<TokenStream2> = children
+        .iter()
+        .map(|child| {
+            let slot = &child.slot_ident;
+            let generic = &child.generic_ident;
+            quote! { #slot: #generic }
+        })
+        .collect();
+    let child_decls: Vec<TokenStream2> = children
+        .iter()
+        .map(|child| {
+            let slot = &child.slot_ident;
+            let generic = &child.generic_ident;
+            quote! { #slot: ::core::option::Option<#generic>, }
+        })
+        .collect();
+    let child_inits: Vec<TokenStream2> = children
+        .iter()
+        .map(|child| {
+            let slot = &child.slot_ident;
+            quote! { #slot: ::core::option::Option::Some(#slot), }
+        })
+        .collect();
+    let child_ctor_args: Vec<TokenStream2> = children
+        .iter()
+        .map(|child| {
+            let user_ty = &child.user_ty;
+            quote! { <#user_ty>::denco_decoder(config) }
+        })
+        .collect();
+    let child_field_slots: Vec<(usize, Ident)> = children
+        .iter()
+        .map(|child| (child.field_index, child.slot_ident.clone()))
+        .collect();
 
-    // 字段槽：skip 字段直接存默认值类型，其它字段统一 `Option<字段类型>`。
     let slot_idents: Vec<_> = (0usize..field_count)
         .map(|index| format_ident!("__slot_{}_", index))
         .collect();
@@ -91,12 +161,53 @@ fn expand_struct_decode_(
         tag: match_tag_arms,
         index: match_index_arms,
     } = build_match_arms_(fields);
-    let field_dispatch_arms = build_field_dispatch_arms_(fields, &state_ident);
+    let field_dispatch_arms = build_field_dispatch_arms_(fields, &state_ident, &child_field_slots);
     let value_arms = build_value_arms_(fields, &slot_idents, &state_ident);
     let seq_begin_arms = build_seq_begin_arms_(fields, &slot_idents, &state_ident);
     let seq_null_arms = build_seq_null_arms_(fields, &slot_idents, &state_ident);
     let seq_value_arms = build_seq_value_arms_(fields, &slot_idents);
     let seq_end_arms = build_seq_end_arms_(fields, &state_ident);
+    let child_event_arms: Vec<TokenStream2> = children
+        .iter()
+        .map(|child| {
+            let field_index = child.field_index;
+            let child_slot = &child.slot_ident;
+            let value_slot = format_ident!("__slot_{}_", field_index);
+            quote! {
+                #field_index => {
+                    let __action = match self.#child_slot.as_mut() {
+                        ::core::option::Option::Some(__child) => __child.on_event(__event)?,
+                        ::core::option::Option::None => {
+                            return ::core::result::Result::Err(
+                                TrMessageError::UnexpectedToken,
+                            );
+                        }
+                    };
+                    if matches!(__action, DecodeAction::Done) {
+                        let Some(__child) = self.#child_slot.take() else {
+                            return ::core::result::Result::Err(
+                                TrMessageError::UnexpectedToken,
+                            );
+                        };
+                        match __child.finish() {
+                            ::core::result::Result::Ok(__output) => {
+                                self.#value_slot = ::core::option::Option::Some(__output);
+                            }
+                            ::core::result::Result::Err(_) => {
+                                return ::core::result::Result::Err(
+                                    TrMessageError::UnexpectedToken,
+                                );
+                            }
+                        }
+                        self.state_ = #state_ident::Fields;
+                        ::core::result::Result::Ok(DecodeAction::NeedFieldOrEnd)
+                    } else {
+                        ::core::result::Result::Ok(__action)
+                    }
+                }
+            }
+        })
+        .collect();
     let output_fields: Vec<TokenStream2> = fields
         .iter()
         .zip(&slot_idents)
@@ -133,6 +244,7 @@ fn expand_struct_decode_(
             SeqBegin(usize),
             SeqBeginOrNull(usize),
             SeqElem(usize),
+            Child(usize),
             Done,
         }
 
@@ -158,17 +270,21 @@ fn expand_struct_decode_(
         }
 
         #[allow(non_camel_case_types)]
-        struct #decoder_ident {
+        struct #decoder_ident<#(#generic_params),*> {
             config_: ::abs_denco::message::MessageConfig,
             state_: #state_ident,
             seen_: u64,
             last_index_: ::core::option::Option<usize>,
             output_: ::core::option::Option<#ident>,
             #(#slot_decls)*
+            #(#child_decls)*
         }
 
-        impl #decoder_ident {
-            fn new_(config: ::abs_denco::message::MessageConfig) -> Self {
+        impl<#(#generic_params),*> #decoder_ident<#(#generic_idents),*> {
+            fn new_(
+                config: ::abs_denco::message::MessageConfig,
+                #(#child_params),*
+            ) -> Self {
                 #decoder_ident {
                     config_: config,
                     state_: #state_ident::Start,
@@ -176,12 +292,15 @@ fn expand_struct_decode_(
                     last_index_: ::core::option::Option::None,
                     output_: ::core::option::Option::None,
                     #(#slot_inits)*
+                    #(#child_inits)*
                 }
             }
         }
 
         #[automatically_derived]
-        impl ::abs_denco::message::TrMessageDecoder for #decoder_ident {
+        impl<#(#generic_params),*> ::abs_denco::message::TrMessageDecoder
+            for #decoder_ident<#(#generic_idents),*>
+        {
             type Output = #ident;
 
             const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
@@ -273,6 +392,10 @@ fn expand_struct_decode_(
                         #(#seq_end_arms)*
                         _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
                     },
+                    (#state_ident::Child(__field), __event) => match __field {
+                        #(#child_event_arms)*
+                        _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
+                    },
                     (#state_ident::Fields, TokenEvent::StructEnd) => {
                         self.output_ = ::core::option::Option::Some(#ident {
                             #(#output_fields)*
@@ -302,7 +425,7 @@ fn expand_struct_decode_(
             pub fn #decoder_name(
                 config: &::abs_denco::message::MessageConfig,
             ) -> impl ::abs_denco::message::TrMessageDecoder<Output = Self> {
-                #decoder_ident::new_(*config)
+                #decoder_ident::new_(*config, #(#child_ctor_args),*)
             }
         }
     })
@@ -352,7 +475,8 @@ fn build_match_arms_(fields: &[FieldSchema]) -> MatchArms {
 /// `FieldKey` 命中字段后，设置状态并返回下一个动作。
 fn build_field_dispatch_arms_(
     fields: &[FieldSchema],
-    state_ident: &zyn::proc_macro2::Ident,
+    state_ident: &Ident,
+    child_field_slots: &[(usize, Ident)],
 ) -> Vec<TokenStream2> {
     let mut arms = Vec::new();
     for field in fields {
@@ -394,10 +518,30 @@ fn build_field_dispatch_arms_(
                 }
             }
             WireShape::UserType => {
-                quote! {
-                    #field_index => {
-                        ::core::result::Result::Err(TrMessageError::UnexpectedToken)
-                    }
+                match child_field_slots
+                    .iter()
+                    .find(|(field_index_of_child, _)| *field_index_of_child == field_index)
+                {
+                    Some((_, child_slot)) => quote! {
+                        #field_index => {
+                            self.state_ = #state_ident::Child(#field_index);
+                            match self.#child_slot.as_ref() {
+                                ::core::option::Option::Some(__child) => {
+                                    ::core::result::Result::Ok(__child.start())
+                                }
+                                ::core::option::Option::None => {
+                                    ::core::result::Result::Err(
+                                        TrMessageError::UnexpectedToken,
+                                    )
+                                }
+                            }
+                        }
+                    },
+                    None => quote! {
+                        #field_index => {
+                            ::core::result::Result::Err(TrMessageError::UnexpectedToken)
+                        }
+                    },
                 }
             }
         };
@@ -687,6 +831,89 @@ fn build_seq_end_arms_(
 // enum（阶段 D-②）
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
+/// enum 的嵌套子 parser 槽信息。
+struct EnumChildDec {
+    context: EnumChildContext,
+    slot_ident: Ident,
+    generic_ident: Ident,
+    user_ty: Type,
+}
+
+/// enum 嵌套子机的所属位置。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnumChildContext {
+    /// newtype variant 的 payload。
+    Newtype(usize),
+    /// tuple variant 的第 `element` 个元素。
+    Tuple(usize, usize),
+    /// struct variant 的字段。
+    StructField(usize, usize),
+}
+
+/// 收集 enum 各 variant 里的嵌套用户类型 payload。
+fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> {
+    let mut children: Vec<EnumChildDec> = Vec::new();
+    for (variant_index, variant) in enum_schema.variants.iter().enumerate() {
+        match &variant.shape {
+            VariantShape::Unit => {}
+            VariantShape::Newtype(element) => {
+                if element.wire == WireShape::UserType {
+                    let ordinal = children.len();
+                    children.push(EnumChildDec {
+                        context: EnumChildContext::Newtype(variant_index),
+                        slot_ident: format_ident!("__child_{}_", ordinal),
+                        generic_ident: format_ident!("__C{}", ordinal),
+                        user_ty: element.ty.clone(),
+                    });
+                }
+            }
+            VariantShape::Tuple(elements) => {
+                for (element_index, element) in elements.iter().enumerate() {
+                    match element.wire {
+                        WireShape::UserType => {
+                            let ordinal = children.len();
+                            children.push(EnumChildDec {
+                                context: EnumChildContext::Tuple(variant_index, element_index),
+                                slot_ident: format_ident!("__child_{}_", ordinal),
+                                generic_ident: format_ident!("__C{}", ordinal),
+                                user_ty: element.ty.clone(),
+                            });
+                        }
+                        WireShape::VecLeaf { .. } => {
+                            return Err(Error::new_spanned(
+                                &element.ty,
+                                "denco derive 暂不支持 tuple variant 元素为 Vec（阶段 D-③ 未覆盖）",
+                            ));
+                        }
+                        WireShape::Leaf(_) => {}
+                    }
+                }
+            }
+            VariantShape::Struct(struct_schema) => {
+                for field in &struct_schema.fields {
+                    if field.wire != WireShape::UserType || field.presence == Presence::Skipped {
+                        continue;
+                    }
+                    if field.presence == Presence::Optional {
+                        return Err(Error::new_spanned(
+                            &field.ty,
+                            "denco derive 暂不支持 Option<用户类型> 字段（容器型 Option 需要额外形状信息）",
+                        ));
+                    }
+                    let ordinal = children.len();
+                    children.push(EnumChildDec {
+                        context: EnumChildContext::StructField(variant_index, field.index),
+                        slot_ident: format_ident!("__child_{}_", ordinal),
+                        generic_ident: format_ident!("__C{}", ordinal),
+                        user_ty: field.ty.clone(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(children)
+}
+
 /// 生成 enum 的 parser 状态机与 `denco_decoder` 入口。
 fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<TokenStream2> {
     let ident = &schema.ident;
@@ -696,9 +923,56 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
     let decoder_name = &schema.decoder_name;
     let variant_name_fn_ident = format_ident!("__denco_decode_match_variant_{}", ident);
     let variants = &enum_schema.variants;
-    for variant in variants {
-        validate_variant_payload_decode_(variant)?;
-    }
+    let children = enum_children_decode_(enum_schema)?;
+
+    let generic_params: Vec<TokenStream2> = children
+        .iter()
+        .map(|child| {
+            let generic = &child.generic_ident;
+            let user_ty = &child.user_ty;
+            quote! {
+                #generic: ::abs_denco::message::TrMessageDecoder<Output = #user_ty>
+            }
+        })
+        .collect();
+    let generic_idents: Vec<&Ident> = children.iter().map(|child| &child.generic_ident).collect();
+    let child_params: Vec<TokenStream2> = children
+        .iter()
+        .map(|child| {
+            let slot = &child.slot_ident;
+            let generic = &child.generic_ident;
+            quote! { #slot: #generic }
+        })
+        .collect();
+    let child_decls: Vec<TokenStream2> = children
+        .iter()
+        .map(|child| {
+            let slot = &child.slot_ident;
+            let generic = &child.generic_ident;
+            quote! { #slot: ::core::option::Option<#generic>, }
+        })
+        .collect();
+    let child_inits: Vec<TokenStream2> = children
+        .iter()
+        .map(|child| {
+            let slot = &child.slot_ident;
+            quote! { #slot: ::core::option::Option::Some(#slot), }
+        })
+        .collect();
+    let child_ctor_args: Vec<TokenStream2> = children
+        .iter()
+        .map(|child| {
+            let user_ty = &child.user_ty;
+            quote! { <#user_ty>::denco_decoder(config) }
+        })
+        .collect();
+    let child_slot_for = |context: EnumChildContext| -> Ident {
+        children
+            .iter()
+            .find(|child| child.context == context)
+            .map(|child| child.slot_ident.clone())
+            .expect("嵌套子槽必须存在")
+    };
 
     let mut slot_decls: Vec<TokenStream2> = Vec::new();
     let mut slot_inits: Vec<TokenStream2> = Vec::new();
@@ -720,22 +994,22 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
     let mut struct_seq_value_arms: Vec<TokenStream2> = Vec::new();
     let mut struct_seq_end_arms: Vec<TokenStream2> = Vec::new();
     let mut struct_end_arms: Vec<TokenStream2> = Vec::new();
-    let mut union_arm_used = false;
+    let mut child_newtype_arms: Vec<TokenStream2> = Vec::new();
+    let mut child_tuple_arms: Vec<TokenStream2> = Vec::new();
+    let mut child_struct_arms: Vec<TokenStream2> = Vec::new();
 
     for (variant_index, variant) in variants.iter().enumerate() {
         let variant_ident = &variant.ident;
-        let variant_tag = variant.tag;
         let mut names = vec![variant.name.clone()];
         names.extend(variant.aliases.iter().cloned());
-        let mut name_checks: Vec<TokenStream2> = Vec::new();
         for alias in names {
-            name_checks.push(quote! {
+            variant_name_checks.push(quote! {
                 if __name == #alias {
                     return ::core::option::Option::Some(#variant_index);
                 }
             });
         }
-        variant_name_checks.extend(name_checks);
+        let variant_tag = variant.tag;
         variant_tag_arms.push(quote! {
             else if __tag == #variant_tag {
                 #variant_index
@@ -763,11 +1037,10 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         ::core::result::Result::Ok(DecodeAction::NeedSeqEnd)
                     }
                 });
-                union_arm_used = true;
             }
             VariantShape::Newtype(element) => {
-                let element_ty = &element.ty;
                 let slot = format_ident!("__slot_newtype_{}_", variant_index);
+                let element_ty = &element.ty;
                 slot_decls.push(quote! {
                     #slot: ::core::option::Option<#element_ty>,
                 });
@@ -873,13 +1146,60 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         });
                     }
                     WireShape::UserType => {
-                        return Err(Error::new_spanned(
-                            ident,
-                            "denco derive 暂不支持 enum payload 为嵌套用户类型（阶段 D-③ 实现）",
-                        ));
+                        let child_slot = child_slot_for(EnumChildContext::Newtype(variant_index));
+                        payload_begin_arms.push(quote! {
+                            #variant_index => {
+                                self.state_ = #state_ident::ChildNewtype(#variant_index);
+                                match self.#child_slot.as_ref() {
+                                    ::core::option::Option::Some(__child) => {
+                                        ::core::result::Result::Ok(__child.start())
+                                    }
+                                    ::core::option::Option::None => {
+                                        ::core::result::Result::Err(
+                                            TrMessageError::UnexpectedToken,
+                                        )
+                                    }
+                                }
+                            }
+                        });
+                        child_newtype_arms.push(quote! {
+                            #variant_index => {
+                                let __action = match self.#child_slot.as_mut() {
+                                    ::core::option::Option::Some(__child) => {
+                                        __child.on_event(__event)?
+                                    }
+                                    ::core::option::Option::None => {
+                                        return ::core::result::Result::Err(
+                                            TrMessageError::UnexpectedToken,
+                                        );
+                                    }
+                                };
+                                if matches!(__action, DecodeAction::Done) {
+                                    let Some(__child) = self.#child_slot.take() else {
+                                        return ::core::result::Result::Err(
+                                            TrMessageError::UnexpectedToken,
+                                        );
+                                    };
+                                    let __output = match __child.finish() {
+                                        ::core::result::Result::Ok(__output) => __output,
+                                        ::core::result::Result::Err(_) => {
+                                            return ::core::result::Result::Err(
+                                                TrMessageError::UnexpectedToken,
+                                            );
+                                        }
+                                    };
+                                    self.output_ = ::core::option::Option::Some(
+                                        #ident::#variant_ident(__output),
+                                    );
+                                    self.state_ = #state_ident::UnionEnd;
+                                    ::core::result::Result::Ok(DecodeAction::NeedSeqEnd)
+                                } else {
+                                    ::core::result::Result::Ok(__action)
+                                }
+                            }
+                        });
                     }
                 }
-                union_arm_used = true;
             }
             VariantShape::Tuple(elements) => {
                 let arity = elements.len();
@@ -893,92 +1213,78 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         #slot: ::core::option::Option::None,
                     });
                 }
+                // 生成「请求第 k 个元素」的代码。
+                let request_code = |element_index: usize| -> TokenStream2 {
+                    let element = &elements[element_index];
+                    match element.wire {
+                        WireShape::Leaf(kind) => {
+                            let kind_tokens = kind.token_kind();
+                            quote! {
+                                self.state_ = #state_ident::TupleValue(#variant_index, #element_index);
+                                ::core::result::Result::Ok(DecodeAction::NeedValue {
+                                    kind: #kind_tokens,
+                                })
+                            }
+                        }
+                        WireShape::UserType => {
+                            let child_slot = child_slot_for(EnumChildContext::Tuple(
+                                variant_index,
+                                element_index,
+                            ));
+                            quote! {
+                                self.state_ = #state_ident::ChildTuple(#variant_index, #element_index);
+                                match self.#child_slot.as_ref() {
+                                    ::core::option::Option::Some(__child) => {
+                                        ::core::result::Result::Ok(__child.start())
+                                    }
+                                    ::core::option::Option::None => {
+                                        ::core::result::Result::Err(
+                                            TrMessageError::UnexpectedToken,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        WireShape::VecLeaf { .. } => quote! {
+                            ::core::result::Result::Err(TrMessageError::UnexpectedToken)
+                        },
+                    }
+                };
+                // 生成「第 k 个元素完成后」的代码：请求下一个或构造输出。
+                let advance_code = |element_index: usize| -> TokenStream2 {
+                    if element_index + 1usize < arity {
+                        return request_code(element_index + 1usize);
+                    }
+                    let mut takes: Vec<TokenStream2> = Vec::new();
+                    for take_index in 0usize..arity {
+                        let take_slot =
+                            format_ident!("__slot_tuple_{}_{}_", variant_index, take_index);
+                        takes.push(quote! {
+                            match self.#take_slot.take() {
+                                ::core::option::Option::Some(__value) => __value,
+                                ::core::option::Option::None => {
+                                    return ::core::result::Result::Err(
+                                        TrMessageError::UnexpectedToken,
+                                    );
+                                }
+                            },
+                        });
+                    }
+                    quote! {
+                        self.output_ = ::core::option::Option::Some(
+                            #ident::#variant_ident(#(#takes)*),
+                        );
+                        self.state_ = #state_ident::UnionEnd;
+                        ::core::result::Result::Ok(DecodeAction::NeedSeqEnd)
+                    }
+                };
                 payload_begin_arms.push(quote! {
                     #variant_index => {
                         self.state_ = #state_ident::TupleBegin(#variant_index);
                         ::core::result::Result::Ok(DecodeAction::NeedSeqBegin)
                     }
                 });
-                let first = &elements[0];
-                let first_kind = match first.wire {
-                    WireShape::Leaf(kind) => kind.token_kind(),
-                    _ => {
-                        return Err(Error::new_spanned(
-                            ident,
-                            "denco derive 暂不支持 tuple variant 元素为非 leaf（阶段 D-③ 实现）",
-                        ));
-                    }
-                };
-                let mut element_arms: Vec<TokenStream2> = Vec::new();
-                for (element_index, element) in elements.iter().enumerate() {
-                    let slot = format_ident!("__slot_tuple_{}_{}_", variant_index, element_index);
-                    let kind = match element.wire {
-                        WireShape::Leaf(kind) => kind,
-                        _ => {
-                            return Err(Error::new_spanned(
-                                ident,
-                                "denco derive 暂不支持 tuple variant 元素为非 leaf（阶段 D-③ 实现）",
-                            ));
-                        }
-                    };
-                    let kind_tokens = kind.token_kind();
-                    let store = build_leaf_store_(kind, &slot, false);
-                    if element_index + 1usize < arity {
-                        let next = &elements[element_index + 1usize];
-                        let next_kind = match next.wire {
-                            WireShape::Leaf(kind) => kind.token_kind(),
-                            _ => {
-                                return Err(Error::new_spanned(
-                                    ident,
-                                    "denco derive 暂不支持 tuple variant 元素为非 leaf（阶段 D-③ 实现）",
-                                ));
-                            }
-                        };
-                        element_arms.push(quote! {
-                            #element_index => {
-                                if kind != #kind_tokens {
-                                    return ::core::result::Result::Err(TrMessageError::WrongType);
-                                }
-                                #store
-                                self.state_ = #state_ident::TupleValue(#variant_index, #element_index + 1usize);
-                                ::core::result::Result::Ok(DecodeAction::NeedValue {
-                                    kind: #next_kind,
-                                })
-                            }
-                        });
-                    } else {
-                        let mut takes: Vec<TokenStream2> = Vec::new();
-                        for (take_index, take_element) in elements.iter().enumerate() {
-                            let take_slot =
-                                format_ident!("__slot_tuple_{}_{}_", variant_index, take_index);
-                            let take_ty = &take_element.ty;
-                            let _ = take_ty;
-                            takes.push(quote! {
-                                match self.#take_slot.take() {
-                                    ::core::option::Option::Some(__value) => __value,
-                                    ::core::option::Option::None => {
-                                        return ::core::result::Result::Err(
-                                            TrMessageError::UnexpectedToken,
-                                        );
-                                    }
-                                },
-                            });
-                        }
-                        element_arms.push(quote! {
-                            #element_index => {
-                                if kind != #kind_tokens {
-                                    return ::core::result::Result::Err(TrMessageError::WrongType);
-                                }
-                                #store
-                                self.output_ = ::core::option::Option::Some(
-                                    #ident::#variant_ident(#(#takes)*),
-                                );
-                                self.state_ = #state_ident::UnionEnd;
-                                ::core::result::Result::Ok(DecodeAction::NeedSeqEnd)
-                            }
-                        });
-                    }
-                }
+                let first_request = request_code(0usize);
                 tuple_begin_arms.push(quote! {
                     #variant_index => {
                         if let ::core::option::Option::Some(__count) = count
@@ -986,19 +1292,80 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         {
                             return ::core::result::Result::Err(TrMessageError::CountMismatch);
                         }
-                        self.state_ = #state_ident::TupleValue(#variant_index, 0usize);
-                        ::core::result::Result::Ok(DecodeAction::NeedValue {
-                            kind: #first_kind,
-                        })
+                        #first_request
                     }
                 });
+                let mut value_element_arms: Vec<TokenStream2> = Vec::new();
+                for (element_index, element) in elements.iter().enumerate() {
+                    let advance = advance_code(element_index);
+                    match element.wire {
+                        WireShape::Leaf(kind) => {
+                            let kind_tokens = kind.token_kind();
+                            let slot =
+                                format_ident!("__slot_tuple_{}_{}_", variant_index, element_index);
+                            let store = build_leaf_store_(kind, &slot, false);
+                            value_element_arms.push(quote! {
+                                #element_index => {
+                                    if kind != #kind_tokens {
+                                        return ::core::result::Result::Err(
+                                            TrMessageError::WrongType,
+                                        );
+                                    }
+                                    #store
+                                    #advance
+                                }
+                            });
+                        }
+                        WireShape::UserType => {
+                            let child_slot = child_slot_for(EnumChildContext::Tuple(
+                                variant_index,
+                                element_index,
+                            ));
+                            let slot =
+                                format_ident!("__slot_tuple_{}_{}_", variant_index, element_index);
+                            child_tuple_arms.push(quote! {
+                                (#variant_index, #element_index) => {
+                                    let __action = match self.#child_slot.as_mut() {
+                                        ::core::option::Option::Some(__child) => {
+                                            __child.on_event(__event)?
+                                        }
+                                        ::core::option::Option::None => {
+                                            return ::core::result::Result::Err(
+                                                TrMessageError::UnexpectedToken,
+                                            );
+                                        }
+                                    };
+                                    if matches!(__action, DecodeAction::Done) {
+                                        let Some(__child) = self.#child_slot.take() else {
+                                            return ::core::result::Result::Err(
+                                                TrMessageError::UnexpectedToken,
+                                            );
+                                        };
+                                        let __output = match __child.finish() {
+                                            ::core::result::Result::Ok(__output) => __output,
+                                            ::core::result::Result::Err(_) => {
+                                                return ::core::result::Result::Err(
+                                                    TrMessageError::UnexpectedToken,
+                                                );
+                                            }
+                                        };
+                                        self.#slot = ::core::option::Option::Some(__output);
+                                        #advance
+                                    } else {
+                                        ::core::result::Result::Ok(__action)
+                                    }
+                                }
+                            });
+                        }
+                        WireShape::VecLeaf { .. } => {}
+                    }
+                }
                 tuple_value_arms.push(quote! {
                     #variant_index => match __offset {
-                        #(#element_arms)*
+                        #(#value_element_arms)*
                         _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
                     },
                 });
-                union_arm_used = true;
             }
             VariantShape::Struct(struct_schema) => {
                 let match_fn = format_ident!(
@@ -1008,11 +1375,11 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                 );
                 struct_field_fns.push(build_variant_match_fn_(match_fn.clone(), struct_schema));
                 let fields = &struct_schema.fields;
-                for (field_index, field) in fields.iter().enumerate() {
+                for field in fields {
                     if field.presence == Presence::Skipped {
                         continue;
                     }
-                    let slot = format_ident!("__slot_struct_{}_{}_", variant_index, field_index);
+                    let slot = format_ident!("__slot_struct_{}_{}_", variant_index, field.index);
                     let field_ty = &field.ty;
                     slot_decls.push(quote! {
                         #slot: ::core::option::Option<#field_ty>,
@@ -1049,7 +1416,10 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             let kind_tokens = kind.token_kind();
                             field_dispatch.push(quote! {
                                 #field_index => {
-                                    self.state_ = #state_ident::StructValue(#variant_index, #field_index);
+                                    self.state_ = #state_ident::StructValue(
+                                        #variant_index,
+                                        #field_index,
+                                    );
                                     ::core::result::Result::Ok(DecodeAction::NeedValue {
                                         kind: #kind_tokens,
                                     })
@@ -1063,7 +1433,9 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             struct_value_arms.push(quote! {
                                 (#variant_index, #field_index) => {
                                     if kind != #kind_tokens {
-                                        return ::core::result::Result::Err(TrMessageError::WrongType);
+                                        return ::core::result::Result::Err(
+                                            TrMessageError::WrongType,
+                                        );
                                     }
                                     #store
                                     self.state_ = #state_ident::StructFields(#variant_index);
@@ -1080,14 +1452,23 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             if optional {
                                 field_dispatch.push(quote! {
                                     #field_index => {
-                                        self.state_ = #state_ident::StructSeqBeginOrNull(#variant_index, #field_index);
-                                        ::core::result::Result::Ok(DecodeAction::NeedSeqBeginOrNull)
+                                        self.state_ =
+                                            #state_ident::StructSeqBeginOrNull(
+                                                #variant_index,
+                                                #field_index,
+                                            );
+                                        ::core::result::Result::Ok(
+                                            DecodeAction::NeedSeqBeginOrNull,
+                                        )
                                     }
                                 });
                             } else {
                                 field_dispatch.push(quote! {
                                     #field_index => {
-                                        self.state_ = #state_ident::StructSeqBegin(#variant_index, #field_index);
+                                        self.state_ = #state_ident::StructSeqBegin(
+                                            #variant_index,
+                                            #field_index,
+                                        );
                                         ::core::result::Result::Ok(DecodeAction::NeedSeqBegin)
                                     }
                                 });
@@ -1095,18 +1476,25 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             let alloc = if optional {
                                 quote! {
                                     self.#slot = ::core::option::Option::Some(
-                                        ::core::option::Option::Some(::core::default::Default::default()),
+                                        ::core::option::Option::Some(
+                                            ::core::default::Default::default(),
+                                        ),
                                     );
                                 }
                             } else {
                                 quote! {
-                                    self.#slot = ::core::option::Option::Some(::core::default::Default::default());
+                                    self.#slot = ::core::option::Option::Some(
+                                        ::core::default::Default::default(),
+                                    );
                                 }
                             };
                             struct_seq_begin_arms.push(quote! {
                                 (#variant_index, #field_index) => {
                                     #alloc
-                                    self.state_ = #state_ident::StructSeqElem(#variant_index, #field_index);
+                                    self.state_ = #state_ident::StructSeqElem(
+                                        #variant_index,
+                                        #field_index,
+                                    );
                                     ::core::result::Result::Ok(DecodeAction::NeedElemOrEnd {
                                         kind: #kind_tokens,
                                         allow_null: #elem_optional,
@@ -1119,27 +1507,38 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                         self.#slot = ::core::option::Option::Some(
                                             ::core::option::Option::None,
                                         );
-                                        self.state_ = #state_ident::StructFields(#variant_index);
-                                        ::core::result::Result::Ok(DecodeAction::NeedFieldOrEnd)
+                                        self.state_ =
+                                            #state_ident::StructFields(#variant_index);
+                                        ::core::result::Result::Ok(
+                                            DecodeAction::NeedFieldOrEnd,
+                                        )
                                     }
                                 });
                             }
                             let element_expr = build_element_expr_(kind, elem_optional);
                             let push_pattern = if optional {
-                                quote! { ::core::option::Option::Some(::core::option::Option::Some(__vec)) }
+                                quote! {
+                                    ::core::option::Option::Some(
+                                        ::core::option::Option::Some(__vec),
+                                    )
+                                }
                             } else {
                                 quote! { ::core::option::Option::Some(__vec) }
                             };
                             struct_seq_value_arms.push(quote! {
                                 (#variant_index, #field_index) => {
                                     if kind != #kind_tokens {
-                                        return ::core::result::Result::Err(TrMessageError::WrongType);
+                                        return ::core::result::Result::Err(
+                                            TrMessageError::WrongType,
+                                        );
                                     }
                                     #element_expr
                                     match self.#slot.as_mut() {
                                         #push_pattern => __vec.push(__element),
                                         _ => {
-                                            return ::core::result::Result::Err(TrMessageError::UnexpectedToken);
+                                            return ::core::result::Result::Err(
+                                                TrMessageError::UnexpectedToken,
+                                            );
                                         }
                                     }
                                     ::core::result::Result::Ok(DecodeAction::NeedElemOrEnd {
@@ -1156,10 +1555,65 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             });
                         }
                         WireShape::UserType => {
-                            return Err(Error::new_spanned(
-                                ident,
-                                "denco derive 暂不支持 struct variant 字段为嵌套用户类型（阶段 D-③ 实现）",
+                            let child_slot = child_slot_for(EnumChildContext::StructField(
+                                variant_index,
+                                field_index,
                             ));
+                            field_dispatch.push(quote! {
+                                #field_index => {
+                                    self.state_ = #state_ident::ChildStruct(
+                                        #variant_index,
+                                        #field_index,
+                                    );
+                                    match self.#child_slot.as_ref() {
+                                        ::core::option::Option::Some(__child) => {
+                                            ::core::result::Result::Ok(__child.start())
+                                        }
+                                        ::core::option::Option::None => {
+                                            ::core::result::Result::Err(
+                                                TrMessageError::UnexpectedToken,
+                                            )
+                                        }
+                                    }
+                                }
+                            });
+                            child_struct_arms.push(quote! {
+                                (#variant_index, #field_index) => {
+                                    let __action = match self.#child_slot.as_mut() {
+                                        ::core::option::Option::Some(__child) => {
+                                            __child.on_event(__event)?
+                                        }
+                                        ::core::option::Option::None => {
+                                            return ::core::result::Result::Err(
+                                                TrMessageError::UnexpectedToken,
+                                            );
+                                        }
+                                    };
+                                    if matches!(__action, DecodeAction::Done) {
+                                        let Some(__child) = self.#child_slot.take() else {
+                                            return ::core::result::Result::Err(
+                                                TrMessageError::UnexpectedToken,
+                                            );
+                                        };
+                                        let __output = match __child.finish() {
+                                            ::core::result::Result::Ok(__output) => __output,
+                                            ::core::result::Result::Err(_) => {
+                                                return ::core::result::Result::Err(
+                                                    TrMessageError::UnexpectedToken,
+                                                );
+                                            }
+                                        };
+                                        self.#slot = ::core::option::Option::Some(__output);
+                                        self.state_ =
+                                            #state_ident::StructFields(#variant_index);
+                                        ::core::result::Result::Ok(
+                                            DecodeAction::NeedFieldOrEnd,
+                                        )
+                                    } else {
+                                        ::core::result::Result::Ok(__action)
+                                    }
+                                }
+                            });
                         }
                     }
                 }
@@ -1167,19 +1621,27 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     #variant_index => {
                         let Some(__field) = #match_fn(__key) else {
                             return match self.config_.unknown {
-                                UnknownPolicy::Skip => ::core::result::Result::Ok(DecodeAction::SkipValue),
-                                UnknownPolicy::Error => ::core::result::Result::Err(
-                                    TrMessageError::UnknownField,
-                                ),
+                                UnknownPolicy::Skip => {
+                                    ::core::result::Result::Ok(DecodeAction::SkipValue)
+                                }
+                                UnknownPolicy::Error => {
+                                    ::core::result::Result::Err(
+                                        TrMessageError::UnknownField,
+                                    )
+                                }
                             };
                         };
                         if self.seen_ & (1u64 << __field) != 0u64 {
                             match self.config_.duplicate {
                                 DuplicatePolicy::Error => {
-                                    return ::core::result::Result::Err(TrMessageError::DuplicateField);
+                                    return ::core::result::Result::Err(
+                                        TrMessageError::DuplicateField,
+                                    );
                                 }
                                 DuplicatePolicy::First => {
-                                    return ::core::result::Result::Ok(DecodeAction::SkipValue);
+                                    return ::core::result::Result::Ok(
+                                        DecodeAction::SkipValue,
+                                    );
                                 }
                                 DuplicatePolicy::Last => {}
                             }
@@ -1188,13 +1650,17 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             && let ::core::option::Option::Some(__last) = self.last_index_
                             && __field <= __last
                         {
-                            return ::core::result::Result::Err(TrMessageError::OrderViolation);
+                            return ::core::result::Result::Err(
+                                TrMessageError::OrderViolation,
+                            );
                         }
                         self.last_index_ = ::core::option::Option::Some(__field);
                         self.seen_ |= 1u64 << __field;
                         match __field {
                             #(#field_dispatch)*
-                            _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
+                            _ => ::core::result::Result::Err(
+                                TrMessageError::UnexpectedToken,
+                            ),
                         }
                     }
                 });
@@ -1235,11 +1701,9 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         ::core::result::Result::Ok(DecodeAction::NeedSeqEnd)
                     }
                 });
-                union_arm_used = true;
             }
         }
     }
-    let _ = union_arm_used;
 
     Ok(quote! {
         #[allow(non_camel_case_types)]
@@ -1258,22 +1722,36 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
             StructSeqBegin(usize, usize),
             StructSeqBeginOrNull(usize, usize),
             StructSeqElem(usize, usize),
+            ChildNewtype(usize),
+            ChildTuple(usize, usize),
+            ChildStruct(usize, usize),
             UnionEnd,
             Done,
         }
 
+        /// 按 schema 把 enum variant 名映射为 variant 下标。
+        #[allow(non_snake_case)]
+        fn #variant_name_fn_ident(__name: &str) -> ::core::option::Option<usize> {
+            #(#variant_name_checks)*
+            ::core::option::Option::None
+        }
+
         #[allow(non_camel_case_types)]
-        struct #decoder_ident {
+        struct #decoder_ident<#(#generic_params),*> {
             config_: ::abs_denco::message::MessageConfig,
             state_: #state_ident,
             seen_: u64,
             last_index_: ::core::option::Option<usize>,
             output_: ::core::option::Option<#ident>,
             #(#slot_decls)*
+            #(#child_decls)*
         }
 
-        impl #decoder_ident {
-            fn new_(config: ::abs_denco::message::MessageConfig) -> Self {
+        impl<#(#generic_params),*> #decoder_ident<#(#generic_idents),*> {
+            fn new_(
+                config: ::abs_denco::message::MessageConfig,
+                #(#child_params),*
+            ) -> Self {
                 #decoder_ident {
                     config_: config,
                     state_: #state_ident::Start,
@@ -1281,12 +1759,15 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     last_index_: ::core::option::Option::None,
                     output_: ::core::option::Option::None,
                     #(#slot_inits)*
+                    #(#child_inits)*
                 }
             }
         }
 
         #[automatically_derived]
-        impl ::abs_denco::message::TrMessageDecoder for #decoder_ident {
+        impl<#(#generic_params),*> ::abs_denco::message::TrMessageDecoder
+            for #decoder_ident<#(#generic_idents),*>
+        {
             type Output = #ident;
 
             const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
@@ -1322,12 +1803,16 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         let __variant = match #variant_name_fn_ident(__name) {
                             ::core::option::Option::Some(__variant) => __variant,
                             ::core::option::Option::None => {
-                                return ::core::result::Result::Err(TrMessageError::UnknownVariant);
+                                return ::core::result::Result::Err(
+                                    TrMessageError::UnknownVariant,
+                                );
                             }
                         };
                         match __variant {
                             #(#payload_begin_arms)*
-                            _ => ::core::result::Result::Err(TrMessageError::UnknownVariant),
+                            _ => ::core::result::Result::Err(
+                                TrMessageError::UnknownVariant,
+                            ),
                         }
                     }
                     (#state_ident::Variant, TokenEvent::VariantTag(__tag)) => {
@@ -1336,11 +1821,15 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         }
                         #(#variant_tag_arms)*
                         else {
-                            return ::core::result::Result::Err(TrMessageError::UnknownVariant);
+                            return ::core::result::Result::Err(
+                                TrMessageError::UnknownVariant,
+                            );
                         };
                         match __variant {
                             #(#payload_begin_arms)*
-                            _ => ::core::result::Result::Err(TrMessageError::UnknownVariant),
+                            _ => ::core::result::Result::Err(
+                                TrMessageError::UnknownVariant,
+                            ),
                         }
                     }
                     (#state_ident::PayloadValue(__variant), TokenEvent::Value { kind, value }) => {
@@ -1373,12 +1862,13 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
                         }
                     }
-                    (#state_ident::TupleValue(__variant, __offset), TokenEvent::Value { kind, value }) => {
-                        match __variant {
-                            #(#tuple_value_arms)*
-                            _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
-                        }
-                    }
+                    (
+                        #state_ident::TupleValue(__variant, __offset),
+                        TokenEvent::Value { kind, value },
+                    ) => match __variant {
+                        #(#tuple_value_arms)*
+                        _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
+                    },
                     (#state_ident::StructBegin(__variant), TokenEvent::StructBegin { .. }) => {
                         match __variant {
                             #(#struct_begin_arms)*
@@ -1394,55 +1884,63 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     (
                         #state_ident::StructValue(__variant, __field),
                         TokenEvent::Value { kind, value },
-                    ) => {
-                        match (__variant, __field) {
-                            #(#struct_value_arms)*
-                            _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
-                        }
-                    }
+                    ) => match (__variant, __field) {
+                        #(#struct_value_arms)*
+                        _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
+                    },
                     (
                         #state_ident::StructSeqBegin(__variant, __field)
                         | #state_ident::StructSeqBeginOrNull(__variant, __field),
                         TokenEvent::SeqBegin { .. },
-                    ) => {
-                        match (__variant, __field) {
-                            #(#struct_seq_begin_arms)*
-                            _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
-                        }
-                    }
+                    ) => match (__variant, __field) {
+                        #(#struct_seq_begin_arms)*
+                        _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
+                    },
                     (
                         #state_ident::StructSeqBeginOrNull(__variant, __field),
                         TokenEvent::Null,
-                    ) => {
-                        match (__variant, __field) {
-                            #(#struct_seq_null_arms)*
-                            _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
-                        }
-                    }
+                    ) => match (__variant, __field) {
+                        #(#struct_seq_null_arms)*
+                        _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
+                    },
                     (
                         #state_ident::StructSeqElem(__variant, __field),
                         TokenEvent::Value { kind, value },
-                    ) => {
-                        match (__variant, __field) {
-                            #(#struct_seq_value_arms)*
-                            _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
-                        }
-                    }
+                    ) => match (__variant, __field) {
+                        #(#struct_seq_value_arms)*
+                        _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
+                    },
                     (
                         #state_ident::StructSeqElem(__variant, __field),
                         TokenEvent::SeqEnd,
-                    ) => {
-                        match (__variant, __field) {
-                            #(#struct_seq_end_arms)*
-                            _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
-                        }
-                    }
+                    ) => match (__variant, __field) {
+                        #(#struct_seq_end_arms)*
+                        _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
+                    },
                     (#state_ident::StructFields(__variant), TokenEvent::StructEnd) => {
                         match __variant {
                             #(#struct_end_arms)*
                             _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
                         }
                     }
+                    (#state_ident::ChildNewtype(__variant), __event) => match __variant {
+                        #(#child_newtype_arms)*
+                        _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
+                    },
+                    (
+                        #state_ident::ChildTuple(__variant, __element),
+                        __event,
+                    ) => match (__variant, __element) {
+                        #(#child_tuple_arms)*
+                        _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
+                    },
+                    (
+                        #state_ident::ChildStruct(__variant, __field),
+                        __event,
+                    ) => match (__variant, __field) {
+                        #(#child_struct_arms)*
+                        _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
+                    },
                     (#state_ident::UnionEnd, TokenEvent::SeqEnd) => {
                         self.state_ = #state_ident::Done;
                         ::core::result::Result::Ok(DecodeAction::Done)
@@ -1469,61 +1967,12 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
             pub fn #decoder_name(
                 config: &::abs_denco::message::MessageConfig,
             ) -> impl ::abs_denco::message::TrMessageDecoder<Output = Self> {
-                let _ = config;
-                #decoder_ident::new_(*config)
+                #decoder_ident::new_(*config, #(#child_ctor_args),*)
             }
         }
 
-        /// 按 schema 把 enum variant 名映射为 variant 下标。
-        #[allow(non_snake_case)]
-        fn #variant_name_fn_ident(__name: &str) -> ::core::option::Option<usize> {
-            #(#variant_name_checks)*
-            ::core::option::Option::None
-        }
         #(#struct_field_fns)*
     })
-}
-
-/// 校验 enum payload 是否落在阶段 D-② 支持范围（leaf/Vec<leaf>/struct 字段）。
-fn validate_variant_payload_decode_(variant: &VariantSchema) -> Result<()> {
-    match &variant.shape {
-        VariantShape::Unit => Ok(()),
-        VariantShape::Newtype(element) => match element.wire {
-            WireShape::Leaf(_) | WireShape::VecLeaf { .. } => Ok(()),
-            WireShape::UserType => Err(Error::new_spanned(
-                &element.ty,
-                "denco derive 暂不支持 enum payload 为嵌套用户类型（阶段 D-③ 实现）",
-            )),
-        },
-        VariantShape::Tuple(elements) => {
-            for element in elements {
-                if !matches!(element.wire, WireShape::Leaf(_)) {
-                    return Err(Error::new_spanned(
-                        &element.ty,
-                        "denco derive 暂不支持 tuple variant 元素为非 leaf（阶段 D-③ 实现）",
-                    ));
-                }
-            }
-            Ok(())
-        }
-        VariantShape::Struct(struct_schema) => {
-            if struct_schema.fields.len() > 64usize {
-                return Err(Error::new_spanned(
-                    &variant.ident,
-                    "denco derive 目前最多支持 64 个字段（seen 位图）",
-                ));
-            }
-            for field in &struct_schema.fields {
-                if field.wire == WireShape::UserType {
-                    return Err(Error::new_spanned(
-                        &field.ty,
-                        "denco derive 暂不支持 struct variant 字段为嵌套用户类型（阶段 D-③ 实现）",
-                    ));
-                }
-            }
-            Ok(())
-        }
-    }
 }
 
 /// 生成枚举 payload 序列的元素转换语句（`value: ValueRef` → `__element`）。
@@ -1573,10 +2022,7 @@ fn build_element_expr_(kind: LeafKind, elem_optional: bool) -> TokenStream2 {
 }
 
 /// 生成 struct variant 的字段 key 匹配函数。
-fn build_variant_match_fn_(
-    fn_ident: zyn::proc_macro2::Ident,
-    struct_schema: &StructSchema,
-) -> TokenStream2 {
+fn build_variant_match_fn_(fn_ident: Ident, struct_schema: &StructSchema) -> TokenStream2 {
     let MatchArms { name, tag, index } = build_match_arms_(&struct_schema.fields);
     quote! {
         /// 按 schema 把 struct variant 的 `FieldKey` 映射为字段下标。

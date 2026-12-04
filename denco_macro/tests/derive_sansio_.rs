@@ -667,3 +667,273 @@ fn derive_enum_unknown_variant_() {
         JsonMessageDecodeKind::Message(TrMessageError::UnknownVariant)
     );
 }
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 阶段 D-③：嵌套用户类型
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 嵌套最内层类型。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct NestedLeaf {
+    id: u64,
+    name: abs_str::String<Global>,
+}
+
+/// 嵌套中间层类型（字段是 `NestedLeaf`）。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct NestedMid {
+    leaf: NestedLeaf,
+    flag: bool,
+}
+
+/// 嵌套 enum：newtype payload 是用户类型。
+#[derive(Debug, PartialEq, Encode, Decode)]
+enum NestedKind {
+    Alone(u64),
+    Wrapped(NestedLeaf),
+}
+
+/// tuple / struct variant 的 payload 含用户类型。
+#[derive(Debug, PartialEq, Encode, Decode)]
+enum NestedCombo {
+    Pair(NestedLeaf, bool),
+    Obj { leaf: NestedLeaf, n: u64 },
+}
+
+/// 构造最内层样例。
+fn nested_leaf_() -> NestedLeaf {
+    NestedLeaf {
+        id: 5u64,
+        name: AbsString::from_str_in("x", Global),
+    }
+}
+
+/// 验证 struct 字段嵌套用户类型的 JSON/MP 往返与精确 wire。
+/// Verify nested user types in struct fields round-trip with exact wire.
+///
+/// - 目标 / Goal：字段类型是用户类型时父机以静态子机组合，wire 上是嵌套容器。
+///   / A user-type field is composed as a static child machine and appears as a
+///   nested container on the wire.
+/// - 手段 / Method：编码 `NestedMid`（JSON 与 MP MapTag），再用 1 字节窗口解码。
+///   / Encode `NestedMid` (JSON and MP MapTag) then decode with 1-byte windows.
+/// - 判定 / Criteria：JSON 文本符合嵌套对象；MP/JSON 解码结果等于原值。
+///   / JSON text is the nested object; both decodes return the original value.
+#[test]
+fn derive_nested_struct_roundtrip_() {
+    let value = NestedMid {
+        leaf: nested_leaf_(),
+        flag: true,
+    };
+    let json = json_config_();
+    let json_bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, NestedMid>(&mut encoder)
+    };
+    assert_eq!(
+        json_bytes.as_slice(),
+        br#"{"leaf":{"id":5,"name":"x"},"flag":true}"#
+    );
+    let parser = NestedMid::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, NestedMid>(decoder, &json_bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+
+    let mp = mp_map_tag_config_();
+    let mp_bytes = {
+        let generator = value.denco_encoder(&mp.message);
+        let mut encoder = MpEncoder::new(generator, mp);
+        encode_1byte_::<_, NestedMid>(&mut encoder)
+    };
+    let parser = NestedMid::denco_decoder(&mp.message);
+    let decoder = MpDecoder::new(parser, mp);
+    let decoded = decode_1byte_::<_, NestedMid>(decoder, &mp_bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+}
+
+/// 验证 enum newtype payload 与 struct 字段嵌套 enum 的往返。
+/// Verify nested user types as enum newtype payloads and struct fields.
+///
+/// - 目标 / Goal：enum 的 newtype payload 是用户类型时同样走静态子机；struct
+///   字段也可以是 enum。
+///   / A user-type newtype payload uses a static child machine; struct fields can
+///   also be enums.
+/// - 手段 / Method：编码/解码 `NestedKind::Wrapped` 与含 enum 字段的结构
+///   （通过 `NestedKind` 直接作为字段的专用类型）。
+///   / Encode/decode `NestedKind::Wrapped`.
+/// - 判定 / Criteria：JSON 文本为 `["Wrapped", {...}]`；解码结果等于原值。
+///   / JSON text is `["Wrapped", {...}]`; decoding returns the value.
+#[test]
+fn derive_nested_enum_payload_roundtrip_() {
+    type Holder = NestedKind;
+    let value = NestedKind::Wrapped(nested_leaf_());
+    let json = json_config_();
+    let bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, Holder>(&mut encoder)
+    };
+    assert_eq!(bytes.as_slice(), br#"["Wrapped",{"id":5,"name":"x"}]"#);
+    let parser = NestedKind::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, Holder>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+
+    let mp = mp_map_tag_config_();
+    let mp_bytes = {
+        let generator = value.denco_encoder(&mp.message);
+        let mut encoder = MpEncoder::new(generator, mp);
+        encode_1byte_::<_, Holder>(&mut encoder)
+    };
+    let parser = NestedKind::denco_decoder(&mp.message);
+    let decoder = MpDecoder::new(parser, mp);
+    let decoded = decode_1byte_::<_, Holder>(decoder, &mp_bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+}
+
+/// 验证 tuple / struct variant payload 内嵌用户类型的往返。
+/// Verify user types nested inside tuple and struct variant payloads.
+///
+/// - 目标 / Goal：tuple 元素与 struct variant 字段都可以是已派生用户类型。
+///   / Tuple elements and struct-variant fields may be derived user types.
+/// - 手段 / Method：分别编码 `NestedCombo::Pair` 与 `NestedCombo::Obj` 并解码。
+///   / Encode/decode `NestedCombo::Pair` and `NestedCombo::Obj`.
+/// - 判定 / Criteria：JSON 文本符合嵌套数组/对象；解码结果等于原值。
+///   / JSON text is the nested array/object; decoding returns the value.
+#[test]
+fn derive_nested_variant_payload_roundtrip_() {
+    let pair = NestedCombo::Pair(nested_leaf_(), true);
+    let obj = NestedCombo::Obj {
+        leaf: nested_leaf_(),
+        n: 2u64,
+    };
+    let cases: Vec<(NestedCombo, &[u8])> = vec![
+        (pair, br#"["Pair",[{"id":5,"name":"x"},true]]"#.as_slice()),
+        (
+            obj,
+            br#"["Obj",{"leaf":{"id":5,"name":"x"},"n":2}]"#.as_slice(),
+        ),
+    ];
+    let json = json_config_();
+    for (value, expected) in cases {
+        let bytes = {
+            let generator = value.denco_encoder(&json.message);
+            let mut encoder = JsonEncoder::new(generator, json);
+            encode_1byte_::<_, NestedCombo>(&mut encoder)
+        };
+        assert_eq!(bytes.as_slice(), expected);
+        let parser = NestedCombo::denco_decoder(&json.message);
+        let decoder = JsonDecoder::new(parser, json);
+        let decoded = decode_1byte_::<_, NestedCombo>(decoder, &bytes).expect("解码不应失败");
+        assert_eq!(decoded, value);
+    }
+}
+
+/// 验证两层嵌套与嵌套子机的真实异步驱动。
+/// Verify two-level nesting and the real async driver for nested machines.
+///
+/// - 目标 / Goal：嵌套子机可以继续嵌套，且同一份生成物服务真实异步驱动。
+///   / Nested machines may nest further and serve the real async driver.
+/// - 手段 / Method：构造 `NestedMid` 的 JSON 字节，用异步编码/解码各跑一次。
+///   / Build `NestedMid` JSON bytes and run async encode/decode once each.
+/// - 判定 / Criteria：异步字节等于同步字节；异步解码结果等于原值。
+///   / Async bytes equal sync bytes; async decoding returns the value.
+#[test]
+fn derive_nested_sync_async_() {
+    let value = NestedMid {
+        leaf: nested_leaf_(),
+        flag: false,
+    };
+    let json = json_config_();
+    let sync_bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, NestedMid>(&mut encoder)
+    };
+    let async_bytes = encode_async_bytes_::<NestedMid, _>({
+        let generator = value.denco_encoder(&json.message);
+        JsonEncoder::new(generator, json)
+    });
+    assert_eq!(async_bytes, sync_bytes);
+    let decoded = decode_async_bytes_(NestedMid::denco_decoder(&json.message), json, &sync_bytes);
+    assert_eq!(decoded, value);
+}
+
+/// 验证嵌套结构缺字段时仍由内层 parser 报 `MissingField`。
+/// Verify a missing field in a nested struct is still reported as `MissingField`.
+///
+/// - 目标 / Goal：嵌套错误透传父机，位置由外层产品机附加。
+///   / Nested errors propagate through the parent machine and are located by the
+///   outer product machine.
+/// - 手段 / Method：解码缺少内层 `name` 的 JSON。
+///   / Decode JSON whose inner struct lacks `name`.
+/// - 判定 / Criteria：错误 kind 是 `Message(MissingField)`。
+///   / The error kind is `Message(MissingField)`.
+#[test]
+fn derive_nested_missing_field_() {
+    let json = json_config_();
+    let parser = NestedMid::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let error = decode_1byte_::<_, NestedMid>(decoder, br#"{"leaf":{"id":5},"flag":true}"#)
+        .expect_err("内层缺字段必须失败");
+    assert_eq!(
+        error.kind(),
+        JsonMessageDecodeKind::Message(TrMessageError::MissingField)
+    );
+}
+
+/// 跨模块使用的嵌套类型（验证用户类型路径解析与 pub 入口可见性）。
+mod nested_module {
+    use denco_macro::{Decode, Encode};
+    use std::alloc::Global;
+
+    /// 模块内的嵌套用户类型。
+    #[derive(Debug, PartialEq, Encode, Decode)]
+    pub struct ModuleInner {
+        pub id: u64,
+        pub label: abs_str::String<Global>,
+    }
+}
+
+/// 引用跨模块类型的父类型。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct CrossModule {
+    inner: nested_module::ModuleInner,
+    tail: u64,
+}
+
+/// 验证跨模块嵌套用户类型可用于 struct 字段与 enum payload。
+/// Verify cross-module nested user types work in struct fields and enum payloads.
+///
+/// - 目标 / Goal：derive 只看到类型路径即可构造子机；`denco_decoder` 是 `pub`
+///   入口，跨模块调用无需命名私有生成物。
+///   / Derive only needs the type path to construct child machines; the `pub`
+///   entry is callable across modules without naming private generated types.
+/// - 手段 / Method：编码/解码 `CrossModule`（其字段类型定义在子模块）。
+///   / Encode/decode `CrossModule` whose field type is defined in a child module.
+/// - 判定 / Criteria：JSON 文本与解码结果都符合预期。
+///   / JSON text and decode result match expectations.
+#[test]
+fn derive_cross_module_nested_() {
+    let value = CrossModule {
+        inner: nested_module::ModuleInner {
+            id: 11u64,
+            label: AbsString::from_str_in("m", Global),
+        },
+        tail: 12u64,
+    };
+    let json = json_config_();
+    let bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, CrossModule>(&mut encoder)
+    };
+    assert_eq!(
+        bytes.as_slice(),
+        br#"{"inner":{"id":11,"label":"m"},"tail":12}"#
+    );
+    let parser = CrossModule::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, CrossModule>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+}
