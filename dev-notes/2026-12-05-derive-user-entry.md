@@ -1,6 +1,6 @@
 # derive 用户入口：RPIT + format 泛型 wrapper（方案 A）
 
-> **当前结论（待 lead 拍板）**：采用方案 A —— derive 生成**私有** parser/generator，
+> **当前结论（已采纳并落地）**：采用方案 A —— derive 生成**私有** parser/generator，
 > 在用户类型上生成 inherent 方法返回 `impl TrMessageDecoder<Output = Self>` /
 > `impl TrMessageEncoder<'_>`；format crate 提供 `MpDecoder<P>`/`MpEncoder<'v, G>`
 > （JSON 同构 `JsonDecoder`/`JsonEncoder`）wrapper，解码 wrapper 用 blanket
@@ -331,3 +331,64 @@ driver 即可，driver 用 `machine()` 得到的 `TrDecodeMachine`/`TrEncodeMach
 - `.tmp/derive_probe/user_entry_probe/{Cargo.toml, src/main.rs}`：主探针（本方案）。
 - `.tmp/derive_probe/unconstrained_probe/{Cargo.toml, src/main.rs}`：反例探针
   （验证 `impl<G, T> TrEncoder<T> for W<G>` 不触发 E0207）。
+
+## 6. 实现后回填（2026-12-05 落地；提交 `138b1b2`/`03b0da8`/`04a8a28`）
+
+最终形态与文档中的方案 A 一致，细节如下（新增决策在实现中定稿）：
+
+### 6.1 生成物与方法
+
+- 生成物：私有 `__DencoDecode{Type}` / `__DencoEncode{Type}`，只出现在 inherent
+  入口的 RPIT 返回位置；不 `pub`、不 `#[doc(hidden)]`，跨 crate/跨模块无需命名。
+- 入口：默认 `denco_decoder(&MessageConfig)` / `denco_encoder(&MessageConfig)`；
+  可通过 `#[denco(decoder = "...")]` / `#[denco(encoder = "...")]` 改名。
+  **未实现** `no_decoder`/`no_encoder`：需要只生成单方向时，可只 derive 对应
+  的 `Encode`/`Decode`（两个派生宏相互独立），因此暂不需要额外属性。
+- `TAG_WIDTH`：类型级 `#[denco(tag_width = "u16" | "u32")]`，**默认 `u16`**
+  （与旧 derive 文档的 u32 默认不同；本仓库 v0.2 以提示词/`scalar-type-set`
+  的 u16 默认定稿）。
+- 配置传递：沿用 §3.4「格式 wrapper 收 format config、入口收
+  `&format_config.message`」约定，双传风险用文档约束。
+
+### 6.2 嵌套类型的生成形状（比原设计更具体）
+
+原设计只说「父机静态持有 `Option<子机>`」。实现中发现子机类型是 RPIT 的
+opaque 类型，父机无法命名，因此改为：
+
+- 生成的父 parser/generator 对子机类型**泛型**：
+  `struct __DencoDecodeOuter<__C0: TrMessageDecoder<Output = Inner0>, ...>`；
+- 构造入口处直接传 `<Inner0>::denco_decoder(config)`（opaque 类型由类型推断填充
+  泛型参数），因此无需命名子机、也没有 `dyn`/堆分配；
+- 子机始终在入口处按字段/variant 静态构造，父机用 `Option<子机>` 槽持有；
+  子机返回 `Done` 时父机 `finish()` 取 `Output` 并继续自己的收尾；编码侧
+  `ack` 按当前活跃子机路由（父机自身是 eager 状态机，`ack` 只用于子机路由）；
+- 同一类型在多个字段/variant 出现时各自一个泛型参数，编译器会统一同一
+  opaque 类型；enum 中不匹配的 variant 用 `match` 构造 `Option<G>`，`None`
+  分支由 `Some` 分支推断类型。
+
+### 6.3 支持范围与限制（对外承诺）
+
+- 支持：具名 struct；enum 的 unit/newtype/tuple/struct variant；
+  struct 字段、enum newtype payload、tuple 元素、struct variant 字段为另一个
+  已派生用户类型（嵌套深度不限，已测两层与跨模块）。
+- 不支持（编译期明确报错或文档化）：
+  - `Option<用户类型>`：父机需要知道子机是 struct 还是 enum 才能选
+    `NeedStructBeginOrNull`/`NeedSeqBeginOrNull`，而 derive 看不到类型定义；
+    需要时给子类型包一层显式 newtype + 自定义入口，或等 P2/P3 的容器扩展；
+  - `Vec<用户类型>`（P2 `ElemKind`）；
+  - tuple variant 元素为 `Vec`；
+  - 泛型用户类型、tuple struct、union、字段数 > 64（seen 位图）。
+- 字段类型识别基于**路径最后一段**：`String` 必须写成路径末段为 `String`
+  的类型；`use abs_str::String as Alias` 这种别名在宏看来不是 `String`
+  （宏没有类型解析能力）。
+- 位置布局（MP `Array`）+ `OptionRepr::Absent` 且存在 `None` 可选字段时，wire
+  位置会错位；位置布局要求 `OptionRepr::Null`（或全部字段为 Required），
+  与 §4.2 的 HolePolicy 未决项一致。
+
+### 6.4 仍未做
+
+- `skip_default`（`skip_serializing_if` 对应物）、`rename_all`、
+  `#[denco(with = ...)]` 等 serde 对齐属性属 P5；
+- 泛型用户类型、allocator 参数化的字段类型属 P2/P3；
+- 旧的用户类型层 `TrDecodable`/`TrEncodable` API 与 `two_layer_*` 测试尚未删除
+  （迁移阶段，不阻塞 v0.2 新路径）。

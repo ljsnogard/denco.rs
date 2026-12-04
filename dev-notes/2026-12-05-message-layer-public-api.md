@@ -52,9 +52,14 @@ impl TagWidth {
     pub const fn mask(self) -> u32;
 }
 
-/// 叶子值的语义种类。P1 会扩展标量集合，新增变体视为 breaking；
-/// 具体标量集合与各格式 wire 映射见 `2026-12-05-scalar-type-set.md`。
-pub enum TokenKind { U64, String, Bytes, Unit }
+/// 叶子值的语义种类（P1 已扩展；新增变体视为 breaking）。
+pub enum TokenKind {
+    U8, U16, U32, U64, U128,
+    I8, I16, I32, I64, I128,
+    F32, F64,
+    Bool, Char, Unit,
+    String, Bytes,
+}
 
 pub enum FieldKey<'k> {
     Name(&'k str), // JSON 对象 key；借用 token 层本次解析出的名字
@@ -69,10 +74,12 @@ pub struct FieldRef {
 }
 
 /// 事件里借出的值；有效期只到本次 `on_event` 调用。
-/// P1 标量集合（u8..u128/i8..i128/f32/f64/bool/char/()）见
-/// `2026-12-05-scalar-type-set.md`。
+/// 每个标量 kind 一个载荷变体；因含 f32/f64 只实现 PartialEq（不再 Eq）。
 pub enum ValueRef<'k> {
-    U64(u64),
+    U8(u8), U16(u16), U32(u32), U64(u64), U128(u128),
+    I8(i8), I16(i16), I32(i32), I64(i64), I128(i128),
+    F32(f32), F64(f64),
+    Bool(bool), Char(char),
     String(&'k str),
     Bytes(&'k [u8]),
     Null,
@@ -213,6 +220,21 @@ v0.2 只定义两个机器 trait：`TrMessageDecoder` / `TrMessageEncoder`；**�
    `TrMessageDecoder`/`TrMessageEncoder` 上（format 侧通过
    `<P as TrMessageDecoder>::TAG_WIDTH` 取得）。
 
+6. **derive 已落地**（`denco_macro`，提交 `138b1b2` / `03b0da8` / `04a8a28` /
+   `9cd0ccf`）：
+   - `#[derive(Encode)]` / `#[derive(Decode)]` 生成私有 `__DencoEncode{Type}` /
+     `__DencoDecode{Type}` 与 `denco_encoder`/`denco_decoder` inherent 入口；
+   - 支持具名 struct、enum 四种 variant、嵌套用户类型（父机以泛型静态子机
+     组合，跨模块/跨 crate 无需命名生成物）；
+   - 属性语法：类型级 `tag_width = "u16"|"u32"`（默认 u16）、
+     `decoder = "..."`/`encoder = "..."`；字段/variant 级 `rename`、`alias`
+     （可重复）、`tag = N`、`default`、`skip`；
+   - 未知/重复/顺序策略由生成的 parser 读 `MessageConfig`；
+   - 暂不支持 `Option<用户类型>`、`Vec<用户类型>`（P2）、tuple variant 的
+     `Vec` 元素、泛型用户类型、tuple struct、union；字段数上限 64（seen 位图）。
+   - 设计取舍见 `2026-12-05-derive-user-entry.md` 附「实现后回填」与
+     `2026-12-04-derive-sans-io.md` 的生成物补充。
+
 5. 用户类型层的 allocator/借用投影（§4 之后）仍等 P2/P3；P3 借用输出需要第二个
    wrapper（`MpBorrowingDecoder<P, T>`）或给 wrapper 加 `T` 参数，不阻碍方案 A。
 
@@ -245,7 +267,8 @@ pub trait TrMessageEncoder<'v> {
 - 产品机是唯一知道窗口/累计偏移的层：token 错误与格式错误由它 rebase，
   `TrMessageError` 自身不带偏移（格式错误类型携带 offset）。
 - 生成物错误：`TrMessageError` 是复合层语义错误；format 产品机的错误类型把它
-  包装进自己的 `TrDecodeError` 实现。
+  包装进自己的 `TrDecodeError` 实现。实现后回填：生成物是**私有**类型（由
+  RPIT 隐藏），不是 §9 早期设想的 `pub + #[doc(hidden)]`。
 
 ## 6. 错误类型
 
@@ -324,8 +347,10 @@ token 事件只给 `ValueRef<'k>`，因此 token 层必须在「借输入」与�
 - 旧单层 API 删除：`TrDecodable` / `TrDecodeCtx` / `TrDecodeValue`、
   `TrEncodable` / `TrEncodeCtx` / `TrEncodeValue` 及旧宏生成物；建议分两步：
   1. additive 提升 `abs_denco::message` + 探针测试迁入 `mp_denco/tests`、
-     `json_denco/tests`；
-  2. 删除旧 API 与 `denco_macro` 旧生成路径。
+     `json_denco/tests`（已完成）；
+  2. 删除旧 API 与 `denco_macro` 旧生成路径。**`denco_macro` 旧生成路径已随
+     derive 重写删除**；旧 `de`/`en` 用户类型层 API 与其测试（`two_layer_*`、
+     `derive_probe_` 等）尚未删除，留待迁移阶段（需要先确定旧 API 的使用面）。
 - 现有探针（`probes/pg_probe` 等）是 owned `Value` 形状的历史证据；提升后由
   正式测试替代，`probes/` 按约定整体删除。
 

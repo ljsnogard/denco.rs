@@ -149,17 +149,17 @@ pub enum ValueRef<'k> {
 错误语义建议：`OutOfRange` 的 `read/sum` 指「已完成解析的数字/字节串末尾」，
 便于驱动定位；`InvalidChar` 指字符串 token 结束处（错误位置在完成解码之后）。
 
-## 5. 实现清单（后续阶段，不做于本文档）
+## 5. 实现清单（已落地）
 
-建议分阶段提交（每阶段保持 workspace 可编译、测试全绿）：
+实际提交（每阶段保持 workspace 可编译、测试全绿）：
 
-1. **原语扩展**：`TokenKind`/`ValueRef` 加变体；`ValueRef` 去 `Eq`；更新
+1. **原语扩展**（`2c43a70`）：`TokenKind`/`ValueRef` 加变体；`ValueRef` 去 `Eq`；更新
    `abs_denco` 内所有穷尽 match/文档/doctest；本阶段生产代码用
    `todo!` 之外的方式保持编译（例如新增 match 分支返回现有
    `UnexpectedToken`/`InvalidTag` 或显式 `unimplemented` 路径要避免 panic，
    建议先只加变体与 match 分支，codec 未实现时返回已有的 `InvalidTag`/
    `InvalidSyntax`，测试暂不覆盖）。
-2. **MP 叶子 codec**：
+2. **MP 叶子 codec**（`b4ad587`，私有 `mp_denco/src/message/leaf_.rs`）：
    - unsigned：`u8/u16/u32` 复用现有 `U64Decoder` 的扫描逻辑 + 目标范围检查；
      编码侧做最小表示；
    - signed：新增 `I8/I16/I32/I64` codec（fixint + int tag 解析，范围检查；
@@ -168,7 +168,7 @@ pub enum ValueRef<'k> {
      16，i128 补码转换）；
    - `f32`（0xca）/`f64`（0xcb）；`bool`（c2/c3）；`char`（str decoder + 标量
      校验）；`unit`（nil，可复用现有产品机路径）。
-3. **JSON 叶子 codec**：
+3. **JSON 叶子 codec**（`5a93a6b`，私有 `json_denco/src/message/leaf_.rs`）：
    - 整数解析泛化为「符号 + 十进制幅度」：幅度先按 `u128` 累积并检查
      `NumberOverflow`，再按目标类型（u8..u64/u128/i8..i128）做范围检查；
      `i128::MIN` 的幅度 2^127 需单独处理（幅度恰好 2^127 只允许 i128 负号）。
@@ -177,16 +177,16 @@ pub enum ValueRef<'k> {
      `OutOfRange`。
    - `bool` 字面量（跨 feed 匹配，类似现有 `null` matcher）；`char` 用
      `StrDecoder` + 标量校验；`()` 复用 null 路径。
-4. **产品机 leaf 分派 + 测试**：MP/JSON 的 `NeedValue{kind}` /
+4. **产品机 leaf 分派 + 测试**（随 2/3）：MP/JSON 的 `NeedValue{kind}` /
    `NeedElemOrEnd{kind}` 的 `LeafDecoder::new_for_`、`LeafEncoder::new_`、
    `LeafDecoder`/`LeafEncoder` 内部 feed/match 扩展；补齐 1 字节 sync/async、
    范围错误、char/bool/float 边界测试。
-5. **derive 映射**：Rust 类型 → `TokenKind`/`ValueRef`；`Vec<u8>` 继续映射
-   `Bytes`（JSON 数字数组），其它 `Vec<T>` 走 seq；`Option<T>` leaf 走
-   `Value{kind,Null}`。
-6. **文档/迁移**：同步 `2026-12-05-message-layer-public-api.md` 的原语列表、
-   `Dev-notes` 中 `TokenKind`/`ValueRef` 的旧清单，并在 breaking 说明中列出
-   新增变体与 `ValueRef` 去 `Eq`。
+5. **derive 映射**（`9cd0ccf` 起）：Rust 类型 → `TokenKind`/`ValueRef`；
+   `Vec<u8>` 继续映射 `Bytes`（JSON 数字数组），其它 `Vec<T>` 走 seq；
+   `Option<T>` leaf 走 `Value{kind,Null}`。
+6. **文档/迁移**：本文档已补 §8；`2026-12-05-message-layer-public-api.md` §3
+   原语清单与 `2026-12-04-v0.2-design.md` P1 段已同步；`ValueRef` 去 `Eq`
+   的 breaking 说明见 §2 与 §8。
 
 ## 6. 未决 / 风险
 
@@ -231,3 +231,55 @@ pub enum ValueRef<'k> {
 - 文档：`2026-12-05-message-layer-public-api.md` §3 的 `TokenKind`/`ValueRef`
   代码块、`2026-12-04-v0.2-design.md` 的 P1 段与 §2.7 清单需同步（已加交叉
   引用，细节在实现阶段更新）。
+
+## 8. 实现落点与最终取舍（2026-12-05 实现后回填）
+
+实现落点：
+
+- 原语：`abs_denco/src/message/primitives_.rs`；`TokenKind` 新增 13 个变体，
+  `ValueRef` 对应新增 13 个载荷变体并移除 `Eq`（`TokenEvent`/`EncodeAction`
+  同步降为 `PartialEq`）。
+- leaf codec 放在**各 format crate 的 message 层私有模块**（`mp_denco/src/
+  message/leaf_.rs`、`json_denco/src/message/leaf_.rs`），不扩展旧
+  `de`/`en` 公共 codec 面；产品机的 `LeafDecoder`/`LeafEncoder` 只做分派。
+- 新增公开错误 kind：`MpDecodeKind::{OutOfRange, InvalidChar}`、
+  `JsonDecodeKind::{OutOfRange, InvalidChar}`、`JsonEncodeKind::
+  UnsupportedFloat`；MP 编码侧不新增 kind。
+
+实现中定稿的细节（原设计未写死的部分）：
+
+1. **MP 有符号编码只使用 signed 形态**：`i16 = 200` 编码为 `int16`（3 字节）
+   而不是更短的 `uint8`（2 字节）。理由：与 §3 wire 表「最小表示 fixint/int8/
+   int16」一致，解码侧已同时接受 uint tag；跨实现字节最短化需要格式配置
+   （`NumberRepr`，P1 不做）。解码仍接受 fixint + uint8..64 + int8..64。
+2. **浮点接受矩阵**：解码时 `f32` 目标接受 `0xca`（float32）与 `0xcb`
+   （float64，有限值超出 f32 范围报 `OutOfRange`，NaN/Inf/次正规保留）；
+   `f64` 目标也接受两种 tag。编码固定 `f32→0xca`、`f64→0xcb`。理由：§4
+   「f32 目标收到超出 f32 的有限 f64」说明跨宽度解码必须支持。
+3. **MP `bin(16)` 形态**：编码写 `bin8` 头 `0xc4 0x10` + 16 字节；解码接受
+   `bin8/16/32` 但总长度必须恰为 16，否则 `InvalidTag`（定位在长度头结束处，
+   因为必须读完长度才能判定）。
+4. **JSON 整数语法严格化**：message 层拒绝前导零/`+`/十六进制；整数目标遇到
+   `.`/`e`/`E` 报 `InvalidSyntax`；无符号目标 `-0` 按 0 接受、负非零
+   `OutOfRange`；有符号目标允许负幅度 `MAX+1`（`iN::MIN`），`i128` 的
+   `2^127` 正幅度 `OutOfRange`。`NumberOverflow` 只表示文本幅度超出 `u128`。
+   旧 `de::U64Decoder`（v0.1 用户层）行为不变，严格语法只作用于 message 层。
+5. **JSON 数字 token 的结束依赖边界字节**：`TrDecodeMachine` 没有 EOF 信号，
+   数字必须看到非数字字节（空白/`,`/`]`/`}`）才能收尾；顶层裸数字由驱动补
+   空白。该限制与 §6/主设计「EOF 归属」未决项一致，P4 驱动收尾 API 时处理。
+6. **char 的 JSON 编码 vs 解码不对称**：编码对 `"`/`\`/`\n`/`\t` 用短转义、
+   其它 `<0x20` 控制字符写 `\u00XX`（保证编码不失败）；解码 `\uXXXX` 属 P4，
+   当前仍报既有 `UnsupportedEscape`。因此测试的 char 往返样本不含控制字符。
+7. **`Vec<Option<()>>` 不支持**：`Unit` 按 P1 约定不进 leaf codec（产品机单独
+   处理 nil），`Vec<Option<()>>` 的非 nil 元素会得到 `UnexpectedToken`；
+   `Vec<Option<leaf>>` 的其它 leaf 正常。
+8. **错误定位**：`OutOfRange`/`InvalidChar` 定位在 token 完成处（§4 语义）；
+   `InvalidTag` 定位在非法 marker 本身；截断仍由驱动合成 `UnexpectedEof`。
+
+## 9. 与 derive 的衔接
+
+derive 的 Rust 类型 → `TokenKind` 映射直接使用本表：`u8`..`u128`/`i8`..`i128`/
+`f32`/`f64`/`bool`/`char`/`()`/`String`/`Vec<u8>` 各对应一个 kind；
+`Vec<u8>` 固定映射 `Bytes`（JSON 数字数组、MP bin），其它 `Vec<leaf>` 走
+`NeedElemOrEnd`；`Option<leaf>` 走 `Value{kind,Null}`。端到端覆盖见
+`denco_macro/tests/derive_sansio_.rs::derive_scalar_field_mapping_`。

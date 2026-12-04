@@ -671,3 +671,38 @@ parser 宽度不一致」的运行时状态。
     `Vec<Option<T>>` 的 null 元素）；`Vec<用户类型>` 的元素形态扩展用
    独立 `ElemKind`（`Value`/`Struct`/`Seq`/`Enum`），不往 `TokenKind` 加
    `Mixed`/`Obj`；固定 arity 仍用 `NeedSeqEnd`。
+
+---
+
+## 8. 实现后回填：生成物形状与已用原语（2026-12-05）
+
+`denco_macro` 已按本文 §3 的算法生成状态机（提交 `138b1b2`/`03b0da8`/`04a8a28`）。
+实现中的具体形状：
+
+- **struct parser**：状态 `Start -> Fields -> {Value|SeqBegin|SeqBeginOrNull|
+  SeqElem|Child} -> Done`；`seen_: u64` 位图 + `last_index_`；schema 匹配函数按
+  `FieldKey::{Name,Tag,Index}` 三形态生成；`StructEnd` 处做 required 检查并构造
+  输出。`NeedStructEnd` 不被生成物构造（沿用 §3.2 决策）。
+- **struct generator**：eager cursor 状态机（`Start/Fields/FieldBegin/SeqElem/
+  FieldEnd/ChildBegin/ChildActive/Done`）；发出动作时立即推进自身状态，`ack` 只在
+  活跃子机时转发；`present_count` 在构造时按 `MessageConfig.option_repr` 计算。
+- **enum parser**：外层 `NeedSeqBegin`（count 固定 2）→ `NeedVariantTag`；
+  `VariantTag`/`VariantName` 双事件经同一 variant 匹配（名字含 alias）；payload
+  状态按 unit/newtype/Vec/tuple/struct/嵌套子机分派；payload 完成 → `NeedSeqEnd`
+  关闭 union。struct variant 复用与 struct 相同的字段状态（seen/顺序/重复策略）。
+- **enum generator**：`WriteSeqBegin{2}` → `WriteVariantTag{tag,width,name}` →
+  payload（unit=nil、newtype 直接值、tuple/Vec=内层数组、struct=map、嵌套=子机
+  动作）→ `WriteSeqEnd`；`WriteVariantTag` 是独立状态（实现中曾漏发，测试
+  `derive_enum_mp_roundtrip_` 逐字节暴露并修复）。
+- **嵌套**：父 parser/generator 对子机类型泛型（子机是 RPIT opaque 类型，无法
+  命名），入口处用 `<T>::denco_decoder/encoder` 构造；详见
+  `2026-12-05-derive-user-entry.md` §6.2。
+- 已用到的 token 层能力：`FieldKey` 三形态、`VariantTag`/`VariantName`、
+  `SkipValue`（unknown=Skip / duplicate=First）、`OptionRepr` 双表示、
+  `NeedElemOrEnd{kind, allow_null}`（leaf/Vec<Option<leaf>>）、`CountMismatch`
+  的早期 count 校验；`NeedStructBeginOrNull`/`NeedSeqBeginOrNull` 未被生成物使用
+  （`Option<用户类型>` 暂不支持）。
+- `Fixed` 语义按 §3.2「声明顺序子序列」实现：只比较当前 key 下标是否严格递增，
+  允许跳过 Absent 的可选字段；duplicate=Last 时允许覆盖并重新收值。
+- 生成物错误：语义错误统一 `TrMessageError`，由产品机附加偏移；嵌套错误透传
+  （测试 `derive_nested_missing_field_` 覆盖）。

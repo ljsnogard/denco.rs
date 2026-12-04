@@ -4,10 +4,10 @@
 //! 入口（方案 A，见 `dev-notes/2026-12-05-derive-user-entry.md`）：
 //!
 //! - [`macro@Decode`]：生成 `__DencoDecode{Type}`（实现
-//!   [`abs_denco::message::TrMessageDecoder`]）与
+//!   `abs_denco::message::TrMessageDecoder`）与
 //!   `pub fn denco_decoder(&MessageConfig) -> impl TrMessageDecoder<Output = Self>`；
 //! - [`macro@Encode`]：生成 `__DencoEncode{Type}`（实现
-//!   [`abs_denco::message::TrMessageEncoder`]）与
+//!   `abs_denco::message::TrMessageEncoder`）与
 //!   `pub fn denco_encoder(&MessageConfig) -> impl TrMessageEncoder<'_>`。
 //!
 //! 生成物不 `pub`：它只通过 RPIT 出现在入口方法的返回位置，因此用户不需要、
