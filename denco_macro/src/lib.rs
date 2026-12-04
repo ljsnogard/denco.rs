@@ -19,7 +19,7 @@
 //!   `()`、`String`（`abs_str::String`）、`Vec<u8>`（bytes）、`Vec<leaf>`
 //!   与 `Vec<Option<leaf>>`、`Option<leaf>`、`Option<Vec<leaf>>`；
 //!   `#[denco(default)]` / `#[denco(skip)]`；
-//! - enum：unit / newtype / tuple / struct 四种 variant（阶段 D-②）；
+//! - enum：unit / newtype / tuple / struct 四种 variant；
 //! - 嵌套用户类型（阶段 D-③）。
 //!
 //! 数值范围检查、wire 映射由格式 crate 的 token 层负责；本 crate 只产出

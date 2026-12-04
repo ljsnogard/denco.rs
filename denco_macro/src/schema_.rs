@@ -171,29 +171,39 @@ pub(crate) struct StructSchema {
     pub fields: Vec<FieldSchema>,
 }
 
+/// enum payload 中的一个元素（newtype 单值 / tuple 元素）。
+pub(crate) struct PayloadElement {
+    /// 元素 Rust 类型（槽与用户值访问用）。
+    pub ty: Type,
+    /// wire 形态。
+    pub wire: WireShape,
+}
+
 /// enum variant 的 payload 形态。
 ///
-/// 阶段 D-② 接入 enum 生成；此前 variant 字段只被解析、不参与 codegen。
-#[allow(dead_code)]
+/// 该枚举只在宏展开期短暂存在（解析后立即转 token 流），变体大小差异没有运行时
+/// 意义，因此允许 `large_enum_variant`。
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum VariantShape {
     /// `Variant`（unit）。wire 上是 `[tag, nil]`。
     Unit,
     /// `Variant(T)`（newtype）。wire 上是 `[tag, value]`（`T = Vec<leaf>` 时
     /// value 是数组）。
-    Newtype(WireShape),
+    Newtype(PayloadElement),
     /// `Variant(T0, T1, ...)`（tuple）。wire 上是 `[tag, [v0, v1, ...]]`。
-    Tuple(Vec<WireShape>),
+    Tuple(Vec<PayloadElement>),
     /// `Variant { a: T, ... }`（struct）。wire 上是 `[tag, {field: value}]`。
     Struct(StructSchema),
 }
 
 /// 单个 enum variant。
-#[allow(dead_code)]
 pub(crate) struct VariantSchema {
     /// variant 标识符。
     pub ident: Ident,
     /// variant 规范名（rename 后）。
     pub name: String,
+    /// 解码时额外接受的名字。
+    pub aliases: Vec<String>,
     /// variant tag。
     pub tag: u32,
     /// payload 形态。
@@ -201,7 +211,6 @@ pub(crate) struct VariantSchema {
 }
 
 /// enum 的 variant 表。
-#[allow(dead_code)]
 pub(crate) struct EnumSchema {
     /// variant 列表。
     pub variants: Vec<VariantSchema>,
@@ -211,8 +220,7 @@ pub(crate) struct EnumSchema {
 pub(crate) enum TypeShape {
     /// 具名字段 struct。
     Struct(StructSchema),
-    /// enum（阶段 D-② 接入 codegen）。
-    #[allow(dead_code)]
+    /// enum。
     Enum(EnumSchema),
 }
 
@@ -696,7 +704,10 @@ fn enum_schema_(
                             "denco derive 暂不支持 Option<...> 作为 enum payload 元素",
                         ));
                     }
-                    elements.push(analyzed.wire);
+                    elements.push(PayloadElement {
+                        ty: field.ty.clone(),
+                        wire: analyzed.wire,
+                    });
                 }
                 match elements.len() {
                     0usize => {
@@ -706,8 +717,8 @@ fn enum_schema_(
                         ));
                     }
                     1usize => {
-                        let wire = elements.into_iter().next().expect("长度已检查");
-                        VariantShape::Newtype(wire)
+                        let element = elements.into_iter().next().expect("长度已检查");
+                        VariantShape::Newtype(element)
                     }
                     _ => VariantShape::Tuple(elements),
                 }
@@ -717,6 +728,12 @@ fn enum_schema_(
                 VariantShape::Struct(schema)
             }
         };
+        if attrs.default || attrs.skip {
+            return Err(Error::new_spanned(
+                variant,
+                "denco derive 的 #[denco(default)] / #[denco(skip)] 只适用于 struct 字段",
+            ));
+        }
         let name = attrs
             .rename
             .clone()
@@ -731,6 +748,7 @@ fn enum_schema_(
         variants.push(VariantSchema {
             ident: variant.ident.clone(),
             name,
+            aliases: _attrs.aliases,
             tag: resolved[index],
             shape,
         });

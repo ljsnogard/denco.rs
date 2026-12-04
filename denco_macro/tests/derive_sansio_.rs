@@ -479,3 +479,191 @@ fn derive_mp_map_name_roundtrip_() {
     let decoded = decode_1byte_::<_, Sample>(decoder, &bytes).expect("解码不应失败");
     assert_eq!(decoded, sample);
 }
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 阶段 D-②：enum 四种 variant
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// enum 四种 variant 形态的派生类型。
+#[derive(Debug, PartialEq, Encode, Decode)]
+enum Kind {
+    Unit,
+    Num(u64),
+    Pair(u64, bool),
+    Named { id: u64, tags: Vec<u64> },
+}
+
+/// 用 `Kind::Num(42)` 覆盖 newtype。
+fn kind_num_() -> Kind {
+    Kind::Num(42u64)
+}
+
+/// 用 `Kind::Pair(1, true)` 覆盖 tuple。
+fn kind_pair_() -> Kind {
+    Kind::Pair(1u64, true)
+}
+
+/// 用 `Kind::Named { id: 7, tags: [1, 2] }` 覆盖 struct variant。
+fn kind_named_() -> Kind {
+    Kind::Named {
+        id: 7u64,
+        tags: vec![1u64, 2u64],
+    }
+}
+
+/// 构造 enum 变体名对应的 MP u16 tag。
+fn kind_variant_tags_() -> Vec<u32> {
+    resolve_tags16_(&["Unit", "Num", "Pair", "Named"])
+}
+
+/// 构造 enum struct variant 字段名对应的 MP u16 tag。
+fn kind_named_field_tags_() -> Vec<u32> {
+    resolve_tags16_(&["id", "tags"])
+}
+
+/// 把 u16 tag 写成 MP 固定宽度 key（`0xcd` + 2B）。
+fn push_u16_tag_(out: &mut Vec<u8>, tag: u32) {
+    let bytes = (tag as u16).to_be_bytes();
+    out.extend_from_slice(&[0xcd, bytes[0], bytes[1]]);
+}
+
+/// 验证 JSON 下 enum 四种 variant 的 wire 文本与解码往返。
+/// Verify the JSON wire text of all four enum variant shapes and round-trip.
+///
+/// - 目标 / Goal：enum 统一编码成 2 元数组 `["VariantName", payload]`。
+///   / Enums encode uniformly as a two-element array `["VariantName", payload]`.
+/// - 手段 / Method：分别编码四种 payload 形态并用 1 字节窗口解码。
+///   / Encode each payload shape and decode it with 1-byte windows.
+/// - 判定 / Criteria：文本与预期完全一致；解码结果等于原值。
+///   / Text matches exactly and decoding returns the original value.
+#[test]
+fn derive_enum_json_roundtrip_() {
+    let config = json_config_();
+    let cases: Vec<(Kind, &[u8])> = vec![
+        (Kind::Unit, br#"["Unit",null]"#.as_slice()),
+        (kind_num_(), br#"["Num",42]"#.as_slice()),
+        (kind_pair_(), br#"["Pair",[1,true]]"#.as_slice()),
+        (
+            kind_named_(),
+            br#"["Named",{"id":7,"tags":[1,2]}]"#.as_slice(),
+        ),
+    ];
+    for (value, expected) in cases {
+        let bytes = {
+            let generator = value.denco_encoder(&config.message);
+            let mut encoder = JsonEncoder::new(generator, config);
+            encode_1byte_::<_, Kind>(&mut encoder)
+        };
+        assert_eq!(bytes.as_slice(), expected);
+        let parser = Kind::denco_decoder(&config.message);
+        let decoder = JsonDecoder::new(parser, config);
+        let decoded = decode_1byte_::<_, Kind>(decoder, &bytes).expect("解码不应失败");
+        assert_eq!(decoded, value);
+    }
+}
+
+/// 验证 MP 下 enum 四种 variant 的精确 wire 与解码往返。
+/// Verify the exact MP wire of all four enum variant shapes and round-trip.
+///
+/// - 目标 / Goal：enum 写成 `[variant_tag, payload]` 2 元数组，variant tag 用
+///   固定宽度 u16；struct variant 字段 tag 与 variant tag 同宽度。
+///   / Enums are written as `[variant_tag, payload]` with fixed-width u16 variant
+///   tags; struct-variant field tags use the same width.
+/// - 手段 / Method：用 `map_tag_default()` 编码，逐字节与手算 wire 比较。
+///   / Encode with `map_tag_default()` and compare byte-by-byte with hand-built
+///   wire.
+/// - 判定 / Criteria：四种 payload 的 wire 全部一致；解码结果等于原值。
+///   / All four payload wires match and decoding returns the original values.
+#[test]
+fn derive_enum_mp_roundtrip_() {
+    let config = mp_map_tag_config_();
+    let variants = kind_variant_tags_();
+    let fields = kind_named_field_tags_();
+    let mut unit_wire = vec![0x92u8];
+    push_u16_tag_(&mut unit_wire, variants[0]);
+    unit_wire.push(0xc0);
+    let mut num_wire = vec![0x92u8];
+    push_u16_tag_(&mut num_wire, variants[1]);
+    num_wire.push(0x2a);
+    let mut pair_wire = vec![0x92u8];
+    push_u16_tag_(&mut pair_wire, variants[2]);
+    pair_wire.extend_from_slice(&[0x92, 0x01, 0xc3]);
+    let mut named_wire = vec![0x92u8];
+    push_u16_tag_(&mut named_wire, variants[3]);
+    named_wire.push(0x82);
+    push_u16_tag_(&mut named_wire, fields[0]);
+    named_wire.push(0x07);
+    push_u16_tag_(&mut named_wire, fields[1]);
+    named_wire.extend_from_slice(&[0x92, 0x01, 0x02]);
+    let cases: Vec<(Kind, Vec<u8>)> = vec![
+        (Kind::Unit, unit_wire),
+        (kind_num_(), num_wire),
+        (kind_pair_(), pair_wire),
+        (kind_named_(), named_wire),
+    ];
+    for (value, expected) in cases {
+        let bytes = {
+            let generator = value.denco_encoder(&config.message);
+            let mut encoder = MpEncoder::new(generator, config);
+            encode_1byte_::<_, Kind>(&mut encoder)
+        };
+        assert_eq!(bytes, expected);
+        let parser = Kind::denco_decoder(&config.message);
+        let decoder = MpDecoder::new(parser, config);
+        let decoded = decode_1byte_::<_, Kind>(decoder, &bytes).expect("解码不应失败");
+        assert_eq!(decoded, value);
+    }
+}
+
+/// 验证 enum variant 的 rename/alias 属性。
+/// Verify the rename/alias attributes on enum variants.
+///
+/// - 目标 / Goal：编码写规范名；解码接受规范名与别名。
+///   / Encoding writes canonical names while decoding accepts canonical names
+///   and aliases.
+/// - 手段 / Method：手写含别名 `"number"` 的 JSON 解码，再用规范名 `"num"` 编码。
+///   / Decode JSON using the alias `"number"`, then encode with canonical `"num"`.
+/// - 判定 / Criteria：解码成功；编码文本使用规范名。
+///   / Decoding succeeds and the encoded text uses the canonical name.
+#[test]
+fn derive_enum_variant_rename_alias_() {
+    #[derive(Debug, PartialEq, Encode, Decode)]
+    enum Named {
+        #[denco(rename = "num", alias = "number")]
+        Num(u64),
+        Unit,
+    }
+    let config = json_config_();
+    let parser = Named::denco_decoder(&config.message);
+    let decoder = JsonDecoder::new(parser, config);
+    let decoded = decode_1byte_::<_, Named>(decoder, br#"["number",5]"#).expect("别名解码不应失败");
+    assert_eq!(decoded, Named::Num(5u64));
+    let bytes = {
+        let generator = decoded.denco_encoder(&config.message);
+        let mut encoder = JsonEncoder::new(generator, config);
+        encode_1byte_::<_, Named>(&mut encoder)
+    };
+    assert_eq!(bytes.as_slice(), br#"["num",5]"#);
+}
+
+/// 验证 enum 解码遇到未知 variant 报 `UnknownVariant`。
+/// Verify an unknown enum variant is reported as `UnknownVariant`.
+///
+/// - 目标 / Goal：variant 名不匹配 schema 时由 parser 报语义错误。
+///   / A non-matching variant name is reported by the parser.
+/// - 手段 / Method：解码 `["Missing",null]`。
+///   / Decode `["Missing",null]`.
+/// - 判定 / Criteria：错误 kind 是 `Message(UnknownVariant)`。
+///   / The error kind is `Message(UnknownVariant)`.
+#[test]
+fn derive_enum_unknown_variant_() {
+    let config = json_config_();
+    let parser = Kind::denco_decoder(&config.message);
+    let decoder = JsonDecoder::new(parser, config);
+    let error = decode_1byte_::<_, Kind>(decoder, br#"["Missing",null]"#)
+        .expect_err("未知 variant 必须失败");
+    assert_eq!(
+        error.kind(),
+        JsonMessageDecodeKind::Message(TrMessageError::UnknownVariant)
+    );
+}
