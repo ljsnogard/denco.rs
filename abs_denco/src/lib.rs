@@ -11,9 +11,14 @@ pub mod message;
 
 /// 容器 allocator 相关的稳定路径（`no_std` + `alloc` 环境）。
 ///
-/// derive 生成物需要引用 `Vec`/`Box`/`Rc`/`Arc` 来构造 owned 容器，但用户 crate
-/// 不一定声明了 `extern crate alloc`；通过本模块的 re-export，生成物可以统一写
+/// derive 生成物需要引用 `Vec`/`Box`/`Rc`/`Arc` 以及 `VecDeque`/`LinkedList`/
+/// `BinaryHeap`/`BTreeMap`/`BTreeSet` 来构造 owned 容器，但用户 crate 不一定声明了
+/// `extern crate alloc`；通过本模块的 re-export，生成物可以统一写
 /// `::abs_denco::allocator::Vec` 等路径。
+///
+/// 这些 re-export 来自 `alloc`，无条件可用；`HashMap`/`HashSet` 需要 std，
+/// 生成物直接引用 `::std::collections::*`，不在本模块导出（见
+/// `dev-notes/2026-12-05-p2-containers-and-allocator.md` §2.1 的 feature 结论）。
 pub mod allocator {
     pub use alloc::{
         alloc::Global,

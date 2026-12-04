@@ -172,45 +172,59 @@ pub enum DecodeAction {
 
 ### 2.1 支持范围
 
-**（A）带 Allocator 泛型参数的标准库容器**（各容器均以 `A: Allocator` 参数化，
-`Global` 是默认值）：
+P2 的**实际落地状态**（截至 `0b598ec`；「待做」列给出后续阶段）：
 
-| 类别 | 支持列表 | 建议 feature |
+**（A）标准容器**：
+
+| 类别 | 支持列表 | 实现状态 |
 |---|---|---|
-| 序列 | `Vec<T, A>`、`VecDeque<T, A>`、`LinkedList<T, A>`、`BinaryHeap<T, A>` | `alloc-collections` |
-| Map | `BTreeMap<K, V, A>`、`HashMap<K, V, S, A>` | `alloc-collections` / `std` |
-| Set | `BTreeSet<T, A>`、`HashSet<T, S, A>` | `alloc-collections` / `std` |
-| 包装 | `Box<T, A>`、`Rc<T, A>`、`Arc<T, A>` | `rc` / 无条件（Arc） |
+| 序列 | `Vec<T, A>`、`VecDeque<T, A>`、`LinkedList<T, A>`、`BinaryHeap<T, A>` | 已实现（leaf / 用户类型元素；`A` 用 `Default` 构造） |
+| Map | `BTreeMap<K, V>`、`HashMap<K, V, S>` | 已实现（K = String/整数；V = leaf / 用户类型；含 allocator 的 BTree 变体待 P3） |
+| Set | `BTreeSet<T>`、`HashSet<T, S>` | 已实现（leaf / 用户类型元素；去重由容器语义完成，不报重复错误） |
+| 包装 | `Box<T>`、`Box<T, A>`、`Rc<T>`、`Arc<T>` | 已实现（T = leaf / 用户类型；Rc/Arc 的 allocator 参数待 P3） |
 
-**（B）数组 / 切片**（没有 allocator 泛型参数，但必须支持；存储来源按所有权
-形态区分）：
+**（B）数组 / 切片**：
 
 | 形态 | 方向 | 存储/所有权 | 阶段 |
 |---|---|---|---|
-| `[T; N]` | 编码 + 解码 | 栈上 owned，定长 arity；解码要求恰好 N 个元素，不做 allocator 分配（leaf 元素已实现） | P2 已实现（leaf） |
-| `&'v [T]` | 编码 | 借用用户输入，无分配（derive 已允许生命周期泛型；leaf 元素已实现；`&[u8]` 映射 Bytes，与 `Vec<u8>` 一致） | P2 已实现（leaf） |
-| `&'v mut [T]` | 编码 | 借用用户输入，无分配（同上） | P2 已实现（leaf） |
-| `Box<[T], A>` / `Rc<[T], A>` / `Arc<[T], A>` | 编码 + 解码 | owned 切片容器，`A: Allocator + Default`（P2 假设）/ P3 上下文供给（leaf 元素与 `T = u8`→Bytes 已实现） | P2 已实现（leaf） |
+| `[T; N]` | 编码 + 解码 | 栈上 owned，定长 arity；解码要求恰好 N 个元素，不做 allocator 分配（leaf 与用户类型元素均已实现） | P2 已实现 |
+| `&'v [T]` | 编码 | 借用用户输入，无分配（生命周期泛型；leaf 与用户类型元素均已实现；`&[u8]` 映射 Bytes，与 `Vec<u8>` 一致） | P2 已实现（编码） |
+| `&'v mut [T]` | 编码 | 借用用户输入，无分配（同上） | P2 已实现（编码） |
+| `Box<[T], A>` / `Rc<[T], A>` / `Arc<[T], A>` | 编码 + 解码 | owned 切片容器，`A: Allocator + Default`（P2 假设）/ P3 上下文供给（leaf 与用户类型元素均已实现；`T = u8`→Bytes） | P2 已实现 |
 | `&'a [T]` | 解码 | 输入 span 零拷贝仅当元素可直接借用（`[u8]` 等）；一般情形由 decoder 的 arena 分配后借出（P3） | P3 |
 | `&'a mut [T]` | 解码 | placement / arena（P3） | P3 |
-| `Vec<T, A>` | 编码 + 解码 | P2 通用序列（上表） | P2 |
 
 - 数组/切片的元素可以是 leaf，也可以是已派生用户类型；数组是**固定 arity**
   路径：`NeedSeqBegin` + 每个位置由元素 schema 决定 `NeedValue` 或子机 begin，
   不需要 `ElemKind` 的 end 析取；空数组 `N = 0` 直接 `SeqBegin/SeqEnd`。
-- 切片解码不能凭空产生 `&'a [T]`：必须由输入 span 或 arena 提供存储。输入 span
-  零拷贝要求「元素 wire 表示 = 内存表示且无转换」（主要适用于 `[u8]`/`[u64]`
-  等 primitive 的借用 decoder）；其它情况走 P3 的 arena/placement。P2 提供
-  `Box<[T],A>`/`Rc<[T],A>`/`Arc<[T],A>` 作为 owned 切片产物，用户可用
-  `Vec<T,A>` 或这些容器代替 `&[T]` 输出。
+- 切片解码不能凭空产生 `&'a [T]`：必须由输入 span 或 arena 提供存储。P2 提供
+  `Box<[T],A>`/`Rc<[T],A>`/`Arc<[T],A>` 作为 owned 切片产物。
 - `std::string::String` 没有 allocator 泛型参数，**不用**；字符串用
   `abs_str::String<A>`（已有 allocator 三级约定）。
-- `Cow<'a, T>` 没有 allocator 参数，不列入 P2 容器表（如需要，作为独立
-  feature/适配讨论）。
-- `HashMap`/`HashSet` 需要 `std`（或等价的 hashbrown 依赖）与 `S: BuildHasher`；
-  allocator 参数来自 nightly `allocator_api`（项目已用它）。
+- `Cow<'a, T>` 没有 allocator 参数，不列入 P2 容器表。
 - `BinaryHeap` 的 wire 是数组；解码后可接受任意顺序，编码按堆内部迭代顺序写出，
-  **roundtrip 不保证元素顺序相等**（语义上是集合）；是否排序后写由后续策略定。
+  **roundtrip 不保证元素顺序相等**（语义上是集合）。
+- 集合重复元素：`HashSet`/`BTreeSet` 天然去重，P2 不把重复视为错误（
+  `DuplicatePolicy` 只作用于 struct 字段）。
+
+**feature 门控结论（P2）**：`abs_denco` 的旧 feature（`alloc-collections` /
+`rc` / `cow` / `std` / `str_alloc`）是 v0.1 遗留、当前不再控制任何实现；
+message 层的 derive 生成物统一通过 `abs_denco::allocator` re-export 引用
+`alloc` 容器（无条件可用），std 的 `HashMap`/`HashSet` 直接引用
+`::std::collections::*`——**只有使用这些字段的用户 crate 需要 std**。
+因此 P2 不为消息层容器新增 feature；P3 若需要 `no_std + hashbrown` 等价实现，
+再引入独立 feature（不破坏现有路径）。
+
+**allocator 现状与限制**：
+
+- `Vec<T, A>`、`Box<T, A>`、`VecDeque/LinkedList/BinaryHeap<T, A>`（以及
+  `Box<[T], A>`/`Rc<[T], A>`/`Arc<[T], A>`）按用户声明的 `A` 参数化，解码用
+  `A::default()` 构造；`Rc<T, A>`/`Arc<T, A>`/`Rc<[T], A>`/`Arc<[T], A>` 的
+  自定义 allocator 需要用户 crate 的 nightly `allocator_ext`（P3 收口）。
+- `BTreeMap<K, V, A>`/`BTreeSet<T, A>` 的自定义 allocator 仍是 nightly
+  `btreemap_alloc`，P2 只支持默认 allocator（P3）。
+- `HashMap`/`HashSet` 的 hasher `S` 用 `Default` 构造（默认 `RandomState`）；
+  第三个 allocator 参数 P2 未纳入。
 
 ### 2.2 Map 的 key 协议（已拍板：方案 2「通用 key」）
 
@@ -290,9 +304,31 @@ pub enum DecodeAction {
 ### 2.3 Set 的细节
 
 - wire 使用数组（与 seq 相同），解码元素用 `ElemKind`；
-- 重复元素：`HashSet`/`BTreeSet` 天然去重，但**是否把重复视为错误**需要策略
-  （建议：默认允许并保留集合语义，或按 `DuplicatePolicy`）；
-- 编码顺序不确定；`BTreeSet` 有序，`HashSet` 无序。
+- 重复元素：`HashSet`/`BTreeSet` 天然去重，P2 不报错（保留集合语义）；
+  `DuplicatePolicy` 暂不作用于集合元素；
+- 编码顺序不确定；`BTreeSet` 有序，`HashSet` 无序（测试对 `HashSet` 只断言
+  往返相等，不断言 wire 顺序）。
+
+### 2.4 P2 仍缺口（明确留给后续阶段）
+
+以下组合在 P2 末尾仍不支持，derive 遇到时给出明确编译错误，不是静默降级：
+
+- **enum payload 的容器形态**：newtype/tuple variant 元素为
+  `Vec`/数组/切片/owned 切片/map/包装容器（struct variant 字段同样）；P2 只
+  支持 payload 的 leaf 与用户类型（含 `Option<用户类型>`）。需要把字段级容器
+  状态机推广到 payload 位置（P2 后段/P3）。
+- **容器嵌套**：`Vec<Vec<T>>`、`Vec<Option<Vec<T>>>`、`BTreeMap<K, Vec<V>>`
+  等「容器元素/值本身是容器」的形态；`ElemKind` 只给外层元素位提供
+  `Value`/`Struct`/`Seq`，内层序列需要额外内联子状态机（P2 后段，另行跟进）。
+- **`Option<容器>` 的 map/数组形态**：`Option<BTreeMap>`、`Option<[T; N]>`
+  需要新的 `NeedMapBeginOrNull` 等析取动作；`Option<Box/Rc/Arc<T>>` 也暂缺。
+- **map 作为序列元素 / map 的 allocator 上下文**：`ElemKind` 没有 `Map` 变体，
+  `Vec<BTreeMap<..>>` 需要动作面扩展；`BTreeMap<K, V, A>` 需要 P3 的
+  allocator/arena 上下文。
+- **`HashMap`/`HashSet` 的 no_std 等价物**：P2 只接 std；hashbrown 适配与
+  feature 设计留 P3。
+- **重复 key 策略**：map 解码按容器 `insert` 语义（后写覆盖），不应用
+  `DuplicatePolicy`（token 层无法在不构造 K 的情况下判重）。
 
 ## 3. `Option<用户类型>`：不需要新 trait
 
@@ -420,24 +456,52 @@ P2 的做法：
 - 是否需要 `denco` 自有 arena 类型（bump 等）放在独立的 allocator feature/crate，
   不在 P2 决定；P2 只用 `Global` 与用户 allocator。
 
-## 5. 建议的落地顺序与待定项
+### 4.4 实现回填（P2 已落地）
 
-顺序：
+- derive 的 `TypeSchema` 保存按声明顺序的泛型参数（生命周期 + allocator 类
+  类型参数）；生成物按原参数化：
+  - 解码 `impl<A: <用户声明约束> + Allocator + Default> Foo<A>`，入口 RPIT
+    显式 `use<...>` 捕获 `A`；
+  - 编码 `impl<A: <用户声明约束> + Allocator> Foo<A>`（编码不需要 `Default`）；
+  - 用户类型声明的其它约束原样转发（否则 `Foo<A>` 不满足自身声明）；
+    `where` 子句 P2 不支持（明确编译错误，建议把约束写在参数上）。
+- 容器构造统一用「allocator 表达式」：无显式 allocator 时用 `Global`（
+  `Vec::new_in(Global)` 与 `Vec::new()` 同型），有显式 `A` 时用
+  `A::default()`；`Vec<u8, A>` 的 Bytes 解码改用 `new_in + extend_from_slice`
+  （标准库只为 `Vec<T, Global>` 实现 `From<&[T]>`/`Default`）。
+- owned 切片的累积缓冲不再依赖 `mem::take`（`Vec<T, A>: Default` 不成立），
+  改用 `mem::replace` + 新的 `new_in`。
+- `Rc/Arc` 自定义 allocator、`BTree*` 自定义 allocator 的 nightly 限制见
+  §2.1；P3 由 allocator 上下文供给后一并收口。
 
-1. 确认 §1.6 的 `DecodeAction` breaking 方案（`ElemKind` 字段扩展 vs 新增动作）；
-2. P2a：`ElemKind` + MP/JSON 产品机 + derive 的 `Vec<leaf>`（兼容）与
-   `Vec<Inner>`/`Vec<Option<Inner>>`，覆盖 1 字节 sync/async；
-3. P2b：`Option<用户类型>` 字段（§3 方案）+ `Box/Rc/Arc` 包装 + 数组 `[T;N]`；
-4. P2c：Seq/Set 容器（`VecDeque/LinkedList/BinaryHeap/BTreeSet/HashSet`）与
-   allocator 参数化；owned 切片容器 `Box<[T],A>`/`Rc<[T],A>`/`Arc<[T],A>`；
-5. P2d：Map key 协议（§2.2）与 Map 容器；derive allocator 泛型用户类型；
-6. P3：arena/借用输出与 allocator 上下文（替换 P2 的 `Default` 假设）。
+## 5. 落地顺序（已完成/待做）
 
-待定：
+P2 的顺序与状态：
 
-- Map key 协议选受限 key 还是通用 `NeedEntryOrEnd`/`WriteEntry`；
-- `ElemKind::Struct` 的 `key_width` 来源：子机 `TAG_WIDTH`（derive 可直接用
-  `<Inner as TrMessageDecoder>::TAG_WIDTH`，无需从 `start()` 返回值里取）；
-- `Vec<Vec<T>>` 的派生内联 seq 子机形态；
-- Set 重复元素策略；
-- 泛型用户类型除 allocator 外的参数（P5 再议）。
+1. ~~确认 §1.6 的 `DecodeAction` breaking 方案~~（已拍板 `ElemKind`）；
+2. ~~P2a：`ElemKind` + MP/JSON 产品机 + derive 的 `Vec<leaf>`/`Vec<Inner>`/
+   `Vec<Option<Inner>>`~~（`2bcff12` / `be9318a`）；
+3. ~~P2b：`Option<用户类型>` + 包装 + 数组 `[T;N]`~~（`dbc3210`、`8e10005`、
+   `203aec6`、`ce446ed`）；
+4. ~~P2c：Seq/Set 容器 + allocator 参数化 + owned 切片容器~~（P2-⑦ `c28df2d`、
+   P2-⑧ `d0eb24c`、P2-⑩ `0b598ec`）；
+5. ~~P2d：Map key 协议与 Map 容器 + allocator 泛型用户类型~~（Map 协议
+   `e477a60`/`74db788`，derive map `bb3f4f1`；allocator 泛型见 P2-⑦）；
+6. **P3**：arena/借用输出与 allocator 上下文（替换 P2 的 `Default` 假设），
+   以及 §2.4 的剩余缺口（enum payload 容器、容器嵌套、`Option<map/array>`、
+   map 作元素、std 集合的 no_std 等价物）。
+
+已解决/关闭的待定项：
+
+- Map key 协议：已拍板方案 2（通用 `NeedEntryOrEnd` / `WriteEntry`，JSON 整数
+  key 十进制），见 §2.2；
+- `ElemKind::Struct` 的 `key_width` 来源：直接取子机 `start()` 返回的
+  `NeedStructBegin{key_width}`（与 §1.5 一致）；
+- Set 重复元素策略：P2 不报错（容器语义去重）；
+- feature 门控：P2 不为消息层容器新增 feature（见 §2.1 结论）。
+
+仍待 P3/后续：
+
+- `Vec<Vec<T>>` 等容器嵌套的派生内联子机形态；
+- 泛型用户类型除 allocator 外的参数（P5）。
+

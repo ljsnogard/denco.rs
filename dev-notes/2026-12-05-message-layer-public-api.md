@@ -85,11 +85,21 @@ pub enum ValueRef<'k> {
     Null,
 }
 
+/// 未知长度序列的元素形态（P2 拍板；详见 2026-12-05-p2-containers-and-allocator.md §1）。
+pub enum ElemKind {
+    Value(TokenKind),
+    Struct { key_width: TagWidth },
+    Seq,
+}
+
 pub enum TokenEvent<'k> {
     StructBegin { count: Option<usize> }, // JSON None；MP Some(len)
     StructEnd,
     SeqBegin { count: Option<usize> },
     SeqEnd,
+    // 自由 map（运行时任意 key 的 map）：JSON `{` / MP 普通 map 头。
+    MapBegin { count: Option<usize> },
+    MapEnd,
     VariantTag(u32),      // MP union
     VariantName(&'k str), // JSON union
     FieldKey(FieldKey<'k>),
@@ -110,8 +120,11 @@ pub enum DecodeAction {
     NeedSeqEnd,
     NeedVariantTag { tag_width: TagWidth },
     NeedFieldOrEnd,
-    // 元素 / 显式 null（allow_null）/ SeqEnd；null 仍是 Value{kind,Null}。
-    NeedElemOrEnd { kind: TokenKind, allow_null: bool },
+    // 元素 / 显式 null（allow_null）/ SeqEnd；elem 描述元素形态。
+    NeedElemOrEnd { elem: ElemKind, allow_null: bool },
+    // 自由 map：读 map 头 / 读 entry key 或 map 结束。
+    NeedMapBegin,
+    NeedEntryOrEnd { key: TokenKind },
     NeedValue { kind: TokenKind },
     Done,
     // token 层跳过一个完整值后回到 NeedFieldOrEnd；MP 产品机已实现。
@@ -123,6 +136,17 @@ pub enum EncodeAction<'v> {
     WriteStructEnd,
     WriteSeqBegin { count: usize },
     WriteSeqEnd,
+    WriteMapBegin { count: usize },
+    WriteMapEnd,
+    // key 的 kind/value 语义；容器 value 用 Begin/End 组合。
+    WriteEntryBegin { kind: TokenKind, value: ValueRef<'v> },
+    WriteEntryEnd,
+    WriteEntry {
+        key_kind: TokenKind,
+        key: ValueRef<'v>,
+        value_kind: TokenKind,
+        value: ValueRef<'v>,
+    },
     WriteVariantTag { tag: u32, width: TagWidth, name: &'static str },
     WriteFieldBegin { field: FieldRef, key_width: TagWidth },
     WriteFieldEnd,
@@ -141,6 +165,11 @@ pub enum EncodeAck {
     StructEnd,
     SeqBegin,
     SeqEnd,
+    MapBegin,
+    MapEnd,
+    EntryBegin,
+    EntryEnd,
+    Entry,
     VariantTag,
     FieldBegin,
     FieldEnd,
@@ -155,8 +184,13 @@ pub enum EncodeAck {
   `Value { kind, value: ValueRef::Null }`（`kind` 是 `T` 的类型信息）；容器型
   `Option<struct>`/`Option<seq>` 用 `TokenEvent::Null`（无 kind），由
   `NeedStructBeginOrNull`/`NeedSeqBeginOrNull` 在 token 层探测后发出。
-  元素位置用 `NeedElemOrEnd { kind, allow_null }`：`allow_null=true` 时元素位置
-  额外接受显式 null 并发 `Value{kind,Null}`；`allow_null=false` 即旧语义。
+  元素位置用 `NeedElemOrEnd { elem, allow_null }`：`elem = ElemKind::Value(kind)`
+  时 `allow_null=true` 额外接受显式 null 并发 `Value{kind,Null}`；`elem =
+  Struct{..}`/`Seq` 时显式 null 发 `TokenEvent::Null`。`allow_null=false` 即旧语义。
+- **自由 map**：`NeedMapBegin` → `MapBegin`，之后 `NeedEntryOrEnd { key }`；
+  key 只支持 String 与整数 kind（JSON 对象 key 字符串 ↔ 整数十进制），
+  entry 的 value 动作由 parser 收到 key 事件后返回。细节见
+  `2026-12-05-p2-containers-and-allocator.md` §2.2。
 - **封闭枚举**：不加 `#[non_exhaustive]`；新增变体是 breaking，derive 生成物
   可以穷尽 `match`。
 - **生命周期**：`TokenEvent<'k>` / `FieldKey<'k>` / `VariantName<'k>` /
@@ -383,7 +417,16 @@ token 事件只给 `ValueRef<'k>`，因此 token 层必须在「借输入」与�
    `null`、未知长度数组、SkipValue 与同样三项策略（SkipValue 为宽松扫描）；
    这些是 format 侧行为，不改变本模块原语契约。
 
-8. 容器型/元素位置 `Option` 析取语义已定：新增 `TokenEvent::Null`、
+8. 自由 map 协议已定（方案 2：通用 key）：`NeedMapBegin` /
+   `NeedEntryOrEnd{key}` / `MapBegin`/`MapEnd` / `WriteMapBegin` /
+   `WriteMapEnd` / `WriteEntryBegin`/`WriteEntryEnd` / `WriteEntry`
+   （key+leaf value 两个 ValueRef）与对应 ack；JSON 整数 key 用十进制字符串，
+   MP 自由 map 不受 struct layout 影响。落地提交 `e477a60`/`74db788`，
+   细节见 `2026-12-05-p2-containers-and-allocator.md` §2.2。
+
+9. 元素位置 `ElemKind` 已定（P2-① `2bcff12`）：`NeedElemOrEnd { elem, allow_null }`。
+
+10. 容器型/元素位置 `Option` 析取语义已定：新增 `TokenEvent::Null`、
    `DecodeAction::NeedStructBeginOrNull` / `NeedSeqBeginOrNull`，以及
    `NeedElemOrEnd { kind, allow_null }`（`allow_null=true` 支持
    `Vec<Option<T>>` 元素位置的显式 null）；MP/JSON 产品机均已实现（leaf
