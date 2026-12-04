@@ -3,9 +3,7 @@
 use core::{convert::Infallible, fmt};
 
 use abs_buff::{
-    Demand, SliceBuffRead, TrBuffRead, TrBuffTryRead,
-    buffer::TrSegmRef,
-    error::TrTaggedError,
+    Demand, SliceBuffRead, TrBuffRead, TrBuffTryRead, buffer::TrSegmRef, error::TrTaggedError,
 };
 use abs_cancel::{NonCancellableToken, TrCancellationToken, TrMayCancel};
 use std::{io::BufReader, vec::Vec};
@@ -244,17 +242,16 @@ where
                     }
                 }
             }
-            if fed > 0 && consumed == 0 &&
-                matches!(&st, DecodeMachineStatus::Progress { .. })
-            {
+            if fed > 0 && consumed == 0 && matches!(&st, DecodeMachineStatus::Progress { .. }) {
                 // 有数据可读、状态机却一个字节都没吃下：它要求一次性拿到
                 // 比当前连续窗口更长的输入，违反了「可部分消费」的约定。
                 // 此时再借也只会拿到同一段数据，直接报错而不是空转。
                 break 'drive Result::Err(DecodeDriveError::Stalled);
             }
         }
-        if let Option::Some(err) = x.pick_right() && err.err_tag().should_terminate() &&
-            matches!(&st, DecodeMachineStatus::Progress { .. })
+        if let Option::Some(err) = x.pick_right()
+            && err.err_tag().should_terminate()
+            && matches!(&st, DecodeMachineStatus::Progress { .. })
         {
             // 只在「仍然缺输入」时上报终止性错误。已经成功解出完整值时，
             // 随数据一起到来的错误（例如环形缓冲在 EOF 时交付最后一段并
@@ -422,7 +419,9 @@ impl TrDecodeMachine for MockDecodeMachine<'_> {
                 MockStage::Body { len_ } => {
                     let missing = len_ - self.decoder_.body_.len();
                     let take = core::cmp::min(missing, rx.len() - read);
-                    self.decoder_.body_.extend_from_slice(&rx[read..read + take]);
+                    self.decoder_
+                        .body_
+                        .extend_from_slice(&rx[read..read + take]);
                     read += take;
                     self.decoder_.total_ += take;
                     if self.decoder_.body_.len() == len_ {
@@ -466,7 +465,10 @@ impl<'buf> MockBorrowingDecoder<'buf> {
 
 impl<'buf> TrBorrowingDecoder<'buf, [u8]> for MockBorrowingDecoder<'buf> {
     type Error = Infallible;
-    type Machine<'a> = MockBorrowingMachine<'a, 'buf> where Self: 'a;
+    type Machine<'a>
+        = MockBorrowingMachine<'a, 'buf>
+    where
+        Self: 'a;
     type Output = &'buf [u8];
 
     fn machine(&mut self) -> Self::Machine<'_> {

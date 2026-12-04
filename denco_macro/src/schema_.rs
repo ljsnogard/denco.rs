@@ -115,6 +115,17 @@ impl LeafKind {
     }
 }
 
+/// owned 切片容器种类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OwnedSliceContainer {
+    /// `Box<[T], A>`。
+    Box,
+    /// `Rc<[T], A>`。
+    Rc,
+    /// `Arc<[T], A>`。
+    Arc,
+}
+
 /// 字段在 wire 上的形态。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WireShape {
@@ -149,6 +160,14 @@ pub(crate) enum WireShape {
     /// `&[u8]` / `&mut [u8]`：编码为 Bytes（JSON 数字数组 / MP bin），与
     /// `Vec<u8>` 的约定一致。只支持编码（解码属 P3）。
     SliceBytes,
+    /// owned 切片容器 `Box<[T], A>` / `Rc<[T], A>` / `Arc<[T], A>`（元素 leaf；
+    /// `T = u8` 时映射 Bytes）。
+    OwnedSlice {
+        /// 容器种类。
+        container: OwnedSliceContainer,
+        /// 元素 kind（`u8` 元素为 `Bytes`）。
+        kind: LeafKind,
+    },
     /// 嵌套用户类型（子状态机由 derive 生成的 `denco_decoder`/`denco_encoder`
     /// 提供）。
     UserType,
@@ -680,6 +699,40 @@ fn analyze_type_(ty: &Type) -> Result<AnalyzedType> {
             )),
         };
     }
+    // owned 切片容器 `Box<[T], A>` / `Rc<[T], A>` / `Arc<[T], A>`。
+    if matches!(ident.to_string().as_str(), "Box" | "Rc" | "Arc") {
+        let container = match ident.to_string().as_str() {
+            "Box" => OwnedSliceContainer::Box,
+            "Rc" => OwnedSliceContainer::Rc,
+            _ => OwnedSliceContainer::Arc,
+        };
+        let Some(first) = args.first() else {
+            return Err(Error::new_spanned(ty, "Box/Rc/Arc 必须至少有一个类型实参"));
+        };
+        let Type::Slice(slice) = first else {
+            return Err(Error::new_spanned(
+                ty,
+                "denco derive 的 Box/Rc/Arc 只支持切片容器 Box<[T], A> / Rc<[T], A> / Arc<[T], A>",
+            ));
+        };
+        let kind = if is_u8_(&slice.elem) {
+            LeafKind::Bytes
+        } else {
+            match leaf_kind_(&slice.elem) {
+                Some(kind) => kind,
+                None => {
+                    return Err(Error::new_spanned(
+                        ty,
+                        "denco derive 暂不支持用户类型作为 owned 切片容器元素（P2c 后续）",
+                    ));
+                }
+            }
+        };
+        return Ok(AnalyzedType {
+            optional: false,
+            wire: WireShape::OwnedSlice { container, kind },
+        });
+    }
     // 标量 / String。
     if let Some(kind) = leaf_kind_(ty) {
         return Ok(AnalyzedType {
@@ -943,4 +996,28 @@ pub(crate) fn sequence_user_ty_(ty: &Type) -> Type {
         current = inner.clone();
     }
     current
+}
+
+/// 解析 owned 切片容器的类型参数：返回 `(元素类型, allocator 类型)`。
+///
+/// `allocator` 在 `Box<[T]>` 这类省略 allocator 实参时返回 `None`（生成物用
+/// `Global`）。仅对 `Box<[T], A>` / `Rc<[T], A>` / `Arc<[T], A>` 返回 `Some`。
+pub(crate) fn owned_slice_parts_(ty: &Type) -> Option<(Type, Option<Type>)> {
+    let Type::Path(path) = ty else {
+        return None;
+    };
+    let segment = path.path.segments.last()?;
+    let PathArguments::AngleBracketed(args) = &segment.arguments else {
+        return None;
+    };
+    let mut types = args.args.iter().filter_map(|arg| match arg {
+        GenericArgument::Type(ty) => Some(ty),
+        _ => None,
+    });
+    let first = types.next()?;
+    let Type::Slice(slice) = first else {
+        return None;
+    };
+    let allocator = types.next().cloned();
+    Some(((*slice.elem).clone(), allocator))
 }

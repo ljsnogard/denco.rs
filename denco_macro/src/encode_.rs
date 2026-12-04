@@ -728,6 +728,34 @@ fn build_encode_field_arm_(field: &FieldSchema, state_ident: Ident) -> TokenStre
                 }
             }
         }
+        WireShape::OwnedSlice { kind, .. } => {
+            let field_ident = &field.ident;
+            if kind == LeafKind::Bytes {
+                quote! {
+                    #index => {
+                        self.state_ = #state_ident::Fields(#index + 1usize);
+                        EncodeAction::WriteField {
+                            field: #field_ref,
+                            key_width: __tag_width,
+                            kind: ::abs_denco::message::TokenKind::Bytes,
+                            value: ::abs_denco::message::ValueRef::Bytes(
+                                &*__value.#field_ident,
+                            ),
+                        }
+                    }
+                }
+            } else {
+                quote! {
+                    #index => {
+                        self.state_ = #state_ident::FieldBegin(#index);
+                        EncodeAction::WriteFieldBegin {
+                            field: #field_ref,
+                            key_width: __tag_width,
+                        }
+                    }
+                }
+            }
+        }
         WireShape::UserType => {
             if field.presence == Presence::Optional {
                 let field_ident = &field.ident;
@@ -774,6 +802,7 @@ fn field_kind_tokens_(field: &FieldSchema) -> TokenStream2 {
         WireShape::Leaf(kind) => kind.token_kind(),
         WireShape::VecLeaf { kind, .. } | WireShape::SliceLeaf { kind } => kind.token_kind(),
         WireShape::SliceBytes => quote!(::abs_denco::message::TokenKind::Bytes),
+        WireShape::OwnedSlice { kind, .. } => kind.token_kind(),
         WireShape::ArrayLeaf { kind, .. } => kind.token_kind(),
         WireShape::UserType | WireShape::VecUser { .. } => {
             quote!(::abs_denco::message::TokenKind::Unit)
@@ -823,18 +852,28 @@ fn leaf_payload_from_ref_(kind: LeafKind, reference: TokenStream2) -> TokenStrea
 /// 生成 `FieldBegin` 状态的动作：序列写 `WriteSeqBegin`，Optional 容器 None
 /// 在 `OptionRepr::Null` 下写 `WriteValue{Null}`。
 fn build_encode_seq_begin_arm_(field: &FieldSchema, state_ident: Ident) -> Option<TokenStream2> {
-    let (kind, elem_optional) = match field.wire {
+    let (kind, elem_optional, deref) = match field.wire {
         WireShape::VecLeaf {
             kind,
             elem_optional,
-        } => (kind, elem_optional),
-        WireShape::SliceLeaf { kind } => (kind, false),
+        } => (kind, elem_optional, false),
+        WireShape::SliceLeaf { kind } => (kind, false, false),
+        WireShape::OwnedSlice {
+            kind: LeafKind::Bytes,
+            ..
+        } => return None,
+        WireShape::OwnedSlice { kind, .. } => (kind, false, true),
         _ => return None,
     };
     let index = field.index;
     let field_ident = &field.ident;
     let kind_tokens = kind.token_kind();
     let _ = elem_optional;
+    let vec_ref = if deref {
+        quote! { (&*__value.#field_ident) }
+    } else {
+        quote! { (&__value.#field_ident) }
+    };
     let body = if field.presence == Presence::Optional {
         quote! {
             match __value.#field_ident.as_ref() {
@@ -854,7 +893,7 @@ fn build_encode_seq_begin_arm_(field: &FieldSchema, state_ident: Ident) -> Optio
         }
     } else {
         quote! {
-            let __vec = &__value.#field_ident;
+            let __vec = #vec_ref;
             let __len = __vec.len();
             self.state_ = #state_ident::SeqElem(#index, 0usize);
             EncodeAction::WriteSeqBegin { count: __len }
@@ -867,12 +906,17 @@ fn build_encode_seq_begin_arm_(field: &FieldSchema, state_ident: Ident) -> Optio
 
 /// 生成 `SeqElem` 状态的动作：写元素或收尾 `WriteSeqEnd`。
 fn build_encode_seq_elem_arm_(field: &FieldSchema, state_ident: Ident) -> Option<TokenStream2> {
-    let (kind, elem_optional) = match field.wire {
+    let (kind, elem_optional, deref) = match field.wire {
         WireShape::VecLeaf {
             kind,
             elem_optional,
-        } => (kind, elem_optional),
-        WireShape::SliceLeaf { kind } => (kind, false),
+        } => (kind, elem_optional, false),
+        WireShape::SliceLeaf { kind } => (kind, false, false),
+        WireShape::OwnedSlice {
+            kind: LeafKind::Bytes,
+            ..
+        } => return None,
+        WireShape::OwnedSlice { kind, .. } => (kind, false, true),
         _ => return None,
     };
     let index = field.index;
@@ -887,6 +931,8 @@ fn build_encode_seq_elem_arm_(field: &FieldSchema, state_ident: Ident) -> Option
                 }
             }
         }
+    } else if deref {
+        quote! { (&*__value.#field_ident) }
     } else {
         quote! { (&__value.#field_ident) }
     };
@@ -929,6 +975,7 @@ fn build_encode_field_end_arm_(field: &FieldSchema, state_ident: Ident) -> Optio
             | WireShape::SliceLeaf { .. }
             | WireShape::VecUser { .. }
             | WireShape::ArrayLeaf { .. }
+            | WireShape::OwnedSlice { .. }
     ) {
         return None;
     }
@@ -1059,7 +1106,8 @@ fn enum_children_(enum_schema: &EnumSchema) -> Result<Vec<EnumChild>> {
                 }
                 WireShape::ArrayLeaf { .. }
                 | WireShape::SliceLeaf { .. }
-                | WireShape::SliceBytes => {
+                | WireShape::SliceBytes
+                | WireShape::OwnedSlice { .. } => {
                     return Err(Error::new_spanned(
                         &element.ty,
                         "denco derive 暂不支持 enum payload 为数组/切片（P2c 后续）",
@@ -1083,7 +1131,8 @@ fn enum_children_(enum_schema: &EnumSchema) -> Result<Vec<EnumChild>> {
                         | WireShape::VecLeaf { .. }
                         | WireShape::ArrayLeaf { .. }
                         | WireShape::SliceLeaf { .. }
-                        | WireShape::SliceBytes => {}
+                        | WireShape::SliceBytes
+                        | WireShape::OwnedSlice { .. } => {}
                     }
                 }
             }
@@ -1095,6 +1144,7 @@ fn enum_children_(enum_schema: &EnumSchema) -> Result<Vec<EnumChild>> {
                             | WireShape::ArrayLeaf { .. }
                             | WireShape::SliceLeaf { .. }
                             | WireShape::SliceBytes
+                            | WireShape::OwnedSlice { .. }
                     ) {
                         return Err(Error::new_spanned(
                             &field.ty,
@@ -1279,7 +1329,8 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                 }
                 WireShape::ArrayLeaf { .. }
                 | WireShape::SliceLeaf { .. }
-                | WireShape::SliceBytes => {
+                | WireShape::SliceBytes
+                | WireShape::OwnedSlice { .. } => {
                     return Err(Error::new_spanned(
                         &element.ty,
                         "denco derive 暂不支持 enum payload 为数组/切片（P2c 后续）",
@@ -1355,7 +1406,8 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         | WireShape::VecUser { .. }
                         | WireShape::ArrayLeaf { .. }
                         | WireShape::SliceLeaf { .. }
-                        | WireShape::SliceBytes => {
+                        | WireShape::SliceBytes
+                        | WireShape::OwnedSlice { .. } => {
                             return Err(Error::new_spanned(
                                 &element.ty,
                                 "denco derive 暂不支持 tuple variant 元素为容器类型",
@@ -1479,7 +1531,8 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         }
                         WireShape::ArrayLeaf { .. }
                         | WireShape::SliceLeaf { .. }
-                        | WireShape::SliceBytes => {
+                        | WireShape::SliceBytes
+                        | WireShape::OwnedSlice { .. } => {
                             return Err(Error::new_spanned(
                                 &field.ty,
                                 "denco derive 暂不支持 struct variant 字段为数组/切片（P2c 后续）",

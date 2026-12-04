@@ -46,7 +46,8 @@
 **已在本次会话落地**（提交见 §7）：`ElemKind` + MP/JSON 产品机、
 `Option<用户类型>`、`Vec<用户类型>` / `Vec<Option<用户类型>>`、
 `[T; N]` 定长数组（leaf 元素）、切片编码（`&[T]`/`&mut [T]`，leaf 元素，
-derive 允许生命周期泛型）。
+`&[u8]`→Bytes）、owned 切片容器 `Box/Rc/Arc<[T],A>`（leaf 元素），
+derive 允许生命周期泛型。
 
 **仍待做**：Map 协议与 Map/Set 容器、`Box/Rc/Arc`/owned 切片容器、数组/切片
 的用户类型元素、`VecDeque/LinkedList/BinaryHeap` 等其余标准容器、allocator
@@ -139,6 +140,7 @@ gen_mcf2`）非本次引入；单元/集成测试按仓库约定设置超时（�
 
 ### P2（2026-12-05 续）
 
+- `??` P2-⑥：owned 切片容器 Box/Rc/Arc<[T], A>（leaf 元素）
 - `203aec6` P2-⑤：切片编码、生命周期泛型转发与数组修复
 - `8e10005` P2-④：derive 支持定长数组 [T; N]（leaf 元素）与切片编码路径
 - `be9318a` P2-③：derive 支持 Vec<用户类型> 与 Vec<Option<用户类型>>

@@ -1445,3 +1445,65 @@ fn derive_slice_encode_() {
             .any(|window| window == [0xc4, 0x03, 0x01, 0x02, 0x03])
     );
 }
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// P2：owned 切片容器 Box/Rc/Arc<[T], A>
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 含 `Box<[u8]>` / `Rc<[u64]>` / `Arc<[u32]>` 字段的派生结构体。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct OwnedSlices {
+    bytes: Box<[u8]>,
+    nums: std::rc::Rc<[u64]>,
+    arcs: std::sync::Arc<[u32]>,
+}
+
+/// 验证 owned 切片容器按 Bytes/数组 wire 编解码并往返。
+/// Verify owned slice containers encode/decode as Bytes/array and round-trip.
+///
+/// - 目标 / Goal：`Box<[u8]>` 映射 Bytes（JSON 数字数组/MP bin）；`Rc<[u64]>`、
+///   `Arc<[u32]>` 按元素序列数组表示；解码用 `Default` allocator 重建容器。
+///   / `Box<[u8]>` maps Bytes; `Rc<[u64]>` / `Arc<[u32]>` map element arrays;
+///   decoding rebuilds the containers with the default allocator.
+/// - 手段 / Method：JSON/MP 编码后 1 字节窗口解码，并断言 JSON 文本。
+///   / Encode as JSON/MP, decode with 1-byte windows, assert JSON text.
+/// - 判定 / Criteria：JSON 文本一致；两种格式解码结果等于原值。
+///   / JSON text matches; both decodes return the value.
+#[test]
+fn derive_owned_slice_containers_() {
+    let value = OwnedSlices {
+        bytes: vec![1u8, 2u8, 3u8].into_boxed_slice(),
+        nums: vec![7u64, 8u64].into(),
+        arcs: vec![9u32, 10u32].into(),
+    };
+    let json = json_config_();
+    let bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, OwnedSlices>(&mut encoder)
+    };
+    assert_eq!(
+        bytes.as_slice(),
+        br#"{"bytes":[1,2,3],"nums":[7,8],"arcs":[9,10]}"#
+    );
+    let parser = OwnedSlices::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, OwnedSlices>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+
+    let mp = mp_map_tag_config_();
+    let mp_bytes = {
+        let generator = value.denco_encoder(&mp.message);
+        let mut encoder = MpEncoder::new(generator, mp);
+        encode_1byte_::<_, OwnedSlices>(&mut encoder)
+    };
+    assert!(
+        mp_bytes
+            .windows(5usize)
+            .any(|window| window == [0xc4, 0x03, 0x01, 0x02, 0x03])
+    );
+    let parser = OwnedSlices::denco_decoder(&mp.message);
+    let decoder = MpDecoder::new(parser, mp);
+    let decoded = decode_1byte_::<_, OwnedSlices>(decoder, &mp_bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+}

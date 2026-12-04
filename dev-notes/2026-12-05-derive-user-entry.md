@@ -377,7 +377,9 @@ opaque 类型，父机无法命名，因此改为：
   - `[T; N]` 定长数组字段（元素为 leaf；`N` 须为整数字面量；解码要求 MP
     count 恰为 N，元素缺失按 `Default` 兜底但正常情况下必满）；
   - `&[T]` / `&mut [T]` 字段的**编码**（元素为 leaf，复用 Vec 的序列写出）；
-    解码属 P3 arena/借用输出。
+    `&[u8]`/`&mut [u8]` 映射 Bytes；解码属 P3 arena/借用输出；
+  - owned 切片容器 `Box<[T], A>` / `Rc<[T], A>` / `Arc<[T], A>`（元素 leaf，
+    `T = u8` 映射 Bytes）；解码用 `A::default()`（P2 假设）重建容器。
   - `Option<用户类型>` 字段：父机在字段位置调用子机 `start()`，把返回的 begin
     动作改写为 `NeedStructBeginOrNull`/`NeedSeqBeginOrNull`；显式 null 解为
     `None`（容器位置 null 走 `TokenEvent::Null`），容器解为 `Some`；编码侧
