@@ -161,6 +161,14 @@ enum DecodeAction {
         tag_width: TagWidth,
     },
     NeedFieldOrEnd,
+    /// 未知长度序列的元素位置：下一 token 可能是元素，也可能是 `SeqEnd`。
+    ///
+    /// `kind` 是元素 leaf 的语义种类（当前子集 `Vec<T>` 的 `T` 限定为
+    /// u64 / str / [u8]）。MP 侧 token 层用 Seq 帧的 `count/entries` 判定
+    /// 「元素 or 结束」，parser 不再记录元素个数。
+    NeedElemOrEnd {
+        kind: TokenKind,
+    },
     NeedValue {
         kind: TokenKind,
     },
@@ -563,15 +571,17 @@ enum SampleDecodeState {
     PayloadValue,
     TagsBegin,
     TagsElem,
-    TagsEnd,
     BlobsBegin,
     BlobsElem,
-    BlobsEnd,
     KindActive,
     Done,
 }
 
-/// `Sample` 的解码 parser：真实状态机 + 字段级 Vec 的 count/left 收齐。
+/// `Sample` 的解码 parser：真实状态机 + 字段级 Vec 的「元素 or 结束」语义。
+///
+/// 字段级 `Vec<T>` 不再记录 `count/left`：`SeqBegin` 后统一返回
+/// [`DecodeAction::NeedElemOrEnd`]，由 token 层根据容器帧决定「读元素」还是
+/// 「合成 `SeqEnd`」。
 struct SampleParser {
     state_: SampleDecodeState,
     seen_: [bool; SAMPLE_FIELD_COUNT],
@@ -580,9 +590,7 @@ struct SampleParser {
     title_: Option<AbsString<Global>>,
     payload_: Option<Vec<u8>>,
     tags_: Vec<AbsString<Global>>,
-    tags_left_: usize,
     blobs_: Vec<Vec<u8>>,
-    blobs_left_: usize,
     kind_value_: Option<Kind>,
     /// enum 子机：`kind` 字段解码期间由父机持有。
     kind_parser_: Option<KindParser>,
@@ -599,9 +607,7 @@ impl SampleParser {
             title_: None,
             payload_: None,
             tags_: Vec::new(),
-            tags_left_: 0usize,
             blobs_: Vec::new(),
-            blobs_left_: 0usize,
             kind_value_: None,
             kind_parser_: None,
             output_: None,
@@ -722,17 +728,12 @@ impl TrMessageDecoder for SampleParser {
             (SampleDecodeState::PayloadValue, TokenEvent::Value { .. }) => {
                 Err(MessageError::WrongType)
             }
-            (SampleDecodeState::TagsBegin, TokenEvent::SeqBegin { count }) => {
-                self.tags_left_ = count;
-                if count == 0usize {
-                    self.state_ = SampleDecodeState::TagsEnd;
-                    Ok(DecodeAction::NeedSeqEnd)
-                } else {
-                    self.state_ = SampleDecodeState::TagsElem;
-                    Ok(DecodeAction::NeedValue {
-                        kind: TokenKind::String,
-                    })
-                }
+            (SampleDecodeState::TagsBegin, TokenEvent::SeqBegin { count: _ }) => {
+                // 未知长度语义：parser 不记录 count/left，只表达「元素 or 结束」。
+                self.state_ = SampleDecodeState::TagsElem;
+                Ok(DecodeAction::NeedElemOrEnd {
+                    kind: TokenKind::String,
+                })
             }
             (
                 SampleDecodeState::TagsElem,
@@ -742,29 +743,17 @@ impl TrMessageDecoder for SampleParser {
                 },
             ) => {
                 self.tags_.push(value);
-                self.tags_left_ -= 1usize;
-                if self.tags_left_ == 0usize {
-                    self.state_ = SampleDecodeState::TagsEnd;
-                    Ok(DecodeAction::NeedSeqEnd)
-                } else {
-                    Ok(DecodeAction::NeedValue {
-                        kind: TokenKind::String,
-                    })
-                }
+                Ok(DecodeAction::NeedElemOrEnd {
+                    kind: TokenKind::String,
+                })
             }
             (SampleDecodeState::TagsElem, TokenEvent::Value { .. }) => Err(MessageError::WrongType),
-            (SampleDecodeState::TagsEnd, TokenEvent::SeqEnd) => Ok(self.after_value_()),
-            (SampleDecodeState::BlobsBegin, TokenEvent::SeqBegin { count }) => {
-                self.blobs_left_ = count;
-                if count == 0usize {
-                    self.state_ = SampleDecodeState::BlobsEnd;
-                    Ok(DecodeAction::NeedSeqEnd)
-                } else {
-                    self.state_ = SampleDecodeState::BlobsElem;
-                    Ok(DecodeAction::NeedValue {
-                        kind: TokenKind::Bytes,
-                    })
-                }
+            (SampleDecodeState::TagsElem, TokenEvent::SeqEnd) => Ok(self.after_value_()),
+            (SampleDecodeState::BlobsBegin, TokenEvent::SeqBegin { count: _ }) => {
+                self.state_ = SampleDecodeState::BlobsElem;
+                Ok(DecodeAction::NeedElemOrEnd {
+                    kind: TokenKind::Bytes,
+                })
             }
             (
                 SampleDecodeState::BlobsElem,
@@ -774,20 +763,14 @@ impl TrMessageDecoder for SampleParser {
                 },
             ) => {
                 self.blobs_.push(value);
-                self.blobs_left_ -= 1usize;
-                if self.blobs_left_ == 0usize {
-                    self.state_ = SampleDecodeState::BlobsEnd;
-                    Ok(DecodeAction::NeedSeqEnd)
-                } else {
-                    Ok(DecodeAction::NeedValue {
-                        kind: TokenKind::Bytes,
-                    })
-                }
+                Ok(DecodeAction::NeedElemOrEnd {
+                    kind: TokenKind::Bytes,
+                })
             }
             (SampleDecodeState::BlobsElem, TokenEvent::Value { .. }) => {
                 Err(MessageError::WrongType)
             }
-            (SampleDecodeState::BlobsEnd, TokenEvent::SeqEnd) => Ok(self.after_value_()),
+            (SampleDecodeState::BlobsElem, TokenEvent::SeqEnd) => Ok(self.after_value_()),
             // A 风格组合：把 token 事件转发给 enum 子机；子机 Done 是内部信号，
             // 父机拦截、finish() 取回 Kind，然后回到自己的字段收尾。
             (SampleDecodeState::KindActive, event) => {
@@ -2701,6 +2684,67 @@ impl<P: TrMessageDecoder> TrDecodeMachine for MpMessageDecoder<'_, P> {
                         self.state_.active_tag_ = Some(TagDec::new_(key_width));
                     }
                 }
+                DecodeAction::NeedElemOrEnd { kind } => {
+                    // MP 有 count 头：Seq 帧 entries < count 时按 kind 读元素；
+                    // 用尽时合成 SeqEnd（parser 不记录元素个数）。
+                    let (count, entries) = match self.state_.stack_.last() {
+                        Some(ContainerFrame::Seq { count, entries }) => (*count, *entries),
+                        _ => {
+                            return Err(ProbeError::new_(
+                                ErrorKind::Message(MessageError::UnexpectedToken),
+                                read,
+                                self.state_.total_ + read,
+                            ));
+                        }
+                    };
+                    if entries >= count {
+                        let frame = self.state_.stack_.pop().ok_or_else(|| {
+                            ProbeError::new_(
+                                ErrorKind::Message(MessageError::UnexpectedToken),
+                                read,
+                                self.state_.total_ + read,
+                            )
+                        })?;
+                        let ContainerFrame::Seq { count, entries } = frame else {
+                            return Err(ProbeError::new_(
+                                ErrorKind::Message(MessageError::UnexpectedToken),
+                                read,
+                                self.state_.total_ + read,
+                            ));
+                        };
+                        if count != entries {
+                            return Err(ProbeError::new_(
+                                ErrorKind::Message(MessageError::CountMismatch),
+                                read,
+                                self.state_.total_ + read,
+                            ));
+                        }
+                        self.next_action_(TokenEvent::SeqEnd, read)?;
+                    } else if kind == TokenKind::Unit {
+                        // `Vec<Unit>` 不在当前子集；防御路径与 NeedValue{Unit} 相同。
+                        let Some(&tag) = rx.get(read) else {
+                            return Ok(self.progress_(read, 1usize));
+                        };
+                        if tag != 0xc0u8 {
+                            return Err(ProbeError::new_(
+                                ErrorKind::Mp(MpDecodeKind::InvalidTag),
+                                read,
+                                self.state_.total_ + read,
+                            ));
+                        }
+                        read += 1usize;
+                        self.consume_element_();
+                        self.next_action_(
+                            TokenEvent::Value {
+                                kind: TokenKind::Unit,
+                                value: Value::Null,
+                            },
+                            read,
+                        )?;
+                    } else {
+                        self.state_.active_value_ = Some(LeafDecoder::new_for_(kind));
+                    }
+                }
                 DecodeAction::NeedValue { kind } => {
                     if kind == TokenKind::Unit {
                         let Some(&tag) = rx.get(read) else {
@@ -4109,6 +4153,81 @@ fn check_parser_deep_wrong_type_() -> Result<(), String> {
     }
 }
 
+/// 把解码动作格式化为可打印名字（动作序列对比用）。
+fn action_label_(action: &DecodeAction) -> String {
+    match action {
+        DecodeAction::NeedStructBegin { .. } => String::from("NeedStructBegin"),
+        DecodeAction::NeedStructEnd => String::from("NeedStructEnd"),
+        DecodeAction::NeedSeqBegin => String::from("NeedSeqBegin"),
+        DecodeAction::NeedSeqEnd => String::from("NeedSeqEnd"),
+        DecodeAction::NeedVariantTag { .. } => String::from("NeedVariantTag"),
+        DecodeAction::NeedFieldOrEnd => String::from("NeedFieldOrEnd"),
+        DecodeAction::NeedElemOrEnd { kind } => format!("NeedElemOrEnd({kind:?})"),
+        DecodeAction::NeedValue { kind } => format!("NeedValue({kind:?})"),
+        DecodeAction::Done => String::from("Done"),
+    }
+}
+
+/// 校验 MP `Vec` 解码动作序列（事件级）。
+///
+/// Verify the MP `Vec` decode action sequence at the parser event level.
+///
+/// - 手段 / Method：向 `SampleParser` 投递 `StructBegin{6}`、`tags` 字段 key、
+///   `SeqBegin{count:2}`、两个 `Value`、`SeqEnd`，收集每次返回的动作。
+///   / Feed the parser a struct begin, the tags key, seq begin, two values and
+///   seq end, collecting the returned actions.
+/// - 判断 / Criteria：序列为 `NeedFieldOrEnd`（StructBegin 后）、`NeedSeqBegin`、
+///   `NeedElemOrEnd`×3、`NeedFieldOrEnd`（最后一个 `NeedElemOrEnd` 由 token 层在
+///   `entries == count` 时消费为 `SeqEnd`）；失败时返回错误说明。
+///   / The sequence is `NeedFieldOrEnd` (after StructBegin), `NeedSeqBegin`,
+///   `NeedElemOrEnd` x3, `NeedFieldOrEnd`; the last `NeedElemOrEnd` is consumed
+///   by the token layer as `SeqEnd` when `entries == count`.
+fn check_elem_or_end_action_sequence_() -> Result<Vec<DecodeAction>, String> {
+    let mut parser = SampleParser::new_();
+    let events = [
+        TokenEvent::StructBegin {
+            count: SAMPLE_FIELD_COUNT,
+        },
+        TokenEvent::FieldKey(FieldKey::Tag(SAMPLE_TAGS[3])),
+        TokenEvent::SeqBegin { count: 2usize },
+        TokenEvent::Value {
+            kind: TokenKind::String,
+            value: Value::String(AbsString::from("a")),
+        },
+        TokenEvent::Value {
+            kind: TokenKind::String,
+            value: Value::String(AbsString::from("b")),
+        },
+        TokenEvent::SeqEnd,
+    ];
+    let mut actions = Vec::new();
+    for event in events {
+        let action = parser
+            .on_event(event)
+            .map_err(|err| format!("准备事件流时失败：{err:?}"))?;
+        actions.push(action);
+    }
+    let expected = [
+        // StructBegin 后回 `NeedFieldOrEnd`（等 id/... 字段）。
+        DecodeAction::NeedFieldOrEnd,
+        DecodeAction::NeedSeqBegin,
+        DecodeAction::NeedElemOrEnd {
+            kind: TokenKind::String,
+        },
+        DecodeAction::NeedElemOrEnd {
+            kind: TokenKind::String,
+        },
+        DecodeAction::NeedElemOrEnd {
+            kind: TokenKind::String,
+        },
+        DecodeAction::NeedFieldOrEnd,
+    ];
+    if actions.as_slice() != expected.as_slice() {
+        return Err(format!("动作序列不符：实际 {actions:?}"));
+    }
+    Ok(actions)
+}
+
 /// 记录一项检查结果并打印 `[ok]` / `[FAIL]`。
 fn report_check_(failed: &mut usize, label: &str, outcome: Result<(), String>) {
     match outcome {
@@ -4283,6 +4402,22 @@ fn main() {
         "wire 形状（Unit/Record/Pair/Nested/Deep(A)/Deep(B) 逐字节断言）",
         check_wire_shape_(),
     );
+
+    // 2.1 额外输出：MP `Vec` 解码动作序列（改动前 NeedValue×N + NeedSeqEnd，
+    //     改动后 NeedElemOrEnd×N；事件序列与 wire 字节不变）。
+    match check_elem_or_end_action_sequence_() {
+        Ok(actions) => {
+            let labels: Vec<String> = actions.iter().map(action_label_).collect();
+            println!(
+                "[ok] MP Vec 解码动作序列（tags 2 元素）：{}",
+                labels.join(" -> ")
+            );
+        }
+        Err(message) => {
+            failed += 1usize;
+            println!("[FAIL] MP Vec 解码动作序列：{message}");
+        }
+    }
 
     // 3. 错误用例（1 字节窗口；类别 + 绝对偏移）。
     // ---- P1/P2 保留 ----

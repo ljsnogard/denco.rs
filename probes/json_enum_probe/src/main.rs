@@ -39,14 +39,17 @@ use json_denco::{
 // 用户类型（JSON 小图，不含嵌套/字节）
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
-/// P4 的顶层用户类型：`id` 数字 + `kind` enum。
+/// 顶层用户类型：`id` 数字 + `kind` enum + 两个未知长度数组。
 ///
 /// 字段 key 在 JSON 里是字符串名（MapName layout），`FieldRef` 仍携带 tag/width
-/// 以便证明复合层/产品机与格式无关。
+/// 以便证明复合层/产品机与格式无关。`nums`/`labels` 在 JSON wire 上是没有
+/// count 头的数组，解码侧必须用 `NeedElemOrEnd` 表达「元素 or 数组结束」。
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct J {
     id_: u64,
     kind_: Kind,
+    nums_: Vec<u64>,
+    labels_: Vec<AbsString<Global>>,
 }
 
 /// JSON enum：wire 统一为 2 元数组 `["VariantName", payload]`。
@@ -127,6 +130,13 @@ enum DecodeAction {
         tag_width: TagWidth,
     },
     NeedFieldOrEnd,
+    /// 未知长度序列的元素位置：下一 token 可能是元素，也可能是 `SeqEnd`。
+    ///
+    /// `kind` 是元素 leaf 的语义种类（当前子集 `Vec<T>` 的 `T` 限定为
+    /// u64 / str / [u8]；本 JSON 小图只用 u64 / str）。
+    NeedElemOrEnd {
+        kind: TokenKind,
+    },
     NeedValue {
         kind: TokenKind,
     },
@@ -333,10 +343,10 @@ const fn resolve_tags_<const N: usize>(width: TagWidth, names: [&'static str; N]
 const J_TAG_WIDTH: TagWidth = TagWidth::U32;
 
 /// `J` 的字段个数。
-const J_FIELD_COUNT: usize = 2usize;
+const J_FIELD_COUNT: usize = 4usize;
 
 /// `J` 的字段名（JSON wire 顺序）。
-const J_FIELD_NAMES: [&str; J_FIELD_COUNT] = ["id", "kind"];
+const J_FIELD_NAMES: [&str; J_FIELD_COUNT] = ["id", "kind", "nums", "labels"];
 
 /// `J` 字段 tag（u32 值域）。
 const J_FIELD_TAGS: [u32; J_FIELD_COUNT] = resolve_tags_(J_TAG_WIDTH, J_FIELD_NAMES);
@@ -455,6 +465,10 @@ enum JDecodeState {
     Fields,
     IdValue,
     KindActive,
+    NumsBegin,
+    NumsElem,
+    LabelsBegin,
+    LabelsElem,
     Done,
 }
 
@@ -465,6 +479,8 @@ struct JParser {
     id_: Option<u64>,
     kind_parser_: Option<KindParser>,
     kind_value_: Option<Kind>,
+    nums_: Vec<u64>,
+    labels_: Vec<AbsString<Global>>,
     output_: Option<J>,
 }
 
@@ -476,6 +492,8 @@ impl JParser {
             id_: None,
             kind_parser_: None,
             kind_value_: None,
+            nums_: Vec::new(),
+            labels_: Vec::new(),
             output_: None,
         }
     }
@@ -525,17 +543,29 @@ impl TrMessageDecoder for JParser {
                 }
                 .ok_or(MessageError::UnknownField)?;
                 self.take_field_(index)?;
-                if index == 1usize {
-                    let child = KindParser::new_();
-                    let action = child.start();
-                    self.kind_parser_ = Some(child);
-                    self.state_ = JDecodeState::KindActive;
-                    return Ok(action);
+                match index {
+                    1usize => {
+                        let child = KindParser::new_();
+                        let action = child.start();
+                        self.kind_parser_ = Some(child);
+                        self.state_ = JDecodeState::KindActive;
+                        Ok(action)
+                    }
+                    2usize => {
+                        self.state_ = JDecodeState::NumsBegin;
+                        Ok(DecodeAction::NeedSeqBegin)
+                    }
+                    3usize => {
+                        self.state_ = JDecodeState::LabelsBegin;
+                        Ok(DecodeAction::NeedSeqBegin)
+                    }
+                    _ => {
+                        self.state_ = JDecodeState::IdValue;
+                        Ok(DecodeAction::NeedValue {
+                            kind: TokenKind::U64,
+                        })
+                    }
                 }
-                self.state_ = JDecodeState::IdValue;
-                Ok(DecodeAction::NeedValue {
-                    kind: TokenKind::U64,
-                })
             }
             (
                 JDecodeState::IdValue,
@@ -548,6 +578,47 @@ impl TrMessageDecoder for JParser {
                 Ok(self.after_value_())
             }
             (JDecodeState::IdValue, TokenEvent::Value { .. }) => Err(MessageError::WrongType),
+            (JDecodeState::NumsBegin, TokenEvent::SeqBegin { count: _ }) => {
+                // 未知长度数组：parser 不记录 count/left，只表达「元素 or 结束」。
+                self.state_ = JDecodeState::NumsElem;
+                Ok(DecodeAction::NeedElemOrEnd {
+                    kind: TokenKind::U64,
+                })
+            }
+            (
+                JDecodeState::NumsElem,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: Value::U64(value),
+                },
+            ) => {
+                self.nums_.push(value);
+                Ok(DecodeAction::NeedElemOrEnd {
+                    kind: TokenKind::U64,
+                })
+            }
+            (JDecodeState::NumsElem, TokenEvent::Value { .. }) => Err(MessageError::WrongType),
+            (JDecodeState::NumsElem, TokenEvent::SeqEnd) => Ok(self.after_value_()),
+            (JDecodeState::LabelsBegin, TokenEvent::SeqBegin { count: _ }) => {
+                self.state_ = JDecodeState::LabelsElem;
+                Ok(DecodeAction::NeedElemOrEnd {
+                    kind: TokenKind::String,
+                })
+            }
+            (
+                JDecodeState::LabelsElem,
+                TokenEvent::Value {
+                    kind: TokenKind::String,
+                    value: Value::String(value),
+                },
+            ) => {
+                self.labels_.push(value);
+                Ok(DecodeAction::NeedElemOrEnd {
+                    kind: TokenKind::String,
+                })
+            }
+            (JDecodeState::LabelsElem, TokenEvent::Value { .. }) => Err(MessageError::WrongType),
+            (JDecodeState::LabelsElem, TokenEvent::SeqEnd) => Ok(self.after_value_()),
             (JDecodeState::KindActive, event) => {
                 // A 风格组合：转发给 enum 子机，Done 由父机拦截。
                 let child = self
@@ -572,9 +643,13 @@ impl TrMessageDecoder for JParser {
                 }
                 let id = self.id_.take().ok_or(MessageError::MissingField)?;
                 let kind = self.kind_value_.take().ok_or(MessageError::MissingField)?;
+                let nums = core::mem::take(&mut self.nums_);
+                let labels = core::mem::take(&mut self.labels_);
                 self.output_ = Some(J {
                     id_: id,
                     kind_: kind,
+                    nums_: nums,
+                    labels_: labels,
                 });
                 self.state_ = JDecodeState::Done;
                 Ok(DecodeAction::Done)
@@ -599,15 +674,25 @@ enum JEncodeState {
     Fields,
     KindActive,
     KindEnd,
+    NumsBegin,
+    NumsElem,
+    NumsEnd,
+    LabelsBegin,
+    LabelsElem,
+    LabelsEnd,
     End,
     Done,
 }
 
 /// `J` 的编码 generator：真实 cursor，`kind` 字段委托 `KindGen`。
+///
+/// `nums`/`labels` 由 generator 权威给出长度（`WriteSeqBegin{count}`），编码侧
+/// 不需要析取动作：`NeedElemOrEnd` 只服务于未知长度的解码方向。
 struct JGen<'v> {
     value_: &'v J,
     state_: JEncodeState,
     cursor_: usize,
+    elem_index_: usize,
     kind_gen_: Option<KindGen<'v>>,
 }
 
@@ -617,6 +702,7 @@ impl<'v> JGen<'v> {
             value_: value,
             state_: JEncodeState::Start,
             cursor_: 0usize,
+            elem_index_: 0usize,
             kind_gen_: None,
         }
     }
@@ -644,6 +730,14 @@ impl<'v> TrMessageEncoder<'v> for JGen<'v> {
                     field: j_field_ref_(1usize),
                     key_width,
                 },
+                2usize => EncodeAction::WriteFieldBegin {
+                    field: j_field_ref_(2usize),
+                    key_width,
+                },
+                3usize => EncodeAction::WriteFieldBegin {
+                    field: j_field_ref_(3usize),
+                    key_width,
+                },
                 _ => {
                     self.state_ = JEncodeState::End;
                     EncodeAction::WriteStructEnd
@@ -663,6 +757,36 @@ impl<'v> TrMessageEncoder<'v> for JGen<'v> {
                 }
             }
             JEncodeState::KindEnd => EncodeAction::WriteFieldEnd,
+            JEncodeState::NumsBegin => EncodeAction::WriteSeqBegin {
+                count: value.nums_.len(),
+            },
+            JEncodeState::NumsElem => {
+                if self.elem_index_ < value.nums_.len() {
+                    EncodeAction::WriteValue {
+                        kind: TokenKind::U64,
+                        value: ValueRef::U64(value.nums_[self.elem_index_]),
+                    }
+                } else {
+                    self.state_ = JEncodeState::NumsEnd;
+                    EncodeAction::WriteSeqEnd
+                }
+            }
+            JEncodeState::NumsEnd => EncodeAction::WriteFieldEnd,
+            JEncodeState::LabelsBegin => EncodeAction::WriteSeqBegin {
+                count: value.labels_.len(),
+            },
+            JEncodeState::LabelsElem => {
+                if self.elem_index_ < value.labels_.len() {
+                    EncodeAction::WriteValue {
+                        kind: TokenKind::String,
+                        value: ValueRef::String(&value.labels_[self.elem_index_]),
+                    }
+                } else {
+                    self.state_ = JEncodeState::LabelsEnd;
+                    EncodeAction::WriteSeqEnd
+                }
+            }
+            JEncodeState::LabelsEnd => EncodeAction::WriteFieldEnd,
             JEncodeState::End => EncodeAction::WriteStructEnd,
             JEncodeState::Done => EncodeAction::Done,
         }
@@ -677,17 +801,48 @@ impl<'v> TrMessageEncoder<'v> for JGen<'v> {
             (JEncodeState::Fields, EncodeAck::Field) => {
                 self.cursor_ += 1usize;
             }
-            (JEncodeState::Fields, EncodeAck::FieldBegin) => {
-                let value: &'v J = self.value_;
-                self.kind_gen_ = Some(KindGen::new_(&value.kind_));
-                self.state_ = JEncodeState::KindActive;
-            }
+            (JEncodeState::Fields, EncodeAck::FieldBegin) => match self.cursor_ {
+                1usize => {
+                    let value: &'v J = self.value_;
+                    self.kind_gen_ = Some(KindGen::new_(&value.kind_));
+                    self.state_ = JEncodeState::KindActive;
+                }
+                2usize => {
+                    self.state_ = JEncodeState::NumsBegin;
+                }
+                3usize => {
+                    self.state_ = JEncodeState::LabelsBegin;
+                }
+                _ => {}
+            },
             (JEncodeState::KindActive, ack) => {
                 if let Some(child) = self.kind_gen_.as_mut() {
                     child.ack(ack);
                 }
             }
             (JEncodeState::KindEnd, EncodeAck::FieldEnd) => {
+                self.cursor_ = 2usize;
+                self.state_ = JEncodeState::Fields;
+            }
+            (JEncodeState::NumsBegin, EncodeAck::SeqBegin) => {
+                self.elem_index_ = 0usize;
+                self.state_ = JEncodeState::NumsElem;
+            }
+            (JEncodeState::NumsElem, EncodeAck::Value) => {
+                self.elem_index_ += 1usize;
+            }
+            (JEncodeState::NumsEnd, EncodeAck::FieldEnd) => {
+                self.cursor_ = 3usize;
+                self.state_ = JEncodeState::Fields;
+            }
+            (JEncodeState::LabelsBegin, EncodeAck::SeqBegin) => {
+                self.elem_index_ = 0usize;
+                self.state_ = JEncodeState::LabelsElem;
+            }
+            (JEncodeState::LabelsElem, EncodeAck::Value) => {
+                self.elem_index_ += 1usize;
+            }
+            (JEncodeState::LabelsEnd, EncodeAck::FieldEnd) => {
                 self.cursor_ = J_FIELD_COUNT;
                 self.state_ = JEncodeState::Fields;
             }
@@ -1218,8 +1373,15 @@ impl TrDecodeError for ProbeError {
 
 /// JSON 解码容器帧。
 enum DecodeFrame {
-    Struct { entries_: usize },
-    Seq { entries_: usize },
+    Struct {
+        entries_: usize,
+    },
+    Seq {
+        entries_: usize,
+        /// 本 seq 是否已消费「元素前逗号」；跨 feed 保留，且与 struct 字段的
+        /// 逗号状态完全独立。
+        comma_done_: bool,
+    },
 }
 
 /// 正在增量解码的 JSON 叶子。
@@ -1277,7 +1439,9 @@ struct JsonDecodeState {
     leaf_context_: LeafContext,
     null_pos_: Option<usize>,
     colon_pending_: bool,
-    comma_done_: bool,
+    /// struct 字段间的逗号状态（仅 `NeedFieldOrEnd` 使用；seq 的逗号状态在各自
+    /// `DecodeFrame::Seq` 里，两者互不干扰）。
+    field_comma_done_: bool,
     total_: usize,
 }
 
@@ -1289,7 +1453,7 @@ impl JsonDecodeState {
             leaf_context_: LeafContext::FieldName,
             null_pos_: None,
             colon_pending_: false,
-            comma_done_: false,
+            field_comma_done_: false,
             total_: 0usize,
         }
     }
@@ -1324,7 +1488,7 @@ impl<P: TrMessageDecoder> JsonMessageDecoder<'_, P> {
     }
 
     fn consume_element_(&mut self) {
-        if let Some(DecodeFrame::Seq { entries_ }) = self.state_.stack_.last_mut() {
+        if let Some(DecodeFrame::Seq { entries_, .. }) = self.state_.stack_.last_mut() {
             *entries_ += 1usize;
         }
     }
@@ -1332,6 +1496,41 @@ impl<P: TrMessageDecoder> JsonMessageDecoder<'_, P> {
     fn consume_key_(&mut self) {
         if let Some(DecodeFrame::Struct { entries_ }) = self.state_.stack_.last_mut() {
             *entries_ += 1usize;
+        }
+    }
+
+    /// 清空当前 seq 帧的「已消费元素前逗号」标记。
+    fn clear_seq_comma_(&mut self) {
+        if let Some(DecodeFrame::Seq { comma_done_, .. }) = self.state_.stack_.last_mut() {
+            *comma_done_ = false;
+        }
+    }
+
+    /// 取当前 top seq 帧的 `(entries, comma_done)`。
+    fn seq_state_(&self) -> Option<(usize, bool)> {
+        match self.state_.stack_.last() {
+            Some(DecodeFrame::Seq {
+                entries_,
+                comma_done_,
+            }) => Some((*entries_, *comma_done_)),
+            _ => None,
+        }
+    }
+
+    /// 按 `kind` 启动一个元素叶子解码（`Unit` 走跨 feed 的 `null` 字面量）。
+    fn start_element_leaf_(&mut self, kind: TokenKind) {
+        match kind {
+            TokenKind::U64 => {
+                self.state_.leaf_context_ = LeafContext::U64Value;
+                self.state_.pending_leaf_ = Some(PendingLeaf::U64(U64Decoder::new()));
+            }
+            TokenKind::String => {
+                self.state_.leaf_context_ = LeafContext::StringValue;
+                self.state_.pending_leaf_ = Some(PendingLeaf::Str(StrDecoder::new()));
+            }
+            TokenKind::Unit => {
+                self.state_.null_pos_ = Some(0usize);
+            }
         }
     }
 
@@ -1347,11 +1546,10 @@ impl<P: TrMessageDecoder> JsonMessageDecoder<'_, P> {
     ///
     /// 返回 `Ok(true)` 表示窗口耗尽、调用方应返回 `Progress`。
     fn take_comma_(&mut self, rx: &[u8], read: &mut usize) -> Result<bool, ProbeError> {
-        let entries = match self.state_.stack_.last() {
-            Some(DecodeFrame::Seq { entries_ }) => *entries_,
-            _ => return Ok(false),
+        let Some((entries, comma_done)) = self.seq_state_() else {
+            return Ok(false);
         };
-        if entries == 0usize || self.state_.comma_done_ {
+        if entries == 0usize || comma_done {
             return Ok(false);
         }
         if self.skip_ws_(rx, read) {
@@ -1361,7 +1559,9 @@ impl<P: TrMessageDecoder> JsonMessageDecoder<'_, P> {
             return Err(self.syntax_(*read));
         }
         *read += 1usize;
-        self.state_.comma_done_ = true;
+        if let Some(DecodeFrame::Seq { comma_done_, .. }) = self.state_.stack_.last_mut() {
+            *comma_done_ = true;
+        }
         Ok(false)
     }
 }
@@ -1410,7 +1610,7 @@ impl<P: TrMessageDecoder> TrDecodeMachine for JsonMessageDecoder<'_, P> {
                                 self.consume_key_();
                                 self.emit_(TokenEvent::FieldKey(FieldKey::Name(&name)), read)?;
                                 self.state_.colon_pending_ = true;
-                                self.state_.comma_done_ = false;
+                                self.state_.field_comma_done_ = false;
                             }
                             LeafContext::VariantName => {
                                 let LeafOutput::Str(name) = output else {
@@ -1418,7 +1618,7 @@ impl<P: TrMessageDecoder> TrDecodeMachine for JsonMessageDecoder<'_, P> {
                                 };
                                 self.consume_element_();
                                 self.emit_(TokenEvent::VariantName(&name), read)?;
-                                self.state_.comma_done_ = false;
+                                self.clear_seq_comma_();
                             }
                             LeafContext::StringValue => {
                                 let LeafOutput::Str(value) = output else {
@@ -1432,7 +1632,7 @@ impl<P: TrMessageDecoder> TrDecodeMachine for JsonMessageDecoder<'_, P> {
                                     },
                                     read,
                                 )?;
-                                self.state_.comma_done_ = false;
+                                self.clear_seq_comma_();
                             }
                             LeafContext::U64Value => {
                                 let LeafOutput::U64(value) = output else {
@@ -1446,7 +1646,7 @@ impl<P: TrMessageDecoder> TrDecodeMachine for JsonMessageDecoder<'_, P> {
                                     },
                                     read,
                                 )?;
-                                self.state_.comma_done_ = false;
+                                self.clear_seq_comma_();
                             }
                         }
                         continue;
@@ -1485,7 +1685,7 @@ impl<P: TrMessageDecoder> TrDecodeMachine for JsonMessageDecoder<'_, P> {
                     },
                     read,
                 )?;
-                self.state_.comma_done_ = false;
+                self.clear_seq_comma_();
                 continue;
             }
             // 3) 字段名后待消费的冒号。
@@ -1514,11 +1714,12 @@ impl<P: TrMessageDecoder> TrDecodeMachine for JsonMessageDecoder<'_, P> {
                     }
                     read += 1usize;
                     self.consume_element_();
+                    self.clear_seq_comma_();
                     self.state_
                         .stack_
                         .push(DecodeFrame::Struct { entries_: 0usize });
                     self.emit_(TokenEvent::StructBegin { count: None }, read)?;
-                    self.state_.comma_done_ = false;
+                    self.state_.field_comma_done_ = false;
                 }
                 DecodeAction::NeedSeqBegin => {
                     if self.take_comma_(rx, &mut read)? {
@@ -1532,11 +1733,13 @@ impl<P: TrMessageDecoder> TrDecodeMachine for JsonMessageDecoder<'_, P> {
                     }
                     read += 1usize;
                     self.consume_element_();
-                    self.state_
-                        .stack_
-                        .push(DecodeFrame::Seq { entries_: 0usize });
+                    self.clear_seq_comma_();
+                    self.state_.stack_.push(DecodeFrame::Seq {
+                        entries_: 0usize,
+                        comma_done_: false,
+                    });
                     self.emit_(TokenEvent::SeqBegin { count: None }, read)?;
-                    self.state_.comma_done_ = false;
+                    self.state_.field_comma_done_ = false;
                 }
                 DecodeAction::NeedVariantTag { .. } => {
                     if self.take_comma_(rx, &mut read)? {
@@ -1555,7 +1758,7 @@ impl<P: TrMessageDecoder> TrDecodeMachine for JsonMessageDecoder<'_, P> {
                     if self.skip_ws_(rx, &mut read) {
                         return Ok(self.progress_(read, 1usize));
                     }
-                    if self.state_.comma_done_ {
+                    if self.state_.field_comma_done_ {
                         if rx[read] != b'"' {
                             return Err(self.syntax_(read));
                         }
@@ -1574,7 +1777,7 @@ impl<P: TrMessageDecoder> TrDecodeMachine for JsonMessageDecoder<'_, P> {
                                 return Err(self.syntax_(read));
                             };
                             self.emit_(TokenEvent::StructEnd, read)?;
-                            self.state_.comma_done_ = false;
+                            self.state_.field_comma_done_ = false;
                         }
                         (b'"', 0usize) => {
                             self.state_.leaf_context_ = LeafContext::FieldName;
@@ -1582,7 +1785,7 @@ impl<P: TrMessageDecoder> TrDecodeMachine for JsonMessageDecoder<'_, P> {
                         }
                         (b',', entries) if entries > 0usize => {
                             read += 1usize;
-                            self.state_.comma_done_ = true;
+                            self.state_.field_comma_done_ = true;
                         }
                         _ => return Err(self.syntax_(read)),
                     }
@@ -1594,17 +1797,43 @@ impl<P: TrMessageDecoder> TrDecodeMachine for JsonMessageDecoder<'_, P> {
                     if self.skip_ws_(rx, &mut read) {
                         return Ok(self.progress_(read, 1usize));
                     }
-                    match kind {
-                        TokenKind::U64 => {
-                            self.state_.leaf_context_ = LeafContext::U64Value;
-                            self.state_.pending_leaf_ = Some(PendingLeaf::U64(U64Decoder::new()));
+                    self.start_element_leaf_(kind);
+                }
+                DecodeAction::NeedElemOrEnd { kind } => {
+                    // 未知长度序列：peek 决定「元素 or 结束」，全部状态可跨 feed。
+                    if self.skip_ws_(rx, &mut read) {
+                        return Ok(self.progress_(read, 1usize));
+                    }
+                    let Some((entries, comma_done)) = self.seq_state_() else {
+                        return Err(self.syntax_(read));
+                    };
+                    if comma_done {
+                        // 逗号已消费：必须跟元素；`]` 是尾逗号（非法）。
+                        if rx[read] == b']' {
+                            return Err(self.syntax_(read));
                         }
-                        TokenKind::String => {
-                            self.state_.leaf_context_ = LeafContext::StringValue;
-                            self.state_.pending_leaf_ = Some(PendingLeaf::Str(StrDecoder::new()));
-                        }
-                        TokenKind::Unit => {
-                            self.state_.null_pos_ = Some(0usize);
+                        self.start_element_leaf_(kind);
+                    } else {
+                        match rx[read] {
+                            b']' => {
+                                read += 1usize;
+                                let Some(DecodeFrame::Seq { .. }) = self.state_.stack_.pop() else {
+                                    return Err(self.syntax_(read));
+                                };
+                                self.emit_(TokenEvent::SeqEnd, read)?;
+                            }
+                            b',' if entries > 0usize => {
+                                read += 1usize;
+                                if let Some(DecodeFrame::Seq { comma_done_, .. }) =
+                                    self.state_.stack_.last_mut()
+                                {
+                                    *comma_done_ = true;
+                                }
+                            }
+                            0x00u8..=0xffu8 if entries == 0usize => {
+                                self.start_element_leaf_(kind);
+                            }
+                            _ => return Err(self.syntax_(read)),
                         }
                     }
                 }
@@ -1624,7 +1853,7 @@ impl<P: TrMessageDecoder> TrDecodeMachine for JsonMessageDecoder<'_, P> {
                         return Err(self.syntax_(read));
                     };
                     self.emit_(TokenEvent::SeqEnd, read)?;
-                    self.state_.comma_done_ = false;
+                    self.state_.field_comma_done_ = false;
                 }
                 DecodeAction::NeedStructEnd => {
                     if self.skip_ws_(rx, &mut read) {
@@ -1638,7 +1867,7 @@ impl<P: TrMessageDecoder> TrDecodeMachine for JsonMessageDecoder<'_, P> {
                         return Err(self.syntax_(read));
                     };
                     self.emit_(TokenEvent::StructEnd, read)?;
-                    self.state_.comma_done_ = false;
+                    self.state_.field_comma_done_ = false;
                 }
                 DecodeAction::Done => {
                     self.state_.total_ += read;
@@ -2325,28 +2554,34 @@ fn verify_sample_(sample: &J) -> Result<usize, String> {
     Ok(sync_bytes.len())
 }
 
-/// 8 个样本的期望 compact JSON wire（顺序与 `main()` 中样本一致）。
+/// 13 个样本的期望 compact JSON wire（顺序与 `main()` 中样本一致）。
 fn expected_wires_() -> Vec<&'static [u8]> {
     vec![
-        br#"{"id":1,"kind":["Unit",null]}"#,
-        br#"{"id":2,"kind":["Num",7]}"#,
-        br#"{"id":3,"kind":["Text","hi"]}"#,
-        br#"{"id":4,"kind":["Pair",[7,"x"]]}"#,
-        br#"{"id":5,"kind":["Record",{"code":9,"name":"n"}]}"#,
-        br#"{"id":0,"kind":["Num",0]}"#,
-        br#"{"id":6,"kind":["Text",""]}"#,
-        br#"{"id":7,"kind":["Text","a\"b\\c\n"]}"#,
+        br#"{"id":1,"kind":["Unit",null],"nums":[],"labels":[]}"#,
+        br#"{"id":2,"kind":["Num",7],"nums":[],"labels":[]}"#,
+        br#"{"id":3,"kind":["Text","hi"],"nums":[],"labels":[]}"#,
+        br#"{"id":4,"kind":["Pair",[7,"x"]],"nums":[],"labels":[]}"#,
+        br#"{"id":5,"kind":["Record",{"code":9,"name":"n"}],"nums":[],"labels":[]}"#,
+        br#"{"id":0,"kind":["Num",0],"nums":[],"labels":[]}"#,
+        br#"{"id":6,"kind":["Text",""],"nums":[],"labels":[]}"#,
+        br#"{"id":7,"kind":["Text","a\"b\\c\n"],"nums":[],"labels":[]}"#,
+        br#"{"id":8,"kind":["Unit",null],"nums":[0],"labels":[]}"#,
+        br#"{"id":9,"kind":["Num",1],"nums":[1,2,3],"labels":[]}"#,
+        br#"{"id":10,"kind":["Text","x"],"nums":[],"labels":["","a"]}"#,
+        br#"{"id":11,"kind":["Unit",null],"nums":[],"labels":["l0","l1","l2","l3","l4","l5","l6","l7","l8","l9","l10","l11","l12","l13","l14","l15"]}"#,
+        br#"{"id":12,"kind":["Record",{"code":9,"name":"n"}],"nums":[7,8],"labels":["p","q"]}"#,
     ]
 }
 
-/// 校验 wire 形状（8 个样本逐字节断言）。
+/// 校验 wire 形状（13 个样本逐字节断言）。
 ///
-/// Verify the wire shape byte-for-byte for eight samples.
+/// Verify the wire shape byte-for-byte for thirteen samples.
 ///
-/// - 手段：对每个样本做同步编码，与手写的 compact JSON 期望序列比较。
+/// - 手段：对每个样本做同步/异步编码，与手写的 compact JSON 期望序列比较。
 /// - 判断：逐字节相等；覆盖 `["VariantName", payload]` 的 2 元数组布局、
 ///   unit `null`、newtype 数字/字符串、tuple 内层数组、struct variant 内层
-///   对象、空字符串/0 值，以及 `"`/`\`/换行的字符串转义。
+///   对象、空字符串/0 值、`"`/`\`/换行的字符串转义，以及未知长度数组
+///   `"nums":[...]` / `"labels":[...]` 的空与非空（含 16 元素）形态。
 fn check_wire_shape_(samples: &[J]) -> Result<(), String> {
     let expected = expected_wires_();
     if samples.len() != expected.len() {
@@ -2488,23 +2723,32 @@ fn main() {
     println!("Kind variant 名（JSON wire）：{KIND_VARIANT_NAMES:?}");
     println!("Record 字段 tag（u32，JSON 忽略）：{RECORD_FIELD_TAGS:?}");
 
-    // 1. 8 个样本：Unit/Num/Text/Pair/Record + 0 值 + 空字符串 + 转义字符串。
+    // 1. 13 个样本：原 8 个各带空数组；新增 nums=[0]、nums=[1,2,3]、
+    //    labels=["","a"]、labels 16 元素、nums+labels 都非空。
     let samples = [
         J {
             id_: 1u64,
             kind_: Kind::Unit,
+            nums_: Vec::new(),
+            labels_: Vec::new(),
         },
         J {
             id_: 2u64,
             kind_: Kind::Num(7u64),
+            nums_: Vec::new(),
+            labels_: Vec::new(),
         },
         J {
             id_: 3u64,
             kind_: Kind::Text(AbsString::from("hi")),
+            nums_: Vec::new(),
+            labels_: Vec::new(),
         },
         J {
             id_: 4u64,
             kind_: Kind::Pair(7u64, AbsString::from("x")),
+            nums_: Vec::new(),
+            labels_: Vec::new(),
         },
         J {
             id_: 5u64,
@@ -2512,22 +2756,75 @@ fn main() {
                 code: 9u64,
                 name: AbsString::from("n"),
             },
+            nums_: Vec::new(),
+            labels_: Vec::new(),
         },
         J {
             id_: 0u64,
             kind_: Kind::Num(0u64),
+            nums_: Vec::new(),
+            labels_: Vec::new(),
         },
         J {
             id_: 6u64,
             kind_: Kind::Text(AbsString::from("")),
+            nums_: Vec::new(),
+            labels_: Vec::new(),
         },
         J {
             id_: 7u64,
             kind_: Kind::Text(AbsString::from("a\"b\\c\n")),
+            nums_: Vec::new(),
+            labels_: Vec::new(),
+        },
+        // nums=[0]
+        J {
+            id_: 8u64,
+            kind_: Kind::Unit,
+            nums_: vec![0u64],
+            labels_: Vec::new(),
+        },
+        // nums 多元素
+        J {
+            id_: 9u64,
+            kind_: Kind::Num(1u64),
+            nums_: vec![1u64, 2u64, 3u64],
+            labels_: Vec::new(),
+        },
+        // labels 含空字符串
+        J {
+            id_: 10u64,
+            kind_: Kind::Text(AbsString::from("x")),
+            nums_: Vec::new(),
+            labels_: vec![AbsString::from(""), AbsString::from("a")],
+        },
+        // labels 16 元素（JSON 无 count 头，但走长元素循环）
+        J {
+            id_: 11u64,
+            kind_: Kind::Unit,
+            nums_: Vec::new(),
+            labels_: (0u32..16u32)
+                .map(|index| AbsString::from(format!("l{index}").as_str()))
+                .collect(),
+        },
+        // nums + labels 都非空
+        J {
+            id_: 12u64,
+            kind_: Kind::Record {
+                code: 9u64,
+                name: AbsString::from("n"),
+            },
+            nums_: vec![7u64, 8u64],
+            labels_: vec![AbsString::from("p"), AbsString::from("q")],
         },
     ];
     for (index, sample) in samples.iter().enumerate() {
-        let label = format!("样本 {index}（{}）", kind_label_(&sample.kind_));
+        let label = format!(
+            "样本 {index}（{}；nums={} 个，labels={} 个）",
+            kind_label_(&sample.kind_),
+            sample.nums_.len(),
+            sample.labels_.len()
+        );
         match verify_sample_(sample) {
             Ok(byte_len) => println!(
                 "[ok] {label}：编码 {byte_len} 字节，同步/异步编码一致，\
@@ -2540,10 +2837,10 @@ fn main() {
         }
     }
 
-    // 2. wire 逐字节断言。
+    // 2. wire 逐字节断言（同步 + 真实异步编码都验证）。
     report_check_(
         &mut failed,
-        "wire 形状（8 个样本 compact JSON 逐字节断言）",
+        "wire 形状（13 个样本 compact JSON 逐字节断言）",
         check_wire_shape_(&samples),
     );
 
@@ -2615,8 +2912,38 @@ fn main() {
         ),
     );
 
+    // 3.8 未知长度数组尾逗号 `[1,]` → InvalidSyntax（`]` 位置）。
+    report_check_(
+        &mut failed,
+        "错误用例 8（nums 尾逗号）：Json InvalidSyntax，绝对偏移 39",
+        check_json_error_(
+            br#"{"id":1,"kind":["Unit",null],"nums":[1,],"labels":[]}"#,
+            JsonDecodeKind::InvalidSyntax,
+            39usize,
+        ),
+    );
+
+    // 3.9 未知长度数组截断 `[1,2` → EOF → 设备层 Contract。
+    report_check_(
+        &mut failed,
+        "错误用例 9（nums 截断）：设备层 Contract",
+        check_truncated_(br#"{"id":1,"kind":["Unit",null],"nums":[1,2"#),
+    );
+
+    // 3.10 nums 元素类型不符（数字位置出现字符串）→ 数字叶子 codec 报
+    //      InvalidSyntax（`"x"` 起点位置）。
+    report_check_(
+        &mut failed,
+        "错误用例 10（nums 元素类型不符）：Json InvalidSyntax，绝对偏移 39",
+        check_json_error_(
+            br#"{"id":1,"kind":["Unit",null],"nums":[1,"x"],"labels":[]}"#,
+            JsonDecodeKind::InvalidSyntax,
+            39usize,
+        ),
+    );
+
     if failed == 0usize {
-        println!("pg probe P4 json enum ok");
+        println!("pg probe P4 json enum + NeedElemOrEnd ok");
     } else {
         println!("[FAIL] 共 {failed} 项未通过");
         std::process::exit(1);

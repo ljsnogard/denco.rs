@@ -24,8 +24,8 @@ struct Sample {                 // TAG_WIDTH = u16，MP MapTag
 }
 ```
 
-- `SampleParser`：真实状态 enum（Start/Fields/各字段值/Tags|Blobs 的 Begin/Elem/End/
-  Done），字段级 Vec 用「count + left 计数」收齐；`fields_left_` 记录 struct 剩余字段。
+- `SampleParser`：真实状态 enum（Start/Fields/各字段值/Tags|Blobs 的 Begin/Elem/
+  Done）；struct 用 `fields_left_` 记录剩余字段，字段级 Vec 见下文 P5。
 - `SampleGen<'v>`：真实 cursor（字段下标 + 元素下标），ack 推进；字段级 Vec 发
   `WriteFieldBegin -> WriteSeqBegin -> WriteValue* -> WriteSeqEnd -> WriteFieldEnd`。
 - 产品机泛型化：
@@ -140,3 +140,31 @@ Deep   = [vtag_u32, [ InnerKind union ]]          // enum-in-enum 两层 union
 - P3 嵌套用户类型 + mixed TagWidth（父机拦截子机 `Done` 后 `finish()` 的完整链路）；
 - JSON enum（variant 名字符串 key）的原语形态；
 - 显式 tag、tag 碰撞多 variant 的产品机路径；未知字段 Skip / duplicate First/Last。
+
+## P5：未知长度序列的析取动作 `NeedElemOrEnd`（已加入）
+
+问题：状态机一次只能产出一个动作，而非自界定容器（JSON 数组、或未知长度的
+`Vec`）在元素位置需要表达「下一个 token 是元素，或者容器结束」。解决方式与
+`NeedFieldOrEnd`（key-or-end）同构：新增**命名析取动作**
+
+```rust
+// 未知长度序列的元素位置：元素或 SeqEnd；kind 是元素 leaf 的类型。
+NeedElemOrEnd { kind: TokenKind }
+```
+
+- **MP**：token 层在 Seq 帧 `entries < count` 时按 `kind` 起叶子解码，否则弹帧
+  发 `SeqEnd`。`SampleParser` 的 `tags`/`blobs` 不再记录 `tags_left_` /
+  `blobs_left_`，也删除了 `TagsEnd`/`BlobsEnd` 状态；元素循环变成
+  `Elem -> NeedElemOrEnd{kind} -> Value -> Elem -> ...`，长度完全由 token 层决定。
+- **动作序列差异**（事件与 wire 字节不变）：
+
+```text
+改前：NeedFieldOrEnd → NeedSeqBegin → NeedValue×N → NeedSeqEnd → NeedFieldOrEnd
+改后：NeedFieldOrEnd → NeedSeqBegin → NeedElemOrEnd×N → NeedFieldOrEnd
+```
+
+  改后少一个 `NeedSeqEnd` 动作：最后一个 `NeedElemOrEnd` 由 token 层消费并从
+  count 合成 `SeqEnd` 事件。11 个样本的编码字节数、wire 断言、24 个错误用例
+  全部保持通过。
+- **边界**：`kind` 只能表达 leaf 元素（u64/str/[u8]）；`Vec<用户类型>` 需要另行
+  扩展（token 层按容器帧与语法派发子机，而不是由 parser 给 kind）。

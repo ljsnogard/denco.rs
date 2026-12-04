@@ -70,8 +70,27 @@ enum Kind {
    决定结束，缺字段表现为截断/Contract。payload 类型不符在两种格式下都会先被
    叶子 codec 拦成语法/`InvalidTag` 错误，`WrongType` 是防御分支。
 
+## P5：未知长度数组（`NeedElemOrEnd`，已加入）
+
+JSON 数组没有长度头，parser 无法用 count 判断结束，因此新增析取动作
+`NeedElemOrEnd { kind }`，JSON token 层的派发规则（1 字节窗口安全）：
+
+- `skip_ws` 后 peek 首字节；Seq 帧内维护独立的 `comma_done_`：
+  - 无逗号且 `]` → 消费并弹 Seq 帧、发 `SeqEnd`；
+  - 已有元素且 `,` → 消费逗号、置帧内 `comma_done_ = true`（窗口耗尽也安全），
+    重进同一动作；
+  - 首元素直接起对应叶子 decoder；`[1,]` 尾逗号与 `[1 "x"]` 类缺逗号均报
+    `InvalidSyntax`；
+- Seq 帧的逗号状态与 struct 字段逗号（`field_comma_done_`）分开，互不串味；
+- parser 无元素计数状态（`NumsElem`/`LabelsElem` 只持有输出 `Vec`）。
+
+`J` 增加 `nums: Vec<u64>` / `labels: Vec<String>`：13 个样本（含空数组、单元素、
+16 元素、双数组非空）1 字节 sync/async 往返与逐字节 wire 断言通过；新增尾逗号、
+截断、元素类型不符 3 个错误用例。编码侧不变（generator 权威给 `count`）。
+
 ## 未覆盖
 
+- JSON `Vec<[u8]>`（bytes 叶子）与 `Vec<用户类型>`（元素非 leaf，`kind` 表达不了）；
 - `\uXXXX` 转义（`json_denco` 解码器返回 `UnsupportedEscape`；编码器会写但
   无往返验证）；`\t`/`\b`/`\f` 等长度转义的跨窗口组合；
 - JSON bytes 叶子（小图不需要）、嵌套 JSON enum、对象字段乱序的专门样本；

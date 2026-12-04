@@ -12,8 +12,8 @@
 | `enum_probe/` | enum `[variant_tag, payload]`、Field Tag 复用、variant tag 碰撞 rehash、Vec<T> |
 | `nested_probe/` | mixed TagWidth、struct 字段是 enum、struct variant 嵌套、字段级 Vec<T> |
 | `pg_compose_probe/` | parser/generator 组合方式对比：每类型状态机 vs 扁平 state enum；协议级 action/ack 与错误偏移对比 |
-| `pg_probe/` | P1–P3：真实 MP 字节层的 A 风格 parser/generator（无预生成计划）、泛型产品机、1 字节 sync/async、多字节容器头回归、enum `[variant_tag, payload]`、嵌套 struct/enum 与 mixed TagWidth |
-| `json_enum_probe/` | P4：JSON enum `["variant_name", payload]`、`VariantName` 事件与 `WriteVariantTag{tag,width,name}`、JSON token 层 1 字节 sync/async |
+| `pg_probe/` | P1–P3 + NeedElemOrEnd：真实 MP 字节层的 A 风格 parser/generator（无预生成计划）、泛型产品机、1 字节 sync/async、多字节容器头回归、enum `[variant_tag, payload]`、嵌套 struct/enum 与 mixed TagWidth、未知长度 Vec 的析取动作 |
+| `json_enum_probe/` | P4 + NeedElemOrEnd：JSON enum `["variant_name", payload]`、`VariantName` 事件与 `WriteVariantTag{tag,width,name}`、未知长度数组、JSON token 层 1 字节 sync/async |
 | `findings/` | 上述探针的结论记录 |
 | `one_off/` | 早期单文件探针（事件级/配置级/tag 碰撞/GAT 失败等），历史参考 |
 
