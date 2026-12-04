@@ -2564,3 +2564,84 @@ fn derive_nested_seq_enum_inner_() {
         decode_1byte_::<_, NestedSeqEnumHolder>(decoder, &mp_bytes).expect("解码不应失败");
     assert_eq!(decoded, value);
 }
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 回归：Vec<enum> / Box<[enum]> 解码（子机自身 SeqEnd 与外层 SeqEnd 的区分）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 作为序列元素的派生 enum。
+#[derive(Debug, PartialEq, Encode, Decode)]
+enum VecElem {
+    A(u64),
+    B,
+}
+
+/// 含 enum 元素序列的派生结构体。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct VecEnumHolder {
+    items: Vec<VecElem>,
+    boxed: Box<[VecElem]>,
+}
+
+/// 验证 `Vec<enum>` / `Box<[enum]>` 的编解码（回归：enum 自身 `SeqEnd` 不得被
+/// 误判为外层序列结束）。
+/// Verify `Vec<enum>` / `Box<[enum]>` round-trip (regression: the enum's own
+/// `SeqEnd` must not be mistaken for the outer sequence end).
+///
+/// - 目标 / Goal：子机激活期间的事件全部归子机；外层 `SeqEnd` 只在
+///   `SeqUserAwaitNext` 状态被消费。
+///   / Events while the child is active belong to the child; the outer
+///   `SeqEnd` is consumed only in the `SeqUserAwaitNext` state.
+/// - 手段 / Method：JSON/MP 1 字节窗口编解码含两种 enum 元素与空序列的样例。
+///   / Encode/decode a sample with both variants and an empty sequence through
+///   JSON/MP 1-byte windows.
+/// - 判定 / Criteria：JSON 文本一致；JSON/MP 解码结果等于原值。
+///   / JSON text matches; JSON/MP decode back to the value.
+#[test]
+fn derive_vec_enum_elements_() {
+    let value = VecEnumHolder {
+        items: vec![VecElem::A(1u64), VecElem::B, VecElem::A(2u64)],
+        boxed: vec![VecElem::B].into_boxed_slice(),
+    };
+    let json = json_config_();
+    let bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, VecEnumHolder>(&mut encoder)
+    };
+    assert_eq!(
+        bytes.as_slice(),
+        br#"{"items":[["A",1],["B",null],["A",2]],"boxed":[["B",null]]}"#
+    );
+    let parser = VecEnumHolder::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, VecEnumHolder>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+
+    let mp = mp_map_tag_config_();
+    let mp_bytes = {
+        let generator = value.denco_encoder(&mp.message);
+        let mut encoder = MpEncoder::new(generator, mp);
+        encode_1byte_::<_, VecEnumHolder>(&mut encoder)
+    };
+    let parser = VecEnumHolder::denco_decoder(&mp.message);
+    let decoder = MpDecoder::new(parser, mp);
+    let decoded = decode_1byte_::<_, VecEnumHolder>(decoder, &mp_bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+
+    // 空序列。
+    let empty = VecEnumHolder {
+        items: Vec::new(),
+        boxed: Vec::new().into_boxed_slice(),
+    };
+    let bytes = {
+        let generator = empty.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, VecEnumHolder>(&mut encoder)
+    };
+    assert_eq!(bytes.as_slice(), br#"{"items":[],"boxed":[]}"#);
+    let parser = VecEnumHolder::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, VecEnumHolder>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, empty);
+}

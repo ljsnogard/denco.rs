@@ -1249,6 +1249,12 @@ fn expand_struct_decode_(
         &owned_user_factory_slots,
         &state_ident,
     ));
+    let mut seq_user_next_arms = build_vec_seq_user_next_arms_(&vec_children, &state_ident);
+    seq_user_next_arms.extend(build_owned_user_next_arms_(
+        &owned_user_children,
+        &owned_user_child_slots,
+        &state_ident,
+    ));
     let mut array_begin_arms = build_array_begin_arms_(&array_field_slots, &state_ident);
     array_begin_arms.extend(build_array_user_begin_arms_(
         &array_user_children,
@@ -1429,6 +1435,7 @@ fn expand_struct_decode_(
             SeqBeginOrNull(usize),
             SeqElem(usize),
             SeqUser(usize),
+            SeqUserAwaitNext(usize),
             NestedOuterElem(usize),
             NestedInnerElem(usize),
             NestedInnerUser(usize),
@@ -1652,6 +1659,14 @@ fn expand_struct_decode_(
                         #(#owned_seq_end_arms)*
                         _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
                     },
+                    (#state_ident::SeqUserAwaitNext(__field), __event) => {
+                        match __field {
+                            #(#seq_user_next_arms)*
+                            _ => ::core::result::Result::Err(
+                                TrMessageError::UnexpectedToken,
+                            ),
+                        }
+                    }
                     (#state_ident::SeqUser(__field), __event) => match __field {
                         #(#seq_user_arms)*
                         _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
@@ -3894,8 +3909,9 @@ fn build_vec_seq_begin_arms_(
         arms.push(quote! {
             #field_index => {
                 #alloc
-                self.state_ = #state_ident::SeqUser(#field_index);
-                self.#helper_ident()
+                let __action = self.#helper_ident()?;
+                self.state_ = #state_ident::SeqUserAwaitNext(#field_index);
+                ::core::result::Result::Ok(__action)
             }
         });
     }
@@ -3925,7 +3941,8 @@ fn build_vec_seq_null_arms_(
     arms
 }
 
-/// 生成 `SeqUser` 状态的事件处理：路由子机、push 元素、请求下一个元素。
+/// 生成 `SeqUser`（子机已激活）状态的事件处理：路由子机、Done 后 push 元素并
+/// 为下一个元素做形状发现（进入 `SeqUserAwaitNext`）。
 fn build_vec_seq_user_arms_(
     vec_children: &[StructVecChildDec],
     state_ident: &Ident,
@@ -3941,9 +3958,6 @@ fn build_vec_seq_user_arms_(
         } else {
             quote! { ::core::option::Option::Some(__vec) }
         };
-        let push_none_stmt = child
-            .container
-            .push_stmt_(quote! { __vec }, quote! { ::core::option::Option::None });
         let push_value_stmt = if child.elem_optional {
             child.container.push_stmt_(
                 quote! { __vec },
@@ -3954,38 +3968,8 @@ fn build_vec_seq_user_arms_(
                 .container
                 .push_stmt_(quote! { __vec }, quote! { __output })
         };
-        let null_arm = if child.elem_optional {
-            quote! {
-                let _ = self.#child_slot.take();
-                match self.#slot.as_mut() {
-                    #push_pattern => {
-                        #push_none_stmt
-                    }
-                    _ => {
-                        return ::core::result::Result::Err(
-                            TrMessageError::UnexpectedToken,
-                        );
-                    }
-                }
-                let __action = self.#helper_ident()?;
-                return ::core::result::Result::Ok(__action);
-            }
-        } else {
-            quote! {
-                let _ = self.#child_slot.take();
-                return ::core::result::Result::Err(TrMessageError::UnexpectedToken);
-            }
-        };
         arms.push(quote! {
             #field_index => {
-                if matches!(__event, TokenEvent::SeqEnd) {
-                    let _ = self.#child_slot.take();
-                    self.state_ = #state_ident::Fields;
-                    return ::core::result::Result::Ok(DecodeAction::NeedFieldOrEnd);
-                }
-                if matches!(__event, TokenEvent::Null) {
-                    #null_arm
-                }
                 let __action = match self.#child_slot.as_mut() {
                     ::core::option::Option::Some(__child) => __child.on_event(__event)?,
                     ::core::option::Option::None => {
@@ -4018,11 +4002,80 @@ fn build_vec_seq_user_arms_(
                             );
                         }
                     }
-                    let __next = self.#helper_ident()?;
-                    ::core::result::Result::Ok(__next)
-                } else {
-                    ::core::result::Result::Ok(__action)
+                    let __action = self.#helper_ident()?;
+                    self.state_ = #state_ident::SeqUserAwaitNext(#field_index);
+                    return ::core::result::Result::Ok(__action);
                 }
+                ::core::result::Result::Ok(__action)
+            }
+        });
+    }
+    arms
+}
+
+/// 生成 `SeqUserAwaitNext` 状态的事件处理：子机已为「下一个元素」做形状发现，
+/// 但还没有吃到任何事件——此时 `SeqEnd` 才是外层序列结束。
+fn build_vec_seq_user_next_arms_(
+    vec_children: &[StructVecChildDec],
+    state_ident: &Ident,
+) -> Vec<TokenStream2> {
+    let mut arms = Vec::new();
+    for child in vec_children {
+        let field_index = child.field_index;
+        let slot = format_ident!("__slot_{}_", field_index);
+        let child_slot = &child.child_slot;
+        let helper_ident = format_ident!("__denco_elem_field_{}", field_index);
+        let push_pattern = if child.field_optional {
+            quote! { ::core::option::Option::Some(::core::option::Option::Some(__vec)) }
+        } else {
+            quote! { ::core::option::Option::Some(__vec) }
+        };
+        let push_none_stmt = child
+            .container
+            .push_stmt_(quote! { __vec }, quote! { ::core::option::Option::None });
+        let null_arm = if child.elem_optional {
+            quote! {
+                let _ = self.#child_slot.take();
+                match self.#slot.as_mut() {
+                    #push_pattern => {
+                        #push_none_stmt
+                    }
+                    _ => {
+                        return ::core::result::Result::Err(
+                            TrMessageError::UnexpectedToken,
+                        );
+                    }
+                }
+                let __action = self.#helper_ident()?;
+                self.state_ = #state_ident::SeqUserAwaitNext(#field_index);
+                return ::core::result::Result::Ok(__action);
+            }
+        } else {
+            quote! {
+                let _ = self.#child_slot.take();
+                return ::core::result::Result::Err(TrMessageError::UnexpectedToken);
+            }
+        };
+        arms.push(quote! {
+            #field_index => {
+                if matches!(__event, TokenEvent::SeqEnd) {
+                    let _ = self.#child_slot.take();
+                    self.state_ = #state_ident::Fields;
+                    return ::core::result::Result::Ok(DecodeAction::NeedFieldOrEnd);
+                }
+                if matches!(__event, TokenEvent::Null) {
+                    #null_arm
+                }
+                let __action = match self.#child_slot.as_mut() {
+                    ::core::option::Option::Some(__child) => __child.on_event(__event)?,
+                    ::core::option::Option::None => {
+                        return ::core::result::Result::Err(
+                            TrMessageError::UnexpectedToken,
+                        );
+                    }
+                };
+                self.state_ = #state_ident::SeqUser(#field_index);
+                ::core::result::Result::Ok(__action)
             }
         });
     }
@@ -4465,7 +4518,7 @@ fn build_owned_user_begin_arms_(
                                 );
                             }
                         };
-                        self.state_ = #state_ident::SeqUser(#field_index);
+                        self.state_ = #state_ident::SeqUserAwaitNext(#field_index);
                         ::core::result::Result::Ok(
                             DecodeAction::NeedElemOrEnd {
                                 elem: __elem,
@@ -4479,7 +4532,7 @@ fn build_owned_user_begin_arms_(
         .collect()
 }
 
-/// owned 切片容器 + 用户类型元素的 `SeqUser` 事件分支。
+/// owned 切片容器 + 用户类型元素的 `SeqUser`（子机已激活）事件分支。
 fn build_owned_user_event_arms_(
     children: &[(usize, Ident, Type, TokenStream2, Type, Type)],
     child_slots: &[Ident],
@@ -4490,32 +4543,11 @@ fn build_owned_user_event_arms_(
         .iter()
         .enumerate()
         .map(
-            |(ordinal, (field_index, accum, _elem_ty, alloc_tokens, field_ty, _user_ty))| {
+            |(ordinal, (field_index, accum, _elem_ty, _alloc_tokens, _field_ty, _user_ty))| {
                 let child_slot = &child_slots[ordinal];
                 let factory_slot = &factory_slots[ordinal];
-                let value_slot = format_ident!("__slot_{}_", field_index);
                 quote! {
                     #field_index => {
-                        if matches!(__event, TokenEvent::SeqEnd) {
-                            let _ = self.#child_slot.take();
-                            let __vec = ::core::mem::replace(
-                                &mut self.#accum,
-                                ::abs_denco::allocator::Vec::new_in(
-                                    <#alloc_tokens as ::core::default::Default>::default(),
-                                ),
-                            );
-                            let __out: #field_ty = __vec.into();
-                            self.#value_slot = ::core::option::Option::Some(__out);
-                            self.state_ = #state_ident::Fields;
-                            return ::core::result::Result::Ok(
-                                DecodeAction::NeedFieldOrEnd,
-                            );
-                        }
-                        if matches!(__event, TokenEvent::Null) {
-                            return ::core::result::Result::Err(
-                                TrMessageError::UnexpectedToken,
-                            );
-                        }
                         let __action = match self.#child_slot.as_mut() {
                             ::core::option::Option::Some(__child) => {
                                 __child.on_event(__event)?
@@ -4562,6 +4594,8 @@ fn build_owned_user_event_arms_(
                                     );
                                 }
                             };
+                            self.state_ =
+                                #state_ident::SeqUserAwaitNext(#field_index);
                             return ::core::result::Result::Ok(
                                 DecodeAction::NeedElemOrEnd {
                                     elem: __elem,
@@ -4569,6 +4603,61 @@ fn build_owned_user_event_arms_(
                                 },
                             );
                         }
+                        ::core::result::Result::Ok(__action)
+                    }
+                }
+            },
+        )
+        .collect()
+}
+
+/// owned 切片容器 + 用户类型元素的 `SeqUserAwaitNext` 事件分支：外层 `SeqEnd`
+/// 时把累积缓冲转入容器。
+fn build_owned_user_next_arms_(
+    children: &[(usize, Ident, Type, TokenStream2, Type, Type)],
+    child_slots: &[Ident],
+    state_ident: &Ident,
+) -> Vec<TokenStream2> {
+    children
+        .iter()
+        .enumerate()
+        .map(
+            |(ordinal, (field_index, accum, _elem_ty, alloc_tokens, field_ty, _user_ty))| {
+                let child_slot = &child_slots[ordinal];
+                let value_slot = format_ident!("__slot_{}_", field_index);
+                quote! {
+                    #field_index => {
+                        if matches!(__event, TokenEvent::SeqEnd) {
+                            let _ = self.#child_slot.take();
+                            let __vec = ::core::mem::replace(
+                                &mut self.#accum,
+                                ::abs_denco::allocator::Vec::new_in(
+                                    <#alloc_tokens as ::core::default::Default>::default(),
+                                ),
+                            );
+                            let __out: #field_ty = __vec.into();
+                            self.#value_slot = ::core::option::Option::Some(__out);
+                            self.state_ = #state_ident::Fields;
+                            return ::core::result::Result::Ok(
+                                DecodeAction::NeedFieldOrEnd,
+                            );
+                        }
+                        if matches!(__event, TokenEvent::Null) {
+                            return ::core::result::Result::Err(
+                                TrMessageError::UnexpectedToken,
+                            );
+                        }
+                        let __action = match self.#child_slot.as_mut() {
+                            ::core::option::Option::Some(__child) => {
+                                __child.on_event(__event)?
+                            }
+                            ::core::option::Option::None => {
+                                return ::core::result::Result::Err(
+                                    TrMessageError::UnexpectedToken,
+                                );
+                            }
+                        };
+                        self.state_ = #state_ident::SeqUser(#field_index);
                         ::core::result::Result::Ok(__action)
                     }
                 }
