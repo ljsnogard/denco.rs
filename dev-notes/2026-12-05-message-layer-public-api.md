@@ -52,7 +52,8 @@ impl TagWidth {
     pub const fn mask(self) -> u32;
 }
 
-/// 叶子值的语义种类。P1 会扩展标量集合，新增变体视为 breaking。
+/// 叶子值的语义种类。P1 会扩展标量集合，新增变体视为 breaking；
+/// 具体标量集合与各格式 wire 映射见 `2026-12-05-scalar-type-set.md`。
 pub enum TokenKind { U64, String, Bytes, Unit }
 
 pub enum FieldKey<'k> {
@@ -68,6 +69,8 @@ pub struct FieldRef {
 }
 
 /// 事件里借出的值；有效期只到本次 `on_event` 调用。
+/// P1 标量集合（u8..u128/i8..i128/f32/f64/bool/char/()）见
+/// `2026-12-05-scalar-type-set.md`。
 pub enum ValueRef<'k> {
     U64(u64),
     String(&'k str),
