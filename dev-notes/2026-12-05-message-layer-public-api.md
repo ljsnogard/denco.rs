@@ -84,12 +84,19 @@ pub enum TokenEvent<'k> {
     VariantName(&'k str), // JSON union
     FieldKey(FieldKey<'k>),
     Value { kind: TokenKind, value: ValueRef<'k> },
+    // 容器位置的显式 null（容器型 Option，如 Option<Inner>/Option<Vec<T>>）；
+    // 无 kind。leaf Option 仍用 Value { kind, value: Null }。
+    Null,
 }
 
 pub enum DecodeAction {
     NeedStructBegin { key_width: TagWidth },
+    // 容器型 Option：先探测格式显式 null（MP nil / JSON null），
+    // 是则发 TokenEvent::Null，否则按对应 begin 继续。
+    NeedStructBeginOrNull { key_width: TagWidth },
     NeedStructEnd, // v1 不构造；保留给严格校验扩展（理由写入 API 文档）
     NeedSeqBegin,
+    NeedSeqBeginOrNull,
     NeedSeqEnd,
     NeedVariantTag { tag_width: TagWidth },
     NeedFieldOrEnd,
@@ -133,6 +140,10 @@ pub enum EncodeAck {
 
 约定：
 
+- **显式 null 的两种表示**：leaf `Option<T>` 用
+  `Value { kind, value: ValueRef::Null }`（`kind` 是 `T` 的类型信息）；容器型
+  `Option<struct>`/`Option<seq>` 用 `TokenEvent::Null`（无 kind），由
+  `NeedStructBeginOrNull`/`NeedSeqBeginOrNull` 在 token 层探测后发出。
 - **封闭枚举**：不加 `#[non_exhaustive]`；新增变体是 breaking，derive 生成物
   可以穷尽 `match`。
 - **生命周期**：`TokenEvent<'k>` / `FieldKey<'k>` / `VariantName<'k>` /
@@ -332,6 +343,12 @@ token 事件只给 `ValueRef<'k>`，因此 token 层必须在「借输入」与�
    `null`、未知长度数组、SkipValue 与同样三项策略（SkipValue 为宽松扫描）；
    这些是 format 侧行为，不改变本模块原语契约。
 
+8. 容器型 `Option` 析取语义已定：新增 `TokenEvent::Null`、
+   `DecodeAction::NeedStructBeginOrNull` / `NeedSeqBeginOrNull`；MP/JSON 产品机
+   均已实现（leaf `Option<T>` 仍走 `Value { kind, value: Null }`）。MP
+   `Option<Option<T>>` 的 `None` vs `Some(None)` 三态仍待定（需要非 nil 的
+   present-null 表示）。
+
 仍待定（不属于 v0.2 公共 API 定型范围，但需在对应阶段前解决）：
 
 - `MessageConfig` 未实现组合（`Skip`/`First`/`Last`/`Fixed` 之外的 v1 行为）的
@@ -345,6 +362,6 @@ token 事件只给 `ValueRef<'k>`，因此 token 层必须在「借输入」与�
   或将驱动错误类型与机器错误分离，需要在 format 产品机推广前定；
 - `MpDecodeState` 当前假设「一个状态对应一个 parser」（构造时记录 `start()`），
   复用/重置策略待定。
-- 容器型 `Option` 的析取语义：`NeedStructBegin`/`NeedSeqBegin` 是否接受
-  `ValueRef::Null`（或新增 `...OrNull` 动作）；MP `Option<Option<T>>` 三态在
-  `OptionRepr::Null` 下的表示。
+- MP `Option<Option<T>>` 三态（`None` vs `Some(None)`）在
+  `OptionRepr::Null` 下的表示（容器析取已定，三态仍缺非 nil 的 present-null
+  表示）。
