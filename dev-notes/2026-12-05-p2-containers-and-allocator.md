@@ -3,9 +3,16 @@
 > **当前结论**（2026-12-05 讨论）：
 >
 > 1. 序列元素形态用独立的 `ElemKind { Value(TokenKind), Struct{key_width}, Seq }`
->    扩展 `DecodeAction::NeedElemOrEnd`，**不**往 `TokenKind` 加 `Mixed/Obj/Enum`；
-> 2. 通用 Map/Seq 只支持**带 Allocator 泛型参数**的标准库容器（`Vec<T,A>`、
->    `BTreeMap<K,V,A>`、`HashMap<K,V,S,A>` 等）；
+>    扩展 `DecodeAction::NeedElemOrEnd`（**已拍板，采用该方案**），**不**往
+>    `TokenKind` 加 `Mixed/Obj/Enum`；
+> 2. 通用 Map/Seq 支持标准库容器：带 Allocator 泛型参数的容器
+>    （`Vec<T,A>`、`BTreeMap<K,V,A>`、`HashMap<K,V,S,A>` 等）**以及**数组/切片
+>    （`[T; N]`、`&[T]`/`&mut [T]`、`Box<[T],A>`/`Rc<[T],A>`/`Arc<[T],A>`）。
+>    **修正**：数组/切片没有 allocator 参数，但 DecoderCtx/Decoder 持有 arena
+>    或 Global 可提供存储（数组在栈上，切片借用 arena/Global），不支持它们会让
+>    denco 能力残缺；具体所有权路线见 §2.1（数组 = 定长 owned；`&[T]` 编码
+>    借用输入；`&[T]`/`&mut [T]` 解码走 P3 arena/placement；`Box<[T],A>` 等
+>    owned 切片容器归 P2）；
 > 3. `Option<用户类型>` 不需要新 trait：父机在字段位置调用子机 `start()`，把返回
 >    的 `NeedStructBegin{key_width}` / `NeedSeqBegin` 改写为对应的 `...OrNull`
 >    动作即可；元素位置才需要 `ElemKind` 的 `allow_null`（容器位置 null）；
@@ -163,8 +170,10 @@ pub enum DecodeAction {
 
 ### 2.1 决策
 
-**只支持带 Allocator 泛型参数的标准库容器**（各容器均以 `A: Allocator` 参数化，
-`Global` 是默认值；不实现无法参数化 allocator 的容器/字符串）：
+### 2.1 支持范围
+
+**（A）带 Allocator 泛型参数的标准库容器**（各容器均以 `A: Allocator` 参数化，
+`Global` 是默认值）：
 
 | 类别 | 支持列表 | 建议 feature |
 |---|---|---|
@@ -173,12 +182,31 @@ pub enum DecodeAction {
 | Set | `BTreeSet<T, A>`、`HashSet<T, S, A>` | `alloc-collections` / `std` |
 | 包装 | `Box<T, A>`、`Rc<T, A>`、`Arc<T, A>` | `rc` / 无条件（Arc） |
 
+**（B）数组 / 切片**（没有 allocator 泛型参数，但必须支持；存储来源按所有权
+形态区分）：
+
+| 形态 | 方向 | 存储/所有权 | 阶段 |
+|---|---|---|---|
+| `[T; N]` | 编码 + 解码 | 栈上 owned，定长 arity；解码要求恰好 N 个元素，不做 allocator 分配 | P2 |
+| `&'v [T]` | 编码 | 借用用户输入，无分配 | P2 |
+| `&'v mut [T]` | 编码 | 借用用户输入，无分配 | P2 |
+| `Box<[T], A>` / `Rc<[T], A>` / `Arc<[T], A>` | 编码 + 解码 | owned 切片容器，`A: Allocator + Default`（P2 假设）/ P3 上下文供给 | P2 |
+| `&'a [T]` | 解码 | 输入 span 零拷贝仅当元素可直接借用（`[u8]` 等）；一般情形由 decoder 的 arena 分配后借出（P3） | P3 |
+| `&'a mut [T]` | 解码 | placement / arena（P3） | P3 |
+| `Vec<T, A>` | 编码 + 解码 | P2 通用序列（上表） | P2 |
+
+- 数组/切片的元素可以是 leaf，也可以是已派生用户类型；数组是**固定 arity**
+  路径：`NeedSeqBegin` + 每个位置由元素 schema 决定 `NeedValue` 或子机 begin，
+  不需要 `ElemKind` 的 end 析取；空数组 `N = 0` 直接 `SeqBegin/SeqEnd`。
+- 切片解码不能凭空产生 `&'a [T]`：必须由输入 span 或 arena 提供存储。输入 span
+  零拷贝要求「元素 wire 表示 = 内存表示且无转换」（主要适用于 `[u8]`/`[u64]`
+  等 primitive 的借用 decoder）；其它情况走 P3 的 arena/placement。P2 提供
+  `Box<[T],A>`/`Rc<[T],A>`/`Arc<[T],A>` 作为 owned 切片产物，用户可用
+  `Vec<T,A>` 或这些容器代替 `&[T]` 输出。
 - `std::string::String` 没有 allocator 泛型参数，**不用**；字符串用
   `abs_str::String<A>`（已有 allocator 三级约定）。
 - `Cow<'a, T>` 没有 allocator 参数，不列入 P2 容器表（如需要，作为独立
   feature/适配讨论）。
-- 数组 `[T; N]`、切片 `&[T]` 没有 allocator 参数，不属本表（fixed arity 的
-  struct/tuple 已有自己的路径）。
 - `HashMap`/`HashSet` 需要 `std`（或等价的 hashbrown 依赖）与 `S: BuildHasher`；
   allocator 参数来自 nightly `allocator_api`（项目已用它）。
 - `BinaryHeap` 的 wire 是数组；解码后可接受任意顺序，编码按堆内部迭代顺序写出，
@@ -355,9 +383,9 @@ P2 的做法：
 1. 确认 §1.6 的 `DecodeAction` breaking 方案（`ElemKind` 字段扩展 vs 新增动作）；
 2. P2a：`ElemKind` + MP/JSON 产品机 + derive 的 `Vec<leaf>`（兼容）与
    `Vec<Inner>`/`Vec<Option<Inner>>`，覆盖 1 字节 sync/async；
-3. P2b：`Option<用户类型>` 字段（§3 方案）+ `Box/Rc/Arc` 包装；
+3. P2b：`Option<用户类型>` 字段（§3 方案）+ `Box/Rc/Arc` 包装 + 数组 `[T;N]`；
 4. P2c：Seq/Set 容器（`VecDeque/LinkedList/BinaryHeap/BTreeSet/HashSet`）与
-   allocator 参数化；
+   allocator 参数化；owned 切片容器 `Box<[T],A>`/`Rc<[T],A>`/`Arc<[T],A>`；
 5. P2d：Map key 协议（§2.2）与 Map 容器；derive allocator 泛型用户类型；
 6. P3：arena/借用输出与 allocator 上下文（替换 P2 的 `Default` 假设）。
 

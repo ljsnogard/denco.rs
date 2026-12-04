@@ -48,13 +48,15 @@
 1. **`ElemKind` 扩展**（详细方案见 `2026-12-05-p2-containers-and-allocator.md`
    §1）：`NeedElemOrEnd` 的 `kind` 目前只表达 leaf。非 leaf 未知长度序列
    （`Vec<Inner>`、`Vec<Kind>`、`Vec<Option<容器>>`）需要独立的
-   `ElemKind { Value(TokenKind), Struct{key_width}, Seq }`（不动 `TokenKind`
-   加入 `Mixed/Obj`）。形状发现与 `Option<用户类型>` 相同（子机 `start()`），
-   `Vec` 只多需要元素位置的容器形态；详见设计文件 §1/§3.3。这会 **breaking
-   修改 `DecodeAction::NeedElemOrEnd`**，需要团队确认（AGENTS.md §1）。
-2. **通用 map/seq**：`BTreeMap`/`HashMap`/`BTreeSet`/`HashSet`/`VecDeque`/
-   `LinkedList`/`BinaryHeap`/`Box`/`Rc`/`Arc`/`Cow` 的 key/value 形态与
-   allocator 投影（`String<&A>`/`Vec<T,&A>`）；feature 门控与
+   `ElemKind { Value(TokenKind), Struct{key_width}, Seq }`（**已拍板**；不动
+   `TokenKind` 加入 `Mixed/Obj`）。形状发现与 `Option<用户类型>` 相同（子机
+   `start()`），`Vec` 只多需要元素位置的容器形态；详见设计文件 §1/§3.3。
+   这会 **breaking 修改 `DecodeAction::NeedElemOrEnd`**（0.x 已接受）。
+2. **通用 map/seq**：带 Allocator 泛型参数的 `BTreeMap`/`HashMap`/
+   `BTreeSet`/`HashSet`/`VecDeque`/`LinkedList`/`BinaryHeap`/`Box`/`Rc`/`Arc`，
+   **以及数组/切片**（`[T; N]` 定长 owned、`&[T]` 编码、`&[T]`/`&mut [T]`
+   解码走 P3 arena/placement、`Box<[T],A>` 等 owned 切片容器归 P2）；key/value
+   形态与 allocator 投影（`String<&A>`/`Vec<T,&A>`）；feature 门控与
    `alloc_denco`/`mp_denco`/`json_denco` 的依赖关系。
 3. **derive 容器支持**：`Vec<T, A>`、`Option<用户类型>`（方案已定，不需要形状
    属性/新 trait，见新设计文档 §3）、map/set 字段的 schema 形态（key 类型映射、
