@@ -1,0 +1,1314 @@
+//! MP 消息层产品机的真实字节集成测试（1 字节窗口 + 真实异步）。
+//!
+//! 手写 `MessageParser` / `MessageGen`（A 风格组合：父机以 `Option<KindParser>` /
+//! `Option<KindGen<'v>>` 持有 enum 子机），覆盖：
+//!
+//! * `Message`（struct，TAG_WIDTH = u16）含 `id` / `title` / 字段级 `tags`
+//!   （`NeedElemOrEnd`）/ `kind`（enum，TAG_WIDTH = u32）；
+//! * 1 字节输出窗口的同步编码 + 1 字节输入窗口的同步解码（`BufReader`）；
+//! * 真实异步 `abs_buff` 驱动（1 字节 demand），字节与输出和同步完全一致；
+//! * wire 逐字节断言与错误用例（未知字段、未知 variant、宽度 marker、截断）。
+//!
+//! 测试文件允许 `std` 与异步写侧的 `MaybeUninit` unsafe（沿用基线 driver，
+//! 注释说明来源）。
+
+use core::{fmt, mem::MaybeUninit, ops::DerefMut, ptr::slice_from_raw_parts_mut};
+use std::{
+    alloc::Global,
+    io::{BufRead, BufReader},
+    vec::Vec,
+};
+
+use abs_buff::{
+    Demand, SliceBuffRead, SliceBuffWrite, TrBuffRead, TrBuffTryRead, TrBuffTryWrite, TrBuffWrite,
+    buffer::{TrSegmMut, TrSegmRef},
+    error::TrTaggedError,
+};
+use abs_cancel::{NonCancellableToken, TrCancellationToken, TrMayCancel};
+use abs_denco::{
+    de::{DecodeMachineStatus, TrDecodeError, TrDecodeMachine},
+    en::{EncodeMachineStatus, TrEncodeError, TrEncodeMachine},
+    message::{
+        DecodeAction, EncodeAck, EncodeAction, FieldKey, FieldRef, TagWidth, TokenEvent, TokenKind,
+        TrMessageDecoder, TrMessageEncoder, TrMessageError, ValueRef,
+    },
+};
+use abs_str::String as AbsString;
+use mp_denco::{
+    MpDecodeKind, MpEncodeError,
+    message::{
+        MpDecodeState, MpEncodeState, MpMessageDecodeError, MpMessageDecodeKind, MpMessageDecoder,
+        MpMessageEncoder,
+    },
+};
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// tag 常量（FNV-1a 截断 + salt 重哈希；测试内自包含）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+const fn fnv1a32_update_(hash: u32, bytes: &[u8]) -> u32 {
+    let mut hash = hash;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        hash ^= bytes[index] as u32;
+        hash = hash.wrapping_mul(0x0100_0193u32);
+        index += 1usize;
+    }
+    hash
+}
+
+const fn fnv1a32_(bytes: &[u8]) -> u32 {
+    fnv1a32_update_(0x811c_9dc5u32, bytes)
+}
+
+const fn resolve_tags_<const N: usize>(width: TagWidth, names: [&'static str; N]) -> [u32; N] {
+    let mask = width.mask();
+    let mut resolved = [0u32; N];
+    let mut current = 0usize;
+    while current < N {
+        let base = fnv1a32_(names[current].as_bytes());
+        let mut salt = 0u32;
+        loop {
+            let candidate = if salt == 0u32 {
+                base & mask
+            } else {
+                let salt_bytes = salt.to_be_bytes();
+                let hash = fnv1a32_update_(base, &[0x1fu8]);
+                fnv1a32_update_(hash, &salt_bytes) & mask
+            };
+            let mut conflict = false;
+            let mut index = 0usize;
+            while index < current {
+                if resolved[index] == candidate {
+                    conflict = true;
+                }
+                index += 1usize;
+            }
+            if !conflict {
+                resolved[current] = candidate;
+                break;
+            }
+            salt += 1u32;
+        }
+        current += 1usize;
+    }
+    resolved
+}
+
+/// `Message` 的字段 key 宽度。
+const MESSAGE_TAG_WIDTH: TagWidth = TagWidth::U16;
+/// `Kind` 的 variant tag 宽度。
+const KIND_TAG_WIDTH: TagWidth = TagWidth::U32;
+/// `Message` 的字段个数。
+const MESSAGE_FIELD_COUNT: usize = 4usize;
+/// `Kind` union 的固定 arity。
+const KIND_UNION_ARITY: usize = 2usize;
+
+/// `Message` 字段名（声明顺序）。
+const MESSAGE_FIELD_NAMES: [&str; MESSAGE_FIELD_COUNT] = ["id", "title", "tags", "kind"];
+/// `Message` 字段 tag（u16 值域）。
+const MESSAGE_TAGS: [u32; MESSAGE_FIELD_COUNT] =
+    resolve_tags_(MESSAGE_TAG_WIDTH, MESSAGE_FIELD_NAMES);
+/// `Kind` variant 名（声明顺序）。
+const KIND_VARIANT_NAMES: [&str; KIND_UNION_ARITY] = ["Unit", "Num"];
+/// `Kind` variant tag（u32 值域，与字段 tag 独立作用域）。
+const KIND_TAGS: [u32; KIND_UNION_ARITY] = resolve_tags_(KIND_TAG_WIDTH, KIND_VARIANT_NAMES);
+/// `Kind::Unit` 的 variant tag（常量模式匹配用）。
+const KIND_UNIT_TAG: u32 = KIND_TAGS[0];
+/// `Kind::Num` 的 variant tag（常量模式匹配用）。
+const KIND_NUM_TAG: u32 = KIND_TAGS[1];
+
+/// 构造 `Message` 第 `index` 个字段的编码侧身份。
+fn message_field_ref_(index: usize) -> FieldRef {
+    FieldRef {
+        index,
+        name: MESSAGE_FIELD_NAMES[index],
+        tag: MESSAGE_TAGS[index],
+    }
+}
+
+/// 构造 MP 固定宽度 tag 字节（u16 `0xcd`+2B / u32 `0xce`+4B）。
+fn tag_bytes_(tag: u32, width: TagWidth) -> Vec<u8> {
+    match width {
+        TagWidth::U16 => {
+            let bytes = (tag as u16).to_be_bytes();
+            vec![0xcdu8, bytes[0], bytes[1]]
+        }
+        TagWidth::U32 => {
+            let bytes = tag.to_be_bytes();
+            vec![0xceu8, bytes[0], bytes[1], bytes[2], bytes[3]]
+        }
+    }
+}
+
+/// 构造 MP str 字节（测试只用到 fixstr，长度 ≤ 31）。
+fn str_bytes_(value: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(value.len() + 1usize);
+    bytes.push(0xa0u8 | value.len() as u8);
+    bytes.extend_from_slice(value.as_bytes());
+    bytes
+}
+
+/// 构造 MP u64 字节（测试只用到 0..=127 的 positive fixint）。
+fn u64_bytes_(value: u64) -> Vec<u8> {
+    vec![value as u8]
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 用户类型
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 集成测试用户类型：struct 4 字段 + enum 字段。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Message {
+    id_: u64,
+    title_: AbsString<Global>,
+    tags_: Vec<AbsString<Global>>,
+    kind_: Kind,
+}
+
+/// 集成测试 enum：unit / newtype 两个 variant。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Kind {
+    Unit,
+    Num(u64),
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 解码：Kind 子机 + Message 父机
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// `Kind` 解码子机状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KindDecodeState {
+    Start,
+    Tag,
+    UnitValue,
+    NumValue,
+    UnionEnd,
+    Done,
+}
+
+/// `Kind` 解码子机（TAG_WIDTH = u32）。
+#[derive(Debug)]
+struct KindParser {
+    state_: KindDecodeState,
+    output_: Option<Kind>,
+}
+
+impl KindParser {
+    fn new_() -> Self {
+        KindParser {
+            state_: KindDecodeState::Start,
+            output_: None,
+        }
+    }
+}
+
+impl TrMessageDecoder for KindParser {
+    type Output = Kind;
+
+    const TAG_WIDTH: TagWidth = KIND_TAG_WIDTH;
+
+    fn start(&self) -> DecodeAction {
+        DecodeAction::NeedSeqBegin
+    }
+
+    fn on_event(&mut self, event: TokenEvent<'_>) -> Result<DecodeAction, TrMessageError> {
+        match (self.state_, event) {
+            (KindDecodeState::Start, TokenEvent::SeqBegin { count }) => {
+                if let Some(count) = count
+                    && count != KIND_UNION_ARITY
+                {
+                    return Err(TrMessageError::CountMismatch);
+                }
+                self.state_ = KindDecodeState::Tag;
+                Ok(DecodeAction::NeedVariantTag {
+                    tag_width: Self::TAG_WIDTH,
+                })
+            }
+            (KindDecodeState::Tag, TokenEvent::VariantTag(KIND_UNIT_TAG)) => {
+                self.state_ = KindDecodeState::UnitValue;
+                Ok(DecodeAction::NeedValue {
+                    kind: TokenKind::Unit,
+                })
+            }
+            (KindDecodeState::Tag, TokenEvent::VariantTag(KIND_NUM_TAG)) => {
+                self.state_ = KindDecodeState::NumValue;
+                Ok(DecodeAction::NeedValue {
+                    kind: TokenKind::U64,
+                })
+            }
+            (KindDecodeState::Tag, TokenEvent::VariantTag(_)) => {
+                Err(TrMessageError::UnknownVariant)
+            }
+            (
+                KindDecodeState::UnitValue,
+                TokenEvent::Value {
+                    kind: TokenKind::Unit,
+                    value: ValueRef::Null,
+                },
+            ) => {
+                self.output_ = Some(Kind::Unit);
+                self.state_ = KindDecodeState::UnionEnd;
+                Ok(DecodeAction::NeedSeqEnd)
+            }
+            (
+                KindDecodeState::NumValue,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(value),
+                },
+            ) => {
+                self.output_ = Some(Kind::Num(value));
+                self.state_ = KindDecodeState::UnionEnd;
+                Ok(DecodeAction::NeedSeqEnd)
+            }
+            (KindDecodeState::UnionEnd, TokenEvent::SeqEnd) => {
+                self.state_ = KindDecodeState::Done;
+                Ok(DecodeAction::Done)
+            }
+            _ => Err(TrMessageError::UnexpectedToken),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn finish(mut self) -> Result<Kind, Self> {
+        match self.output_.take() {
+            Some(output) => Ok(output),
+            None => Err(self),
+        }
+    }
+}
+
+/// `Message` 解码父机状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MessageDecodeState {
+    Start,
+    Fields,
+    IdValue,
+    TitleValue,
+    TagsBegin,
+    TagsElem,
+    KindActive,
+    Done,
+}
+
+/// `Message` 解码父机（TAG_WIDTH = u16），持有 `Option<KindParser>` 子机。
+#[derive(Debug)]
+struct MessageParser {
+    state_: MessageDecodeState,
+    seen_: [bool; MESSAGE_FIELD_COUNT],
+    id_: Option<u64>,
+    title_: Option<AbsString<Global>>,
+    tags_: Vec<AbsString<Global>>,
+    kind_parser_: Option<KindParser>,
+    kind_value_: Option<Kind>,
+    output_: Option<Message>,
+}
+
+impl MessageParser {
+    fn new_() -> Self {
+        MessageParser {
+            state_: MessageDecodeState::Start,
+            seen_: [false; MESSAGE_FIELD_COUNT],
+            id_: None,
+            title_: None,
+            tags_: Vec::new(),
+            kind_parser_: None,
+            kind_value_: None,
+            output_: None,
+        }
+    }
+
+    /// 字段值完成后的公共收尾：回到 `NeedFieldOrEnd`。
+    fn after_value_(&mut self) -> DecodeAction {
+        self.state_ = MessageDecodeState::Fields;
+        DecodeAction::NeedFieldOrEnd
+    }
+
+    /// 按字段下标进入对应值状态。
+    fn enter_field_(&mut self, index: usize) -> DecodeAction {
+        match index {
+            0usize => {
+                self.state_ = MessageDecodeState::IdValue;
+                DecodeAction::NeedValue {
+                    kind: TokenKind::U64,
+                }
+            }
+            1usize => {
+                self.state_ = MessageDecodeState::TitleValue;
+                DecodeAction::NeedValue {
+                    kind: TokenKind::String,
+                }
+            }
+            2usize => {
+                self.state_ = MessageDecodeState::TagsBegin;
+                DecodeAction::NeedSeqBegin
+            }
+            _ => {
+                // A 风格组合：创建 enum 子机并交回它的首个动作。
+                let child = KindParser::new_();
+                let action = child.start();
+                self.kind_parser_ = Some(child);
+                self.state_ = MessageDecodeState::KindActive;
+                action
+            }
+        }
+    }
+}
+
+impl TrMessageDecoder for MessageParser {
+    type Output = Message;
+
+    const TAG_WIDTH: TagWidth = MESSAGE_TAG_WIDTH;
+
+    fn start(&self) -> DecodeAction {
+        DecodeAction::NeedStructBegin {
+            key_width: Self::TAG_WIDTH,
+        }
+    }
+
+    fn on_event(&mut self, event: TokenEvent<'_>) -> Result<DecodeAction, TrMessageError> {
+        match (self.state_, event) {
+            (MessageDecodeState::Start, TokenEvent::StructBegin { count }) => {
+                if let Some(count) = count
+                    && count != MESSAGE_FIELD_COUNT
+                {
+                    return Err(TrMessageError::CountMismatch);
+                }
+                self.state_ = MessageDecodeState::Fields;
+                Ok(DecodeAction::NeedFieldOrEnd)
+            }
+            (MessageDecodeState::Fields, TokenEvent::FieldKey(FieldKey::Tag(tag))) => {
+                let Some(index) = MESSAGE_TAGS.iter().position(|candidate| *candidate == tag)
+                else {
+                    return Err(TrMessageError::UnknownField);
+                };
+                if self.seen_[index] {
+                    return Err(TrMessageError::DuplicateField);
+                }
+                self.seen_[index] = true;
+                Ok(self.enter_field_(index))
+            }
+            (
+                MessageDecodeState::IdValue,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(value),
+                },
+            ) => {
+                self.id_ = Some(value);
+                Ok(self.after_value_())
+            }
+            (MessageDecodeState::IdValue, TokenEvent::Value { .. }) => {
+                Err(TrMessageError::WrongType)
+            }
+            (
+                MessageDecodeState::TitleValue,
+                TokenEvent::Value {
+                    kind: TokenKind::String,
+                    value: ValueRef::String(text),
+                },
+            ) => {
+                self.title_ = Some(AbsString::from_str_in(text, Global));
+                Ok(self.after_value_())
+            }
+            (MessageDecodeState::TitleValue, TokenEvent::Value { .. }) => {
+                Err(TrMessageError::WrongType)
+            }
+            (MessageDecodeState::TagsBegin, TokenEvent::SeqBegin { count: _ }) => {
+                // 未知长度语义：parser 不记录 count/left，只表达「元素 or 结束」。
+                self.state_ = MessageDecodeState::TagsElem;
+                Ok(DecodeAction::NeedElemOrEnd {
+                    kind: TokenKind::String,
+                })
+            }
+            (
+                MessageDecodeState::TagsElem,
+                TokenEvent::Value {
+                    kind: TokenKind::String,
+                    value: ValueRef::String(text),
+                },
+            ) => {
+                self.tags_.push(AbsString::from_str_in(text, Global));
+                Ok(DecodeAction::NeedElemOrEnd {
+                    kind: TokenKind::String,
+                })
+            }
+            (MessageDecodeState::TagsElem, TokenEvent::Value { .. }) => {
+                Err(TrMessageError::WrongType)
+            }
+            (MessageDecodeState::TagsElem, TokenEvent::SeqEnd) => Ok(self.after_value_()),
+            (MessageDecodeState::KindActive, event) => {
+                // 子机 Done 是内部信号：父机拦截并 finish() 取回 Output。
+                let child = self
+                    .kind_parser_
+                    .as_mut()
+                    .ok_or(TrMessageError::UnexpectedToken)?;
+                let action = child.on_event(event)?;
+                if action != DecodeAction::Done {
+                    return Ok(action);
+                }
+                let child = self
+                    .kind_parser_
+                    .take()
+                    .ok_or(TrMessageError::UnexpectedToken)?;
+                let kind = child.finish().map_err(|_| TrMessageError::MissingField)?;
+                self.kind_value_ = Some(kind);
+                Ok(self.after_value_())
+            }
+            (MessageDecodeState::Fields, TokenEvent::StructEnd) => {
+                if !self.seen_.iter().all(|seen| *seen) {
+                    return Err(TrMessageError::MissingField);
+                }
+                let id = self.id_.take().ok_or(TrMessageError::MissingField)?;
+                let title = self.title_.take().ok_or(TrMessageError::MissingField)?;
+                let tags = core::mem::take(&mut self.tags_);
+                let kind = self
+                    .kind_value_
+                    .take()
+                    .ok_or(TrMessageError::MissingField)?;
+                self.output_ = Some(Message {
+                    id_: id,
+                    title_: title,
+                    tags_: tags,
+                    kind_: kind,
+                });
+                self.state_ = MessageDecodeState::Done;
+                Ok(DecodeAction::Done)
+            }
+            _ => Err(TrMessageError::UnexpectedToken),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn finish(mut self) -> Result<Message, Self> {
+        match self.output_.take() {
+            Some(output) => Ok(output),
+            None => Err(self),
+        }
+    }
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 编码：Kind 子机 + Message 父机
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// `Kind` 编码子机状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KindEncodeState {
+    Start,
+    Tag,
+    UnitValue,
+    NumValue,
+    UnionEnd,
+    Done,
+}
+
+/// `Kind` 编码子机（TAG_WIDTH = u32）。
+struct KindGen<'v> {
+    value_: &'v Kind,
+    state_: KindEncodeState,
+}
+
+impl<'v> KindGen<'v> {
+    fn new_(value: &'v Kind) -> Self {
+        KindGen {
+            value_: value,
+            state_: KindEncodeState::Start,
+        }
+    }
+}
+
+impl<'v> TrMessageEncoder<'v> for KindGen<'v> {
+    const TAG_WIDTH: TagWidth = KIND_TAG_WIDTH;
+
+    fn next(&mut self) -> EncodeAction<'v> {
+        match self.state_ {
+            KindEncodeState::Start => EncodeAction::WriteSeqBegin {
+                count: KIND_UNION_ARITY,
+            },
+            KindEncodeState::Tag => {
+                let index = match self.value_ {
+                    Kind::Unit => 0usize,
+                    Kind::Num(_) => 1usize,
+                };
+                EncodeAction::WriteVariantTag {
+                    tag: KIND_TAGS[index],
+                    width: KIND_TAG_WIDTH,
+                    name: KIND_VARIANT_NAMES[index],
+                }
+            }
+            KindEncodeState::UnitValue => EncodeAction::WriteValue {
+                kind: TokenKind::Unit,
+                value: ValueRef::Null,
+            },
+            KindEncodeState::NumValue => match self.value_ {
+                Kind::Num(value) => EncodeAction::WriteValue {
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(*value),
+                },
+                Kind::Unit => EncodeAction::WriteValue {
+                    kind: TokenKind::Unit,
+                    value: ValueRef::Null,
+                },
+            },
+            KindEncodeState::UnionEnd => EncodeAction::WriteSeqEnd,
+            KindEncodeState::Done => EncodeAction::Done,
+        }
+    }
+
+    fn ack(&mut self, ack: EncodeAck) {
+        match (self.state_, ack) {
+            (KindEncodeState::Start, EncodeAck::SeqBegin) => {
+                self.state_ = KindEncodeState::Tag;
+            }
+            (KindEncodeState::Tag, EncodeAck::VariantTag) => {
+                self.state_ = match self.value_ {
+                    Kind::Unit => KindEncodeState::UnitValue,
+                    Kind::Num(_) => KindEncodeState::NumValue,
+                };
+            }
+            (KindEncodeState::UnitValue, EncodeAck::Value) => {
+                self.state_ = KindEncodeState::UnionEnd;
+            }
+            (KindEncodeState::NumValue, EncodeAck::Value) => {
+                self.state_ = KindEncodeState::UnionEnd;
+            }
+            (KindEncodeState::UnionEnd, EncodeAck::SeqEnd) => {
+                self.state_ = KindEncodeState::Done;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `Message` 编码父机状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MessageEncodeState {
+    Start,
+    Fields,
+    TagsBegin,
+    TagsElem,
+    TagsEnd,
+    KindActive,
+    KindEnd,
+    End,
+    Done,
+}
+
+/// `Message` 编码父机（TAG_WIDTH = u16），`tags` 是定长 seq、`kind` 委托子机。
+struct MessageGen<'v> {
+    value_: &'v Message,
+    state_: MessageEncodeState,
+    cursor_: usize,
+    tags_index_: usize,
+    kind_gen_: Option<KindGen<'v>>,
+}
+
+impl<'v> MessageGen<'v> {
+    fn new_(value: &'v Message) -> Self {
+        MessageGen {
+            value_: value,
+            state_: MessageEncodeState::Start,
+            cursor_: 0usize,
+            tags_index_: 0usize,
+            kind_gen_: None,
+        }
+    }
+}
+
+impl<'v> TrMessageEncoder<'v> for MessageGen<'v> {
+    const TAG_WIDTH: TagWidth = MESSAGE_TAG_WIDTH;
+
+    fn next(&mut self) -> EncodeAction<'v> {
+        let value: &'v Message = self.value_;
+        let key_width = Self::TAG_WIDTH;
+        match self.state_ {
+            MessageEncodeState::Start => EncodeAction::WriteStructBegin {
+                count: MESSAGE_FIELD_COUNT,
+                key_width,
+            },
+            MessageEncodeState::Fields => match self.cursor_ {
+                0usize => EncodeAction::WriteField {
+                    field: message_field_ref_(0usize),
+                    key_width,
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(value.id_),
+                },
+                1usize => EncodeAction::WriteField {
+                    field: message_field_ref_(1usize),
+                    key_width,
+                    kind: TokenKind::String,
+                    value: ValueRef::String(&value.title_),
+                },
+                2usize => EncodeAction::WriteFieldBegin {
+                    field: message_field_ref_(2usize),
+                    key_width,
+                },
+                3usize => EncodeAction::WriteFieldBegin {
+                    field: message_field_ref_(3usize),
+                    key_width,
+                },
+                _ => {
+                    self.state_ = MessageEncodeState::End;
+                    EncodeAction::WriteStructEnd
+                }
+            },
+            MessageEncodeState::TagsBegin => EncodeAction::WriteSeqBegin {
+                count: value.tags_.len(),
+            },
+            MessageEncodeState::TagsElem => {
+                if self.tags_index_ < value.tags_.len() {
+                    EncodeAction::WriteValue {
+                        kind: TokenKind::String,
+                        value: ValueRef::String(&value.tags_[self.tags_index_]),
+                    }
+                } else {
+                    self.state_ = MessageEncodeState::TagsEnd;
+                    EncodeAction::WriteSeqEnd
+                }
+            }
+            MessageEncodeState::TagsEnd => EncodeAction::WriteFieldEnd,
+            MessageEncodeState::KindActive => {
+                // 委托 enum 子机；子机 Done 时父机发字段收尾。
+                let action = match self.kind_gen_.as_mut() {
+                    Some(child) => child.next(),
+                    None => return EncodeAction::Done,
+                };
+                if action != EncodeAction::Done {
+                    action
+                } else {
+                    self.state_ = MessageEncodeState::KindEnd;
+                    EncodeAction::WriteFieldEnd
+                }
+            }
+            MessageEncodeState::KindEnd => EncodeAction::WriteFieldEnd,
+            MessageEncodeState::End => EncodeAction::WriteStructEnd,
+            MessageEncodeState::Done => EncodeAction::Done,
+        }
+    }
+
+    fn ack(&mut self, ack: EncodeAck) {
+        match (self.state_, ack) {
+            (MessageEncodeState::Start, EncodeAck::StructBegin) => {
+                self.cursor_ = 0usize;
+                self.state_ = MessageEncodeState::Fields;
+            }
+            (MessageEncodeState::Fields, EncodeAck::Field) => {
+                self.cursor_ += 1usize;
+            }
+            (MessageEncodeState::Fields, EncodeAck::FieldBegin) => match self.cursor_ {
+                2usize => {
+                    self.state_ = MessageEncodeState::TagsBegin;
+                }
+                3usize => {
+                    let value: &'v Message = self.value_;
+                    self.kind_gen_ = Some(KindGen::new_(&value.kind_));
+                    self.state_ = MessageEncodeState::KindActive;
+                }
+                _ => {}
+            },
+            (MessageEncodeState::TagsBegin, EncodeAck::SeqBegin) => {
+                self.tags_index_ = 0usize;
+                self.state_ = MessageEncodeState::TagsElem;
+            }
+            (MessageEncodeState::TagsElem, EncodeAck::Value) => {
+                self.tags_index_ += 1usize;
+            }
+            (MessageEncodeState::TagsEnd, EncodeAck::FieldEnd) => {
+                self.cursor_ = 3usize;
+                self.state_ = MessageEncodeState::Fields;
+            }
+            (MessageEncodeState::KindActive, ack) => {
+                if let Some(child) = self.kind_gen_.as_mut() {
+                    child.ack(ack);
+                }
+            }
+            (MessageEncodeState::KindEnd, EncodeAck::FieldEnd) => {
+                self.cursor_ = MESSAGE_FIELD_COUNT;
+                self.state_ = MessageEncodeState::Fields;
+            }
+            (MessageEncodeState::End, EncodeAck::StructEnd) => {
+                self.state_ = MessageEncodeState::Done;
+            }
+            _ => {}
+        }
+    }
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 同步 / 异步驱动（自包含；异步写侧沿用基线 MaybeUninit 契约）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 解码驱动错误（测试本地）。
+#[derive(Debug)]
+enum DecodeFailure {
+    Machine(MpMessageDecodeError),
+    /// 设备错误：测试只把它转成 `expect` 的 Debug 输出，字段本身不再单独读取。
+    Io(#[allow(dead_code)] std::io::Error),
+    Contract,
+}
+
+/// 1 字节输出窗口同步编码。
+fn encode_sync_bytes_(message: &Message) -> Result<Vec<u8>, MpEncodeError> {
+    let mut generator = MessageGen::new_(message);
+    let mut state = MpEncodeState::new();
+    let mut machine = MpMessageEncoder::new(&mut generator, &mut state);
+    let mut out = Vec::new();
+    let mut window = [0u8; 1usize];
+    loop {
+        match machine.feed(&mut window) {
+            Ok(EncodeMachineStatus::Progress { written, .. }) => {
+                out.extend_from_slice(&window[..written]);
+            }
+            Ok(EncodeMachineStatus::Success { written, .. }) => {
+                out.extend_from_slice(&window[..written]);
+                return Ok(out);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// 1 字节输入窗口同步解码（`BufReader` capacity = 1）。
+///
+/// EOF 视为 token 层截断：按驱动语义合成
+/// `MpMessageDecodeKind::Token(UnexpectedEof)`，偏移为已消费字节数。
+fn decode_sync_bytes_(bytes: &[u8]) -> Result<Message, DecodeFailure> {
+    let mut parser = MessageParser::new_();
+    let mut state = MpDecodeState::new();
+    let mut reader = BufReader::with_capacity(1usize, bytes);
+    let mut consumed = 0usize;
+    let outcome: Result<(), DecodeFailure> = {
+        let mut machine = MpMessageDecoder::new(&mut parser, &mut state);
+        loop {
+            let window = reader.fill_buf().map_err(DecodeFailure::Io)?;
+            if window.is_empty() {
+                break Err(DecodeFailure::Machine(MpMessageDecodeError::new(
+                    MpMessageDecodeKind::Token(MpDecodeKind::UnexpectedEof),
+                    0usize,
+                    consumed,
+                )));
+            }
+            match machine.feed(window) {
+                Ok(DecodeMachineStatus::Progress { read, .. }) => {
+                    if read > window.len() {
+                        break Err(DecodeFailure::Contract);
+                    }
+                    reader.consume(read);
+                    consumed += read;
+                    if read == 0usize {
+                        break Err(DecodeFailure::Contract);
+                    }
+                }
+                Ok(DecodeMachineStatus::Success { read, .. }) => {
+                    if read > window.len() {
+                        break Err(DecodeFailure::Contract);
+                    }
+                    reader.consume(read);
+                    break Ok(());
+                }
+                Err(error) => {
+                    let read = error.read();
+                    if read > window.len() {
+                        break Err(DecodeFailure::Contract);
+                    }
+                    reader.consume(read);
+                    break Err(DecodeFailure::Machine(error));
+                }
+            }
+        }
+    };
+    outcome?;
+    parser.finish().map_err(|_| DecodeFailure::Contract)
+}
+
+/// 真实异步编码（1 字节 demand 的 `SliceBuffWrite`）。
+fn encode_async_bytes_(message: &Message) -> Result<Vec<u8>, String> {
+    let mut generator = MessageGen::new_(message);
+    let mut state = MpEncodeState::new();
+    let mut buf = [0u8; 512usize];
+    let mut writer = SliceBuffWrite::new(&mut buf[..]);
+    let sum = block_on_(encode_async_machine_(
+        &mut generator,
+        &mut state,
+        &mut writer,
+        NonCancellableToken::new(),
+    ))?;
+    Ok(buf[..sum].to_vec())
+}
+
+/// 真实异步解码（1 字节 demand 的 `SliceBuffRead`）。
+fn decode_async_bytes_(bytes: &[u8]) -> Result<Message, String> {
+    let mut parser = MessageParser::new_();
+    let mut state = MpDecodeState::new();
+    let mut reader = SliceBuffRead::new(bytes);
+    block_on_(decode_async_machine_(
+        &mut parser,
+        &mut state,
+        &mut reader,
+        NonCancellableToken::new(),
+    ))?;
+    parser.finish().map_err(|_| String::from("协议未完成"))
+}
+
+async fn encode_async_machine_<'v, W, C>(
+    generator: &mut MessageGen<'v>,
+    state: &mut MpEncodeState<'v>,
+    writer: &mut W,
+    cancel: C,
+) -> Result<usize, String>
+where
+    W: TrBuffWrite<u8>,
+    C: TrCancellationToken,
+    <W as TrBuffTryWrite<u8>>::Err: fmt::Display,
+{
+    let mut machine = MpMessageEncoder::new(generator, state);
+    let mut st = machine
+        .status()
+        .map_err(|error| format!("编码状态机错误：{error}"))?;
+    loop {
+        if let Some(needed) = st.needed_count() {
+            let cap = match needed {
+                0usize => 1usize,
+                needed => needed.min(1usize),
+            };
+            let demand = Demand::no_more_than(cap);
+            let mut x = writer
+                .write_async(&demand)
+                .may_cancel_with(cancel.child_token())
+                .await;
+            if let Some(segm) = x.as_mut().pick_left() {
+                'segm_loop: while let Some(dst_segm) = segm.first_segm_mut() {
+                    let mut buff = dst_segm.into_manual_commit();
+                    // 沿用基线 driver 的异步编码写入方式：输出缓冲是
+                    // `MaybeUninit<u8>`，状态机按「写入后立即提交有效前缀」的契约
+                    // 填充，因此这里把未初始化区视作可写字节切片。该 unsafe 块
+                    // 来自基线 driver，不是本次新增。
+                    let tx = unsafe {
+                        let p = &mut buff.deref_mut()[0] as *mut MaybeUninit<u8> as *mut u8;
+                        &mut *slice_from_raw_parts_mut(p, buff.len())
+                    };
+                    match machine.feed(tx) {
+                        Ok(next) => {
+                            st = next;
+                            let _ = unsafe { buff.commit_unchecked(st.written_count()) };
+                            if st.total_consumed().is_some() {
+                                break 'segm_loop;
+                            }
+                        }
+                        Err(error) => {
+                            let written = error.written();
+                            if written > buff.len() {
+                                let _ = unsafe { buff.commit_unchecked(0usize) };
+                                return Err(String::from("异步编码窗口契约失败"));
+                            }
+                            let _ = unsafe { buff.commit_unchecked(written) };
+                            return Err(format!("异步编码失败：{error}"));
+                        }
+                    }
+                }
+            }
+            if let Some(error) = x.pick_right()
+                && error.err_tag().should_terminate()
+            {
+                return Err(format!("异步编码设备错误：{error:?}"));
+            }
+        }
+        if let Some(consumed) = st.total_consumed() {
+            return Ok(consumed);
+        }
+    }
+}
+
+async fn decode_async_machine_<R, C>(
+    parser: &mut MessageParser,
+    state: &mut MpDecodeState,
+    reader: &mut R,
+    cancel: C,
+) -> Result<(), String>
+where
+    R: TrBuffRead<u8>,
+    C: TrCancellationToken,
+    <R as TrBuffTryRead<u8>>::Err: fmt::Display,
+{
+    let mut machine = MpMessageDecoder::new(parser, state);
+    let mut st = machine
+        .status()
+        .map_err(|error| format!("解码状态机错误：{error}"))?;
+    'drive: loop {
+        if matches!(st, DecodeMachineStatus::Success { .. }) {
+            return Ok(());
+        }
+        let demand = Demand::no_more_than(1usize);
+        let mut x = reader
+            .read_async(&demand)
+            .may_cancel_with(cancel.child_token())
+            .await;
+        if let Some(segm) = x.as_mut().pick_left() {
+            let mut fed = 0usize;
+            let mut consumed = 0usize;
+            while let Some(piece) = segm.first_segm_ref() {
+                let manual = piece.into_manual_commit();
+                let piece_len = manual.len();
+                match machine.feed(&manual[..]) {
+                    Ok(next) => {
+                        st = next;
+                        let read = st.read_count();
+                        if read > piece_len {
+                            let _ = manual.commit(0usize);
+                            break 'drive Err(String::from("异步解码窗口契约失败"));
+                        }
+                        let _ = manual.commit(read);
+                        fed += piece_len;
+                        consumed += read;
+                        if !matches!(st, DecodeMachineStatus::Progress { .. }) {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let read = error.read();
+                        if read > piece_len {
+                            let _ = manual.commit(0usize);
+                            break 'drive Err(String::from("异步解码窗口契约失败"));
+                        }
+                        let _ = manual.commit(read);
+                        break 'drive Err(format!("异步解码失败：{error}"));
+                    }
+                }
+            }
+            if fed > 0usize
+                && consumed == 0usize
+                && matches!(st, DecodeMachineStatus::Progress { .. })
+            {
+                break 'drive Err(String::from("异步解码窗口契约失败"));
+            }
+        }
+        if let Some(error) = x.pick_right()
+            && error.err_tag().should_terminate()
+            && matches!(st, DecodeMachineStatus::Progress { .. })
+        {
+            break 'drive Err(format!("异步解码设备错误：{error:?}"));
+        }
+    }
+}
+
+fn block_on_<F>(fut: F) -> F::Output
+where
+    F: core::future::Future,
+{
+    let mut fut = core::pin::pin!(fut);
+    let waker = core::task::Waker::noop();
+    let mut cx = core::task::Context::from_waker(waker);
+    for _ in 0usize..16384usize {
+        if let core::task::Poll::Ready(output) = fut.as_mut().poll(&mut cx) {
+            return output;
+        }
+    }
+    panic!("future 在 16384 次轮询内仍未就绪");
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 测试样本与 wire 期望
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 16 元素 tags 样本：触发 array16 多字节头（`0xdc`+2B），覆盖头状态跨 feed。
+fn sample_tags16_() -> Message {
+    Message {
+        id_: 5u64,
+        title_: AbsString::from("t"),
+        tags_: (0u32..16u32)
+            .map(|index| AbsString::from(format!("t{index}").as_str()))
+            .collect(),
+        kind_: Kind::Num(0u64),
+    }
+}
+
+/// `Kind::Unit` 样本：`Message { id: 1, title: "hi", tags: ["a","b"], Unit }`。
+fn sample_unit_() -> Message {
+    Message {
+        id_: 1u64,
+        title_: AbsString::from("hi"),
+        tags_: vec![AbsString::from("a"), AbsString::from("b")],
+        kind_: Kind::Unit,
+    }
+}
+
+/// `Kind::Num` 样本：`Message { id: 7, title: "", tags: [], Num(42) }`。
+fn sample_num_() -> Message {
+    Message {
+        id_: 7u64,
+        title_: AbsString::from(""),
+        tags_: Vec::new(),
+        kind_: Kind::Num(42u64),
+    }
+}
+
+/// `Kind::Unit` 样本的期望 wire 字节。
+fn wire_unit_() -> Vec<u8> {
+    let mut bytes = vec![0x84u8];
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[0], MESSAGE_TAG_WIDTH));
+    bytes.extend(u64_bytes_(1u64));
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[1], MESSAGE_TAG_WIDTH));
+    bytes.extend(str_bytes_("hi"));
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[2], MESSAGE_TAG_WIDTH));
+    bytes.push(0x92u8);
+    bytes.extend(str_bytes_("a"));
+    bytes.extend(str_bytes_("b"));
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[3], MESSAGE_TAG_WIDTH));
+    bytes.push(0x92u8);
+    bytes.extend(tag_bytes_(KIND_TAGS[0], KIND_TAG_WIDTH));
+    bytes.push(0xc0u8);
+    bytes
+}
+
+/// `Kind::Num` 样本的期望 wire 字节。
+fn wire_num_() -> Vec<u8> {
+    let mut bytes = vec![0x84u8];
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[0], MESSAGE_TAG_WIDTH));
+    bytes.extend(u64_bytes_(7u64));
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[1], MESSAGE_TAG_WIDTH));
+    bytes.extend(str_bytes_(""));
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[2], MESSAGE_TAG_WIDTH));
+    bytes.push(0x90u8);
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[3], MESSAGE_TAG_WIDTH));
+    bytes.push(0x92u8);
+    bytes.extend(tag_bytes_(KIND_TAGS[1], KIND_TAG_WIDTH));
+    bytes.extend(u64_bytes_(42u64));
+    bytes
+}
+
+/// 16 元素 tags 样本的期望 wire 字节（含 array16 头）。
+fn wire_tags16_() -> Vec<u8> {
+    let mut bytes = vec![0x84u8];
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[0], MESSAGE_TAG_WIDTH));
+    bytes.extend(u64_bytes_(5u64));
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[1], MESSAGE_TAG_WIDTH));
+    bytes.extend(str_bytes_("t"));
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[2], MESSAGE_TAG_WIDTH));
+    bytes.extend_from_slice(&[0xdcu8, 0x00u8, 0x10u8]);
+    for index in 0u32..16u32 {
+        bytes.extend(str_bytes_(format!("t{index}").as_str()));
+    }
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[3], MESSAGE_TAG_WIDTH));
+    bytes.push(0x92u8);
+    bytes.extend(tag_bytes_(KIND_TAGS[1], KIND_TAG_WIDTH));
+    bytes.extend(u64_bytes_(0u64));
+    bytes
+}
+
+/// 构造「到 kind 字段 union 头」的字节前缀（用于未知 variant 错误用例）。
+fn prefix_until_kind_union_() -> Vec<u8> {
+    let mut bytes = vec![0x84u8];
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[0], MESSAGE_TAG_WIDTH));
+    bytes.extend(u64_bytes_(1u64));
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[1], MESSAGE_TAG_WIDTH));
+    bytes.extend(str_bytes_(""));
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[2], MESSAGE_TAG_WIDTH));
+    bytes.push(0x90u8);
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[3], MESSAGE_TAG_WIDTH));
+    bytes.push(0x92u8);
+    bytes
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 测试
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 验证 1 字节窗口的同步编码 → 同步解码往返。
+/// Verify one-byte-window sync encode then sync decode round-trip.
+///
+/// - 目标 / Goal：产品机在 1 字节输出窗口下写出完整 MP wire，在 1 字节输入
+///   窗口（`BufReader` capacity = 1）下解回同一用户类型。
+///   / The encoders writes the full MP wire through a 1-byte output window and the
+///   decoder reads it back through a 1-byte input window (`BufReader` capacity 1).
+/// - 手段 / Method：对 Unit / Num 两个样本分别编码、解码。
+///   / Encode and decode both the Unit and Num samples.
+/// - 判定 / Criteria：两个样本的同步编码字节等于手写 wire；解码输出等于样本。
+///   / The sync bytes equal the hand-written wire and the decoded output equals the
+///   sample.
+#[test]
+fn sync_one_byte_window_roundtrip_() {
+    for (sample, expected_wire) in [
+        (sample_unit_(), wire_unit_()),
+        (sample_num_(), wire_num_()),
+        (sample_tags16_(), wire_tags16_()),
+    ] {
+        let bytes = encode_sync_bytes_(&sample).expect("同步编码不应失败");
+        assert_eq!(bytes, expected_wire);
+        let decoded = decode_sync_bytes_(&bytes).expect("同步解码不应失败");
+        assert_eq!(decoded, sample);
+    }
+}
+
+/// 验证真实异步编解码与同步完全一致。
+/// Verify real async encode/decode matches the sync path exactly.
+///
+/// - 目标 / Goal：同一产品机在 `abs_buff` 异步设备（1 字节 demand）下产出与
+///   同步一致的字节和输出。
+///   / The same product machines produce identical bytes and output on `abs_buff`
+///   devices with a 1-byte demand.
+/// - 手段 / Method：先取同步字节，再用异步编码生成字节、用异步解码解析。
+///   / Take the sync bytes, then run async encode and async decode.
+/// - 判定 / Criteria：异步编码字节 == 同步编码字节；异步解码输出 == 同步输出。
+///   / Async encode bytes equal sync bytes and async decode output equals sync
+///   output.
+#[test]
+fn async_matches_sync_() {
+    for sample in [sample_unit_(), sample_num_(), sample_tags16_()] {
+        let sync_bytes = encode_sync_bytes_(&sample).expect("同步编码不应失败");
+        let async_bytes = encode_async_bytes_(&sample).expect("异步编码不应失败");
+        assert_eq!(async_bytes, sync_bytes);
+        let sync_decoded = decode_sync_bytes_(&sync_bytes).expect("同步解码不应失败");
+        let async_decoded = decode_async_bytes_(&sync_bytes).expect("异步解码不应失败");
+        assert_eq!(async_decoded, sync_decoded);
+        assert_eq!(async_decoded, sample);
+    }
+}
+
+/// 验证 wire 结构的逐字节断言。
+/// Verify the wire structure byte-for-byte.
+///
+/// - 目标 / Goal：`Message` 是 map(4) 头 `0x84` + 4 个 u16 tag（`0xcd`+2B）；
+///   `kind` 是 union `0x92` + u32 variant tag（`0xce`+4B）+ payload
+///   （Unit 为 `0xc0`，Num 为 u64）；`tags` 是 array 头 + str 头。
+///   / `Message` is a map(4) header `0x84` plus four u16 tags (`0xcd`+2B), the
+///   `kind` union is `0x92` plus a u32 variant tag (`0xce`+4B) and payload
+///   (`0xc0` for Unit, u64 for Num), and `tags` is an array header plus str heads.
+/// - 手段 / Method：对两个样本分别取同步编码结果。
+///   / Take the sync encoding of both samples.
+/// - 判定 / Criteria：与手写 wire 逐字节相等（含 tag 值、头、payload）。
+///   / They equal the hand-written wire byte-for-byte (tags, headers, payload).
+#[test]
+fn wire_exact_bytes_() {
+    assert_eq!(
+        encode_sync_bytes_(&sample_unit_()).expect("同步编码不应失败"),
+        wire_unit_()
+    );
+    assert_eq!(
+        encode_sync_bytes_(&sample_num_()).expect("同步编码不应失败"),
+        wire_num_()
+    );
+    assert_eq!(
+        encode_sync_bytes_(&sample_tags16_()).expect("同步编码不应失败"),
+        wire_tags16_()
+    );
+}
+
+/// 验证未知字段 tag 的错误类别与绝对偏移。
+/// Verify the unknown field tag error kind and absolute offset.
+///
+/// - 目标 / Goal：map 头后的未知 u16 tag 由 parser 报 `UnknownField`，产品机给出
+///   绝对偏移（map 头 1 字节 + tag 3 字节 = 4）。
+///   / An unknown u16 tag after the map header yields `UnknownField` and the
+///   product machine reports the absolute offset (1 header byte + 3 tag bytes = 4).
+/// - 手段 / Method：构造 `[0x84, 0xcd, 0x11, 0x22]`（tag 值动态选未知值）并解码。
+///   / Build `[0x84, 0xcd, ...]` with a dynamically chosen unknown tag and decode.
+/// - 判定 / Criteria：错误种类为 `Message(UnknownField)`，`sum() == 4`。
+///   / The kind is `Message(UnknownField)` and `sum() == 4`.
+#[test]
+fn error_unknown_field_() {
+    let unknown_tag = (0u32..=0xffffu32)
+        .find(|tag| !MESSAGE_TAGS.contains(tag))
+        .expect("u16 值域内一定存在未知字段 tag");
+    let mut bytes = vec![0x84u8];
+    bytes.extend(tag_bytes_(unknown_tag, MESSAGE_TAG_WIDTH));
+    match decode_sync_bytes_(&bytes) {
+        Err(DecodeFailure::Machine(error)) => {
+            assert_eq!(
+                error.kind(),
+                MpMessageDecodeKind::Message(TrMessageError::UnknownField)
+            );
+            assert_eq!(error.sum(), 4usize);
+        }
+        other => panic!("期望 UnknownField，实际 {other:?}"),
+    }
+}
+
+/// 验证未知 variant tag 的错误类别与绝对偏移。
+/// Verify the unknown variant tag error kind and absolute offset.
+///
+/// - 目标 / Goal：union 里的未知 u32 variant tag 由子机报 `UnknownVariant`，
+///   父机原样上抛，绝对偏移为 tag 结束处（22）。
+///   / An unknown u32 variant tag in the union yields `UnknownVariant` via the
+///   child, propagated by the parent, with absolute offset 22 (end of the tag).
+/// - 手段 / Method：构造到 `kind` union 头的完整前缀 + 未知 u32 tag。
+///   / Build the full prefix up to the kind union header plus an unknown u32 tag.
+/// - 判定 / Criteria：错误种类为 `Message(UnknownVariant)`，`sum() == 22`。
+///   / The kind is `Message(UnknownVariant)` and `sum() == 22`.
+#[test]
+fn error_unknown_variant_() {
+    let unknown_tag = (0u32..)
+        .find(|tag| !KIND_TAGS.contains(tag))
+        .expect("存在未知 variant tag");
+    let mut bytes = prefix_until_kind_union_();
+    bytes.extend(tag_bytes_(unknown_tag, KIND_TAG_WIDTH));
+    match decode_sync_bytes_(&bytes) {
+        Err(DecodeFailure::Machine(error)) => {
+            assert_eq!(
+                error.kind(),
+                MpMessageDecodeKind::Message(TrMessageError::UnknownVariant)
+            );
+            assert_eq!(error.sum(), 22usize);
+        }
+        other => panic!("期望 UnknownVariant，实际 {other:?}"),
+    }
+}
+
+/// 验证字段 tag 宽度 marker 错误。
+/// Verify the wrong field-tag width marker error.
+///
+/// - 目标 / Goal：u16 key 位置写入 u32 marker（`0xce`）时，token 层在 marker 处
+///   报 `Token(InvalidTag)`，绝对偏移 1。
+///   / Writing a u32 marker (`0xce`) where a u16 key marker is expected yields
+///   `Token(InvalidTag)` at the marker, absolute offset 1.
+/// - 手段 / Method：把合法 Unit wire 的第 2 字节（首个字段 tag marker）改成 `0xce`。
+///   / Replace the second byte (first field tag marker) of the valid Unit wire with
+///   `0xce`.
+/// - 判定 / Criteria：错误种类为 `Token(InvalidTag)`，`sum() == 1`。
+///   / The kind is `Token(InvalidTag)` and `sum() == 1`.
+#[test]
+fn error_field_tag_width_marker_() {
+    let mut bytes = wire_unit_();
+    bytes[1] = 0xceu8;
+    match decode_sync_bytes_(&bytes) {
+        Err(DecodeFailure::Machine(error)) => {
+            assert_eq!(
+                error.kind(),
+                MpMessageDecodeKind::Token(MpDecodeKind::InvalidTag)
+            );
+            assert_eq!(error.sum(), 1usize);
+        }
+        other => panic!("期望 InvalidTag，实际 {other:?}"),
+    }
+}
+
+/// 验证截断输入的错误定位。
+/// Verify the truncated-input error location.
+///
+/// - 目标 / Goal：输入在字段 tag 中间结束时，驱动按 token 层截断语义报
+///   `Token(UnexpectedEof)`，偏移为已消费字节数（3）。
+///   / When input ends in the middle of a field tag, the driver reports
+///   `Token(UnexpectedEof)` with offset equal to the consumed bytes (3).
+/// - 手段 / Method：构造 `[0x84, 0xcd, 0x00]`（map 头 + tag marker + 1 个 tag 字节）。
+///   / Build `[0x84, 0xcd, 0x00]` (map header + tag marker + one tag byte).
+/// - 判定 / Criteria：错误种类为 `Token(UnexpectedEof)`，`read() == 0`、
+///   `sum() == 3`。
+///   / The kind is `Token(UnexpectedEof)`, `read() == 0` and `sum() == 3`.
+#[test]
+fn error_truncated_() {
+    let bytes = [0x84u8, 0xcdu8, 0x00u8];
+    match decode_sync_bytes_(&bytes) {
+        Err(DecodeFailure::Machine(error)) => {
+            assert_eq!(
+                error.kind(),
+                MpMessageDecodeKind::Token(MpDecodeKind::UnexpectedEof)
+            );
+            assert_eq!(error.read(), 0usize);
+            assert_eq!(error.sum(), 3usize);
+        }
+        other => panic!("期望 UnexpectedEof，实际 {other:?}"),
+    }
+}

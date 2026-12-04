@@ -11,7 +11,9 @@
 //! * [`en::U64Encoder`]、[`en::StrEncoder`]、[`en::BytesEncoder`]、
 //!   [`en::VecU64Encoder`]；
 //! * [`de::U64Decoder`]、[`de::StrDecoder`]、[`de::BorrowingStrDecoder`]、
-//!   [`de::BytesDecoder`]、[`de::VecU64Decoder`]。
+//!   [`de::BytesDecoder`]、[`de::VecU64Decoder`]；
+//! * [`message`]：复合层（消息层）产品机，基于 `abs_denco::message` 的
+//!   parser/generator trait 与事件/动作原语。
 
 #![no_std]
 
@@ -26,5 +28,6 @@ mod tag_;
 
 pub mod de;
 pub mod en;
+pub mod message;
 
 pub use error_::{MpDecodeError, MpDecodeKind, MpEncodeError, MpEncodeKind};

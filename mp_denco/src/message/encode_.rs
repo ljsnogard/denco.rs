@@ -1,0 +1,396 @@
+//! MP 复合层编码产品机：把 `abs_denco::message::TrMessageEncoder` 的动作写成
+//! MP 字节。
+//!
+//! generator 逐条产生 [`EncodeAction`]（真实 cursor/状态机，不预生成计划）；
+//! 产品机把动作翻译成 MP 字节写入调用方窗口，并在动作完成后用 [`EncodeAck`]
+//! 回报，驱动 generator 推进。
+//!
+//! MP token 层按 [`ValueRef`] 变体选择叶子编码（`U64`/`String`/`Bytes`/`Null`），
+//! 因此 `EncodeAction` 里的 `kind` 仅作为协议声明，不影响 MP wire。
+
+use abs_denco::{
+    en::{EncodeMachineStatus, TrEncodeError, TrEncodeMachine, TrEncoder},
+    message::{EncodeAck, EncodeAction, FieldRef, TagWidth, TrMessageEncoder, ValueRef},
+};
+
+use crate::{
+    MpEncodeError,
+    en::{BytesEncoder, StrEncoder, U64Encoder},
+};
+
+/// 单个 token writer 的推进结果（`written_` 相对本次写入切片）。
+enum EncodeTokenStatus {
+    Progress { written_: usize, needed_: usize },
+    Done { written_: usize },
+}
+
+fn array_header_(count: usize) -> ([u8; 5usize], usize) {
+    if count <= 0x0fusize {
+        ([0x90u8 | count as u8, 0u8, 0u8, 0u8, 0u8], 1usize)
+    } else if count <= u16::MAX as usize {
+        let bytes = (count as u16).to_be_bytes();
+        ([0xdcu8, bytes[0], bytes[1], 0u8, 0u8], 3usize)
+    } else {
+        let bytes = (count as u32).to_be_bytes();
+        ([0xddu8, bytes[0], bytes[1], bytes[2], bytes[3]], 5usize)
+    }
+}
+
+fn map_header_(count: usize) -> ([u8; 5usize], usize) {
+    if count <= 0x0fusize {
+        ([0x80u8 | count as u8, 0u8, 0u8, 0u8, 0u8], 1usize)
+    } else if count <= u16::MAX as usize {
+        let bytes = (count as u16).to_be_bytes();
+        ([0xdeu8, bytes[0], bytes[1], 0u8, 0u8], 3usize)
+    } else {
+        let bytes = (count as u32).to_be_bytes();
+        ([0xdfu8, bytes[0], bytes[1], bytes[2], bytes[3]], 5usize)
+    }
+}
+
+fn tag_bytes_(tag: u32, width: TagWidth) -> ([u8; 5usize], usize) {
+    match width {
+        TagWidth::U16 => {
+            let bytes = (tag as u16).to_be_bytes();
+            ([0xcdu8, bytes[0], bytes[1], 0u8, 0u8], 3usize)
+        }
+        TagWidth::U32 => {
+            let bytes = tag.to_be_bytes();
+            ([0xceu8, bytes[0], bytes[1], bytes[2], bytes[3]], 5usize)
+        }
+    }
+}
+
+/// 固定字节 token 的跨 feed 写入器（容器头 / key / variant tag）。
+struct BytesWriter {
+    bytes_: [u8; 5usize],
+    len_: usize,
+    pos_: usize,
+}
+
+impl BytesWriter {
+    fn new_(bytes: [u8; 5usize], len: usize) -> Self {
+        BytesWriter {
+            bytes_: bytes,
+            len_: len,
+            pos_: 0usize,
+        }
+    }
+
+    fn feed_(&mut self, tx: &mut [u8]) -> EncodeTokenStatus {
+        if self.pos_ == self.len_ {
+            return EncodeTokenStatus::Done { written_: 0usize };
+        }
+        if tx.is_empty() {
+            return EncodeTokenStatus::Progress {
+                written_: 0usize,
+                needed_: self.len_ - self.pos_,
+            };
+        }
+        let take = (self.len_ - self.pos_).min(tx.len());
+        tx[..take].copy_from_slice(&self.bytes_[self.pos_..self.pos_ + take]);
+        self.pos_ += take;
+        if self.pos_ == self.len_ {
+            EncodeTokenStatus::Done { written_: take }
+        } else {
+            EncodeTokenStatus::Progress {
+                written_: take,
+                needed_: self.len_ - self.pos_,
+            }
+        }
+    }
+}
+
+/// 叶子编码器：按 `ValueRef` 变体选择 MP 编码。
+enum LeafEncoder<'v> {
+    U64(U64Encoder),
+    Str(StrEncoder<'v>),
+    Bytes(BytesEncoder<'v>),
+    Nil { pos_: usize },
+}
+
+impl<'v> LeafEncoder<'v> {
+    fn new_(value: ValueRef<'v>) -> Self {
+        match value {
+            ValueRef::U64(value) => LeafEncoder::U64(U64Encoder::new(value)),
+            ValueRef::String(value) => LeafEncoder::Str(StrEncoder::new(value)),
+            ValueRef::Bytes(value) => LeafEncoder::Bytes(BytesEncoder::new(value)),
+            ValueRef::Null => LeafEncoder::Nil { pos_: 0usize },
+        }
+    }
+
+    fn feed_(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, MpEncodeError> {
+        match self {
+            LeafEncoder::U64(encoder) => encoder.machine().feed(tx),
+            LeafEncoder::Str(encoder) => encoder.machine().feed(tx),
+            LeafEncoder::Bytes(encoder) => encoder.machine().feed(tx),
+            LeafEncoder::Nil { pos_ } => {
+                if *pos_ == 0usize {
+                    if tx.is_empty() {
+                        return Ok(EncodeMachineStatus::Progress {
+                            written: 0usize,
+                            needed: 1usize,
+                        });
+                    }
+                    tx[0] = 0xc0u8;
+                    *pos_ = 1usize;
+                    return Ok(EncodeMachineStatus::Success {
+                        written: 1usize,
+                        sum: 1usize,
+                    });
+                }
+                Ok(EncodeMachineStatus::Success {
+                    written: 0usize,
+                    sum: 1usize,
+                })
+            }
+        }
+    }
+}
+
+/// `WriteField` 的 writer：先写字段 key，再写叶子值。
+struct FieldWriter<'v> {
+    head_: BytesWriter,
+    tail_: LeafEncoder<'v>,
+    head_done_: bool,
+}
+
+impl<'v> FieldWriter<'v> {
+    fn new_(field: FieldRef, key_width: TagWidth, value: ValueRef<'v>) -> Self {
+        let (bytes, len) = tag_bytes_(field.tag, key_width);
+        FieldWriter {
+            head_: BytesWriter::new_(bytes, len),
+            tail_: LeafEncoder::new_(value),
+            head_done_: false,
+        }
+    }
+
+    fn feed_(&mut self, tx: &mut [u8]) -> Result<EncodeTokenStatus, MpEncodeError> {
+        let mut written = 0usize;
+        if !self.head_done_ {
+            match self.head_.feed_(&mut tx[written..]) {
+                EncodeTokenStatus::Progress {
+                    written_: head_written,
+                    needed_: needed,
+                } => {
+                    return Ok(EncodeTokenStatus::Progress {
+                        written_: head_written,
+                        needed_: needed,
+                    });
+                }
+                EncodeTokenStatus::Done {
+                    written_: head_written,
+                } => {
+                    written += head_written;
+                    self.head_done_ = true;
+                }
+            }
+        }
+        match self.tail_.feed_(&mut tx[written..]) {
+            Ok(EncodeMachineStatus::Progress {
+                written: tail_written,
+                needed,
+            }) => Ok(EncodeTokenStatus::Progress {
+                written_: written + tail_written,
+                needed_: needed,
+            }),
+            Ok(EncodeMachineStatus::Success {
+                written: tail_written,
+                ..
+            }) => Ok(EncodeTokenStatus::Done {
+                written_: written + tail_written,
+            }),
+            Err(error) => {
+                let err_written = written + error.written();
+                Err(MpEncodeError::new_(error.kind(), err_written, err_written))
+            }
+        }
+    }
+}
+
+/// 单个编码动作对应的 writer。
+enum ActionWriter<'v> {
+    Bytes(BytesWriter),
+    Leaf(LeafEncoder<'v>),
+    Field(FieldWriter<'v>),
+    Noop,
+}
+
+impl<'v> ActionWriter<'v> {
+    fn feed_(&mut self, tx: &mut [u8]) -> Result<EncodeTokenStatus, MpEncodeError> {
+        match self {
+            ActionWriter::Bytes(writer) => Ok(writer.feed_(tx)),
+            ActionWriter::Leaf(encoder) => match encoder.feed_(tx) {
+                Ok(EncodeMachineStatus::Progress { written, needed }) => {
+                    Ok(EncodeTokenStatus::Progress {
+                        written_: written,
+                        needed_: needed,
+                    })
+                }
+                Ok(EncodeMachineStatus::Success { written, .. }) => {
+                    Ok(EncodeTokenStatus::Done { written_: written })
+                }
+                Err(error) => Err(error),
+            },
+            ActionWriter::Field(writer) => writer.feed_(tx),
+            ActionWriter::Noop => Ok(EncodeTokenStatus::Done { written_: 0usize }),
+        }
+    }
+}
+
+/// 把一个动作映射为 writer 与完成后应回报的 ack；`Done` 没有 writer，返回 `None`。
+fn make_writer_<'v>(action: EncodeAction<'v>) -> Option<(ActionWriter<'v>, EncodeAck)> {
+    match action {
+        EncodeAction::WriteStructBegin { count, .. } => {
+            let (bytes, len) = map_header_(count);
+            Some((
+                ActionWriter::Bytes(BytesWriter::new_(bytes, len)),
+                EncodeAck::StructBegin,
+            ))
+        }
+        EncodeAction::WriteStructEnd => Some((ActionWriter::Noop, EncodeAck::StructEnd)),
+        EncodeAction::WriteSeqBegin { count } => {
+            let (bytes, len) = array_header_(count);
+            Some((
+                ActionWriter::Bytes(BytesWriter::new_(bytes, len)),
+                EncodeAck::SeqBegin,
+            ))
+        }
+        EncodeAction::WriteSeqEnd => Some((ActionWriter::Noop, EncodeAck::SeqEnd)),
+        EncodeAction::WriteVariantTag { tag, width, .. } => {
+            // MP 只使用 tag/width；`name` 供 JSON 等文本格式使用。
+            let (bytes, len) = tag_bytes_(tag, width);
+            Some((
+                ActionWriter::Bytes(BytesWriter::new_(bytes, len)),
+                EncodeAck::VariantTag,
+            ))
+        }
+        EncodeAction::WriteFieldBegin { field, key_width } => {
+            let (bytes, len) = tag_bytes_(field.tag, key_width);
+            Some((
+                ActionWriter::Bytes(BytesWriter::new_(bytes, len)),
+                EncodeAck::FieldBegin,
+            ))
+        }
+        EncodeAction::WriteFieldEnd => Some((ActionWriter::Noop, EncodeAck::FieldEnd)),
+        EncodeAction::WriteField {
+            field,
+            key_width,
+            value,
+            ..
+        } => Some((
+            ActionWriter::Field(FieldWriter::new_(field, key_width, value)),
+            EncodeAck::Field,
+        )),
+        EncodeAction::WriteValue { value, .. } => Some((
+            ActionWriter::Leaf(LeafEncoder::new_(value)),
+            EncodeAck::Value,
+        )),
+        EncodeAction::Done => None,
+    }
+}
+
+/// MP 消息层编码状态：活跃 writer 与累计写出量。
+///
+/// # Examples
+///
+/// ```
+/// use mp_denco::message::MpEncodeState;
+///
+/// let state = MpEncodeState::new();
+/// let default_state = MpEncodeState::default();
+/// // 两者都是空状态，可直接交给 `MpMessageEncoder::new` 使用。
+/// let _ = (state, default_state);
+/// ```
+pub struct MpEncodeState<'v> {
+    active_: Option<(ActionWriter<'v>, EncodeAck)>,
+    total_: usize,
+}
+
+impl<'v> MpEncodeState<'v> {
+    /// 创建一个空的编码状态。
+    pub fn new() -> Self {
+        MpEncodeState {
+            active_: None,
+            total_: 0usize,
+        }
+    }
+}
+
+impl Default for MpEncodeState<'_> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 泛型化的 MP 编码产品机：generator 引用 + token 层状态。
+///
+/// 产品机是唯一知道窗口与累计写出量的层；`G` 只产生语义动作并接收 ack。
+pub struct MpMessageEncoder<'a, 'v, G: TrMessageEncoder<'v>> {
+    generator_: &'a mut G,
+    state_: &'a mut MpEncodeState<'v>,
+}
+
+impl<'a, 'v, G: TrMessageEncoder<'v>> MpMessageEncoder<'a, 'v, G> {
+    /// 用 generator 与编码状态构造产品机。
+    pub fn new(generator: &'a mut G, state: &'a mut MpEncodeState<'v>) -> Self {
+        MpMessageEncoder {
+            generator_: generator,
+            state_: state,
+        }
+    }
+}
+
+impl<'v, G: TrMessageEncoder<'v>> TrEncodeMachine for MpMessageEncoder<'_, 'v, G> {
+    type Error = MpEncodeError;
+
+    fn feed(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, Self::Error> {
+        let generator_ = &mut *self.generator_;
+        let state_ = &mut *self.state_;
+        let mut written = 0usize;
+        loop {
+            if state_.active_.is_some() {
+                let status = match state_.active_.as_mut() {
+                    Some((writer, _)) => writer.feed_(&mut tx[written..]),
+                    None => continue,
+                };
+                match status {
+                    Ok(EncodeTokenStatus::Progress {
+                        written_: token_written,
+                        needed_: needed,
+                    }) => {
+                        written += token_written;
+                        state_.total_ += written;
+                        return Ok(EncodeMachineStatus::Progress { written, needed });
+                    }
+                    Ok(EncodeTokenStatus::Done {
+                        written_: token_written,
+                    }) => {
+                        written += token_written;
+                        let Some((_, ack)) = state_.active_.take() else {
+                            continue;
+                        };
+                        generator_.ack(ack);
+                        continue;
+                    }
+                    Err(error) => {
+                        let absolute_written = written + error.written();
+                        return Err(MpEncodeError::new_(
+                            error.kind(),
+                            absolute_written,
+                            state_.total_ + absolute_written,
+                        ));
+                    }
+                }
+            }
+            let Some((writer, ack)) = make_writer_(generator_.next()) else {
+                state_.total_ += written;
+                return Ok(EncodeMachineStatus::Success {
+                    written,
+                    sum: state_.total_,
+                });
+            };
+            state_.active_ = Some((writer, ack));
+        }
+    }
+}

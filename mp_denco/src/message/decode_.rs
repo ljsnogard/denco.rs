@@ -1,0 +1,842 @@
+//! MP 复合层解码产品机：把 MP token 层与 `abs_denco::message::TrMessageDecoder`
+//! 组装起来。
+//!
+//! 产品机是唯一知道窗口与累计偏移的层：它把 MP 字节解析成语义 token 喂给
+//! parser，把 parser 返回的 [`DecodeAction`] 翻译成下一次 token 读取，并在错误处
+//! 附加绝对偏移。parser 只看到 [`TokenEvent`]，事件里的 `ValueRef` 借用本模块
+//! 的 scratch 槽，只在本次 `on_event` 内有效。
+
+use alloc::{alloc::Global, vec::Vec};
+
+use abs_denco::{
+    de::{DecodeMachineStatus, TrDecodeError, TrDecodeMachine, TrDecoder},
+    message::{
+        DecodeAction, FieldKey, TagWidth, TokenEvent, TokenKind, TrMessageDecoder, TrMessageError,
+        ValueRef,
+    },
+};
+use abs_str::String;
+
+use crate::{
+    MpDecodeError, MpDecodeKind,
+    de::{BytesDecoder, StrDecoder, U64Decoder},
+};
+
+use super::error_::{MpMessageDecodeError, MpMessageDecodeKind};
+
+/// 容器头解码结果。
+enum HeaderStatus {
+    Progress { read_: usize, needed_: usize },
+    Done { read_: usize, count_: usize },
+}
+
+/// 容器头种类：struct 用 map 头，seq/array 用 array 头。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContainerKind {
+    Array,
+    Map,
+}
+
+/// 跨 feed 的容器头解码器。
+///
+/// MP 的 `map16/32`、`array16/32` 头是多字节的；1 字节窗口下必须把「已读 tag、
+/// 已读长度前缀」保存在状态里，不能每次 `feed` 重新开始。
+struct ContainerHeaderDec {
+    kind_: ContainerKind,
+    /// 0 = 等 tag；2/4 = 等对应宽度的长度字节。
+    stage_: u8,
+    pos_: usize,
+    buf_: [u8; 4usize],
+}
+
+impl ContainerHeaderDec {
+    fn new_(kind: ContainerKind) -> Self {
+        ContainerHeaderDec {
+            kind_: kind,
+            stage_: 0u8,
+            pos_: 0usize,
+            buf_: [0u8; 4usize],
+        }
+    }
+
+    fn feed_(&mut self, rx: &[u8]) -> Result<HeaderStatus, MpDecodeError> {
+        let mut read = 0usize;
+        loop {
+            if self.stage_ == 0u8 {
+                let Some(&tag) = rx.get(read) else {
+                    return Ok(HeaderStatus::Progress {
+                        read_: read,
+                        needed_: 1usize,
+                    });
+                };
+                read += 1usize;
+                match (self.kind_, tag) {
+                    (ContainerKind::Array, 0x90u8..=0x9fu8) => {
+                        return Ok(HeaderStatus::Done {
+                            read_: read,
+                            count_: (tag & 0x0fu8) as usize,
+                        });
+                    }
+                    (ContainerKind::Map, 0x80u8..=0x8fu8) => {
+                        return Ok(HeaderStatus::Done {
+                            read_: read,
+                            count_: (tag & 0x0fu8) as usize,
+                        });
+                    }
+                    (ContainerKind::Array, 0xdcu8) | (ContainerKind::Map, 0xdeu8) => {
+                        self.stage_ = 2u8;
+                    }
+                    (ContainerKind::Array, 0xddu8) | (ContainerKind::Map, 0xdfu8) => {
+                        self.stage_ = 4u8;
+                    }
+                    _ => {
+                        return Err(MpDecodeError::new_(
+                            MpDecodeKind::InvalidTag,
+                            read - 1usize,
+                            0usize,
+                        ));
+                    }
+                }
+            } else {
+                let width = self.stage_ as usize;
+                while read < rx.len() && self.pos_ < width {
+                    self.buf_[self.pos_] = rx[read];
+                    self.pos_ += 1usize;
+                    read += 1usize;
+                }
+                if self.pos_ < width {
+                    return Ok(HeaderStatus::Progress {
+                        read_: read,
+                        needed_: width - self.pos_,
+                    });
+                }
+                let count = if width == 2usize {
+                    u16::from_be_bytes([self.buf_[0], self.buf_[1]]) as usize
+                } else {
+                    u32::from_be_bytes(self.buf_) as usize
+                };
+                return Ok(HeaderStatus::Done {
+                    read_: read,
+                    count_: count,
+                });
+            }
+        }
+    }
+}
+
+/// tag 解码结果。
+enum TagStatus {
+    Progress { read_: usize, needed_: usize },
+    Done { read_: usize, tag_: u32 },
+}
+
+/// 跨 feed 的固定宽度 tag 解码器（u16 `0xcd`+2B / u32 `0xce`+4B）。
+struct TagDec {
+    width_: TagWidth,
+    marker_done_: bool,
+    pos_: usize,
+    buf_: [u8; 4usize],
+}
+
+impl TagDec {
+    fn new_(width: TagWidth) -> Self {
+        TagDec {
+            width_: width,
+            marker_done_: false,
+            pos_: 0usize,
+            buf_: [0u8; 4usize],
+        }
+    }
+
+    fn feed_(&mut self, rx: &[u8]) -> Result<TagStatus, MpDecodeError> {
+        let mut read = 0usize;
+        let expected = match self.width_ {
+            TagWidth::U16 => 0xcdu8,
+            TagWidth::U32 => 0xceu8,
+        };
+        if !self.marker_done_ {
+            let Some(&marker) = rx.first() else {
+                return Ok(TagStatus::Progress {
+                    read_: 0usize,
+                    needed_: 1usize,
+                });
+            };
+            if marker != expected {
+                return Err(MpDecodeError::new_(
+                    MpDecodeKind::InvalidTag,
+                    0usize,
+                    0usize,
+                ));
+            }
+            self.marker_done_ = true;
+            read = 1usize;
+        }
+        let width = self.width_.bytes();
+        while read < rx.len() && self.pos_ < width {
+            self.buf_[self.pos_] = rx[read];
+            self.pos_ += 1usize;
+            read += 1usize;
+        }
+        if self.pos_ < width {
+            return Ok(TagStatus::Progress {
+                read_: read,
+                needed_: width - self.pos_,
+            });
+        }
+        let tag = if width == 2usize {
+            u16::from_be_bytes([self.buf_[0], self.buf_[1]]) as u32
+        } else {
+            u32::from_be_bytes(self.buf_)
+        };
+        Ok(TagStatus::Done {
+            read_: read,
+            tag_: tag,
+        })
+    }
+}
+
+/// 跨 feed 的叶子解码器（复用 mp_denco 的 owned leaf codec）。
+enum LeafDecoder {
+    U64(U64Decoder),
+    Str(StrDecoder<Global>),
+    Bytes(BytesDecoder<Global>),
+}
+
+/// 叶子解码输出（owned；先落 scratch 再借出 `ValueRef`）。
+enum LeafOutput {
+    U64(u64),
+    Str(String<Global>),
+    Bytes(Vec<u8>),
+}
+
+impl LeafDecoder {
+    /// 按语义种类创建叶子解码器。`Unit` 不走这里（直接读 nil）。
+    fn new_for_(kind: TokenKind) -> Option<Self> {
+        match kind {
+            TokenKind::U64 => Some(LeafDecoder::U64(U64Decoder::new())),
+            TokenKind::String => Some(LeafDecoder::Str(StrDecoder::new())),
+            TokenKind::Bytes => Some(LeafDecoder::Bytes(BytesDecoder::new())),
+            TokenKind::Unit => None,
+        }
+    }
+
+    fn feed_(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, MpDecodeError> {
+        match self {
+            LeafDecoder::U64(decoder) => decoder.machine().feed(rx),
+            LeafDecoder::Str(decoder) => decoder.machine().feed(rx),
+            LeafDecoder::Bytes(decoder) => decoder.machine().feed(rx),
+        }
+    }
+
+    /// 取出解码输出；状态未完成时返回 `None`（防御路径）。
+    fn take_output_(self) -> Option<LeafOutput> {
+        match self {
+            LeafDecoder::U64(decoder) => decoder.try_into_output().ok().map(LeafOutput::U64),
+            LeafDecoder::Str(decoder) => decoder.try_into_output().ok().map(LeafOutput::Str),
+            LeafDecoder::Bytes(decoder) => decoder.try_into_output().ok().map(LeafOutput::Bytes),
+        }
+    }
+}
+
+/// 容器帧：记录声明的数量与已收条目数。
+enum ContainerFrame {
+    Seq {
+        count_: usize,
+        entries_: usize,
+    },
+    Struct {
+        count_: usize,
+        entries_: usize,
+        key_width_: TagWidth,
+    },
+}
+
+/// 叶子值落槽位置：让 `ValueRef::String/Bytes` 借用产品机自有的 scratch。
+enum ScratchValue {
+    Empty,
+    Str(String<Global>),
+    Bytes(Vec<u8>),
+}
+
+/// MP 消息层解码状态：容器栈、跨 feed 的 token 解码器、scratch 与累计偏移。
+///
+/// 该类型只保存 token 层状态，不感知用户类型；一个状态实例可配合一个 parser
+/// 使用（`MpMessageDecoder::new`）。
+///
+/// # Examples
+///
+/// ```
+/// use mp_denco::message::MpDecodeState;
+///
+/// let state = MpDecodeState::new();
+/// let default_state = MpDecodeState::default();
+/// // 两者都是空状态，可直接交给 `MpMessageDecoder::new` 使用。
+/// let _ = (state, default_state);
+/// ```
+pub struct MpDecodeState {
+    stack_: Vec<ContainerFrame>,
+    /// 未读完的多字节容器头（map16/32、array16/32）。
+    active_header_: Option<ContainerHeaderDec>,
+    /// 未读完的固定宽度 tag。
+    active_tag_: Option<TagDec>,
+    /// 当前 tag 是字段 key（true）还是 variant tag（false）。
+    tag_is_field_: bool,
+    /// 活跃叶子解码器。
+    active_value_: Option<LeafDecoder>,
+    /// `ValueRef` 借用的临时槽（owned 输出；只在本次 `on_event` 内借出）。
+    scratch_: ScratchValue,
+    /// 自解码开始累计消费的字节数。
+    total_: usize,
+    /// 当前动作；`None` 表示尚未取首个动作。
+    action_: Option<DecodeAction>,
+}
+
+impl MpDecodeState {
+    /// 创建一个空的解码状态。
+    pub fn new() -> Self {
+        MpDecodeState {
+            stack_: Vec::new(),
+            active_header_: None,
+            active_tag_: None,
+            tag_is_field_: false,
+            active_value_: None,
+            scratch_: ScratchValue::Empty,
+            total_: 0usize,
+            action_: None,
+        }
+    }
+}
+
+impl Default for MpDecodeState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 泛型化的 MP 解码产品机：token 层状态 + parser 引用。
+///
+/// 产品机是唯一知道窗口与累计偏移的层；`P` 只看到语义 token 与动作。成功时
+/// 产品机不直接产出用户类型：调用方需在机器释放后调用 `parser.finish()` 取回
+/// 输出。
+pub struct MpMessageDecoder<'a, P: TrMessageDecoder> {
+    parser_: &'a mut P,
+    state_: &'a mut MpDecodeState,
+}
+
+impl<'a, P: TrMessageDecoder> MpMessageDecoder<'a, P> {
+    /// 用 parser 与解码状态构造产品机。
+    ///
+    /// 构造时会把 `parser.start()` 记入状态作为首个动作。
+    pub fn new(parser: &'a mut P, state: &'a mut MpDecodeState) -> Self {
+        if state.action_.is_none() {
+            state.action_ = Some(parser.start());
+        }
+        MpMessageDecoder {
+            parser_: parser,
+            state_: state,
+        }
+    }
+}
+
+impl<P: TrMessageDecoder> TrDecodeMachine for MpMessageDecoder<'_, P> {
+    type Error = MpMessageDecodeError;
+
+    fn feed(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
+        let parser_ = &mut *self.parser_;
+        let state_ = &mut *self.state_;
+        feed_impl_(parser_, state_, rx)
+    }
+}
+
+/// 解析器语义错误 → 消息层错误（绝对偏移 = 累计 + 本次已消费）。
+fn message_error_(
+    state_: &MpDecodeState,
+    error: TrMessageError,
+    read: usize,
+) -> MpMessageDecodeError {
+    MpMessageDecodeError::new(
+        MpMessageDecodeKind::Message(error),
+        read,
+        state_.total_ + read,
+    )
+}
+
+/// token 层错误 → 消息层错误（token 内 `read` 相对本次 feed 末尾做 rebase）。
+fn token_error_(state_: &MpDecodeState, error: MpDecodeError, read: usize) -> MpMessageDecodeError {
+    MpMessageDecodeError::new(
+        MpMessageDecodeKind::Token(error.kind()),
+        error.read(),
+        0usize,
+    )
+    .rebase_(read, state_.total_ + read)
+}
+
+/// 合成一个 token 层错误（用于 nil payload 字节不合法等语法位置）。
+fn synthetic_token_error_(
+    state_: &MpDecodeState,
+    kind: MpDecodeKind,
+    read: usize,
+) -> MpMessageDecodeError {
+    MpMessageDecodeError::new(MpMessageDecodeKind::Token(kind), read, state_.total_ + read)
+}
+
+fn progress_(state_: &mut MpDecodeState, read: usize, needed: usize) -> DecodeMachineStatus {
+    state_.total_ += read;
+    DecodeMachineStatus::Progress { read, needed }
+}
+
+fn parent_is_seq_(state_: &MpDecodeState) -> bool {
+    matches!(state_.stack_.last(), Some(ContainerFrame::Seq { .. }))
+}
+
+fn consume_element_(state_: &mut MpDecodeState) {
+    if let Some(ContainerFrame::Seq { entries_, .. }) = state_.stack_.last_mut() {
+        *entries_ += 1usize;
+    }
+}
+
+fn consume_key_(state_: &mut MpDecodeState) {
+    if let Some(ContainerFrame::Struct { entries_, .. }) = state_.stack_.last_mut() {
+        *entries_ += 1usize;
+    }
+}
+
+/// 把 scratch 借出为 `ValueRef`；`Empty` 只作为防御回退（正常路径不会命中）。
+fn scratch_ref_(state_: &MpDecodeState) -> ValueRef<'_> {
+    match &state_.scratch_ {
+        ScratchValue::Str(text) => ValueRef::String(text),
+        ScratchValue::Bytes(bytes) => ValueRef::Bytes(bytes),
+        ScratchValue::Empty => ValueRef::Null,
+    }
+}
+
+/// 把不借用状态的事件发给 parser，并记录返回动作。
+fn emit_<P: TrMessageDecoder>(
+    parser_: &mut P,
+    state_: &mut MpDecodeState,
+    event: TokenEvent<'_>,
+    read: usize,
+) -> Result<(), MpMessageDecodeError> {
+    let total_before = state_.total_;
+    let outcome = parser_.on_event(event);
+    let action = match outcome {
+        Ok(action) => action,
+        Err(error) => {
+            return Err(MpMessageDecodeError::new(
+                MpMessageDecodeKind::Message(error),
+                read,
+                total_before + read,
+            ));
+        }
+    };
+    state_.action_ = Some(action);
+    Ok(())
+}
+
+fn feed_impl_<P: TrMessageDecoder>(
+    parser_: &mut P,
+    state_: &mut MpDecodeState,
+    rx: &[u8],
+) -> Result<DecodeMachineStatus, MpMessageDecodeError> {
+    let mut read = 0usize;
+    loop {
+        let action = match state_.action_ {
+            Some(action) => action,
+            None => {
+                let action = parser_.start();
+                state_.action_ = Some(action);
+                action
+            }
+        };
+        // 1) 活跃叶子：先把它跨 feed 推进到完成，再发 Value 事件。
+        if state_.active_value_.is_some() {
+            let status = match state_.active_value_.as_mut() {
+                Some(decoder) => decoder.feed_(&rx[read..]),
+                None => continue,
+            };
+            match status {
+                Ok(DecodeMachineStatus::Progress {
+                    read: value_read,
+                    needed,
+                }) => {
+                    read += value_read;
+                    return Ok(progress_(state_, read, needed));
+                }
+                Ok(DecodeMachineStatus::Success {
+                    read: value_read, ..
+                }) => {
+                    read += value_read;
+                    let Some(decoder) = state_.active_value_.take() else {
+                        continue;
+                    };
+                    let Some(output) = decoder.take_output_() else {
+                        return Err(synthetic_token_error_(
+                            state_,
+                            MpDecodeKind::InvalidTag,
+                            read,
+                        ));
+                    };
+                    consume_element_(state_);
+                    let total_before = state_.total_;
+                    let event = match output {
+                        LeafOutput::U64(value) => TokenEvent::Value {
+                            kind: TokenKind::U64,
+                            value: ValueRef::U64(value),
+                        },
+                        LeafOutput::Str(value) => {
+                            state_.scratch_ = ScratchValue::Str(value);
+                            TokenEvent::Value {
+                                kind: TokenKind::String,
+                                value: scratch_ref_(state_),
+                            }
+                        }
+                        LeafOutput::Bytes(value) => {
+                            state_.scratch_ = ScratchValue::Bytes(value);
+                            TokenEvent::Value {
+                                kind: TokenKind::Bytes,
+                                value: scratch_ref_(state_),
+                            }
+                        }
+                    };
+                    let outcome = parser_.on_event(event);
+                    let action = match outcome {
+                        Ok(action) => action,
+                        Err(error) => {
+                            return Err(MpMessageDecodeError::new(
+                                MpMessageDecodeKind::Message(error),
+                                read,
+                                total_before + read,
+                            ));
+                        }
+                    };
+                    state_.action_ = Some(action);
+                    continue;
+                }
+                Err(error) => {
+                    return Err(token_error_(state_, error, read));
+                }
+            }
+        }
+        // 2) 活跃固定宽度 tag：完成时发 FieldKey 或 VariantTag。
+        if state_.active_tag_.is_some() {
+            let status = match state_.active_tag_.as_mut() {
+                Some(decoder) => decoder.feed_(&rx[read..]),
+                None => continue,
+            };
+            match status {
+                Ok(TagStatus::Progress {
+                    read_: tag_read,
+                    needed_: needed,
+                }) => {
+                    read += tag_read;
+                    return Ok(progress_(state_, read, needed));
+                }
+                Ok(TagStatus::Done {
+                    read_: tag_read,
+                    tag_: tag,
+                }) => {
+                    read += tag_read;
+                    state_.active_tag_ = None;
+                    let is_field = state_.tag_is_field_;
+                    if is_field {
+                        consume_key_(state_);
+                    } else {
+                        consume_element_(state_);
+                    }
+                    let event = if is_field {
+                        TokenEvent::FieldKey(FieldKey::Tag(tag))
+                    } else {
+                        TokenEvent::VariantTag(tag)
+                    };
+                    emit_(parser_, state_, event, read)?;
+                    continue;
+                }
+                Err(error) => {
+                    return Err(token_error_(state_, error, read));
+                }
+            }
+        }
+        // 3) 动作派发。
+        match action {
+            DecodeAction::NeedStructBegin { key_width } => {
+                let mut decoder = match state_.active_header_.take() {
+                    Some(decoder) => decoder,
+                    None => ContainerHeaderDec::new_(ContainerKind::Map),
+                };
+                match decoder.feed_(&rx[read..]) {
+                    Ok(HeaderStatus::Progress {
+                        read_: header_read,
+                        needed_: needed,
+                    }) => {
+                        state_.active_header_ = Some(decoder);
+                        read += header_read;
+                        return Ok(progress_(state_, read, needed));
+                    }
+                    Ok(HeaderStatus::Done {
+                        read_: header_read,
+                        count_: count,
+                    }) => {
+                        read += header_read;
+                        if parent_is_seq_(state_) {
+                            consume_element_(state_);
+                        }
+                        state_.stack_.push(ContainerFrame::Struct {
+                            count_: count,
+                            entries_: 0usize,
+                            key_width_: key_width,
+                        });
+                        emit_(
+                            parser_,
+                            state_,
+                            TokenEvent::StructBegin { count: Some(count) },
+                            read,
+                        )?;
+                    }
+                    Err(error) => {
+                        return Err(token_error_(state_, error, read));
+                    }
+                }
+            }
+            DecodeAction::NeedSeqBegin => {
+                let mut decoder = match state_.active_header_.take() {
+                    Some(decoder) => decoder,
+                    None => ContainerHeaderDec::new_(ContainerKind::Array),
+                };
+                match decoder.feed_(&rx[read..]) {
+                    Ok(HeaderStatus::Progress {
+                        read_: header_read,
+                        needed_: needed,
+                    }) => {
+                        state_.active_header_ = Some(decoder);
+                        read += header_read;
+                        return Ok(progress_(state_, read, needed));
+                    }
+                    Ok(HeaderStatus::Done {
+                        read_: header_read,
+                        count_: count,
+                    }) => {
+                        read += header_read;
+                        if parent_is_seq_(state_) {
+                            consume_element_(state_);
+                        }
+                        state_.stack_.push(ContainerFrame::Seq {
+                            count_: count,
+                            entries_: 0usize,
+                        });
+                        emit_(
+                            parser_,
+                            state_,
+                            TokenEvent::SeqBegin { count: Some(count) },
+                            read,
+                        )?;
+                    }
+                    Err(error) => {
+                        return Err(token_error_(state_, error, read));
+                    }
+                }
+            }
+            DecodeAction::NeedVariantTag { tag_width } => {
+                if state_.active_tag_.is_none() {
+                    state_.tag_is_field_ = false;
+                    state_.active_tag_ = Some(TagDec::new_(tag_width));
+                }
+            }
+            DecodeAction::NeedFieldOrEnd => {
+                if state_.active_tag_.is_none() {
+                    // MP 无 end tag：当前 struct 的 count 已用尽时合成 StructEnd。
+                    let exhausted = matches!(
+                        state_.stack_.last(),
+                        Some(ContainerFrame::Struct { count_, entries_, .. }) if entries_ >= count_
+                    );
+                    if exhausted {
+                        let Some(frame) = state_.stack_.pop() else {
+                            return Err(message_error_(
+                                state_,
+                                TrMessageError::UnexpectedToken,
+                                read,
+                            ));
+                        };
+                        let ContainerFrame::Struct { .. } = frame else {
+                            return Err(message_error_(
+                                state_,
+                                TrMessageError::UnexpectedToken,
+                                read,
+                            ));
+                        };
+                        emit_(parser_, state_, TokenEvent::StructEnd, read)?;
+                        continue;
+                    }
+                    let key_width = match state_.stack_.last() {
+                        Some(ContainerFrame::Struct { key_width_, .. }) => *key_width_,
+                        _ => {
+                            return Err(message_error_(
+                                state_,
+                                TrMessageError::UnexpectedToken,
+                                read,
+                            ));
+                        }
+                    };
+                    state_.tag_is_field_ = true;
+                    state_.active_tag_ = Some(TagDec::new_(key_width));
+                }
+            }
+            DecodeAction::NeedElemOrEnd { kind } => {
+                // MP 有 count 头：Seq 帧 entries < count 时读元素，用尽时合成 SeqEnd。
+                let (count, entries) = match state_.stack_.last() {
+                    Some(ContainerFrame::Seq { count_, entries_ }) => (*count_, *entries_),
+                    _ => {
+                        return Err(message_error_(
+                            state_,
+                            TrMessageError::UnexpectedToken,
+                            read,
+                        ));
+                    }
+                };
+                if entries >= count {
+                    let Some(frame) = state_.stack_.pop() else {
+                        return Err(message_error_(
+                            state_,
+                            TrMessageError::UnexpectedToken,
+                            read,
+                        ));
+                    };
+                    let ContainerFrame::Seq { count_, entries_ } = frame else {
+                        return Err(message_error_(
+                            state_,
+                            TrMessageError::UnexpectedToken,
+                            read,
+                        ));
+                    };
+                    if count_ != entries_ {
+                        return Err(message_error_(state_, TrMessageError::CountMismatch, read));
+                    }
+                    emit_(parser_, state_, TokenEvent::SeqEnd, read)?;
+                } else if kind == TokenKind::Unit {
+                    // `Vec<Unit>` 不在当前子集；防御路径与 NeedValue{Unit} 相同。
+                    let Some(&tag) = rx.get(read) else {
+                        return Ok(progress_(state_, read, 1usize));
+                    };
+                    if tag != 0xc0u8 {
+                        return Err(synthetic_token_error_(
+                            state_,
+                            MpDecodeKind::InvalidTag,
+                            read,
+                        ));
+                    }
+                    read += 1usize;
+                    consume_element_(state_);
+                    emit_(
+                        parser_,
+                        state_,
+                        TokenEvent::Value {
+                            kind: TokenKind::Unit,
+                            value: ValueRef::Null,
+                        },
+                        read,
+                    )?;
+                } else {
+                    let Some(decoder) = LeafDecoder::new_for_(kind) else {
+                        return Err(message_error_(
+                            state_,
+                            TrMessageError::UnexpectedToken,
+                            read,
+                        ));
+                    };
+                    state_.active_value_ = Some(decoder);
+                }
+            }
+            DecodeAction::NeedValue { kind } => {
+                if kind == TokenKind::Unit {
+                    let Some(&tag) = rx.get(read) else {
+                        return Ok(progress_(state_, read, 1usize));
+                    };
+                    if tag != 0xc0u8 {
+                        return Err(synthetic_token_error_(
+                            state_,
+                            MpDecodeKind::InvalidTag,
+                            read,
+                        ));
+                    }
+                    read += 1usize;
+                    consume_element_(state_);
+                    emit_(
+                        parser_,
+                        state_,
+                        TokenEvent::Value {
+                            kind: TokenKind::Unit,
+                            value: ValueRef::Null,
+                        },
+                        read,
+                    )?;
+                } else {
+                    let Some(decoder) = LeafDecoder::new_for_(kind) else {
+                        return Err(message_error_(
+                            state_,
+                            TrMessageError::UnexpectedToken,
+                            read,
+                        ));
+                    };
+                    state_.active_value_ = Some(decoder);
+                }
+            }
+            DecodeAction::NeedStructEnd => {
+                let Some(frame) = state_.stack_.pop() else {
+                    return Err(message_error_(
+                        state_,
+                        TrMessageError::UnexpectedToken,
+                        read,
+                    ));
+                };
+                let ContainerFrame::Struct {
+                    count_, entries_, ..
+                } = frame
+                else {
+                    return Err(message_error_(
+                        state_,
+                        TrMessageError::UnexpectedToken,
+                        read,
+                    ));
+                };
+                if count_ != entries_ {
+                    return Err(message_error_(state_, TrMessageError::CountMismatch, read));
+                }
+                emit_(parser_, state_, TokenEvent::StructEnd, read)?;
+            }
+            DecodeAction::NeedSeqEnd => {
+                let Some(frame) = state_.stack_.pop() else {
+                    return Err(message_error_(
+                        state_,
+                        TrMessageError::UnexpectedToken,
+                        read,
+                    ));
+                };
+                let ContainerFrame::Seq { count_, entries_ } = frame else {
+                    return Err(message_error_(
+                        state_,
+                        TrMessageError::UnexpectedToken,
+                        read,
+                    ));
+                };
+                if count_ != entries_ {
+                    return Err(message_error_(state_, TrMessageError::CountMismatch, read));
+                }
+                emit_(parser_, state_, TokenEvent::SeqEnd, read)?;
+            }
+            DecodeAction::SkipValue => {
+                // v1 未实现：未知字段策略只支持 Error，token 层没有通用跳过能力。
+                return Err(message_error_(
+                    state_,
+                    TrMessageError::UnexpectedToken,
+                    read,
+                ));
+            }
+            DecodeAction::Done => {
+                state_.total_ += read;
+                return Ok(DecodeMachineStatus::Success {
+                    read,
+                    sum: state_.total_,
+                });
+            }
+        }
+    }
+}
