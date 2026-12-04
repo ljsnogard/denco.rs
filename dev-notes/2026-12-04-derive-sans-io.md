@@ -134,6 +134,8 @@ pub enum DecodeAction {
     NeedFieldOrEnd,
     // 已接受 field key，期望对应值。
     NeedValue { kind: TokenKind },
+    // 未知长度序列的元素位置：元素或 SeqEnd；由 token 层按 count/peek 派发。
+    NeedElemOrEnd { kind: TokenKind },
     // 只期望 StructEnd。保留给「parser 能确定不会再出现 key」的场景；第一版
     // 生成物不构造它，避免把重复/逆序 key 降级成 token 层错误。
     NeedStructEnd,
@@ -377,6 +379,10 @@ Fields + StructEnd ->
   支持：`Start -> StructBegin -> Fields -> StructEnd -> Done`，Required 为空即成功。
 - `SkipValue`：parser 对未知字段返回该动作；token 层解码/跳过一个值后回到
   `NeedFieldOrEnd`。第一版可先只实现 `Error`。
+- 字段级 `Vec<T>`（叶子元素）：parser **不记录 count**；进入元素状态后返回
+  `NeedElemOrEnd { kind }`，每次 `Value` 后回到同一状态，`SeqEnd` 后收字段。
+  MP 由 token 层 `entries == count` 合成 `SeqEnd`，JSON 由 peek `]`/`,` 派发。
+  固定 arity 的 tuple/union 仍用 `NeedSeqEnd`。
 
 ### 3.3 编码 generator 的生成
 
@@ -713,3 +719,5 @@ parser 宽度不一致」的运行时状态。
 8. 产品机与 `TrEncoder`/`TrDecoder` 对象/machine 的分工：字节级探针已确认
    「产品机作为 machine、encoder/decoder 持有 parser/state/config」的形状可行；
    剩余是公开类型路径与命名。
+9. `NeedElemOrEnd { kind }` 只覆盖 leaf 元素；`Vec<用户类型>` 与固定 arity 场景
+   （`NeedSeqEnd`）的析取形状待定。
