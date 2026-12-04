@@ -1,0 +1,325 @@
+# P2 前置设计：ElemKind、通用容器与 allocator
+
+> **当前结论**（2026-12-05 讨论）：
+>
+> 1. 序列元素形态用独立的 `ElemKind { Value(TokenKind), Struct{key_width}, Seq }`
+>    扩展 `DecodeAction::NeedElemOrEnd`，**不**往 `TokenKind` 加 `Mixed/Obj/Enum`；
+> 2. 通用 Map/Seq 只支持**带 Allocator 泛型参数**的标准库容器（`Vec<T,A>`、
+>    `BTreeMap<K,V,A>`、`HashMap<K,V,S,A>` 等）；
+> 3. `Option<用户类型>` 不需要新 trait：父机在字段位置调用子机 `start()`，把返回
+>    的 `NeedStructBegin{key_width}` / `NeedSeqBegin` 改写为对应的 `...OrNull`
+>    动作即可；元素位置才需要 `ElemKind` 的 `allow_null`（容器位置 null）；
+> 4. allocator 分两步：P2 假设具体 allocator 实现 `Default`，生成代码按用户声明
+>    的 `A` 参数化并用 `A::default()` 构造输出；P3 再由 decoder/arena 上下文
+>    提供 allocator 实例（arena 投影），不把用户的 `A` 静默替换成框架自有类型。
+
+## 1. ElemKind：序列元素形态扩展
+
+### 1.1 现有设计中最近的部分
+
+现有原语里与「元素位置析取」最接近的是两个东西：
+
+- `DecodeAction::NeedElemOrEnd { kind: TokenKind, allow_null: bool }`（主设计
+  §2.7、`2026-12-05-message-layer-public-api.md` §3）：未知长度序列的元素位置，
+  元素是**一个 leaf**（`TokenKind`），`allow_null` 支持 `Vec<Option<leaf>>` 的
+  显式 null；
+- `DecodeAction::NeedStructBeginOrNull { key_width }` /
+  `NeedSeqBeginOrNull`：**字段位置**的容器型 `Option<容器>` 析取（先探测格式
+  显式 null，再按 begin 继续）。
+
+两者都是「命名、有限、可由格式 lookahead 判定、无回溯」的析取动作，符合主设计
+§2.7 的约定。`ElemKind` 是这两者的**元素位置推广**：把「leaf / 显式 null /
+结束」扩展为「leaf / 嵌套容器 begin / 显式 null / 结束」。
+
+### 1.2 现有动作为什么不够
+
+`NeedElemOrEnd { kind: TokenKind, allow_null }` 能表达的信息只有：
+
+1. 元素是某个 **leaf** 类型（token 层直接解码该标量）；
+2. 元素位置是否接受显式 null（仅 leaf Option 语义）。
+
+对于 `Vec<Inner>`、`Vec<Kind>`（enum）、`Vec<Option<Inner>>`：
+
+- 元素是**嵌套用户类型**，wire 上是独立的 map / array 容器；token 层必须先读
+  容器头，并把 `StructBegin{count}` 或 `SeqBegin{count}` 事件交给 parser 的子机，
+  不是发一个 `Value`；
+- token 层不能从 `TokenKind` 推断该读 map 还是 array：这是 schema/子机形状的
+  信息。让 token 层知道 struct/enum 会违反「token 层只读格式、不参与 schema」
+  的分层；
+- 显式 null 的表示也不同：leaf Option 元素发 `Value{kind, ValueRef::Null}`
+  （kind 携带 T 的类型信息）；容器型 `Option<Inner>` 元素应发
+  `TokenEvent::Null`（无 kind，与字段位置的容器 Option 一致）。一个
+  `allow_null: bool` 无法同时表达两种 null 事件。
+
+因此现有动作**没有地方**携带「元素是嵌套容器、其 begin 形状是什么」的信息，
+只能新增动作或扩展动作载荷。
+
+### 1.3 为什么不给 `TokenKind` 加 `Mixed/Obj/Enum`
+
+- `TokenKind` 是**leaf 值**的语义种类，与 `ValueRef` 载荷一一对应（`NeedValue`
+  也用它）；容器不是 leaf，加了会破坏 1:1 对应，要么给 `ValueRef` 加容器
+  载荷（违背 ValueRef-only / 借用契约），要么出现永远不用的变体；
+- struct/enum 的区分对 token 层没有意义：token 层只需要知道读 map 头还是
+  array 头；这个形状由 parser 的子机 `start()` 给出，不需要编码进 leaf 种类；
+- 会污染 `NeedValue`、`Option` leaf 路径与 derive 的类型映射。
+
+### 1.4 推荐形状
+
+```rust
+/// 未知长度序列的元素形态（固定 arity 仍用 NeedSeqBegin/NeedSeqEnd）。
+pub enum ElemKind {
+    /// leaf 元素：token 层直接解码该标量。
+    Value(TokenKind),
+    /// 嵌套 struct：token 层按 layout 读 map 头（MP MapTag/MapName）或 array 头
+    /// （MP Array），push Struct 帧，发 StructBegin{count}。
+    Struct { key_width: TagWidth },
+    /// 嵌套序列 / enum union：读 array 头，push Seq 帧，发 SeqBegin{count}。
+    Seq,
+}
+
+pub enum DecodeAction {
+    // ... 其它动作不变 ...
+    NeedElemOrEnd { elem: ElemKind, allow_null: bool },
+}
+```
+
+`allow_null` 的语义按 `ElemKind` 分流（在文档/测试中明确）：
+
+| `elem` | 正常元素 | `allow_null` 时的显式 null | 容器结束 |
+|---|---|---|---|
+| `Value(kind)` | token 层解 `kind`，发 `Value{kind, 值}` | `Value{kind, Null}`（沿用旧语义） | 发 `SeqEnd` |
+| `Struct{key_width}` | 读容器头，发 `StructBegin{count}`，push struct 帧 | `TokenEvent::Null` | 发 `SeqEnd` |
+| `Seq` | 读容器头，发 `SeqBegin{count}`，push seq 帧 | `TokenEvent::Null` | 发 `SeqEnd` |
+
+- MP：`entries >= count` 合成 `SeqEnd`；显式 null 是 `0xc0`；容器头按 layout。
+- JSON：peek `]`/`,` 判结束；`null` 判显式 null；`{`/`[` 判 struct/seq begin；
+  `StructBegin{count: None}`。
+- 空序列：`SeqBegin{count:0}` 后立即 `SeqEnd`，沿用现有路径。
+
+### 1.5 parser / derive 侧如何产生 ElemKind
+
+元素类型的 schema 是静态的，derive 可以按 Rust 类型生成不同的元素处理：
+
+- `Vec<leaf>` / `Vec<Option<leaf>>`：`ElemKind::Value(kind)`，`allow_null` 对应
+  元素 Option（**向后兼容旧行为**，现有产品机测试可直接保留）；
+- `Vec<Inner>`：进入元素位置时先**惰性创建子机**并调用 `child.start()`，把返回
+  的 begin 动作映射为 `ElemKind`：
+  - `NeedStructBegin{key_width}` → `ElemKind::Struct{key_width}`；
+  - `NeedSeqBegin` → `ElemKind::Seq`（enum union / 嵌套 Vec）；
+  - 其它（防御）→ `UnexpectedToken`。
+  收到 `StructBegin`/`SeqBegin` 后路由给子机；子机 `Done` 时 `finish()` 取
+  `Output` 推入容器，再创建**下一个**子机并返回 `NeedElemOrEnd`。
+  子机类型是 RPIT opaque，父类型已对子机类型泛型；父机生成代码知道字段类型
+  路径，可以直接再调用 `<Inner>::denco_decoder(&config)` 重新构造，类型参数会被
+  统一为同一个 opaque 类型，**不需要工厂 trait、也不需要 dyn**。
+- `Vec<Option<Inner>>`：同样的 `ElemKind::{Struct,Seq}` + `allow_null = true`；
+  `TokenEvent::Null` 时推入 `None`，容器 begin 时交给子机。
+- `Vec<Vec<T>>` / `Vec<Option<Vec<T>>>`：`ElemKind::Seq` 但元素本身不是用户类型，
+  需要派生侧生成一个内联 seq 子状态机（或无用户的 `NeedSeqBegin` 组合）；
+  属 P2 后段，wire 原语先支持。
+- 固定 arity（tuple variant 的 payload）继续用 `NeedSeqBegin`/`NeedSeqEnd`，
+  不进 `ElemKind`。
+
+### 1.6 破坏面与迁移
+
+- `DecodeAction::NeedElemOrEnd` 的字段类型从 `TokenKind` 改为 `ElemKind`：
+  **breaking**（公共封闭枚举），需要团队确认（AGENTS.md §1）。
+- 需要同步：MP/JSON 产品机的 `NeedElemOrEnd` 分支、derive 的元素生成、
+  既有手写 parser 测试（`message_mp_`/`message_json_`/`scalar_*` 中构造
+  `NeedElemOrEnd{kind,..}` 的位置）。
+- `TokenKind`、`ValueRef`、`NeedValue` 不变；leaf 元素语义不变。
+- 备选方案：新增独立动作 `NeedElemBeginOrEnd { begin: BeginKind, allow_null }`，
+  保留 `NeedElemOrEnd` 给 leaf。缺点是元素位置出现两个名字相近的析取动作，
+  parser 需要按元素类型分派；若 lead 更偏好「不改旧动作」，可采用该方案，
+  `ElemKind` 的语义表不变。
+
+## 2. 通用 Map / Seq 的范围
+
+### 2.1 决策
+
+**只支持带 Allocator 泛型参数的标准库容器**（各容器均以 `A: Allocator` 参数化，
+`Global` 是默认值；不实现无法参数化 allocator 的容器/字符串）：
+
+| 类别 | 支持列表 | 建议 feature |
+|---|---|---|
+| 序列 | `Vec<T, A>`、`VecDeque<T, A>`、`LinkedList<T, A>`、`BinaryHeap<T, A>` | `alloc-collections` |
+| Map | `BTreeMap<K, V, A>`、`HashMap<K, V, S, A>` | `alloc-collections` / `std` |
+| Set | `BTreeSet<T, A>`、`HashSet<T, S, A>` | `alloc-collections` / `std` |
+| 包装 | `Box<T, A>`、`Rc<T, A>`、`Arc<T, A>` | `rc` / 无条件（Arc） |
+
+- `std::string::String` 没有 allocator 泛型参数，**不用**；字符串用
+  `abs_str::String<A>`（已有 allocator 三级约定）。
+- `Cow<'a, T>` 没有 allocator 参数，不列入 P2 容器表（如需要，作为独立
+  feature/适配讨论）。
+- 数组 `[T; N]`、切片 `&[T]` 没有 allocator 参数，不属本表（fixed arity 的
+  struct/tuple 已有自己的路径）。
+- `HashMap`/`HashSet` 需要 `std`（或等价的 hashbrown 依赖）与 `S: BuildHasher`；
+  allocator 参数来自 nightly `allocator_api`（项目已用它）。
+- `BinaryHeap` 的 wire 是数组；解码后可接受任意顺序，编码按堆内部迭代顺序写出，
+  **roundtrip 不保证元素顺序相等**（语义上是集合）；是否排序后写由后续策略定。
+
+### 2.2 Map 的 key 协议（独立于 ElemKind，需要单独决策）
+
+Seq/Set 可以只靠 `ElemKind` 解决；Map 还缺「任意 key 的读写动作」。现有的
+`NeedFieldOrEnd` + `FieldKey`（Name/Tag/Index）+ `WriteField{FieldRef}` 只适合
+**schema 的字段/variant**，不适合运行时任意 key：
+
+- `FieldRef.name` 是 `&'static str`，无法表示任意运行时字符串 key；
+- JSON 对象 key 只能是字符串；MP map key 可以是任意值；
+- 需要新的 entry 级析取（暂命名）：
+
+```rust
+DecodeAction::NeedEntryOrEnd { key: ElemKind, value: ElemKind }
+EncodeAction::WriteEntry { key: ValueRef<'v>, value: ValueRef<'v> } // 或 Begin/End 组合
+```
+
+方案取舍（P2 需拍板）：
+
+1. **受限 key**：只支持字符串 key（JSON object / MP MapName layout）与固定宽度
+   uint key（MP MapTag layout），复用现有 `FieldKey` 语义；
+   - 优点：动作面不扩大；
+   - 缺点：`FieldRef.name` 的 `&'static str` 限制仍在编码侧，仍需新的 key
+     写出动作；JSON 下整数 key 无法直接表达（需要转字符串，属策略）。
+2. **通用 key**：新增 `NeedEntryOrEnd` / `WriteEntry`，key/value 用 `ElemKind`
+   表达，JSON 侧限制 key 为字符串并做解析/格式化策略；MP 全支持。
+   - 优点：语义完整、与 `HashMap<K,V>` 对齐；
+   - 缺点：动作与产品机改动大，JSON key 类型策略（整数/枚举 key 转字符串）
+     需要额外约定。
+
+推荐顺序：**P2a 先做 Seq/Set/包装容器**（只依赖 ElemKind/Value），
+**P2b 再做 Map**（决定 key 协议后再实现）。不要在 P2a 中承诺任意 Map。
+
+### 2.3 Set 的细节
+
+- wire 使用数组（与 seq 相同），解码元素用 `ElemKind`；
+- 重复元素：`HashSet`/`BTreeSet` 天然去重，但**是否把重复视为错误**需要策略
+  （建议：默认允许并保留集合语义，或按 `DuplicatePolicy`）；
+- 编码顺序不确定；`BTreeSet` 有序，`HashSet` 无序。
+
+## 3. `Option<用户类型>`：不需要新 trait
+
+### 3.1 修正此前判断
+
+此前交接文档说「derive 看不到子类型定义，无法区分 struct/enum，因此不支持
+`Option<用户类型>`」。这不准确：**序列化方向确实由宏生成信息**，而且解码方向
+也可以在运行时从子机取得形状，不需要 dyn、不需要 `Option<&dyn T>`、也不需要
+额外 shape trait。
+
+### 3.2 解码方案：从子机 `start()` 改写动作
+
+字段位置遇到 `Option<Inner>` 时，父机（生成代码）：
+
+1. 构造/取得子机 `child: C`（父类型已对 C 泛型，构造方式同嵌套字段）；
+2. 调用 `let begin = child.start();`，按返回值改写为析取动作：
+
+```rust
+let action = match child.start() {
+    DecodeAction::NeedStructBegin { key_width } =>
+        DecodeAction::NeedStructBeginOrNull { key_width },
+    DecodeAction::NeedSeqBegin => DecodeAction::NeedSeqBeginOrNull,
+    other => other, // 防御；正常用户类型只返回这两种 begin
+};
+```
+
+3. 返回该动作：token 层探测显式 null（MP nil / JSON null）→ 发
+   `TokenEvent::Null`；否则读容器头并发 `StructBegin`/`SeqBegin`；
+4. `TokenEvent::Null` → 槽写 `None`（子机可丢弃/留着不用），继续字段循环；
+   容器事件 → 路由给子机，子机 `Done` 后 `finish()` → 槽写 `Some(output)`。
+
+关键点：
+
+- `TrMessageDecoder::start(&self)` 是纯函数，调用一次取形状没有副作用；
+- 子机形状只影响**动作改写**，不影响 parser 自己的状态枚举；
+- `OptionRepr::Absent` 时字段缺席根本不进这条路径；`Null` 时该路径完整覆盖
+  `None` 与 `Some` 两种 wire；
+- 不需要新的公共 trait/关联 const，公共 API 面不变。
+
+编码方向没有形状问题：`None` 按 Absent 跳过或按 Null 写 `ValueRef::Null`；
+`Some` 时 `WriteFieldBegin` + 子 generator 动作 + `WriteFieldEnd`（generator 在
+入口处用 `Option<G>` 通过 `value.as_ref().map(|v| v.denco_encoder(config))` 构造）。
+
+### 3.3 残留限制
+
+- 元素位置 `Vec<Option<Inner>>`：除子机动作外还需要 §1 的 `ElemKind`
+  （容器位置 null 走 `TokenEvent::Null`），两者组合即可；
+- `Option<Option<T>>` 三态（`None` vs `Some(None)`）仍未定，不在 P2；
+- `Option<&dyn Trait>` 不是本项目的支持范围：derive 不做 trait object，
+  多态按 enum 建模。
+
+## 4. allocator 策略
+
+### 4.1 P2：假设具体 allocator 实现 `Default`
+
+用户已确认：混用多种具体 allocator 时，先假设这些 allocator 都实现 `Default`。
+因此 P2 的 owned 输出可以：
+
+- 字段类型是 `Vec<T, A>` / `String<A>` / `BTreeMap<K,V,A>` 时，解码构造
+  `A::default()` 的容器（`Vec::new_in(A::default())` 等），生成代码加约束
+  `A: Allocator + Default`；
+- 一个结构体可以混用多种具体 allocator（`Vec<u8, Global>`、
+  `Vec<u8, MyAlloc>`、`String<MyArenaHandle>`），各自 `Default` 构造；
+- 这与 v0.1 设计 §2.4 的「decoder 不调用 `A::default()`」相比是**P2 的临时
+  放宽**，原因是消息层目前还没有 allocator 上下文；P3 用 arena/上下文供给时
+  再收紧。
+
+### 4.2 泛型 `A: Allocator` 的用户类型：参数化，不替换
+
+问题：用户的类型是 `struct Foo<A: Allocator> { data: Vec<u8, A> }`，derive 生成
+的解码器应该产出什么类型？
+
+结论：**生成代码必须按用户声明的 `A` 参数化，输出原类型 `Foo<A>`**；不能把
+`A` 静默替换成框架自有的 allocator（例如 `Global`），否则类型身份不一致
+（`Foo<Global>` ≠ `Foo<MyA>`），也无法表达 arena 借用。
+
+P2 的做法：
+
+- derive 支持**仅 allocator 类泛型参数**的用户类型（其它泛型参数仍拒绝）：
+  把 `A: Allocator + Default` 转发到生成的 parser/generator 泛型参数与入口方法：
+  ```rust
+  impl<A: ::core::alloc::Allocator + ::core::default::Default> Foo<A> {
+      pub fn denco_decoder(
+          config: &MessageConfig,
+      ) -> impl TrMessageDecoder<Output = Foo<A>>;
+  }
+  ```
+  生成物内部用 `A::default()`（或从字段类型推导的 allocator）构造容器；
+- 用户可以选择具体实例：`Foo::<Global>::denco_decoder(...)`；
+- 框架可以提供**默认 allocator 类型别名**（如 `denco::alloc::DefaultAlloc =
+  Global`）方便书写，但别名只是选择，不是静默替换；
+- 多个 allocator 参数、混合 arena 句柄在 P3 由上下文/arena 投影处理
+  （类似 v0.1 归档设计里的 `TrAllocSource`：从 decoder 的 `&Arena` 取得
+  `&'a Arena` 作为容器 allocator）。届时的入口大致是
+  `denco_decoder_in(&'a Arena, config) -> impl TrMessageDecoder<Output = Foo<&'a Arena>>`，
+  或由 format wrapper 持有 arena 并用 `MpBorrowingDecoder<P, T>`。
+
+### 4.3 框架自己的 Allocator/arena？
+
+- **不新造一个 allocator trait**：直接用 `core::alloc::Allocator` 与标准库
+  `Allocator` 实现（`&A`/`&mut A` 的 blanket impl 已可用），避免重复抽象；
+- P3 的「框架自有 allocator/arena」体现为**allocator 实例的来源**：format
+  wrapper / decoder 上下文持有 arena，derive 入口接收 `&'a Arena`；
+  `A = &'a Arena` 直接满足 `A: Allocator`；
+- 是否需要 `denco` 自有 arena 类型（bump 等）放在独立的 allocator feature/crate，
+  不在 P2 决定；P2 只用 `Global` 与用户 allocator。
+
+## 5. 建议的落地顺序与待定项
+
+顺序：
+
+1. 确认 §1.6 的 `DecodeAction` breaking 方案（`ElemKind` 字段扩展 vs 新增动作）；
+2. P2a：`ElemKind` + MP/JSON 产品机 + derive 的 `Vec<leaf>`（兼容）与
+   `Vec<Inner>`/`Vec<Option<Inner>>`，覆盖 1 字节 sync/async；
+3. P2b：`Option<用户类型>` 字段（§3 方案）+ `Box/Rc/Arc` 包装；
+4. P2c：Seq/Set 容器（`VecDeque/LinkedList/BinaryHeap/BTreeSet/HashSet`）与
+   allocator 参数化；
+5. P2d：Map key 协议（§2.2）与 Map 容器；derive allocator 泛型用户类型；
+6. P3：arena/借用输出与 allocator 上下文（替换 P2 的 `Default` 假设）。
+
+待定：
+
+- Map key 协议选受限 key 还是通用 `NeedEntryOrEnd`/`WriteEntry`；
+- `ElemKind::Struct` 的 `key_width` 来源：子机 `TAG_WIDTH`（derive 可直接用
+  `<Inner as TrMessageDecoder>::TAG_WIDTH`，无需从 `start()` 返回值里取）；
+- `Vec<Vec<T>>` 的派生内联 seq 子机形态；
+- Set 重复元素策略；
+- 泛型用户类型除 allocator 外的参数（P5 再议）。

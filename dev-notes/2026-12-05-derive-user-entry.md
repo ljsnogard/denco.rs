@@ -372,9 +372,10 @@ opaque 类型，父机无法命名，因此改为：
   struct 字段、enum newtype payload、tuple 元素、struct variant 字段为另一个
   已派生用户类型（嵌套深度不限，已测两层与跨模块）。
 - 不支持（编译期明确报错或文档化）：
-  - `Option<用户类型>`：父机需要知道子机是 struct 还是 enum 才能选
-    `NeedStructBeginOrNull`/`NeedSeqBeginOrNull`，而 derive 看不到类型定义；
-    需要时给子类型包一层显式 newtype + 自定义入口，或等 P2/P3 的容器扩展；
+  - `Option<用户类型>`：**P2 可实现**——父机在字段位置调用子机 `start()`，把
+    返回的 begin 动作改写为 `NeedStructBeginOrNull`/`NeedSeqBeginOrNull` 即可
+    （见 `2026-12-05-p2-containers-and-allocator.md` §3）；当前版本尚未实现，
+    因此报错。`Vec<Option<Inner>>` 还需要 `ElemKind` 容器 null 扩展；
   - `Vec<用户类型>`（P2 `ElemKind`）；
   - tuple variant 元素为 `Vec`；
   - 泛型用户类型、tuple struct、union、字段数 > 64（seen 位图）。

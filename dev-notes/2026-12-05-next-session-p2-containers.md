@@ -2,7 +2,9 @@
 
 > **当前结论**：v0.2 的 P0/P1 与 derive 阶段 D（struct / enum / 嵌套）已落地并
 > 验证；下一步是 P2（通用容器与 allocator 投影）与旧单层 API 迁移。本文件是
-> 交接提示词，不是设计文档；设计结论以各设计文档为准。
+> 交接提示词，不是设计文档；P2 的前置设计已写入
+> `2026-12-05-p2-containers-and-allocator.md`（ElemKind / map-seq 范围 /
+> `Option<用户类型>` / allocator 策略），设计结论以该文件与各设计文档为准。
 
 ## 0. 仓库与基线
 
@@ -43,17 +45,19 @@
 
 设计前置（需要先定，再动手）：
 
-1. **`ElemKind` 扩展**（主设计 §2.7 已给方向）：`NeedElemOrEnd` 的 `kind` 目前
-   只表达 leaf。非 leaf 未知长度序列（`Vec<Inner>`、`Vec<Kind>`、
-   `Vec<Option<容器>>`）需要独立的 `ElemKind { Value(TokenKind), Struct, Seq,
-   Enum }`（不动 `TokenKind` 加入 `Mixed/Obj`）。这会 **breaking 修改
+1. **`ElemKind` 扩展**（详细方案见 `2026-12-05-p2-containers-and-allocator.md`
+   §1）：`NeedElemOrEnd` 的 `kind` 目前只表达 leaf。非 leaf 未知长度序列
+   （`Vec<Inner>`、`Vec<Kind>`、`Vec<Option<容器>>`）需要独立的
+   `ElemKind { Value(TokenKind), Struct{key_width}, Seq }`（不动 `TokenKind`
+   加入 `Mixed/Obj`）。这会 **breaking 修改
    `DecodeAction::NeedElemOrEnd`**，需要团队确认（AGENTS.md §1）。
 2. **通用 map/seq**：`BTreeMap`/`HashMap`/`BTreeSet`/`HashSet`/`VecDeque`/
    `LinkedList`/`BinaryHeap`/`Box`/`Rc`/`Arc`/`Cow` 的 key/value 形态与
    allocator 投影（`String<&A>`/`Vec<T,&A>`）；feature 门控与
    `alloc_denco`/`mp_denco`/`json_denco` 的依赖关系。
-3. **derive 容器支持**：`Vec<T, A>`、`Option<用户类型>`（需要形状提示，见 §4）、
-   map/set 字段的 schema 形态（key 类型映射、未知 key 策略）。
+3. **derive 容器支持**：`Vec<T, A>`、`Option<用户类型>`（方案已定，不需要形状
+   属性/新 trait，见新设计文档 §3）、map/set 字段的 schema 形态（key 类型映射、
+   未知 key 策略）。
 4. **allocator**：字段级 allocator 参数化、seed/context、混用多种 allocator 的
    类型级配置；与 P3 借用/arena 的边界。
 
@@ -70,11 +74,11 @@
 
 ## 4. 未决决策（下会话开头确认）
 
-1. **derive `Option<用户类型>`**：父机需要知道子机是 struct 还是 enum 才能选
-   `NeedStructBeginOrNull`/`NeedSeqBeginOrNull`。可选方案：
-   显式属性 `#[denco(container = "struct"|"seq")]`、类型层 trait/关联 const、
-   或在 `DecodeAction` 增加「形状未知的容器 Option」动作（缺省按首字节区分
-   struct/seq 需要 token 层回溯，不推荐）。当前实现明确不支持并报错。
+1. **derive `Option<用户类型>`（已解除阻塞，P2 实现）**：父机不需要静态知道
+   子机是 struct 还是 enum——在字段位置调用子机 `start()`，把返回的
+   `NeedStructBegin{key_width}` / `NeedSeqBegin` 改写为对应的 `...OrNull`
+   动作即可；详见 `2026-12-05-p2-containers-and-allocator.md` §3。
+   `Vec<Option<Inner>>` 还需要 `ElemKind` 的容器 null 语义。
 2. **`Vec<用户类型>`/`Vec<Option<容器>>`** 的 `ElemKind` 形状（见 §2）。
 3. **MP Array 布局 + `OptionRepr::Absent`** 的洞语义（HolePolicy：
    TrailingOnly/NullPlaceholder/Error）；当前 derive 要求位置布局配
