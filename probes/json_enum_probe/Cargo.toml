@@ -1,0 +1,13 @@
+[package]
+name = "json_enum_probe"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+abs_buff = { git = "https://gitee.com/lino_snsalias/buffex.rs.git" }
+abs_cancel = { git = "https://gitee.com/lino_snsalias/cancel_rs.git" }
+abs_denco = { path = "../../abs_denco" }
+abs_str = { git = "https://gitee.com/lino_snsalias/abs_str-rs.git", default-features = false, features = ["str_alloc"] }
+json_denco = { path = "../../json_denco" }
+
+[workspace]
