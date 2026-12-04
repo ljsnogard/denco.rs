@@ -266,11 +266,38 @@ driver 即可，driver 用 `machine()` 得到的 `TrDecodeMachine`/`TrEncodeMach
 | 编码无 `T` 锚点 `encode(&mut encoder)` | ❌ E0282 `type annotations needed`（需要 `encode::<Sample>` 或类型标注；符合预期） |
 | 编码带 `T` 锚点 `encode::<_, Sample>(&mut encoder)` | ✅ 通过 |
 
-未验证/待补：**跨 crate** 的 RPIT 私有隐藏类型（探针为单 crate；理论上 opaque
-类型允许隐藏私有类型，但建议 derive 落地时用双 crate 探针再验证一次）；
-1 字节窗口真正接入 mp/json 产品机的端到端（真实验证留给 derive 宏落地）。
+跨 crate 验证（2026-12-05 补做）：`.tmp/derive_probe/user_entry_dual/`
+（workspace：`format_api` / `user_api` / `app`，只依赖 `abs_denco`）中，
+`user_api` 私有生成物经 inherent RPIT 暴露给 `app`，`app` 把它交给
+`format_api::WrapperDec<P>`；`cargo run --offline` exit 0，输出
+`user_entry_dual OK: decode=Sample { id_: 7 } encode=[123, 55, 125]`，无
+`private_interfaces`/E0207/推断错误 → **跨 crate 私有 RPIT 隐藏类型成立**。
 
-## 5. 后果与未决
+真实 mp/json 产品机经 wrapper 的 1 字节 sync + 真实 async 往返已由
+`mp_denco/tests/message_mp_.rs` 与 `json_denco/tests/message_json_.rs` 的
+`user_entry_decode_roundtrip_` / `user_entry_encode_matches_raw_` 覆盖
+（模拟 derive 输出 + 真实 wrapper）。
+
+## 5. 后果与未决（2026-12-05 落地后更新）
+
+**已定/已验证**（方案 A 已确认并落地 format wrapper 与测试）：
+
+- 跨 crate 私有 RPIT 隐藏类型：**已验证**。双 crate 探针
+  `.tmp/derive_probe/user_entry_dual/`（`format_api` / `user_api` / `app`）中，
+  `user_api` 的私有 parser/generator 藏在 inherent RPIT 后，`app` 把它交给
+  `format_api::WrapperDec<P>` 并跑通；`cargo run --offline` exit 0，输出
+  `user_entry_dual OK: decode=Sample { id_: 7 } encode=[123, 55, 125]`，无
+  `private_interfaces`/E0207 问题。
+- 方案确认：采纳 A（RPIT + format 泛型 wrapper）。
+- 方法名：`denco_decoder`/`denco_encoder`；重名即编译错误，derive 属性
+  `#[denco(decoder = "...", encoder = "...")]` 作为改名逃生口（derive 阶段实现）。
+- wrapper 名/落点：`mp_denco::message::{MpDecoder, MpEncoder}`、
+  `json_denco::message::{JsonDecoder, JsonEncoder}`；raw 机器保留不重命名。
+- config 双参约定：parser/encoder 收 `&MessageConfig`，推荐传
+  `&format_config.message`；format wrapper 收 `format config`。
+- `TAG_WIDTH`：derive 属性 `#[denco(tag_width = "u16")]`（默认 u16）。
+- 编码侧 `impl<G, T> TrEncoder<T> for MpEncoder<'v, G>` 合法（无 E0207）；
+  无 `T` 锚点会 E0282，需 driver 调用点给一次 `T`。
 
 采纳后的后果：
 
@@ -286,21 +313,18 @@ driver 即可，driver 用 `machine()` 得到的 `TrDecodeMachine`/`TrEncodeMach
   错误类型，只能忽略/原样重试（正常 Success 后不会失败，影响很小；如需友好
   错误可后续加 `finish()` 便利方法）。
 
-未决 / 待拍板：
+仍待定：
 
-1. **方法名与覆盖属性**：固定 `denco_decoder`/`denco_encoder` 是否可接受；是否
-   增加 `#[denco(decoder = "...")]` 改名属性（建议加）。
-2. **wrapper 命名/落点**：`MpDecoder`/`MpEncoder`（推荐，短）vs
-   `MpMessageDecoderWrapper` vs 把现有 `MpMessageDecoder` 重命名（breaking，
-   不建议）；放在 `mp_denco::message` 下还是 crate 根 re-export。
-3. **配置双传**：是否接受「parser 方法收 `&MessageConfig` + wrapper 收
-   `format_config`」的约定（当前建议），还是设计更强的单入口（需要修改公共
-   trait 或 derive 生成额外 API）。
-4. **`TAG_WIDTH` 来源**：derive 属性（推荐默认 u16）vs 放进 `MessageConfig`。
-5. **跨 crate RPIT 私有隐藏类型**：单 crate 探针通过，derive 落地前用双 crate
-   探针补验；若不成立则退回「gen 类型 `pub` + `#[doc(hidden)]`」。
-6. **P3 借用输出**：届时需要第二个 wrapper（`MpBorrowingDecoder<P, T>`）还是
-   给现有 wrapper 加 `T` 参数（后者对编码无影响，对解码会增加一次类型参数）。
+1. **P3 借用输出**：届时需要第二个 wrapper（`MpBorrowingDecoder<P, T>`）还是给
+   现有 wrapper 加 `T` 参数（后者对编码无影响，对解码会增加一次类型参数）；本
+   方案不阻碍。
+2. **derive 宏属性细节**：`#[denco(decoder = "...")]`/`#[denco(tag_width = "u32")]`
+   等属性的精确语法与默认值（方案已定方向，宏实现阶段定稿）。
+3. **`TAG_WIDTH` 是否最终移入配置**：当前用 derive 属性；若未来 `MessageConfig`
+   或 format config 需要统一表达 tag width，可再评估（不影响 wrapper 形状）。
+4. **编码驱动 `T` 锚点**：是否在某个 driver helper 层提供更顺手的入口
+   （如 `encode_as::<Sample>(&mut encoder)` 宏/函数）；属 driver API 设计，
+   当前用 `encode::<Sample>` 已可用。
 
 ## 附：探针文件（`.tmp`，被 `.gitignore` 忽略，不提交）
 

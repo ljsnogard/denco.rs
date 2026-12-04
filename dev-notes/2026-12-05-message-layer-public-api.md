@@ -4,7 +4,8 @@
 > `abs_denco::message`；事件只借出 `ValueRef`（不携带 owned 值），v0.2 只定义
 > `TrMessageDecoder` / `TrMessageEncoder` 两个机器 trait（不引入用户类型层工厂
 > trait，用户入口留 derive 阶段）；流式/转义走 span + scratch；错误名
-> `TrMessageError`；公共枚举封闭（新增变体视为 breaking）。
+> `TrMessageError`；公共枚举封闭（新增变体视为 breaking）；用户入口已定
+> （derive 方案 A：私有生成物 + RPIT + format crate 泛型 wrapper）。
 
 ## 1. 背景与约束
 
@@ -12,8 +13,11 @@
   格式差异只允许出现在 token 层/产品机。
 - 复合层必须 `no_std`（`abs_denco` 是 `#![no_std]` + `extern crate alloc`），
   原语本身不分配、不持有 owned 值。
-- derive 生成物是「每类型一个状态机 + 静态子机组合」；生成物出现在用户类型层
-  trait 的关联类型上，因此必须 `pub` + `#[doc(hidden)]`。
+- derive 生成物是「每类型一个状态机 + 静态子机组合」；方案 A 下生成物**私有**，
+  由用户类型上的 inherent RPIT 方法（`denco_decoder` / `denco_encoder`）隐藏，
+  双 crate 探针已验证跨 crate 不触发 `private_interfaces`；公共契约只有
+  `TrMessageDecoder` / `TrMessageEncoder` 两个机器 trait 与 format crate 的
+  `MpDecoder`/`MpEncoder`/`JsonDecoder`/`JsonEncoder` wrapper。
 - 已定决策（见 `2026-12-04-v0.2-design.md` §2.7/§6）：
   - `NeedFieldOrEnd` / `NeedElemOrEnd` 命名析取，禁止动作集合；
   - `count: Option<usize>`（JSON `None`、MP `Some(n)`）；
@@ -142,35 +146,58 @@ pub enum EncodeAck {
   错误。`SkipValue` 已由 MP 产品机实现（未知字段跳过：token 层跳过一个完整值后
   回到 `NeedFieldOrEnd`）；其它格式与 derive 生成物待接。
 
-## 4. 用户类型层入口（v0.2 暂不引入工厂 trait）
+## 4. 用户类型层入口（derive 方案 A 已定）
 
-v0.2 只定义两个机器 trait：`TrMessageDecoder` / `TrMessageEncoder`。format 产品机
-只泛型于这两个机器：
+v0.2 只定义两个机器 trait：`TrMessageDecoder` / `TrMessageEncoder`；**不引入
+用户类型层工厂 trait**。用户入口由 derive + format wrapper 组合提供（方案 A，见
+`2026-12-05-derive-user-entry.md`，双 crate 探针已验证）：
 
-```rust
-pub struct MpMessageDecoder<P: TrMessageDecoder> { /* token 状态 + parser + total */ }
-pub struct MpMessageEncoder<'a, 'v, G: TrMessageEncoder<'v>> { /* token 状态 + generator */ }
-```
+1. derive 为每个用户类型生成**私有** `__DencoDecode{Type}` /
+   `__DencoEncode{Type}`（不 `pub`、不 `doc(hidden)`，由 RPIT 隐藏），并在用户
+   类型上生成 inherent 方法：
 
-用户如何从用户类型 `T` 得到生成物并构造产品机，**留到 derive 阶段定**，候选：
+   ```rust
+   impl Sample {
+       pub fn denco_decoder(
+           config: &abs_denco::message::MessageConfig,
+       ) -> impl TrMessageDecoder<Output = Self>;
 
-1. derive 为 `T` 生成 inherent 构造方法（返回 `#[doc(hidden)]` 生成物）；
-2. 引入用户类型层工厂 trait（`TrMessageDecodable` / `TrMessageEncodable`）；
-3. format crate 提供泛型构造/宏入口。
+       pub fn denco_encoder(
+           &self,
+           config: &abs_denco::message::MessageConfig,
+       ) -> impl TrMessageEncoder<'_>;
+   }
+   ```
 
-影响与约束：
+   默认方法名固定为 `denco_decoder`/`denco_encoder`；重名即编译错误
+   （E0592/E0201），derive 阶段提供改名属性
+   `#[denco(decoder = "...", encoder = "...")]` 作为逃生口。
 
-- v0.2 的探针与 format crate 测试可以手动 `包装` 生成物（如测试里的
-  `SampleDecoder { parser, state }`），但**用户 API 尚未闭环**，derive 前必须定；
-- 无论选哪种，生成物都是 `pub` + `#[doc(hidden)]`，且 `TAG_WIDTH` 只放在
-  `TrMessageDecoder` / `TrMessageEncoder` 上（format 侧通过
-  `<P as TrMessageDecoder>::TAG_WIDTH` 取得）；
-- 用户类型层的 allocator/借用投影（§4 之后）也不在 v0.2 决定，等 P2/P3。
+2. format crate 在 `message` 模块提供用户入口 wrapper（raw 机器
+   `MpMessageDecoder`/`MpMessageEncoder` 保留给驱动/测试，不重命名）：
+   `mp_denco::message::{MpDecoder<P>, MpEncoder<'v, G>}`、
+   `json_denco::message::{JsonDecoder<P>, JsonEncoder<'v, G>}`。wrapper 内部持有
+   parser/generator + 产品机 state + 格式配置（`Copy`），构造器：
+   `MpDecoder::new(parser, MpFormatConfig)` /
+   `MpEncoder::new(generator, MpFormatConfig)`（JSON 同构）。
+   - 解码 wrapper 实现 blanket `impl<P: TrMessageDecoder> TrDecoder<P::Output>`；
+     `T` 由 `P::Output` 决定，用户不需要 `TrDecoder<T>` turbofish；
+   - 编码 wrapper 实现 `impl<'v, G, T> TrEncoder<T> for MpEncoder<'v, G>`；
+     `T` 只出现在 trait ref（不触发 E0207），使用侧在 driver 调用点给一次 `T`
+     锚点（典型 driver 本身以 `T` 为泛型实参）。
 
-用户入口方案待确认：推荐「derive 生成私有 parser/generator + inherent RPIT 方法 +
-format crate 泛型 wrapper（`MpDecoder<P>`/`MpEncoder<'v, G>`，解码用 blanket
-`TrDecoder<P::Output>`）」，详见 `2026-12-05-derive-user-entry.md`；若采纳，本节
-「生成物都是 `pub` + `#[doc(hidden)]`」的假设需改为「私有 + RPIT 隐藏」。
+3. 配置约定：format config 已含 message config（MP：
+   `MpFormatConfig { layout, message }`；JSON：`JsonFormatConfig { message }`）。
+   parser/encoder 方法收 `&MessageConfig`，推荐统一写成
+   `Sample::denco_decoder(&format_config.message)`，避免双份配置不一致。
+
+4. `TAG_WIDTH` 由 derive 属性提供（`#[denco(tag_width = "u16")]`，默认 `u16`；
+   MP `MapTag` u32 时显式标注；JSON 忽略），仍只放在
+   `TrMessageDecoder`/`TrMessageEncoder` 上（format 侧通过
+   `<P as TrMessageDecoder>::TAG_WIDTH` 取得）。
+
+5. 用户类型层的 allocator/借用投影（§4 之后）仍等 P2/P3；P3 借用输出需要第二个
+   wrapper（`MpBorrowingDecoder<P, T>`）或给 wrapper 加 `T` 参数，不阻碍方案 A。
 
 ## 5. 机器 trait
 
@@ -290,7 +317,9 @@ token 事件只给 `ValueRef<'k>`，因此 token 层必须在「借输入」与�
 已定：
 
 1. **不引入**用户类型层工厂 trait；v0.2 只保留 `TrMessageDecoder` /
-   `TrMessageEncoder`，用户入口留 derive 阶段。
+   `TrMessageEncoder`；用户入口已定（derive 方案 A：私有生成物 + RPIT +
+   `MpDecoder`/`MpEncoder`/`JsonDecoder`/`JsonEncoder` wrapper；双 crate 探针
+   已验证），详见 `2026-12-05-derive-user-entry.md`。
 2. v0.2 流式/转义采用 **span + scratch**；sink 留 P3。
 3. 模块名 `abs_denco::message`；配置 `MessageConfig` 放该模块，字段为四个策略。
 4. 错误类型名 `TrMessageError`（与 `TrDecodeError`/`TrEncodeError` 风格一致）。
@@ -305,10 +334,11 @@ token 事件只给 `ValueRef<'k>`，因此 token 层必须在「借输入」与�
 
 仍待定（不属于 v0.2 公共 API 定型范围，但需在对应阶段前解决）：
 
-- 用户类型 → 生成物的构造入口（derive 阶段三选一）；
 - `MessageConfig` 未实现组合（`Skip`/`First`/`Last`/`Fixed` 之外的 v1 行为）的
   错误表达；
-- 生成物命名 `__DencoDecode{Type}` / `__DencoEncode{Type}` 的最终约定；
+- 生成物命名 `__DencoDecode{Type}` / `__DencoEncode{Type}` 已定**私有 + RPIT
+  隐藏**；改名属性 `#[denco(decoder = "...", encoder = "...")]` 待 derive 宏
+  实现时定；
 - **输入结束（EOF）的归属**：`TrDecodeMachine::feed` 没有 end-of-input 信号，
   机器无法自行产生 `UnexpectedEof`。v0.2 由格式驱动用公开的错误构造器（如
   `MpMessageDecodeError::new`）合成定位错误；是否给机器增加 `end()`/收尾 API，
