@@ -123,10 +123,12 @@ pub enum ValueRef<'v> {
 
 pub enum TrMessageError {
     UnexpectedToken,
-    MissingField,
     WrongType,
     UnknownField,
+    UnknownVariant,
     DuplicateField,
+    OrderViolation,
+    MissingField,
     CountMismatch,
 }
 ```
@@ -139,8 +141,8 @@ pub enum TrMessageError {
   `u64` 读写，不需要共享 tag 函数。宏负责检查同一结构体内的 tag 碰撞。
 - `StructBegin { count: Option<usize> }` 把「格式有没有长度头」显式化；parser
   可以在有 count 时做校验，没有时依赖 `StructEnd`。
-- `SkipValue` 让「未知字段跳过」成为可选能力；是否使用由配置决定，第一版可以
-  先实现 `Error`。
+- `SkipValue` 让「未知字段跳过」成为可选能力；MP 产品机已实现（token 层跳过
+  一个完整值后回到 `NeedFieldOrEnd`），JSON 与 derive 生成物待接。
 - 事件只携带 `ValueRef`（不携带 owned 值）：token 层借出输入 span 或写 sink，
   消息层在 `on_event` 内同步落槽并分配（allocator 来自 `DecoderCtx`）；
   `TokenEvent` 的生命周期不跨 feed。显式 null 用 `ValueRef::Null` 表示，
@@ -653,8 +655,8 @@ parser 宽度不一致」的运行时状态。
 2. `StructBegin/SeqBegin { count: Option<usize> }` 已定（MP `Some`、JSON `None`）。
 3. `NeedStructEnd` 已定：第一版不构造、原语保留，保留理由写入公开 API 文档；
    若后续用于「字段已耗尽」严格校验，需接受重复/逆序 key 以 token 错误呈现。
-4. 未知字段跳过的 token 层能力（`SkipValue`）：第一版不做，只 `Error`；原语与
-   配置位保留。
+4. 未知字段跳过的 token 层能力（`SkipValue`）：MP 产品机已实现；JSON 与其它
+   格式待做。
 5. `OptionRepr::Null` 的槽类型；null 的 kind 已定为字段期望 kind。
 6. 位置模式中间 Optional 的 `HolePolicy` 默认值（已定 Array = NullPlaceholder，
    其它组合仍待定）。

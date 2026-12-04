@@ -92,7 +92,8 @@ pub enum DecodeAction {
     NeedElemOrEnd { kind: TokenKind },
     NeedValue { kind: TokenKind },
     Done,
-    SkipValue, // v1 未实现（unknown = Error）；保留
+    // token 层跳过一个完整值后回到 NeedFieldOrEnd；MP 产品机已实现。
+    SkipValue,
 }
 
 pub enum EncodeAction<'v> {
@@ -137,8 +138,9 @@ pub enum EncodeAck {
   解码事件用 `Option<usize>`（格式可能没有长度头）。
 - `FieldRef` 同时带 index/name/tag；编码侧由 token 层按 layout 选用，复合层
   不读 layout。
-- `NeedStructEnd` / `SkipValue` 保留但 v1 不使用：前者若启用会把重复/逆序 key
-  降级成 token 层错误；后者需要 token 层通用跳过能力。
+- `NeedStructEnd` 保留但 v1 不使用：若启用会把重复/逆序 key 降级成 token 层
+  错误。`SkipValue` 已由 MP 产品机实现（未知字段跳过：token 层跳过一个完整值后
+  回到 `NeedFieldOrEnd`）；其它格式与 derive 生成物待接。
 
 ## 4. 用户类型层入口（v0.2 暂不引入工厂 trait）
 
@@ -205,6 +207,7 @@ pub enum TrMessageError {
     UnknownField,
     UnknownVariant,
     DuplicateField,
+    OrderViolation,
     MissingField,
     CountMismatch,
 }
@@ -287,6 +290,11 @@ token 事件只给 `ValueRef<'k>`，因此 token 层必须在「借输入」与�
 3. 模块名 `abs_denco::message`；配置 `MessageConfig` 放该模块，字段为四个策略。
 4. 错误类型名 `TrMessageError`（与 `TrDecodeError`/`TrEncodeError` 风格一致）。
 5. 原语名按本文档。
+6. `TrMessageError::OrderViolation` 已加（`OrderPolicy::Fixed` 顺序违规；
+   breaking，已接受）。
+7. MP 产品机已实现三种 struct 布局（MapTag/MapName/Array）、
+   `OptionRepr::Null`、`SkipValue`（unknown=Skip）与 duplicate First/Last、
+   order Fixed 策略；这些是 format 侧行为，不改变本模块原语契约。
 
 仍待定（不属于 v0.2 公共 API 定型范围，但需在对应阶段前解决）：
 
