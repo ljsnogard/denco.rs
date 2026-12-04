@@ -129,12 +129,13 @@ enum Value {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum TokenEvent {
+    // count：JSON 无长度头为 None；MP array/map 为 Some(len)。
     StructBegin {
-        count: usize,
+        count: Option<usize>,
     },
     StructEnd,
     SeqBegin {
-        count: usize,
+        count: Option<usize>,
     },
     SeqEnd,
     /// enum union 的 variant tag。
@@ -651,6 +652,9 @@ impl TrMessageDecoder for SampleParser {
     fn on_event(&mut self, event: TokenEvent) -> Result<DecodeAction, MessageError> {
         match (self.state_, event) {
             (SampleDecodeState::Start, TokenEvent::StructBegin { count }) => {
+                let Some(count) = count else {
+                    return Err(MessageError::CountMismatch);
+                };
                 if count != SAMPLE_FIELD_COUNT {
                     return Err(MessageError::CountMismatch);
                 }
@@ -728,7 +732,7 @@ impl TrMessageDecoder for SampleParser {
             (SampleDecodeState::PayloadValue, TokenEvent::Value { .. }) => {
                 Err(MessageError::WrongType)
             }
-            (SampleDecodeState::TagsBegin, TokenEvent::SeqBegin { count: _ }) => {
+            (SampleDecodeState::TagsBegin, TokenEvent::SeqBegin { count: Some(_) }) => {
                 // 未知长度语义：parser 不记录 count/left，只表达「元素 or 结束」。
                 self.state_ = SampleDecodeState::TagsElem;
                 Ok(DecodeAction::NeedElemOrEnd {
@@ -749,7 +753,7 @@ impl TrMessageDecoder for SampleParser {
             }
             (SampleDecodeState::TagsElem, TokenEvent::Value { .. }) => Err(MessageError::WrongType),
             (SampleDecodeState::TagsElem, TokenEvent::SeqEnd) => Ok(self.after_value_()),
-            (SampleDecodeState::BlobsBegin, TokenEvent::SeqBegin { count: _ }) => {
+            (SampleDecodeState::BlobsBegin, TokenEvent::SeqBegin { count: Some(_) }) => {
                 self.state_ = SampleDecodeState::BlobsElem;
                 Ok(DecodeAction::NeedElemOrEnd {
                     kind: TokenKind::Bytes,
@@ -1120,6 +1124,9 @@ impl TrMessageDecoder for KindParser {
     fn on_event(&mut self, event: TokenEvent) -> Result<DecodeAction, MessageError> {
         match (self.state_, event) {
             (KindDecodeState::Start, TokenEvent::SeqBegin { count }) => {
+                let Some(count) = count else {
+                    return Err(MessageError::CountMismatch);
+                };
                 if count != KIND_UNION_ARITY {
                     return Err(MessageError::CountMismatch);
                 }
@@ -1212,6 +1219,9 @@ impl TrMessageDecoder for KindParser {
             }
             (KindDecodeState::TextValue, TokenEvent::Value { .. }) => Err(MessageError::WrongType),
             (KindDecodeState::PairBegin, TokenEvent::SeqBegin { count }) => {
+                let Some(count) = count else {
+                    return Err(MessageError::CountMismatch);
+                };
                 if count != PAIR_ARITY {
                     return Err(MessageError::CountMismatch);
                 }
@@ -1254,6 +1264,9 @@ impl TrMessageDecoder for KindParser {
                 Ok(DecodeAction::NeedSeqEnd)
             }
             (KindDecodeState::RecordBegin, TokenEvent::StructBegin { count }) => {
+                let Some(count) = count else {
+                    return Err(MessageError::CountMismatch);
+                };
                 if count != RECORD_FIELD_COUNT {
                     return Err(MessageError::CountMismatch);
                 }
@@ -1342,6 +1355,9 @@ impl TrMessageDecoder for KindParser {
             }
             (KindDecodeState::NestedBegin, TokenEvent::StructBegin { count }) => {
                 // Nested 的 payload 是 map(1)：字段 `inner` 的值是嵌套 struct。
+                let Some(count) = count else {
+                    return Err(MessageError::CountMismatch);
+                };
                 if count != NESTED_PAYLOAD_FIELD_COUNT {
                     return Err(MessageError::CountMismatch);
                 }
@@ -1754,6 +1770,9 @@ impl TrMessageDecoder for InnerParser {
     fn on_event(&mut self, event: TokenEvent) -> Result<DecodeAction, MessageError> {
         match (self.state_, event) {
             (InnerDecodeState::Start, TokenEvent::StructBegin { count }) => {
+                let Some(count) = count else {
+                    return Err(MessageError::CountMismatch);
+                };
                 if count != INNER_FIELD_COUNT {
                     return Err(MessageError::CountMismatch);
                 }
@@ -1952,6 +1971,9 @@ impl TrMessageDecoder for InnerKindParser {
     fn on_event(&mut self, event: TokenEvent) -> Result<DecodeAction, MessageError> {
         match (self.state_, event) {
             (InnerKindDecodeState::Start, TokenEvent::SeqBegin { count }) => {
+                let Some(count) = count else {
+                    return Err(MessageError::CountMismatch);
+                };
                 if count != INNER_KIND_UNION_ARITY {
                     return Err(MessageError::CountMismatch);
                 }
@@ -2589,7 +2611,10 @@ impl<P: TrMessageDecoder> TrDecodeMachine for MpMessageDecoder<'_, P> {
                                 entries: 0usize,
                                 key_width,
                             });
-                            self.next_action_(TokenEvent::StructBegin { count }, read)?;
+                            self.next_action_(
+                                TokenEvent::StructBegin { count: Some(count) },
+                                read,
+                            )?;
                         }
                         Err(err) => {
                             return Err(ProbeError::new_(
@@ -2627,7 +2652,7 @@ impl<P: TrMessageDecoder> TrDecodeMachine for MpMessageDecoder<'_, P> {
                                 count,
                                 entries: 0usize,
                             });
-                            self.next_action_(TokenEvent::SeqBegin { count }, read)?;
+                            self.next_action_(TokenEvent::SeqBegin { count: Some(count) }, read)?;
                         }
                         Err(err) => {
                             return Err(ProbeError::new_(
@@ -3963,7 +3988,7 @@ fn check_parser_missing_field_() -> Result<(), String> {
     let mut parser = SampleParser::new_();
     let events = [
         TokenEvent::StructBegin {
-            count: SAMPLE_FIELD_COUNT,
+            count: Some(SAMPLE_FIELD_COUNT),
         },
         TokenEvent::FieldKey(FieldKey::Tag(SAMPLE_TAGS[0])),
         TokenEvent::Value {
@@ -3981,7 +4006,9 @@ fn check_parser_missing_field_() -> Result<(), String> {
             value: Value::Bytes(Vec::new()),
         },
         TokenEvent::FieldKey(FieldKey::Tag(SAMPLE_TAGS[3])),
-        TokenEvent::SeqBegin { count: 0usize },
+        TokenEvent::SeqBegin {
+            count: Some(0usize),
+        },
         TokenEvent::SeqEnd,
     ];
     for event in events {
@@ -4007,11 +4034,11 @@ fn check_parser_record_missing_field_() -> Result<(), String> {
     let mut parser = KindParser::new_();
     let events = [
         TokenEvent::SeqBegin {
-            count: KIND_UNION_ARITY,
+            count: Some(KIND_UNION_ARITY),
         },
         TokenEvent::VariantTag(KIND_TAGS[4]),
         TokenEvent::StructBegin {
-            count: RECORD_FIELD_COUNT,
+            count: Some(RECORD_FIELD_COUNT),
         },
         TokenEvent::FieldKey(FieldKey::Tag(RECORD_TAGS[0])),
         TokenEvent::Value {
@@ -4052,11 +4079,11 @@ fn check_parser_record_wrong_type_() -> Result<(), String> {
     let mut parser = KindParser::new_();
     let events = [
         TokenEvent::SeqBegin {
-            count: KIND_UNION_ARITY,
+            count: Some(KIND_UNION_ARITY),
         },
         TokenEvent::VariantTag(KIND_TAGS[4]),
         TokenEvent::StructBegin {
-            count: RECORD_FIELD_COUNT,
+            count: Some(RECORD_FIELD_COUNT),
         },
         TokenEvent::FieldKey(FieldKey::Tag(RECORD_TAGS[0])),
     ];
@@ -4087,15 +4114,15 @@ fn check_parser_nested_missing_field_() -> Result<(), String> {
     let mut parser = KindParser::new_();
     let events = [
         TokenEvent::SeqBegin {
-            count: KIND_UNION_ARITY,
+            count: Some(KIND_UNION_ARITY),
         },
         TokenEvent::VariantTag(KIND_TAGS[5]),
         TokenEvent::StructBegin {
-            count: NESTED_PAYLOAD_FIELD_COUNT,
+            count: Some(NESTED_PAYLOAD_FIELD_COUNT),
         },
         TokenEvent::FieldKey(FieldKey::Tag(NESTED_PAYLOAD_TAGS[0])),
         TokenEvent::StructBegin {
-            count: INNER_FIELD_COUNT,
+            count: Some(INNER_FIELD_COUNT),
         },
         // 只给 label，缺 code。
         TokenEvent::FieldKey(FieldKey::Tag(INNER_TAGS[1])),
@@ -4130,11 +4157,11 @@ fn check_parser_deep_wrong_type_() -> Result<(), String> {
     let mut parser = KindParser::new_();
     let events = [
         TokenEvent::SeqBegin {
-            count: KIND_UNION_ARITY,
+            count: Some(KIND_UNION_ARITY),
         },
         TokenEvent::VariantTag(KIND_TAGS[6]),
         TokenEvent::SeqBegin {
-            count: INNER_KIND_UNION_ARITY,
+            count: Some(INNER_KIND_UNION_ARITY),
         },
         TokenEvent::VariantTag(INNER_KIND_TAGS[0]),
     ];
@@ -4186,10 +4213,12 @@ fn check_elem_or_end_action_sequence_() -> Result<Vec<DecodeAction>, String> {
     let mut parser = SampleParser::new_();
     let events = [
         TokenEvent::StructBegin {
-            count: SAMPLE_FIELD_COUNT,
+            count: Some(SAMPLE_FIELD_COUNT),
         },
         TokenEvent::FieldKey(FieldKey::Tag(SAMPLE_TAGS[3])),
-        TokenEvent::SeqBegin { count: 2usize },
+        TokenEvent::SeqBegin {
+            count: Some(2usize),
+        },
         TokenEvent::Value {
             kind: TokenKind::String,
             value: Value::String(AbsString::from("a")),

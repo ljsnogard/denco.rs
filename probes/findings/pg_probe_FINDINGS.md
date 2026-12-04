@@ -168,3 +168,6 @@ NeedElemOrEnd { kind: TokenKind }
   全部保持通过。
 - **边界**：`kind` 只能表达 leaf 元素（u64/str/[u8]）；`Vec<用户类型>` 需要另行
   扩展（token 层按容器帧与语法派发子机，而不是由 parser 给 kind）。
+- **count 形状统一为 `Option<usize>`**：MP 产品机发 `StructBegin/SeqBegin {
+  count: Some(n) }`，JSON 发 `None`；parser 对 `None` 不依赖 count（JSON 场景由
+  seen-set/`NeedElemOrEnd` 处理）。这是公共原语的定稿形状。
