@@ -15,23 +15,39 @@
 //!
 //! # 类型支持
 //!
-//! - 具名 struct：`u8`..`u128`、`i8`..`i128`、`f32`/`f64`、`bool`、`char`、
-//!   `()`、`String`（`abs_str::String`）、`Vec<u8>`（bytes）、`Vec<leaf>`
-//!   与 `Vec<Option<leaf>>`、`Option<leaf>`、`Option<Vec<leaf>>`；
-//!   `#[denco(default)]` / `#[denco(skip)]`；
-//! - enum：unit / newtype / tuple / struct 四种 variant；
+//! - 具名 struct / enum（unit / newtype / tuple / struct variant）；
+//! - 标量：`u8`..`u128`、`i8`..`i128`、`f32`/`f64`、`bool`、`char`、`()`、
+//!   `abs_str::String<A>`；
+//! - `Option<leaf>` / `Option<用户类型>`（容器型 Option 用 `...OrNull` 析取）；
+//! - 序列：`Vec<T>`（`T = u8`→Bytes）、`Vec<Option<T>>`、`Vec<用户类型>` /
+//!   `Vec<Option<用户类型>>`、`VecDeque`/`LinkedList`/`BinaryHeap`/`BTreeSet`/
+//!   `HashSet`（leaf 或用户类型元素）；
+//! - 自由 map：`BTreeMap<K, V>` / `HashMap<K, V>`（K = String 或整数，
+//!   V = leaf 或用户类型）；
+//! - 数组/切片：`[T; N]`（leaf / 用户类型）、`&[T]`/`&mut [T]`（只编码）、
+//!   `Box<[T], A>`/`Rc<[T], A>`/`Arc<[T], A>`（leaf / 用户类型）；
+//! - 包装：`Box<T>`/`Box<T, A>`/`Rc<T>`/`Arc<T>`（leaf / 用户类型）；
+//! - 嵌套容器一层：`Vec<Vec<T>>`、`Vec<Option<Vec<T>>>`、
+//!   `Option<Vec<Vec<T>>>`、`BTreeMap/HashMap<K, Vec<T>>`；
 //! - 嵌套用户类型：struct 字段与 enum payload（newtype / tuple 元素 / struct
 //!   variant 字段）可以是另一个同样派生了本宏的用户类型；父机以泛型静态子机
 //!   组合（无 `dyn`、无堆分配），子机构造通过用户类型的 `denco_decoder` /
-//!   `denco_encoder` 入口完成，因此生成物始终无需被命名。
+//!   `denco_encoder` 入口完成，因此生成物始终无需被命名；
+//! - allocator 投影：`Vec<T, A>`、`String<A>`、`Box<T, A>`/owned 切片 allocator
+//!   与 allocator 泛型用户类型 `Foo<A: Allocator + Default>`（解码侧补
+//!   `Default`，编码侧只要求 `Allocator`）；
+//! - `#[denco(default)]` / `#[denco(skip)]`（struct 字段）。
 //!
 //! # 暂不支持
 //!
-//! - `Option<用户类型>`（容器型 Option 需要 `NeedStructBeginOrNull` 与
-//!   `NeedSeqBeginOrNull` 的形状信息，derive 无法从类型路径区分 struct/enum）；
-//! - `Vec<用户类型>`（属 P2 的 `ElemKind` 扩展）；
-//! - tuple variant 元素为 `Vec`；
-//! - 泛型用户类型、tuple struct、union；
+//! - enum payload / tuple struct 的容器型元素（`Vec`/数组/切片/map/包装）；
+//! - 更深嵌套容器、内层非 `Vec`、内层元素 `Option`、`Option<map/array>`、
+//!   map 作为序列元素（详见
+//!   `dev-notes/2026-12-05-p2-containers-and-allocator.md` §2.4）；
+//! - `&[T]` / `&mut [T]` 的解码（P3 arena/借用输出）；
+//! - Rc/Arc 与 BTree* 的自定义 allocator（nightly `allocator_ext`/
+//!   `btreemap_alloc`，P3）；
+//! - tuple struct、union、`where` 子句、非 allocator 的泛型参数；
 //! - String 字段须写成路径最后一段为 `String` 的类型（`abs_str::String`）；
 //!   类型别名（如 `use ... as Alias`）在宏看来不是 `String`。
 //!

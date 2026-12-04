@@ -317,9 +317,15 @@ message 层的 derive 生成物统一通过 `abs_denco::allocator` re-export 引
   `Vec`/数组/切片/owned 切片/map/包装容器（struct variant 字段同样）；P2 只
   支持 payload 的 leaf 与用户类型（含 `Option<用户类型>`）。需要把字段级容器
   状态机推广到 payload 位置（P2 后段/P3）。
-- **容器嵌套**：`Vec<Vec<T>>`、`Vec<Option<Vec<T>>>`、`BTreeMap<K, Vec<V>>`
-  等「容器元素/值本身是容器」的形态；`ElemKind` 只给外层元素位提供
-  `Value`/`Struct`/`Seq`，内层序列需要额外内联子状态机（P2 后段，另行跟进）。
+- **容器嵌套（已实现一层，见 P2-⑪）**：`Vec<Vec<T>>`、
+  `Vec<Option<Vec<T>>>`、`Option<Vec<Vec<T>>>`、`BTreeMap/HashMap<K, Vec<T>>`
+  已支持（内层 `Vec<T>`，T = leaf 或用户类型，内层 enum 也可）。仍不支持：
+  内层再嵌套（`Vec<Vec<Vec<T>>>`）、内层非 `Vec` 容器、内层元素 Option
+  （`Vec<Vec<Option<T>>>`）、内层显式 allocator（`Vec<Vec<T, A>>`）。
+  实现要点：外层元素位用 `ElemKind::Seq` 让 token 层读内层数组头；每个内层
+  序列在字段槽里维护 `Vec<T>` 累积缓冲，内层结束才推入外层容器；内层用户
+  类型元素惰性创建子机并用 active 标记区分「子机自身 SeqEnd」与「内层序列
+  SeqEnd」。
 - **`Option<容器>` 的 map/数组形态**：`Option<BTreeMap>`、`Option<[T; N]>`
   需要新的 `NeedMapBeginOrNull` 等析取动作；`Option<Box/Rc/Arc<T>>` 也暂缺。
 - **map 作为序列元素 / map 的 allocator 上下文**：`ElemKind` 没有 `Map` 变体，
@@ -488,8 +494,10 @@ P2 的顺序与状态：
 5. ~~P2d：Map key 协议与 Map 容器 + allocator 泛型用户类型~~（Map 协议
    `e477a60`/`74db788`，derive map `bb3f4f1`；allocator 泛型见 P2-⑦）；
 6. **P3**：arena/借用输出与 allocator 上下文（替换 P2 的 `Default` 假设），
-   以及 §2.4 的剩余缺口（enum payload 容器、容器嵌套、`Option<map/array>`、
-   map 作元素、std 集合的 no_std 等价物）。
+   以及 §2.4 的剩余缺口（enum payload 容器、容器嵌套的更深/非 Vec 形态、
+   `Option<map/array>`、map 作元素、std 集合的 no_std 等价物）。
+   嵌套容器一层已由 P2-⑪ `235daa4` 落地；`Vec<enum>` 的 SeqEnd 歧义由
+   `4866b6d` 修复（新增 `SeqUserAwaitNext` 状态）。
 
 已解决/关闭的待定项：
 
