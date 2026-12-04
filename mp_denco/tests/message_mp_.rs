@@ -860,14 +860,13 @@ enum DecodeFailure {
     Contract,
 }
 
-/// 1 字节输出窗口同步编码。
-fn encode_sync_bytes_(
-    message: &Message,
+/// 1 字节输出窗口同步编码（通用 generator）。
+fn encode_sync_generic_<'v, G: TrMessageEncoder<'v>>(
+    generator: &mut G,
     config: &MpFormatConfig,
 ) -> Result<Vec<u8>, MpEncodeError> {
-    let mut generator = MessageGen::new_(message);
     let mut state = MpEncodeState::new();
-    let mut machine = MpMessageEncoder::new(&mut generator, &mut state, config);
+    let mut machine = MpMessageEncoder::new(generator, &mut state, config);
     let mut out = Vec::new();
     let mut window = [0u8; 1usize];
     loop {
@@ -884,12 +883,24 @@ fn encode_sync_bytes_(
     }
 }
 
-/// 1 字节输入窗口同步解码（`BufReader` capacity = 1）。
+/// 1 字节输出窗口同步编码（`Message`）。
+fn encode_sync_bytes_(
+    message: &Message,
+    config: &MpFormatConfig,
+) -> Result<Vec<u8>, MpEncodeError> {
+    let mut generator = MessageGen::new_(message);
+    encode_sync_generic_(&mut generator, config)
+}
+
+/// 1 字节输入窗口同步解码（通用 parser）。
 ///
 /// EOF 视为 token 层截断：按驱动语义合成
 /// `MpMessageDecodeKind::Token(UnexpectedEof)`，偏移为已消费字节数。
-fn decode_sync_bytes_(bytes: &[u8], config: &MpFormatConfig) -> Result<Message, DecodeFailure> {
-    let mut parser = MessageParser::new_(config);
+fn decode_sync_generic_<P: TrMessageDecoder>(
+    mut parser: P,
+    bytes: &[u8],
+    config: &MpFormatConfig,
+) -> Result<P::Output, DecodeFailure> {
     let mut state = MpDecodeState::new();
     let mut reader = BufReader::with_capacity(1usize, bytes);
     let mut consumed = 0usize;
@@ -937,50 +948,26 @@ fn decode_sync_bytes_(bytes: &[u8], config: &MpFormatConfig) -> Result<Message, 
     parser.finish().map_err(|_| DecodeFailure::Contract)
 }
 
-/// 真实异步编码（1 字节 demand 的 `SliceBuffWrite`）。
-fn encode_async_bytes_(message: &Message, config: &MpFormatConfig) -> Result<Vec<u8>, String> {
-    let mut generator = MessageGen::new_(message);
-    let mut state = MpEncodeState::new();
-    let mut buf = [0u8; 512usize];
-    let mut writer = SliceBuffWrite::new(&mut buf[..]);
-    let sum = block_on_(encode_async_machine_(
-        &mut generator,
-        &mut state,
-        config,
-        &mut writer,
-        NonCancellableToken::new(),
-    ))?;
-    Ok(buf[..sum].to_vec())
+/// 1 字节输入窗口同步解码（`Message`）。
+fn decode_sync_bytes_(bytes: &[u8], config: &MpFormatConfig) -> Result<Message, DecodeFailure> {
+    decode_sync_generic_(MessageParser::new_(config), bytes, config)
 }
 
-/// 真实异步解码（1 字节 demand 的 `SliceBuffRead`）。
-fn decode_async_bytes_(bytes: &[u8], config: &MpFormatConfig) -> Result<Message, String> {
-    let mut parser = MessageParser::new_(config);
-    let mut state = MpDecodeState::new();
-    let mut reader = SliceBuffRead::new(bytes);
-    block_on_(decode_async_machine_(
-        &mut parser,
-        &mut state,
-        config,
-        &mut reader,
-        NonCancellableToken::new(),
-    ))?;
-    parser.finish().map_err(|_| String::from("协议未完成"))
-}
-
-async fn encode_async_machine_<'v, W, C>(
-    generator: &mut MessageGen<'v>,
-    state: &mut MpEncodeState<'v>,
+/// 通用异步编码核心（1 字节 demand）。
+async fn encode_async_generic_<'v, G, W, C>(
+    generator: &mut G,
     config: &MpFormatConfig,
     writer: &mut W,
     cancel: C,
 ) -> Result<usize, String>
 where
+    G: TrMessageEncoder<'v>,
     W: TrBuffWrite<u8>,
     C: TrCancellationToken,
     <W as TrBuffTryWrite<u8>>::Err: fmt::Display,
 {
-    let mut machine = MpMessageEncoder::new(generator, state, config);
+    let mut state = MpEncodeState::new();
+    let mut machine = MpMessageEncoder::new(generator, &mut state, config);
     let mut st = machine
         .status()
         .map_err(|error| format!("编码状态机错误：{error}"))?;
@@ -1038,22 +1025,51 @@ where
     }
 }
 
-async fn decode_async_machine_<R, C>(
-    parser: &mut MessageParser,
-    state: &mut MpDecodeState,
+/// 通用异步编码（输出到 512 字节缓冲）。
+fn encode_async_generic_bytes_<'v, G: TrMessageEncoder<'v>>(
+    generator: &mut G,
+    config: &MpFormatConfig,
+) -> Result<Vec<u8>, String> {
+    let mut buf = [0u8; 512usize];
+    let mut writer = SliceBuffWrite::new(&mut buf[..]);
+    let sum = block_on_(encode_async_generic_(
+        generator,
+        config,
+        &mut writer,
+        NonCancellableToken::new(),
+    ))?;
+    Ok(buf[..sum].to_vec())
+}
+
+/// 真实异步编码（`Message`，1 字节 demand）。
+fn encode_async_bytes_(message: &Message, config: &MpFormatConfig) -> Result<Vec<u8>, String> {
+    let mut generator = MessageGen::new_(message);
+    encode_async_generic_bytes_(&mut generator, config)
+}
+
+/// 异步解码错误（结构化，便于断言类别与偏移）。
+#[derive(Debug)]
+enum AsyncDecodeFailure {
+    Machine(MpMessageDecodeError),
+    /// 设备/契约错误：测试只把它转成 Debug 输出，字段本身不再单独读取。
+    Other(#[allow(dead_code)] String),
+}
+
+/// 通用异步解码核心（1 字节 demand）。
+async fn decode_async_generic_<P: TrMessageDecoder, R, C>(
+    parser: &mut P,
     config: &MpFormatConfig,
     reader: &mut R,
     cancel: C,
-) -> Result<(), String>
+) -> Result<(), AsyncDecodeFailure>
 where
     R: TrBuffRead<u8>,
     C: TrCancellationToken,
     <R as TrBuffTryRead<u8>>::Err: fmt::Display,
 {
-    let mut machine = MpMessageDecoder::new(parser, state, config);
-    let mut st = machine
-        .status()
-        .map_err(|error| format!("解码状态机错误：{error}"))?;
+    let mut state = MpDecodeState::new();
+    let mut machine = MpMessageDecoder::new(parser, &mut state, config);
+    let mut st = machine.status().map_err(AsyncDecodeFailure::Machine)?;
     'drive: loop {
         if matches!(st, DecodeMachineStatus::Success { .. }) {
             return Ok(());
@@ -1075,7 +1091,9 @@ where
                         let read = st.read_count();
                         if read > piece_len {
                             let _ = manual.commit(0usize);
-                            break 'drive Err(String::from("异步解码窗口契约失败"));
+                            break 'drive Err(AsyncDecodeFailure::Other(String::from(
+                                "异步解码窗口契约失败",
+                            )));
                         }
                         let _ = manual.commit(read);
                         fed += piece_len;
@@ -1088,10 +1106,12 @@ where
                         let read = error.read();
                         if read > piece_len {
                             let _ = manual.commit(0usize);
-                            break 'drive Err(String::from("异步解码窗口契约失败"));
+                            break 'drive Err(AsyncDecodeFailure::Other(String::from(
+                                "异步解码窗口契约失败",
+                            )));
                         }
                         let _ = manual.commit(read);
-                        break 'drive Err(format!("异步解码失败：{error}"));
+                        break 'drive Err(AsyncDecodeFailure::Machine(error));
                     }
                 }
             }
@@ -1099,15 +1119,51 @@ where
                 && consumed == 0usize
                 && matches!(st, DecodeMachineStatus::Progress { .. })
             {
-                break 'drive Err(String::from("异步解码窗口契约失败"));
+                break 'drive Err(AsyncDecodeFailure::Other(String::from(
+                    "异步解码窗口契约失败",
+                )));
             }
         }
         if let Some(error) = x.pick_right()
             && error.err_tag().should_terminate()
             && matches!(st, DecodeMachineStatus::Progress { .. })
         {
-            break 'drive Err(format!("异步解码设备错误：{error:?}"));
+            break 'drive Err(AsyncDecodeFailure::Other(format!(
+                "异步解码设备错误：{error:?}"
+            )));
         }
+    }
+}
+
+/// 真实异步解码（`Message`，1 字节 demand）。
+fn decode_async_bytes_(bytes: &[u8], config: &MpFormatConfig) -> Result<Message, String> {
+    let mut parser = MessageParser::new_(config);
+    let mut reader = SliceBuffRead::new(bytes);
+    block_on_(decode_async_generic_(
+        &mut parser,
+        config,
+        &mut reader,
+        NonCancellableToken::new(),
+    ))
+    .map_err(|error| format!("{error:?}"))?;
+    parser.finish().map_err(|_| String::from("协议未完成"))
+}
+
+/// 结构化的异步解码错误（错误路径测试用；成功时返回 `Other` 说明意外成功）。
+fn decode_async_error_<P: TrMessageDecoder>(
+    mut parser: P,
+    bytes: &[u8],
+    config: &MpFormatConfig,
+) -> AsyncDecodeFailure {
+    let mut reader = SliceBuffRead::new(bytes);
+    match block_on_(decode_async_generic_(
+        &mut parser,
+        config,
+        &mut reader,
+        NonCancellableToken::new(),
+    )) {
+        Ok(()) => AsyncDecodeFailure::Other(String::from("异步解码意外成功")),
+        Err(error) => error,
     }
 }
 
@@ -2009,4 +2065,896 @@ fn order_fixed_violation_() {
     );
     let decoded = decode_sync_bytes_(&wire, &any_config).expect("order=Any 解码不应失败");
     assert_eq!(decoded, sample_unit_());
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 边界用例：大容器头 / 位置洞 / 策略边界 / 异步错误 / Skip 边界
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 按布局与四种消息策略组装格式配置（含 `option_repr`）。
+fn policy_config_with_option_(
+    layout: MpStructLayout,
+    order: OrderPolicy,
+    unknown: UnknownPolicy,
+    duplicate: DuplicatePolicy,
+    option_repr: OptionRepr,
+) -> MpFormatConfig {
+    MpFormatConfig::new(
+        layout,
+        MessageConfig {
+            order,
+            unknown,
+            duplicate,
+            option_repr,
+        },
+    )
+}
+
+/// 通用异步解码：返回 parser 的 `Output`（错误为结构化类型）。
+fn decode_async_generic_output_<P: TrMessageDecoder>(
+    mut parser: P,
+    bytes: &[u8],
+    config: &MpFormatConfig,
+) -> Result<P::Output, AsyncDecodeFailure> {
+    let mut reader = SliceBuffRead::new(bytes);
+    block_on_(decode_async_generic_(
+        &mut parser,
+        config,
+        &mut reader,
+        NonCancellableToken::new(),
+    ))?;
+    parser
+        .finish()
+        .map_err(|_| AsyncDecodeFailure::Other(String::from("协议未完成")))
+}
+
+// -- map16 计数样本 ----------------------------------------------------------
+
+/// `CountingParser` 的解码状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CountingDecodeState {
+    Start,
+    Fields,
+    Value,
+    Done,
+}
+
+/// 计数用 parser：接受任意 MapTag struct，统计字段数。
+#[derive(Debug)]
+struct CountingParser {
+    state_: CountingDecodeState,
+    count_: u64,
+}
+
+impl CountingParser {
+    fn new_() -> Self {
+        CountingParser {
+            state_: CountingDecodeState::Start,
+            count_: 0u64,
+        }
+    }
+}
+
+impl TrMessageDecoder for CountingParser {
+    type Output = u64;
+
+    const TAG_WIDTH: TagWidth = MESSAGE_TAG_WIDTH;
+
+    fn start(&self) -> DecodeAction {
+        DecodeAction::NeedStructBegin {
+            key_width: Self::TAG_WIDTH,
+        }
+    }
+
+    fn on_event(&mut self, event: TokenEvent<'_>) -> Result<DecodeAction, TrMessageError> {
+        match (self.state_, event) {
+            (CountingDecodeState::Start, TokenEvent::StructBegin { count }) => {
+                if let Some(count) = count
+                    && count != COUNT16_FIELD_COUNT
+                {
+                    return Err(TrMessageError::CountMismatch);
+                }
+                self.state_ = CountingDecodeState::Fields;
+                Ok(DecodeAction::NeedFieldOrEnd)
+            }
+            (CountingDecodeState::Fields, TokenEvent::FieldKey(_)) => {
+                self.state_ = CountingDecodeState::Value;
+                Ok(DecodeAction::NeedValue {
+                    kind: TokenKind::U64,
+                })
+            }
+            (
+                CountingDecodeState::Value,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(_),
+                },
+            ) => {
+                self.count_ += 1u64;
+                self.state_ = CountingDecodeState::Fields;
+                Ok(DecodeAction::NeedFieldOrEnd)
+            }
+            (CountingDecodeState::Fields, TokenEvent::StructEnd) => {
+                self.state_ = CountingDecodeState::Done;
+                Ok(DecodeAction::Done)
+            }
+            _ => Err(TrMessageError::UnexpectedToken),
+        }
+    }
+
+    fn finish(self) -> Result<u64, Self> {
+        if self.state_ == CountingDecodeState::Done {
+            Ok(self.count_)
+        } else {
+            Err(self)
+        }
+    }
+}
+
+/// 16 字段计数的字段个数。
+const COUNT16_FIELD_COUNT: usize = 16usize;
+/// 16 字段计数的字段名（MapName 不用，但 `FieldRef` 需要）。
+const COUNT16_FIELD_NAMES: [&str; COUNT16_FIELD_COUNT] = [
+    "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13", "f14",
+    "f15",
+];
+
+/// 计数用 generator：写 16 个 `u64` 字段（触发 map16 头）。
+struct CountingGen {
+    state_: CountingEncodeState,
+    cursor_: usize,
+}
+
+/// 计数 generator 状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CountingEncodeState {
+    Start,
+    Fields,
+    Done,
+}
+
+impl CountingGen {
+    fn new_() -> Self {
+        CountingGen {
+            state_: CountingEncodeState::Start,
+            cursor_: 0usize,
+        }
+    }
+}
+
+impl TrMessageEncoder<'static> for CountingGen {
+    const TAG_WIDTH: TagWidth = MESSAGE_TAG_WIDTH;
+
+    fn next(&mut self) -> EncodeAction<'static> {
+        match self.state_ {
+            CountingEncodeState::Start => EncodeAction::WriteStructBegin {
+                count: COUNT16_FIELD_COUNT,
+                key_width: Self::TAG_WIDTH,
+            },
+            CountingEncodeState::Fields => {
+                if self.cursor_ < COUNT16_FIELD_COUNT {
+                    EncodeAction::WriteField {
+                        field: FieldRef {
+                            index: self.cursor_,
+                            name: COUNT16_FIELD_NAMES[self.cursor_],
+                            tag: self.cursor_ as u32,
+                        },
+                        key_width: Self::TAG_WIDTH,
+                        kind: TokenKind::U64,
+                        value: ValueRef::U64(self.cursor_ as u64),
+                    }
+                } else {
+                    EncodeAction::WriteStructEnd
+                }
+            }
+            CountingEncodeState::Done => EncodeAction::Done,
+        }
+    }
+
+    fn ack(&mut self, ack: EncodeAck) {
+        match (self.state_, ack) {
+            (CountingEncodeState::Start, EncodeAck::StructBegin) => {
+                self.cursor_ = 0usize;
+                self.state_ = CountingEncodeState::Fields;
+            }
+            (CountingEncodeState::Fields, EncodeAck::Field) => {
+                self.cursor_ += 1usize;
+            }
+            (CountingEncodeState::Fields, EncodeAck::StructEnd) => {
+                self.state_ = CountingEncodeState::Done;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 16 字段 MapTag wire（map16 头 `0xde 00 10`）。
+fn wire_count16_() -> Vec<u8> {
+    let mut bytes = vec![0xdeu8, 0x00u8, 0x10u8];
+    for index in 0u32..16u32 {
+        bytes.extend(tag_bytes_(index, MESSAGE_TAG_WIDTH));
+        bytes.push(index as u8);
+    }
+    bytes
+}
+
+/// 验证 map16 大容器头的 1 字节 sync/async 往返。
+/// Verify the map16 header for a 16-field struct through 1-byte sync/async.
+///
+/// - 目标 / Goal：16 个字段触发 `0xde 00 10`（map16）头，产品机在 1 字节窗口
+///   下正确写出/读入多字节容器头并继续字段循环。
+///   / 16 fields trigger the `0xde 00 10` map16 header; the product machine
+///   writes/reads the multi-byte header correctly through 1-byte windows.
+/// - 手段 / Method：`CountingGen` 写 16 个 `u64` 字段，`CountingParser` 统计
+///   字段数；1 字节 sync 与 async 各往返一次。
+///   / `CountingGen` writes 16 u64 fields and `CountingParser` counts them; run
+///   one 1-byte sync and one async round-trip.
+/// - 判定 / Criteria：wire 以 `0xde 0x00 0x10` 开头且逐字节等于手写 wire；sync
+///   与 async 解码字段数均为 16。
+///   / Wire starts with `0xde 0x00 0x10` and equals the hand-written wire; both
+///   decoders count 16 fields.
+#[test]
+fn map16_header_roundtrip_() {
+    let config = map_tag_config_();
+    let mut generator = CountingGen::new_();
+    let wire = encode_sync_generic_(&mut generator, &config).expect("map16 同步编码不应失败");
+    assert_eq!(wire, wire_count16_());
+    assert_eq!(&wire[..3usize], &[0xdeu8, 0x00u8, 0x10u8]);
+    let decoded = decode_sync_generic_(CountingParser::new_(), &wire, &config)
+        .expect("map16 同步解码不应失败");
+    assert_eq!(decoded, 16u64);
+
+    let mut async_generator = CountingGen::new_();
+    let async_wire =
+        encode_async_generic_bytes_(&mut async_generator, &config).expect("map16 异步编码不应失败");
+    assert_eq!(async_wire, wire);
+    let async_decoded = decode_async_generic_output_(CountingParser::new_(), &wire, &config)
+        .expect("map16 异步解码不应失败");
+    assert_eq!(async_decoded, 16u64);
+}
+
+// -- Array 布局 + OptionRepr::Null 的位置洞 ----------------------------------
+
+/// 位置洞样本：Array 布局 + `OptionRepr::Null`，两个可选字段以 nil 占位。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HoleMessage {
+    head_: u64,
+    first_: Option<u64>,
+    second_: Option<u64>,
+    tail_: u64,
+}
+
+/// 位置洞样本的解码状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoleDecodeState {
+    Start,
+    Fields,
+    Head,
+    First,
+    Second,
+    Tail,
+    Done,
+}
+
+/// 位置洞样本的 parser（Array 布局，按 `FieldKey::Index` 匹配位置）。
+#[derive(Debug)]
+struct HoleParser {
+    state_: HoleDecodeState,
+    head_: Option<u64>,
+    first_: Option<u64>,
+    second_: Option<u64>,
+    tail_: Option<u64>,
+    output_: Option<HoleMessage>,
+}
+
+impl HoleParser {
+    fn new_() -> Self {
+        HoleParser {
+            state_: HoleDecodeState::Start,
+            head_: None,
+            first_: None,
+            second_: None,
+            tail_: None,
+            output_: None,
+        }
+    }
+}
+
+impl TrMessageDecoder for HoleParser {
+    type Output = HoleMessage;
+
+    const TAG_WIDTH: TagWidth = MESSAGE_TAG_WIDTH;
+
+    fn start(&self) -> DecodeAction {
+        DecodeAction::NeedStructBegin {
+            key_width: Self::TAG_WIDTH,
+        }
+    }
+
+    fn on_event(&mut self, event: TokenEvent<'_>) -> Result<DecodeAction, TrMessageError> {
+        match (self.state_, event) {
+            (HoleDecodeState::Start, TokenEvent::StructBegin { count }) => {
+                if let Some(count) = count
+                    && count != HOLE_FIELD_COUNT
+                {
+                    return Err(TrMessageError::CountMismatch);
+                }
+                self.state_ = HoleDecodeState::Fields;
+                Ok(DecodeAction::NeedFieldOrEnd)
+            }
+            (HoleDecodeState::Fields, TokenEvent::FieldKey(FieldKey::Index(index))) => {
+                self.state_ = match index {
+                    0usize => HoleDecodeState::Head,
+                    1usize => HoleDecodeState::First,
+                    2usize => HoleDecodeState::Second,
+                    3usize => HoleDecodeState::Tail,
+                    _ => return Err(TrMessageError::UnknownField),
+                };
+                Ok(DecodeAction::NeedValue {
+                    kind: TokenKind::U64,
+                })
+            }
+            (
+                HoleDecodeState::Head,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(value),
+                },
+            ) => {
+                self.head_ = Some(value);
+                self.state_ = HoleDecodeState::Fields;
+                Ok(DecodeAction::NeedFieldOrEnd)
+            }
+            (
+                HoleDecodeState::First,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(value),
+                },
+            ) => {
+                self.first_ = Some(value);
+                self.state_ = HoleDecodeState::Fields;
+                Ok(DecodeAction::NeedFieldOrEnd)
+            }
+            (
+                HoleDecodeState::First,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: ValueRef::Null,
+                },
+            ) => {
+                self.first_ = None;
+                self.state_ = HoleDecodeState::Fields;
+                Ok(DecodeAction::NeedFieldOrEnd)
+            }
+            (
+                HoleDecodeState::Second,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(value),
+                },
+            ) => {
+                self.second_ = Some(value);
+                self.state_ = HoleDecodeState::Fields;
+                Ok(DecodeAction::NeedFieldOrEnd)
+            }
+            (
+                HoleDecodeState::Second,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: ValueRef::Null,
+                },
+            ) => {
+                self.second_ = None;
+                self.state_ = HoleDecodeState::Fields;
+                Ok(DecodeAction::NeedFieldOrEnd)
+            }
+            (
+                HoleDecodeState::Tail,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(value),
+                },
+            ) => {
+                self.tail_ = Some(value);
+                self.state_ = HoleDecodeState::Fields;
+                Ok(DecodeAction::NeedFieldOrEnd)
+            }
+            (HoleDecodeState::Fields, TokenEvent::StructEnd) => {
+                let head = self.head_.take().ok_or(TrMessageError::MissingField)?;
+                let tail = self.tail_.take().ok_or(TrMessageError::MissingField)?;
+                self.output_ = Some(HoleMessage {
+                    head_: head,
+                    first_: self.first_.take(),
+                    second_: self.second_.take(),
+                    tail_: tail,
+                });
+                self.state_ = HoleDecodeState::Done;
+                Ok(DecodeAction::Done)
+            }
+            _ => Err(TrMessageError::UnexpectedToken),
+        }
+    }
+
+    fn finish(self) -> Result<HoleMessage, Self> {
+        match self.output_ {
+            Some(output) => Ok(output),
+            None => Err(self),
+        }
+    }
+}
+
+/// 位置洞样本的字段个数。
+const HOLE_FIELD_COUNT: usize = 4usize;
+/// 位置洞样本的字段名（`FieldRef` 需要；Array 布局不使用 key 字节）。
+const HOLE_FIELD_NAMES: [&str; HOLE_FIELD_COUNT] = ["head", "first", "second", "tail"];
+
+/// 位置洞样本的 generator（`None` 写 nil 0xc0 占位）。
+struct HoleGen<'v> {
+    value_: &'v HoleMessage,
+    state_: HoleEncodeState,
+    cursor_: usize,
+}
+
+/// 位置洞样本的编码状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoleEncodeState {
+    Start,
+    Fields,
+    Done,
+}
+
+impl<'v> HoleGen<'v> {
+    fn new_(value: &'v HoleMessage) -> Self {
+        HoleGen {
+            value_: value,
+            state_: HoleEncodeState::Start,
+            cursor_: 0usize,
+        }
+    }
+}
+
+impl<'v> TrMessageEncoder<'v> for HoleGen<'v> {
+    const TAG_WIDTH: TagWidth = MESSAGE_TAG_WIDTH;
+
+    fn next(&mut self) -> EncodeAction<'v> {
+        let value: &'v HoleMessage = self.value_;
+        match self.state_ {
+            HoleEncodeState::Start => EncodeAction::WriteStructBegin {
+                count: HOLE_FIELD_COUNT,
+                key_width: Self::TAG_WIDTH,
+            },
+            HoleEncodeState::Fields => match self.cursor_ {
+                0usize => EncodeAction::WriteField {
+                    field: FieldRef {
+                        index: 0usize,
+                        name: HOLE_FIELD_NAMES[0],
+                        tag: 0u32,
+                    },
+                    key_width: Self::TAG_WIDTH,
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(value.head_),
+                },
+                1usize => EncodeAction::WriteField {
+                    field: FieldRef {
+                        index: 1usize,
+                        name: HOLE_FIELD_NAMES[1],
+                        tag: 1u32,
+                    },
+                    key_width: Self::TAG_WIDTH,
+                    kind: TokenKind::U64,
+                    value: match value.first_ {
+                        Some(inner) => ValueRef::U64(inner),
+                        None => ValueRef::Null,
+                    },
+                },
+                2usize => EncodeAction::WriteField {
+                    field: FieldRef {
+                        index: 2usize,
+                        name: HOLE_FIELD_NAMES[2],
+                        tag: 2u32,
+                    },
+                    key_width: Self::TAG_WIDTH,
+                    kind: TokenKind::U64,
+                    value: match value.second_ {
+                        Some(inner) => ValueRef::U64(inner),
+                        None => ValueRef::Null,
+                    },
+                },
+                3usize => EncodeAction::WriteField {
+                    field: FieldRef {
+                        index: 3usize,
+                        name: HOLE_FIELD_NAMES[3],
+                        tag: 3u32,
+                    },
+                    key_width: Self::TAG_WIDTH,
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(value.tail_),
+                },
+                _ => EncodeAction::WriteStructEnd,
+            },
+            HoleEncodeState::Done => EncodeAction::Done,
+        }
+    }
+
+    fn ack(&mut self, ack: EncodeAck) {
+        match (self.state_, ack) {
+            (HoleEncodeState::Start, EncodeAck::StructBegin) => {
+                self.cursor_ = 0usize;
+                self.state_ = HoleEncodeState::Fields;
+            }
+            (HoleEncodeState::Fields, EncodeAck::Field) => {
+                self.cursor_ += 1usize;
+            }
+            (HoleEncodeState::Fields, EncodeAck::StructEnd) => {
+                self.state_ = HoleEncodeState::Done;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 位置洞样本的期望 wire（fixarray(4) 头 `0x94`）。
+fn wire_hole_(head: u64, first: Option<u64>, second: Option<u64>, tail: u64) -> Vec<u8> {
+    let mut bytes = vec![0x94u8, head as u8];
+    bytes.push(match first {
+        Some(value) => value as u8,
+        None => 0xc0u8,
+    });
+    bytes.push(match second {
+        Some(value) => value as u8,
+        None => 0xc0u8,
+    });
+    bytes.push(tail as u8);
+    bytes
+}
+
+/// 验证 Array 布局 + `OptionRepr::Null` 的 nil 占位与位置洞解码。
+/// Verify Array layout + `OptionRepr::Null` nil placeholders and positional holes.
+///
+/// - 目标 / Goal：Array 布局下可选字段不改变元素个数（`None` 写 nil 占位），
+///   解码按 `FieldKey::Index` 还原 `None`/`Some(Some(v))` 组合。
+///   / Under Array layout optional fields keep the element count (`None` writes a
+///   nil placeholder) and decode restores `None` / `Some(Some(v))` combinations.
+/// - 手段 / Method：`HoleGen`/`HoleParser` 在 4 个位置（2 个可选）上分别测试
+///   none/none、some/none、none/some、some/some；1 字节 sync 编码 + sync/async
+///   解码。
+///   / Exercise the four optional combinations through `HoleGen`/`HoleParser`
+///   with 1-byte sync encode and sync/async decode.
+/// - 判定 / Criteria：wire 逐字节等于 `0x94` + 四个位置值（nil 为 `0xc0`）；
+///   sync/async 解码输出等于样本。
+///   / Wire equals `0x94` plus four positional values (`0xc0` for nil); sync/async
+///   outputs equal the samples.
+#[test]
+fn array_layout_option_null_holes_() {
+    let config = policy_config_with_option_(
+        MpStructLayout::Array,
+        OrderPolicy::Fixed,
+        UnknownPolicy::Error,
+        DuplicatePolicy::Error,
+        OptionRepr::Null,
+    );
+    let samples = [
+        HoleMessage {
+            head_: 5u64,
+            first_: None,
+            second_: None,
+            tail_: 7u64,
+        },
+        HoleMessage {
+            head_: 5u64,
+            first_: Some(2u64),
+            second_: None,
+            tail_: 7u64,
+        },
+        HoleMessage {
+            head_: 5u64,
+            first_: None,
+            second_: Some(3u64),
+            tail_: 7u64,
+        },
+        HoleMessage {
+            head_: 5u64,
+            first_: Some(2u64),
+            second_: Some(3u64),
+            tail_: 7u64,
+        },
+    ];
+    for sample in samples {
+        let expected = wire_hole_(sample.head_, sample.first_, sample.second_, sample.tail_);
+        let mut generator = HoleGen::new_(&sample);
+        let wire = encode_sync_generic_(&mut generator, &config).expect("位置洞编码不应失败");
+        assert_eq!(wire, expected);
+        assert_eq!(wire[0], 0x94u8);
+        let decoded = decode_sync_generic_(HoleParser::new_(), &wire, &config)
+            .expect("位置洞 sync 解码不应失败");
+        assert_eq!(decoded, sample);
+        let async_decoded = decode_async_generic_output_(HoleParser::new_(), &wire, &config)
+            .expect("位置洞 async 解码不应失败");
+        assert_eq!(async_decoded, sample);
+    }
+}
+
+// -- MapName + OrderPolicy::Fixed 违规 --------------------------------------
+
+/// MapName 布局下字段顺序颠倒的 wire（title 在 id 之前）。
+fn wire_title_before_id_map_name_() -> Vec<u8> {
+    let mut bytes = vec![0x84u8];
+    bytes.extend(str_bytes_("title"));
+    bytes.extend(str_bytes_("hi"));
+    bytes.extend(str_bytes_("id"));
+    bytes.extend(u64_bytes_(1u64));
+    bytes.extend(str_bytes_("tags"));
+    bytes.push(0x92u8);
+    bytes.extend(str_bytes_("a"));
+    bytes.extend(str_bytes_("b"));
+    bytes.extend(str_bytes_("kind"));
+    bytes.push(0x92u8);
+    bytes.extend(tag_bytes_(KIND_TAGS[0], KIND_TAG_WIDTH));
+    bytes.push(0xc0u8);
+    bytes
+}
+
+/// 验证 MapName 布局 + `OrderPolicy::Fixed` 的字段顺序违规与偏移。
+/// Verify the MapName + `OrderPolicy::Fixed` order violation and offset.
+///
+/// - 目标 / Goal：MapName 布局中 `title` 在 `id` 之前时 parser 报
+///   `OrderViolation`，绝对偏移为 `id` key（名+值前）结束处；同一 wire 在
+///   `order=Any` 下成功。
+///   / Under MapName, `title` before `id` reports `OrderViolation` with the offset
+///   at the end of the `id` key; the same wire decodes with `order=Any`.
+/// - 手段 / Method：wire 为 `{"title":"hi","id":1,...}` 的 MapName 编码，分别用
+///   Fixed / Any 配置 1 字节 sync 解码。
+///   / Decode the MapName wire with Fixed / Any through 1-byte sync windows.
+/// - 判定 / Criteria：Fixed 下为 `Message(OrderViolation)` 且 `sum() == 13`
+///   （map 头 1 + title 名 6 + title 值 3 + id 名 3）；Any 下等于样本。
+///   / Fixed yields `Message(OrderViolation)` with `sum() == 13`; Any decodes to
+///   the sample.
+#[test]
+fn order_fixed_violation_map_name_() {
+    let wire = wire_title_before_id_map_name_();
+    let fixed_config = policy_config_with_option_(
+        MpStructLayout::MapName,
+        OrderPolicy::Fixed,
+        UnknownPolicy::Error,
+        DuplicatePolicy::Error,
+        OptionRepr::Absent,
+    );
+    match decode_sync_bytes_(&wire, &fixed_config) {
+        Err(DecodeFailure::Machine(error)) => {
+            assert_eq!(
+                error.kind(),
+                MpMessageDecodeKind::Message(TrMessageError::OrderViolation)
+            );
+            assert_eq!(error.sum(), 13usize);
+        }
+        other => panic!("期望 OrderViolation，实际 {other:?}"),
+    }
+    let any_config = policy_config_with_option_(
+        MpStructLayout::MapName,
+        OrderPolicy::Any,
+        UnknownPolicy::Error,
+        DuplicatePolicy::Error,
+        OptionRepr::Absent,
+    );
+    let decoded = decode_sync_bytes_(&wire, &any_config).expect("order=Any 解码不应失败");
+    assert_eq!(decoded, sample_unit_());
+}
+
+// -- DuplicatePolicy::Last 对容器字段 --------------------------------------
+
+/// `tags` 重复出现的 wire（第二个值是 `["c"]`）。
+fn wire_duplicate_tags_() -> Vec<u8> {
+    let mut bytes = vec![0x85u8];
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[0], MESSAGE_TAG_WIDTH));
+    bytes.extend(u64_bytes_(1u64));
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[1], MESSAGE_TAG_WIDTH));
+    bytes.extend(str_bytes_("hi"));
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[2], MESSAGE_TAG_WIDTH));
+    bytes.push(0x92u8);
+    bytes.extend(str_bytes_("a"));
+    bytes.extend(str_bytes_("b"));
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[3], MESSAGE_TAG_WIDTH));
+    bytes.push(0x92u8);
+    bytes.extend(tag_bytes_(KIND_TAGS[0], KIND_TAG_WIDTH));
+    bytes.push(0xc0u8);
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[2], MESSAGE_TAG_WIDTH));
+    bytes.push(0x91u8);
+    bytes.extend(str_bytes_("c"));
+    bytes
+}
+
+/// 验证 `DuplicatePolicy::Last` 对容器字段（`Vec<String>`）整体替换。
+/// Verify `DuplicatePolicy::Last` replaces a container field (`Vec<String>`).
+///
+/// - 目标 / Goal：重复的 `tags` key 第二次出现时，`Last` 策略清空旧容器并以新
+///   容器整体替换。
+///   / When the duplicated `tags` key appears again, `Last` clears the old
+///   container and replaces it with the new one.
+/// - 手段 / Method：wire 为 `tags:["a","b"]` 后再次 `tags:["c"]`，用
+///   `duplicate=Last` 做 1 字节 sync 解码。
+///   / Decode a wire with `tags:["a","b"]` followed by `tags:["c"]` using
+///   `duplicate=Last`.
+/// - 判定 / Criteria：wire 首字节为 `0x85`（5 entry）；输出 `tags == ["c"]`，
+///   其余字段等于原样本。
+///   / Wire starts with `0x85` (5 entries); output `tags == ["c"]` and the other
+///   fields equal the original sample.
+#[test]
+fn duplicate_last_container_() {
+    let config = policy_config_with_option_(
+        MpStructLayout::MapTag,
+        OrderPolicy::Any,
+        UnknownPolicy::Error,
+        DuplicatePolicy::Last,
+        OptionRepr::Absent,
+    );
+    let wire = wire_duplicate_tags_();
+    assert_eq!(wire[0], 0x85u8);
+    let decoded = decode_sync_bytes_(&wire, &config).expect("容器字段 Last 解码不应失败");
+    let mut expected = sample_unit_();
+    expected.tags_ = vec![AbsString::from("c")];
+    assert_eq!(decoded, expected);
+    assert_eq!(decoded.tags_.len(), 1usize);
+}
+
+// -- 异步错误路径 ------------------------------------------------------------
+
+/// 验证未知字段/未知 variant 在真实异步驱动下的错误类别与偏移与同步一致。
+/// Verify unknown-field/unknown-variant errors match sync under real async.
+///
+/// - 目标 / Goal：同一错误 wire 经 1 字节 demand 的异步驱动时，错误类别与
+///   `read`/`sum` 与同步驱动完全一致。
+///   / The same error wire through the 1-byte async driver yields the same error
+///   kind and `read`/`sum` as the sync driver.
+/// - 手段 / Method：分别构造未知字段（MapTag）与未知 variant 的 wire，先取同步
+///   错误，再取异步结构化错误并比较。
+///   / Build unknown-field (MapTag) and unknown-variant wires, take the sync
+///   error, then the async structured error, and compare.
+/// - 判定 / Criteria：两种驱动的 `kind()`/`read()`/`sum()` 全相等。
+///   / `kind()`, `read()` and `sum()` are equal between the two drivers.
+#[test]
+fn async_error_matches_sync_() {
+    let config = map_tag_config_();
+    let unknown_tag = unknown_message_tag_();
+    let mut unknown_field_wire = vec![0x84u8];
+    unknown_field_wire.extend(tag_bytes_(MESSAGE_TAGS[0], MESSAGE_TAG_WIDTH));
+    unknown_field_wire.extend(u64_bytes_(1u64));
+    unknown_field_wire.extend(tag_bytes_(unknown_tag, MESSAGE_TAG_WIDTH));
+    let unknown_variant_wire = {
+        let mut wire = prefix_until_kind_union_();
+        wire.extend(tag_bytes_(KIND_TAGS[1] + 1u32, KIND_TAG_WIDTH));
+        wire
+    };
+
+    for wire in [unknown_field_wire, unknown_variant_wire] {
+        let sync_error = match decode_sync_bytes_(&wire, &config) {
+            Err(DecodeFailure::Machine(error)) => error,
+            other => panic!("同步解码应失败，实际 {other:?}"),
+        };
+        let async_error = match decode_async_error_(MessageParser::new_(&config), &wire, &config) {
+            AsyncDecodeFailure::Machine(error) => error,
+            other => panic!("异步解码应失败，实际 {other:?}"),
+        };
+        assert_eq!(async_error.kind(), sync_error.kind());
+        assert_eq!(async_error.read(), sync_error.read());
+        assert_eq!(async_error.sum(), sync_error.sum());
+    }
+}
+
+// -- SkipValue 边界 ----------------------------------------------------------
+
+/// 构造第 `index` 个不在 schema 里的 u16 字段 tag。
+fn nth_unknown_message_tag_(index: usize) -> u32 {
+    (0u32..=0xffffu32)
+        .filter(|tag| !MESSAGE_TAGS.contains(tag))
+        .nth(index)
+        .expect("u16 值域内存在足够未知 tag")
+}
+
+/// 未知字段值为「负数 fixint / float64 / fixext2 / ext8」的 wire。
+fn wire_skip_numbers_ext_() -> Vec<u8> {
+    let unknown_a = nth_unknown_message_tag_(0usize);
+    let unknown_b = nth_unknown_message_tag_(1usize);
+    let unknown_c = nth_unknown_message_tag_(2usize);
+    let unknown_d = nth_unknown_message_tag_(3usize);
+    let mut bytes = vec![0x88u8];
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[0], MESSAGE_TAG_WIDTH));
+    bytes.extend(u64_bytes_(1u64));
+    // -1（negative fixint）。
+    bytes.extend(tag_bytes_(unknown_a, MESSAGE_TAG_WIDTH));
+    bytes.push(0xffu8);
+    // float64 1500.0（0xcb + 8B 大端）。
+    bytes.extend(tag_bytes_(unknown_b, MESSAGE_TAG_WIDTH));
+    bytes.push(0xcbu8);
+    bytes.extend_from_slice(&1500.0f64.to_be_bytes());
+    // fixext2（0xd5 + type + 2B payload）。
+    bytes.extend(tag_bytes_(unknown_c, MESSAGE_TAG_WIDTH));
+    bytes.push(0xd5u8);
+    bytes.push(0x7fu8);
+    bytes.extend_from_slice(&[0xaa, 0xbb]);
+    // ext8（0xc7 + len(2) + type + 2B payload）。
+    bytes.extend(tag_bytes_(unknown_d, MESSAGE_TAG_WIDTH));
+    bytes.push(0xc7u8);
+    bytes.push(0x02u8);
+    bytes.push(0x01u8);
+    bytes.extend_from_slice(&[0x11, 0x22]);
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[1], MESSAGE_TAG_WIDTH));
+    bytes.extend(str_bytes_("hi"));
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[2], MESSAGE_TAG_WIDTH));
+    bytes.push(0x92u8);
+    bytes.extend(str_bytes_("a"));
+    bytes.extend(str_bytes_("b"));
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[3], MESSAGE_TAG_WIDTH));
+    bytes.push(0x92u8);
+    bytes.extend(tag_bytes_(KIND_TAGS[0], KIND_TAG_WIDTH));
+    bytes.push(0xc0u8);
+    bytes
+}
+
+/// 验证 SkipValue 对数字（负数/fixint、float64）与 ext/fixext 的跳过。
+/// Verify SkipValue for numbers (negative/fixint, float64) and ext/fixext.
+///
+/// - 目标 / Goal：未知字段值是负数 fixint、float64、fixext2、ext8 时，token 层
+///   恰好跳过完整值并继续解析后续已知字段。
+///   / Unknown values that are a negative fixint, float64, fixext2 and ext8 are
+///   each skipped completely and known fields afterwards still decode.
+/// - 手段 / Method：在 id 与 title 之间插入 4 个未知字段（上述值），用
+///   `unknown=Skip` 配置做 1 字节 sync 解码。
+///   / Insert four unknown fields (the values above) between id and title and
+///   decode with `unknown=Skip` through a 1-byte sync window.
+/// - 判定 / Criteria：解码输出等于 4 字段样本（未知字段不落槽）。
+///   / The decoded output equals the 4-field sample (unknowns leave no slot).
+#[test]
+fn unknown_field_skip_number_ext_() {
+    let config = policy_config_with_option_(
+        MpStructLayout::MapTag,
+        OrderPolicy::Any,
+        UnknownPolicy::Skip,
+        DuplicatePolicy::Error,
+        OptionRepr::Absent,
+    );
+    let wire = wire_skip_numbers_ext_();
+    let decoded = decode_sync_bytes_(&wire, &config).expect("数字/ext 跳过解码不应失败");
+    assert_eq!(decoded, sample_unit_());
+}
+
+/// 验证 SkipValue 遇非法 tag（`0xc1`）时的 `Token(InvalidTag)` 偏移。
+/// Verify the `Token(InvalidTag)` offset when SkipValue meets tag `0xc1`.
+///
+/// - 目标 / Goal：未知字段值为非法 tag `0xc1` 时，跳过状态机在非法字节处报
+///   `Token(InvalidTag)`，绝对偏移指向该非法字节（而非其后）。
+///   / A `0xc1` tag in the unknown value reports `Token(InvalidTag)` at the
+///   illegal byte (not after it).
+/// - 手段 / Method：wire 为 `0x85` map 头 + id + 未知 key tag + `0xc1`，用
+///   `unknown=Skip` 做 1 字节 sync 解码。
+///   / Decode a wire `0x85` map header + id + unknown key tag + `0xc1` with
+///   `unknown=Skip`.
+/// - 判定 / Criteria：错误种类为 `Token(InvalidTag)`，`sum() == 8`
+///   （map 头 1 + id key 3 + id 值 1 + 未知 key 3）。
+///   / The kind is `Token(InvalidTag)` and `sum() == 8`.
+#[test]
+fn unknown_field_skip_invalid_tag_() {
+    let config = policy_config_with_option_(
+        MpStructLayout::MapTag,
+        OrderPolicy::Any,
+        UnknownPolicy::Skip,
+        DuplicatePolicy::Error,
+        OptionRepr::Absent,
+    );
+    let unknown_tag = nth_unknown_message_tag_(0usize);
+    let mut wire = vec![0x85u8];
+    wire.extend(tag_bytes_(MESSAGE_TAGS[0], MESSAGE_TAG_WIDTH));
+    wire.extend(u64_bytes_(1u64));
+    wire.extend(tag_bytes_(unknown_tag, MESSAGE_TAG_WIDTH));
+    wire.push(0xc1u8);
+    match decode_sync_bytes_(&wire, &config) {
+        Err(DecodeFailure::Machine(error)) => {
+            assert_eq!(
+                error.kind(),
+                MpMessageDecodeKind::Token(MpDecodeKind::InvalidTag)
+            );
+            assert_eq!(error.sum(), 8usize);
+        }
+        other => panic!("期望 InvalidTag，实际 {other:?}"),
+    }
 }

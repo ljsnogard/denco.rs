@@ -400,10 +400,12 @@ impl SkipState {
                         0xc8u8 => self.stage_ = SkipStage::length_(2u8, SkipLengthKind::Ext),
                         0xc9u8 => self.stage_ = SkipStage::length_(4u8, SkipLengthKind::Ext),
                         // 0xc1 与其余未识别 tag：明确报错，不静默跳过。
+                        // 偏移按「消费该非法 tag 之前」计算，与容器头/tag 解码器
+                        // 的 InvalidTag 定位保持一致（指向非法字节本身）。
                         _ => {
                             return Err(MpDecodeError::new_(
                                 MpDecodeKind::InvalidTag,
-                                read,
+                                read - 1usize,
                                 0usize,
                             ));
                         }

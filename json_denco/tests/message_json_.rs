@@ -776,14 +776,13 @@ fn compact_config_() -> JsonFormatConfig {
     JsonFormatConfig::compact_default()
 }
 
-/// 1 字节输出窗口同步编码。
-fn encode_sync_bytes_(
-    message: &Message,
+/// 1 字节输出窗口同步编码（通用 generator）。
+fn encode_sync_generic_<'v, G: TrMessageEncoder<'v>>(
+    generator: &mut G,
     config: &JsonFormatConfig,
 ) -> Result<Vec<u8>, JsonEncodeError> {
-    let mut generator = MessageGen::new_(message);
     let mut state = JsonEncodeState::new();
-    let mut machine = JsonMessageEncoder::new(&mut generator, &mut state, config);
+    let mut machine = JsonMessageEncoder::new(generator, &mut state, config);
     let mut out = Vec::new();
     let mut window = [0u8; 1usize];
     loop {
@@ -800,12 +799,24 @@ fn encode_sync_bytes_(
     }
 }
 
-/// 1 字节输入窗口同步解码（`BufReader` capacity = 1）。
+/// 1 字节输出窗口同步编码（`Message`）。
+fn encode_sync_bytes_(
+    message: &Message,
+    config: &JsonFormatConfig,
+) -> Result<Vec<u8>, JsonEncodeError> {
+    let mut generator = MessageGen::new_(message);
+    encode_sync_generic_(&mut generator, config)
+}
+
+/// 1 字节输入窗口同步解码（通用 parser）。
 ///
 /// EOF 视为 token 层截断：按驱动语义合成
 /// `JsonMessageDecodeKind::Token(UnexpectedEof)`，偏移为已消费字节数。
-fn decode_sync_bytes_(bytes: &[u8], config: &JsonFormatConfig) -> Result<Message, DecodeFailure> {
-    let mut parser = MessageParser::new_(config);
+fn decode_sync_generic_<P: TrMessageDecoder>(
+    mut parser: P,
+    bytes: &[u8],
+    config: &JsonFormatConfig,
+) -> Result<P::Output, DecodeFailure> {
     let mut state = JsonDecodeState::new();
     let mut reader = BufReader::with_capacity(1usize, bytes);
     let mut consumed = 0usize;
@@ -853,50 +864,26 @@ fn decode_sync_bytes_(bytes: &[u8], config: &JsonFormatConfig) -> Result<Message
     parser.finish().map_err(|_| DecodeFailure::Contract)
 }
 
-/// 真实异步编码（1 字节 demand 的 `SliceBuffWrite`）。
-fn encode_async_bytes_(message: &Message, config: &JsonFormatConfig) -> Result<Vec<u8>, String> {
-    let mut generator = MessageGen::new_(message);
-    let mut state = JsonEncodeState::new();
-    let mut buf = [0u8; 512usize];
-    let mut writer = SliceBuffWrite::new(&mut buf[..]);
-    let sum = block_on_(encode_async_machine_(
-        &mut generator,
-        &mut state,
-        config,
-        &mut writer,
-        NonCancellableToken::new(),
-    ))?;
-    Ok(buf[..sum].to_vec())
+/// 1 字节输入窗口同步解码（`Message`）。
+fn decode_sync_bytes_(bytes: &[u8], config: &JsonFormatConfig) -> Result<Message, DecodeFailure> {
+    decode_sync_generic_(MessageParser::new_(config), bytes, config)
 }
 
-/// 真实异步解码（1 字节 demand 的 `SliceBuffRead`）。
-fn decode_async_bytes_(bytes: &[u8], config: &JsonFormatConfig) -> Result<Message, String> {
-    let mut parser = MessageParser::new_(config);
-    let mut state = JsonDecodeState::new();
-    let mut reader = SliceBuffRead::new(bytes);
-    block_on_(decode_async_machine_(
-        &mut parser,
-        &mut state,
-        config,
-        &mut reader,
-        NonCancellableToken::new(),
-    ))?;
-    parser.finish().map_err(|_| String::from("协议未完成"))
-}
-
-async fn encode_async_machine_<'v, W, C>(
-    generator: &mut MessageGen<'v>,
-    state: &mut JsonEncodeState<'v>,
+/// 通用异步编码核心（1 字节 demand）。
+async fn encode_async_generic_<'v, G, W, C>(
+    generator: &mut G,
     config: &JsonFormatConfig,
     writer: &mut W,
     cancel: C,
 ) -> Result<usize, String>
 where
+    G: TrMessageEncoder<'v>,
     W: TrBuffWrite<u8>,
     C: TrCancellationToken,
     <W as TrBuffTryWrite<u8>>::Err: fmt::Display,
 {
-    let mut machine = JsonMessageEncoder::new(generator, state, config);
+    let mut state = JsonEncodeState::new();
+    let mut machine = JsonMessageEncoder::new(generator, &mut state, config);
     let mut st = machine
         .status()
         .map_err(|error| format!("编码状态机错误：{error}"))?;
@@ -954,22 +941,51 @@ where
     }
 }
 
-async fn decode_async_machine_<R, C>(
-    parser: &mut MessageParser,
-    state: &mut JsonDecodeState,
+/// 通用异步编码（输出到 512 字节缓冲）。
+fn encode_async_generic_bytes_<'v, G: TrMessageEncoder<'v>>(
+    generator: &mut G,
+    config: &JsonFormatConfig,
+) -> Result<Vec<u8>, String> {
+    let mut buf = [0u8; 512usize];
+    let mut writer = SliceBuffWrite::new(&mut buf[..]);
+    let sum = block_on_(encode_async_generic_(
+        generator,
+        config,
+        &mut writer,
+        NonCancellableToken::new(),
+    ))?;
+    Ok(buf[..sum].to_vec())
+}
+
+/// 真实异步编码（`Message`，1 字节 demand）。
+fn encode_async_bytes_(message: &Message, config: &JsonFormatConfig) -> Result<Vec<u8>, String> {
+    let mut generator = MessageGen::new_(message);
+    encode_async_generic_bytes_(&mut generator, config)
+}
+
+/// 异步解码错误（结构化，便于断言类别与偏移）。
+#[derive(Debug)]
+enum AsyncDecodeFailure {
+    Machine(JsonMessageDecodeError),
+    /// 设备/契约错误：测试只把它转成 Debug 输出，字段本身不再单独读取。
+    Other(#[allow(dead_code)] String),
+}
+
+/// 通用异步解码核心（1 字节 demand）。
+async fn decode_async_generic_<P: TrMessageDecoder, R, C>(
+    parser: &mut P,
     config: &JsonFormatConfig,
     reader: &mut R,
     cancel: C,
-) -> Result<(), String>
+) -> Result<(), AsyncDecodeFailure>
 where
     R: TrBuffRead<u8>,
     C: TrCancellationToken,
     <R as TrBuffTryRead<u8>>::Err: fmt::Display,
 {
-    let mut machine = JsonMessageDecoder::new(parser, state, config);
-    let mut st = machine
-        .status()
-        .map_err(|error| format!("解码状态机错误：{error}"))?;
+    let mut state = JsonDecodeState::new();
+    let mut machine = JsonMessageDecoder::new(parser, &mut state, config);
+    let mut st = machine.status().map_err(AsyncDecodeFailure::Machine)?;
     'drive: loop {
         if matches!(st, DecodeMachineStatus::Success { .. }) {
             return Ok(());
@@ -991,7 +1007,9 @@ where
                         let read = st.read_count();
                         if read > piece_len {
                             let _ = manual.commit(0usize);
-                            break 'drive Err(String::from("异步解码窗口契约失败"));
+                            break 'drive Err(AsyncDecodeFailure::Other(String::from(
+                                "异步解码窗口契约失败",
+                            )));
                         }
                         let _ = manual.commit(read);
                         fed += piece_len;
@@ -1004,10 +1022,12 @@ where
                         let read = error.read();
                         if read > piece_len {
                             let _ = manual.commit(0usize);
-                            break 'drive Err(String::from("异步解码窗口契约失败"));
+                            break 'drive Err(AsyncDecodeFailure::Other(String::from(
+                                "异步解码窗口契约失败",
+                            )));
                         }
                         let _ = manual.commit(read);
-                        break 'drive Err(format!("异步解码失败：{error}"));
+                        break 'drive Err(AsyncDecodeFailure::Machine(error));
                     }
                 }
             }
@@ -1015,16 +1035,70 @@ where
                 && consumed == 0usize
                 && matches!(st, DecodeMachineStatus::Progress { .. })
             {
-                break 'drive Err(String::from("异步解码窗口契约失败"));
+                break 'drive Err(AsyncDecodeFailure::Other(String::from(
+                    "异步解码窗口契约失败",
+                )));
             }
         }
         if let Some(error) = x.pick_right()
             && error.err_tag().should_terminate()
             && matches!(st, DecodeMachineStatus::Progress { .. })
         {
-            break 'drive Err(format!("异步解码设备错误：{error:?}"));
+            break 'drive Err(AsyncDecodeFailure::Other(format!(
+                "异步解码设备错误：{error:?}"
+            )));
         }
     }
+}
+
+/// 通用异步解码（返回 parser 的 `Output`）。
+fn decode_async_generic_output_<P: TrMessageDecoder>(
+    mut parser: P,
+    bytes: &[u8],
+    config: &JsonFormatConfig,
+) -> Result<P::Output, AsyncDecodeFailure> {
+    let mut reader = SliceBuffRead::new(bytes);
+    block_on_(decode_async_generic_(
+        &mut parser,
+        config,
+        &mut reader,
+        NonCancellableToken::new(),
+    ))?;
+    parser
+        .finish()
+        .map_err(|_| AsyncDecodeFailure::Other(String::from("协议未完成")))
+}
+
+/// 结构化的异步解码错误（错误路径测试用；成功时返回 `Other` 说明意外成功）。
+fn decode_async_error_<P: TrMessageDecoder>(
+    mut parser: P,
+    bytes: &[u8],
+    config: &JsonFormatConfig,
+) -> AsyncDecodeFailure {
+    let mut reader = SliceBuffRead::new(bytes);
+    match block_on_(decode_async_generic_(
+        &mut parser,
+        config,
+        &mut reader,
+        NonCancellableToken::new(),
+    )) {
+        Ok(()) => AsyncDecodeFailure::Other(String::from("异步解码意外成功")),
+        Err(error) => error,
+    }
+}
+
+/// 真实异步解码（`Message`，1 字节 demand）。
+fn decode_async_bytes_(bytes: &[u8], config: &JsonFormatConfig) -> Result<Message, String> {
+    let mut parser = MessageParser::new_(config);
+    let mut reader = SliceBuffRead::new(bytes);
+    block_on_(decode_async_generic_(
+        &mut parser,
+        config,
+        &mut reader,
+        NonCancellableToken::new(),
+    ))
+    .map_err(|error| format!("{error:?}"))?;
+    parser.finish().map_err(|_| String::from("协议未完成"))
 }
 
 fn block_on_<F>(fut: F) -> F::Output
@@ -1698,5 +1772,834 @@ fn skip_nested_error_() {
             assert_eq!(error.sum(), wire.len());
         }
         other => panic!("期望宽松扫描后由驱动报 EOF，实际 {other:?}"),
+    }
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 边界用例：bytes / 空白输入 / 嵌套消息 / 不支持转义 / 异步错误 / Skip 边界
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 简单字段身份（JSON 只用 name）。
+fn simple_field_ref_(index: usize, name: &'static str) -> FieldRef {
+    FieldRef {
+        index,
+        name,
+        tag: 0u32,
+    }
+}
+
+// -- bytes 端到端 ------------------------------------------------------------
+
+/// bytes 端到端样本：`{"id":1,"data":[1,2,3]}`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ByteMessage {
+    id_: u64,
+    data_: Vec<u8>,
+}
+
+/// `ByteMessage` 的解码状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ByteDecodeState {
+    Start,
+    Fields,
+    IdValue,
+    DataValue,
+    Done,
+}
+
+/// `ByteMessage` 的 parser（`data` 走 `TokenKind::Bytes` 数字数组）。
+#[derive(Debug)]
+struct ByteParser {
+    state_: ByteDecodeState,
+    id_: Option<u64>,
+    data_: Option<Vec<u8>>,
+    output_: Option<ByteMessage>,
+}
+
+impl ByteParser {
+    fn new_() -> Self {
+        ByteParser {
+            state_: ByteDecodeState::Start,
+            id_: None,
+            data_: None,
+            output_: None,
+        }
+    }
+}
+
+impl TrMessageDecoder for ByteParser {
+    type Output = ByteMessage;
+
+    const TAG_WIDTH: TagWidth = JSON_TAG_WIDTH;
+
+    fn start(&self) -> DecodeAction {
+        DecodeAction::NeedStructBegin {
+            key_width: Self::TAG_WIDTH,
+        }
+    }
+
+    fn on_event(&mut self, event: TokenEvent<'_>) -> Result<DecodeAction, TrMessageError> {
+        match (self.state_, event) {
+            (ByteDecodeState::Start, TokenEvent::StructBegin { .. }) => {
+                self.state_ = ByteDecodeState::Fields;
+                Ok(DecodeAction::NeedFieldOrEnd)
+            }
+            (ByteDecodeState::Fields, TokenEvent::FieldKey(FieldKey::Name(name))) => match name {
+                "id" => {
+                    self.state_ = ByteDecodeState::IdValue;
+                    Ok(DecodeAction::NeedValue {
+                        kind: TokenKind::U64,
+                    })
+                }
+                "data" => {
+                    self.state_ = ByteDecodeState::DataValue;
+                    Ok(DecodeAction::NeedValue {
+                        kind: TokenKind::Bytes,
+                    })
+                }
+                _ => Err(TrMessageError::UnknownField),
+            },
+            (
+                ByteDecodeState::IdValue,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(value),
+                },
+            ) => {
+                self.id_ = Some(value);
+                self.state_ = ByteDecodeState::Fields;
+                Ok(DecodeAction::NeedFieldOrEnd)
+            }
+            (
+                ByteDecodeState::DataValue,
+                TokenEvent::Value {
+                    kind: TokenKind::Bytes,
+                    value: ValueRef::Bytes(value),
+                },
+            ) => {
+                self.data_ = Some(value.to_vec());
+                self.state_ = ByteDecodeState::Fields;
+                Ok(DecodeAction::NeedFieldOrEnd)
+            }
+            (ByteDecodeState::Fields, TokenEvent::StructEnd) => {
+                let id = self.id_.take().ok_or(TrMessageError::MissingField)?;
+                let data = self.data_.take().ok_or(TrMessageError::MissingField)?;
+                self.output_ = Some(ByteMessage {
+                    id_: id,
+                    data_: data,
+                });
+                self.state_ = ByteDecodeState::Done;
+                Ok(DecodeAction::Done)
+            }
+            _ => Err(TrMessageError::UnexpectedToken),
+        }
+    }
+
+    fn finish(self) -> Result<ByteMessage, Self> {
+        match self.output_ {
+            Some(output) => Ok(output),
+            None => Err(self),
+        }
+    }
+}
+
+/// bytes 端到端样本的编码状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ByteEncodeState {
+    Start,
+    Fields,
+    Done,
+}
+
+/// bytes 端到端样本的 generator。
+struct ByteGen<'v> {
+    value_: &'v ByteMessage,
+    state_: ByteEncodeState,
+    cursor_: usize,
+}
+
+impl<'v> ByteGen<'v> {
+    fn new_(value: &'v ByteMessage) -> Self {
+        ByteGen {
+            value_: value,
+            state_: ByteEncodeState::Start,
+            cursor_: 0usize,
+        }
+    }
+}
+
+impl<'v> TrMessageEncoder<'v> for ByteGen<'v> {
+    const TAG_WIDTH: TagWidth = JSON_TAG_WIDTH;
+
+    fn next(&mut self) -> EncodeAction<'v> {
+        let value: &'v ByteMessage = self.value_;
+        match self.state_ {
+            ByteEncodeState::Start => EncodeAction::WriteStructBegin {
+                count: 2usize,
+                key_width: Self::TAG_WIDTH,
+            },
+            ByteEncodeState::Fields => match self.cursor_ {
+                0usize => EncodeAction::WriteField {
+                    field: simple_field_ref_(0usize, "id"),
+                    key_width: Self::TAG_WIDTH,
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(value.id_),
+                },
+                1usize => EncodeAction::WriteField {
+                    field: simple_field_ref_(1usize, "data"),
+                    key_width: Self::TAG_WIDTH,
+                    kind: TokenKind::Bytes,
+                    value: ValueRef::Bytes(&value.data_),
+                },
+                _ => EncodeAction::WriteStructEnd,
+            },
+            ByteEncodeState::Done => EncodeAction::Done,
+        }
+    }
+
+    fn ack(&mut self, ack: EncodeAck) {
+        match (self.state_, ack) {
+            (ByteEncodeState::Start, EncodeAck::StructBegin) => {
+                self.cursor_ = 0usize;
+                self.state_ = ByteEncodeState::Fields;
+            }
+            (ByteEncodeState::Fields, EncodeAck::Field) => {
+                self.cursor_ += 1usize;
+            }
+            (ByteEncodeState::Fields, EncodeAck::StructEnd) => {
+                self.state_ = ByteEncodeState::Done;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// bytes 端到端样本的期望 wire。
+fn wire_byte_(id: u64, data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(format!("{{\"id\":{id},\"data\":[").as_bytes());
+    for (index, byte) in data.iter().enumerate() {
+        if index > 0usize {
+            out.push(b',');
+        }
+        out.extend_from_slice(byte.to_string().as_bytes());
+    }
+    out.extend_from_slice(b"]}");
+    out
+}
+
+/// 验证 bytes 字段（JSON 数字数组）的 1 字节 sync/async 端到端。
+/// Verify the bytes field (JSON number array) end-to-end through 1-byte sync/async.
+///
+/// - 目标 / Goal：`Vec<u8>` 编码为 JSON 数字数组（`[1,2,3]` / `[]`），1 字节
+///   窗口下 sync/async 往返一致。
+///   / `Vec<u8>` encodes as a JSON number array (`[1,2,3]` / `[]`) and round-trips
+///   through 1-byte sync/async windows.
+/// - 手段 / Method：`ByteGen`/`ByteParser` 对非空与空 data 各做 sync 编码 +
+///   sync/async 解码。
+///   / `ByteGen`/`ByteParser` run sync encode plus sync/async decode for non-empty
+///   and empty data.
+/// - 判定 / Criteria：wire 逐字节等于手写 JSON；解码输出等于样本。
+///   / Wire equals hand-written JSON and decoded output equals the sample.
+#[test]
+fn bytes_end_to_end_() {
+    let config = compact_config_();
+    for sample in [
+        ByteMessage {
+            id_: 1u64,
+            data_: vec![1u8, 2, 3],
+        },
+        ByteMessage {
+            id_: 1u64,
+            data_: Vec::new(),
+        },
+    ] {
+        let expected = wire_byte_(sample.id_, &sample.data_);
+        let mut generator = ByteGen::new_(&sample);
+        let wire = encode_sync_generic_(&mut generator, &config).expect("bytes 编码不应失败");
+        assert_eq!(wire, expected);
+        let decoded = decode_sync_generic_(ByteParser::new_(), &wire, &config)
+            .expect("bytes sync 解码不应失败");
+        assert_eq!(decoded, sample);
+        let async_decoded = decode_async_generic_output_(ByteParser::new_(), &wire, &config)
+            .expect("bytes async 解码不应失败");
+        assert_eq!(async_decoded, sample);
+    }
+}
+
+// -- 带空白输入 --------------------------------------------------------------
+
+/// 验证带空白（空格/换行/制表/`\r\n`）的 JSON 输入跨 1 字节窗口解码。
+/// Verify decoding whitespace-rich JSON across 1-byte windows.
+///
+/// - 目标 / Goal：token 层在任意结构位置跳过 JSON 空白，因此 pretty 版输入解出
+///   与紧凑版相同的用户类型。
+///   / The token layer skips JSON whitespace at any structural position, so a
+///   pretty-printed input decodes to the same user type as the compact one.
+/// - 手段 / Method：构造含 ` `、`\n`、`\t`、`\r\n` 的 Unit 样本 JSON，用 1 字节
+///   `BufReader` 同步解码（并对比紧痶编码的同步解码结果）。
+///   / Build a whitespace-rich Unit JSON and decode it through a 1-byte
+///   `BufReader` (and compare with the compact encoding).
+/// - 判定 / Criteria：解码输出等于紧凑样本。
+///   / The decoded output equals the compact sample.
+#[test]
+fn whitespace_input_() {
+    let pretty = b"{ \"id\" : 1 ,\n\t\"title\" : \"hi\" ,\r\n \"tags\" : [ \"a\" , \"b\" ] , \"kind\" : [ \"Unit\" , null ] }";
+    let decoded = decode_sync_bytes_(pretty, &compact_config_()).expect("带空白输入解码不应失败");
+    assert_eq!(decoded, sample_unit_());
+    assert_eq!(
+        encode_sync_bytes_(&decoded, &compact_config_()).expect("紧凑重编码不应失败"),
+        wire_unit_()
+    );
+}
+
+// -- 嵌套有效消息 ------------------------------------------------------------
+
+/// 内层样本：`{"code":2,"label":"x"}`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Inner {
+    code_: u64,
+    label_: AbsString<Global>,
+}
+
+/// 外层样本：`{"id":1,"inner":{"code":2,"label":"x"}}`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Outer {
+    id_: u64,
+    inner_: Inner,
+}
+
+/// `Inner` 的解码状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InnerDecodeState {
+    Start,
+    Fields,
+    CodeValue,
+    LabelValue,
+    Done,
+}
+
+/// `Inner` 的 parser。
+#[derive(Debug)]
+struct InnerParser {
+    state_: InnerDecodeState,
+    code_: Option<u64>,
+    label_: Option<AbsString<Global>>,
+    output_: Option<Inner>,
+}
+
+impl InnerParser {
+    fn new_() -> Self {
+        InnerParser {
+            state_: InnerDecodeState::Start,
+            code_: None,
+            label_: None,
+            output_: None,
+        }
+    }
+}
+
+impl TrMessageDecoder for InnerParser {
+    type Output = Inner;
+
+    const TAG_WIDTH: TagWidth = JSON_TAG_WIDTH;
+
+    fn start(&self) -> DecodeAction {
+        DecodeAction::NeedStructBegin {
+            key_width: Self::TAG_WIDTH,
+        }
+    }
+
+    fn on_event(&mut self, event: TokenEvent<'_>) -> Result<DecodeAction, TrMessageError> {
+        match (self.state_, event) {
+            (InnerDecodeState::Start, TokenEvent::StructBegin { .. }) => {
+                self.state_ = InnerDecodeState::Fields;
+                Ok(DecodeAction::NeedFieldOrEnd)
+            }
+            (InnerDecodeState::Fields, TokenEvent::FieldKey(FieldKey::Name(name))) => match name {
+                "code" => {
+                    self.state_ = InnerDecodeState::CodeValue;
+                    Ok(DecodeAction::NeedValue {
+                        kind: TokenKind::U64,
+                    })
+                }
+                "label" => {
+                    self.state_ = InnerDecodeState::LabelValue;
+                    Ok(DecodeAction::NeedValue {
+                        kind: TokenKind::String,
+                    })
+                }
+                _ => Err(TrMessageError::UnknownField),
+            },
+            (
+                InnerDecodeState::CodeValue,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(value),
+                },
+            ) => {
+                self.code_ = Some(value);
+                self.state_ = InnerDecodeState::Fields;
+                Ok(DecodeAction::NeedFieldOrEnd)
+            }
+            (
+                InnerDecodeState::LabelValue,
+                TokenEvent::Value {
+                    kind: TokenKind::String,
+                    value: ValueRef::String(text),
+                },
+            ) => {
+                self.label_ = Some(AbsString::from_str_in(text, Global));
+                self.state_ = InnerDecodeState::Fields;
+                Ok(DecodeAction::NeedFieldOrEnd)
+            }
+            (InnerDecodeState::Fields, TokenEvent::StructEnd) => {
+                let code = self.code_.take().ok_or(TrMessageError::MissingField)?;
+                let label = self.label_.take().ok_or(TrMessageError::MissingField)?;
+                self.output_ = Some(Inner {
+                    code_: code,
+                    label_: label,
+                });
+                self.state_ = InnerDecodeState::Done;
+                Ok(DecodeAction::Done)
+            }
+            _ => Err(TrMessageError::UnexpectedToken),
+        }
+    }
+
+    fn finish(self) -> Result<Inner, Self> {
+        match self.output_ {
+            Some(output) => Ok(output),
+            None => Err(self),
+        }
+    }
+}
+
+/// `Outer` 的解码状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OuterDecodeState {
+    Start,
+    Fields,
+    IdValue,
+    InnerActive,
+    Done,
+}
+
+/// `Outer` 的 parser（`inner` 以 A 风格子机组合）。
+#[derive(Debug)]
+struct OuterParser {
+    state_: OuterDecodeState,
+    id_: Option<u64>,
+    inner_parser_: Option<InnerParser>,
+    inner_value_: Option<Inner>,
+    output_: Option<Outer>,
+}
+
+impl OuterParser {
+    fn new_() -> Self {
+        OuterParser {
+            state_: OuterDecodeState::Start,
+            id_: None,
+            inner_parser_: None,
+            inner_value_: None,
+            output_: None,
+        }
+    }
+}
+
+impl TrMessageDecoder for OuterParser {
+    type Output = Outer;
+
+    const TAG_WIDTH: TagWidth = JSON_TAG_WIDTH;
+
+    fn start(&self) -> DecodeAction {
+        DecodeAction::NeedStructBegin {
+            key_width: Self::TAG_WIDTH,
+        }
+    }
+
+    fn on_event(&mut self, event: TokenEvent<'_>) -> Result<DecodeAction, TrMessageError> {
+        match (self.state_, event) {
+            (OuterDecodeState::Start, TokenEvent::StructBegin { .. }) => {
+                self.state_ = OuterDecodeState::Fields;
+                Ok(DecodeAction::NeedFieldOrEnd)
+            }
+            (OuterDecodeState::Fields, TokenEvent::FieldKey(FieldKey::Name(name))) => match name {
+                "id" => {
+                    self.state_ = OuterDecodeState::IdValue;
+                    Ok(DecodeAction::NeedValue {
+                        kind: TokenKind::U64,
+                    })
+                }
+                "inner" => {
+                    let child = InnerParser::new_();
+                    let action = child.start();
+                    self.inner_parser_ = Some(child);
+                    self.state_ = OuterDecodeState::InnerActive;
+                    Ok(action)
+                }
+                _ => Err(TrMessageError::UnknownField),
+            },
+            (
+                OuterDecodeState::IdValue,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(value),
+                },
+            ) => {
+                self.id_ = Some(value);
+                self.state_ = OuterDecodeState::Fields;
+                Ok(DecodeAction::NeedFieldOrEnd)
+            }
+            (OuterDecodeState::InnerActive, event) => {
+                let child = self
+                    .inner_parser_
+                    .as_mut()
+                    .ok_or(TrMessageError::UnexpectedToken)?;
+                let action = child.on_event(event)?;
+                if action != DecodeAction::Done {
+                    return Ok(action);
+                }
+                let child = self
+                    .inner_parser_
+                    .take()
+                    .ok_or(TrMessageError::UnexpectedToken)?;
+                let inner = child.finish().map_err(|_| TrMessageError::MissingField)?;
+                self.inner_value_ = Some(inner);
+                self.state_ = OuterDecodeState::Fields;
+                Ok(DecodeAction::NeedFieldOrEnd)
+            }
+            (OuterDecodeState::Fields, TokenEvent::StructEnd) => {
+                let id = self.id_.take().ok_or(TrMessageError::MissingField)?;
+                let inner = self
+                    .inner_value_
+                    .take()
+                    .ok_or(TrMessageError::MissingField)?;
+                self.output_ = Some(Outer {
+                    id_: id,
+                    inner_: inner,
+                });
+                self.state_ = OuterDecodeState::Done;
+                Ok(DecodeAction::Done)
+            }
+            _ => Err(TrMessageError::UnexpectedToken),
+        }
+    }
+
+    fn finish(self) -> Result<Outer, Self> {
+        match self.output_ {
+            Some(output) => Ok(output),
+            None => Err(self),
+        }
+    }
+}
+
+/// `Inner` 的编码状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InnerEncodeState {
+    Start,
+    Fields,
+    Done,
+}
+
+/// `Inner` 的 generator。
+struct InnerGen<'v> {
+    value_: &'v Inner,
+    state_: InnerEncodeState,
+    cursor_: usize,
+}
+
+impl<'v> InnerGen<'v> {
+    fn new_(value: &'v Inner) -> Self {
+        InnerGen {
+            value_: value,
+            state_: InnerEncodeState::Start,
+            cursor_: 0usize,
+        }
+    }
+}
+
+impl<'v> TrMessageEncoder<'v> for InnerGen<'v> {
+    const TAG_WIDTH: TagWidth = JSON_TAG_WIDTH;
+
+    fn next(&mut self) -> EncodeAction<'v> {
+        let value: &'v Inner = self.value_;
+        match self.state_ {
+            InnerEncodeState::Start => EncodeAction::WriteStructBegin {
+                count: 2usize,
+                key_width: Self::TAG_WIDTH,
+            },
+            InnerEncodeState::Fields => match self.cursor_ {
+                0usize => EncodeAction::WriteField {
+                    field: simple_field_ref_(0usize, "code"),
+                    key_width: Self::TAG_WIDTH,
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(value.code_),
+                },
+                1usize => EncodeAction::WriteField {
+                    field: simple_field_ref_(1usize, "label"),
+                    key_width: Self::TAG_WIDTH,
+                    kind: TokenKind::String,
+                    value: ValueRef::String(&value.label_),
+                },
+                _ => EncodeAction::WriteStructEnd,
+            },
+            InnerEncodeState::Done => EncodeAction::Done,
+        }
+    }
+
+    fn ack(&mut self, ack: EncodeAck) {
+        match (self.state_, ack) {
+            (InnerEncodeState::Start, EncodeAck::StructBegin) => {
+                self.cursor_ = 0usize;
+                self.state_ = InnerEncodeState::Fields;
+            }
+            (InnerEncodeState::Fields, EncodeAck::Field) => {
+                self.cursor_ += 1usize;
+            }
+            (InnerEncodeState::Fields, EncodeAck::StructEnd) => {
+                self.state_ = InnerEncodeState::Done;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `Outer` 的编码状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OuterEncodeState {
+    Start,
+    Fields,
+    InnerActive,
+    InnerEnd,
+    End,
+    Done,
+}
+
+/// `Outer` 的 generator（`inner` 委托子机）。
+struct OuterGen<'v> {
+    value_: &'v Outer,
+    state_: OuterEncodeState,
+    cursor_: usize,
+    inner_gen_: Option<InnerGen<'v>>,
+}
+
+impl<'v> OuterGen<'v> {
+    fn new_(value: &'v Outer) -> Self {
+        OuterGen {
+            value_: value,
+            state_: OuterEncodeState::Start,
+            cursor_: 0usize,
+            inner_gen_: None,
+        }
+    }
+}
+
+impl<'v> TrMessageEncoder<'v> for OuterGen<'v> {
+    const TAG_WIDTH: TagWidth = JSON_TAG_WIDTH;
+
+    fn next(&mut self) -> EncodeAction<'v> {
+        let value: &'v Outer = self.value_;
+        match self.state_ {
+            OuterEncodeState::Start => EncodeAction::WriteStructBegin {
+                count: 2usize,
+                key_width: Self::TAG_WIDTH,
+            },
+            OuterEncodeState::Fields => match self.cursor_ {
+                0usize => EncodeAction::WriteField {
+                    field: simple_field_ref_(0usize, "id"),
+                    key_width: Self::TAG_WIDTH,
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(value.id_),
+                },
+                1usize => EncodeAction::WriteFieldBegin {
+                    field: simple_field_ref_(1usize, "inner"),
+                    key_width: Self::TAG_WIDTH,
+                },
+                _ => EncodeAction::WriteStructEnd,
+            },
+            OuterEncodeState::InnerActive => {
+                let action = match self.inner_gen_.as_mut() {
+                    Some(child) => child.next(),
+                    None => return EncodeAction::Done,
+                };
+                if action != EncodeAction::Done {
+                    action
+                } else {
+                    self.state_ = OuterEncodeState::InnerEnd;
+                    EncodeAction::WriteFieldEnd
+                }
+            }
+            OuterEncodeState::InnerEnd => EncodeAction::WriteFieldEnd,
+            OuterEncodeState::End => EncodeAction::WriteStructEnd,
+            OuterEncodeState::Done => EncodeAction::Done,
+        }
+    }
+
+    fn ack(&mut self, ack: EncodeAck) {
+        match (self.state_, ack) {
+            (OuterEncodeState::Start, EncodeAck::StructBegin) => {
+                self.cursor_ = 0usize;
+                self.state_ = OuterEncodeState::Fields;
+            }
+            (OuterEncodeState::Fields, EncodeAck::Field) => {
+                self.cursor_ += 1usize;
+            }
+            (OuterEncodeState::Fields, EncodeAck::FieldBegin) => {
+                let value: &'v Outer = self.value_;
+                self.inner_gen_ = Some(InnerGen::new_(&value.inner_));
+                self.state_ = OuterEncodeState::InnerActive;
+            }
+            (OuterEncodeState::InnerActive, ack) => {
+                if let Some(child) = self.inner_gen_.as_mut() {
+                    child.ack(ack);
+                }
+            }
+            (OuterEncodeState::InnerEnd, EncodeAck::FieldEnd) => {
+                self.cursor_ = 2usize;
+                self.state_ = OuterEncodeState::End;
+            }
+            (OuterEncodeState::End, EncodeAck::StructEnd) => {
+                self.state_ = OuterEncodeState::Done;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 嵌套样本的期望 wire。
+fn wire_nested_() -> Vec<u8> {
+    br#"{"id":1,"inner":{"code":2,"label":"x"}}"#.to_vec()
+}
+
+/// 验证嵌套对象有效消息的 1 字节 sync/async 往返与逐字节 wire。
+/// Verify a valid nested-object message through 1-byte sync/async.
+///
+/// - 目标 / Goal：`Outer{id,inner:Inner}` 的 JSON 编码/解码在 1 字节窗口下
+///   正确（子对象由 A 风格子机组合）。
+///   / `Outer{id,inner:Inner}` encodes/decodes correctly through 1-byte windows
+///   (the nested object is composed with an A-style child machine).
+/// - 手段 / Method：`OuterGen`/`OuterParser` 做 sync 编码 + sync/async 解码。
+///   / Run sync encode plus sync/async decode with `OuterGen`/`OuterParser`.
+/// - 判定 / Criteria：wire 逐字节等于 `{"id":1,"inner":{"code":2,"label":"x"}}`；
+///   sync/async 解码输出等于样本。
+///   / Wire equals `{"id":1,"inner":{"code":2,"label":"x"}}`; sync/async outputs
+///   equal the sample.
+#[test]
+fn nested_object_roundtrip_() {
+    let config = compact_config_();
+    let sample = Outer {
+        id_: 1u64,
+        inner_: Inner {
+            code_: 2u64,
+            label_: AbsString::from("x"),
+        },
+    };
+    let mut generator = OuterGen::new_(&sample);
+    let wire = encode_sync_generic_(&mut generator, &config).expect("嵌套同步编码不应失败");
+    assert_eq!(wire, wire_nested_());
+    let decoded =
+        decode_sync_generic_(OuterParser::new_(), &wire, &config).expect("嵌套 sync 解码不应失败");
+    assert_eq!(decoded, sample);
+    let async_decoded = decode_async_generic_output_(OuterParser::new_(), &wire, &config)
+        .expect("嵌套 async 解码不应失败");
+    assert_eq!(async_decoded, sample);
+}
+
+// -- 不支持的转义 ------------------------------------------------------------
+
+/// 验证字符串值中的 `\u0041` 转义按 json_denco codec 语义报 `UnsupportedEscape`。
+/// Verify `\u0041` in a string value reports `UnsupportedEscape` per the codec.
+///
+/// - 目标 / Goal：json_denco `StrDecoder` 只支持 `\"`/`\\`/`\n`/`\t`，`\uXXXX`
+///   返回 `Token(UnsupportedEscape)`；本测试如实固定错误类别与偏移。
+///   / json_denco `StrDecoder` supports only `\"`/`\\`/`\n`/`\t`; `\uXXXX`
+///   returns `Token(UnsupportedEscape)`. This test pins the kind and offset.
+/// - 手段 / Method：wire 为 `{"id":1,"title":"\u0041",...}`，1 字节 sync 解码。
+///   / Decode `{"id":1,"title":"\u0041",...}` through a 1-byte window.
+/// - 判定 / Criteria：错误种类为 `Token(UnsupportedEscape)`，`sum() == 18`
+///   （`{"id":1,"title":"` 之后 `u` 的位置，由 codec 的 read 定位）。
+///   / The kind is `Token(UnsupportedEscape)` and `sum() == 18` (the `u` position
+///   after `{"id":1,"title":"`, as located by the codec).
+#[test]
+fn unsupported_unicode_escape_() {
+    let bytes = br#"{"id":1,"title":"\u0041","tags":[],"kind":["Unit",null]}"#;
+    match decode_sync_bytes_(bytes, &compact_config_()) {
+        Err(DecodeFailure::Machine(error)) => {
+            assert_eq!(
+                error.kind(),
+                JsonMessageDecodeKind::Token(JsonDecodeKind::UnsupportedEscape)
+            );
+            assert_eq!(error.sum(), 18usize);
+        }
+        other => panic!("期望 UnsupportedEscape，实际 {other:?}"),
+    }
+}
+
+// -- 异步错误路径 ------------------------------------------------------------
+
+/// 验证未知 variant / 语法错误在真实异步驱动下的错误与同步一致。
+/// Verify unknown-variant / syntax errors match sync under real async.
+///
+/// - 目标 / Goal：同一错误 wire 经 1 字节 demand 异步驱动时，错误类别与
+///   `read`/`sum` 与同步一致。
+///   / The same error wire through the 1-byte async driver yields the same error
+///   kind and `read`/`sum` as sync.
+/// - 手段 / Method：未知 variant wire 与缺逗号 wire 分别跑 sync 与 async 错误
+///   路径并比较。
+///   / Run the unknown-variant and missing-comma wires through sync and async
+///   error paths and compare.
+/// - 判定 / Criteria：两种驱动的 `kind()`/`read()`/`sum()` 全相等。
+///   / `kind()`, `read()` and `sum()` are equal between both drivers.
+#[test]
+fn async_error_matches_sync_() {
+    let config = compact_config_();
+    for wire in [
+        &br#"{"id":1,"title":"hi","tags":[],"kind":["Nope",null]}"#[..],
+        &br#"{"id":1"title":"hi"}"#[..],
+    ] {
+        let sync_error = match decode_sync_bytes_(wire, &config) {
+            Err(DecodeFailure::Machine(error)) => error,
+            other => panic!("同步解码应失败，实际 {other:?}"),
+        };
+        let async_error = match decode_async_error_(MessageParser::new_(&config), wire, &config) {
+            AsyncDecodeFailure::Machine(error) => error,
+            other => panic!("异步解码应失败，实际 {other:?}"),
+        };
+        assert_eq!(async_error.kind(), sync_error.kind());
+        assert_eq!(async_error.read(), sync_error.read());
+        assert_eq!(async_error.sum(), sync_error.sum());
+    }
+}
+
+// -- SkipValue 边界 ----------------------------------------------------------
+
+/// 验证未知字段值为负数/指数数字与转义字符串时的宽松跳过。
+/// Verify permissive skipping of negative/exponent numbers and escaped strings.
+///
+/// - 目标 / Goal：JSON 数字字符集（`-1.5e3`）与字符串转义（`"a\"b"`）的未知
+///   字段值被 `SkipValue` 完整跳过，后续已知字段正常解码。
+///   / Unknown values using the number charset (`-1.5e3`) and string escapes
+///   (`"a\"b"`) are skipped completely and known fields still decode.
+/// - 手段 / Method：在 id 与 title 之间插入 `"extra":-1.5e3` 与
+///   `"extra":"a\"b"` 两种 wire，用 `unknown=Skip` 配置做 1 字节 sync 解码。
+///   / Insert `"extra":-1.5e3` and `"extra":"a\"b"` between id and title and
+///   decode with `unknown=Skip` through a 1-byte window.
+/// - 判定 / Criteria：两种 wire 的解码输出都等于 4 字段样本。
+///   / Both wires decode to the 4-field sample.
+#[test]
+fn unknown_field_skip_edges_() {
+    let config = policy_config_(
+        OrderPolicy::Any,
+        UnknownPolicy::Skip,
+        DuplicatePolicy::Error,
+        OptionRepr::Absent,
+    );
+    for wire in [
+        &br#"{"id":1,"extra":-1.5e3,"title":"hi","tags":["a","b"],"kind":["Unit",null]}"#[..],
+        &br#"{"id":1,"extra":"a\"b","title":"hi","tags":["a","b"],"kind":["Unit",null]}"#[..],
+    ] {
+        let decoded = decode_sync_bytes_(wire, &config).expect("Skip 边界解码不应失败");
+        assert_eq!(decoded, sample_unit_());
     }
 }
