@@ -31,8 +31,9 @@ use abs_denco::{
     de::{DecodeMachineStatus, TrDecodeError, TrDecodeMachine},
     en::{EncodeMachineStatus, TrEncodeError, TrEncodeMachine},
     message::{
-        DecodeAction, EncodeAck, EncodeAction, FieldKey, FieldRef, TagWidth, TokenEvent, TokenKind,
-        TrMessageDecoder, TrMessageEncoder, TrMessageError, ValueRef,
+        DecodeAction, DuplicatePolicy, EncodeAck, EncodeAction, FieldKey, FieldRef, MessageConfig,
+        OptionRepr, OrderPolicy, TagWidth, TokenEvent, TokenKind, TrMessageDecoder,
+        TrMessageEncoder, TrMessageError, UnknownPolicy, ValueRef,
     },
 };
 use abs_str::String as AbsString;
@@ -48,10 +49,14 @@ use json_denco::{
 // schema 常量
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
-/// `Message` 的字段个数。
-const MESSAGE_FIELD_COUNT: usize = 4usize;
+/// `Message` 的声明字段个数（含可缺省 `opt`）。
+const MESSAGE_FIELD_COUNT: usize = 5usize;
+/// `Message` 的必需字段个数（不含 `opt`）。
+const MESSAGE_REQUIRED_COUNT: usize = 4usize;
+/// `Message` 的 `opt` 字段下标。
+const MESSAGE_FIELD_OPT: usize = 4usize;
 /// `Message` 字段名（声明顺序；JSON 只用 name）。
-const MESSAGE_FIELD_NAMES: [&str; MESSAGE_FIELD_COUNT] = ["id", "title", "tags", "kind"];
+const MESSAGE_FIELD_NAMES: [&str; MESSAGE_FIELD_COUNT] = ["id", "title", "tags", "kind", "opt"];
 /// `Message` 字段 tag（JSON 忽略，填 0）。
 const MESSAGE_FIELD_TAGS: [u32; MESSAGE_FIELD_COUNT] = [0u32; MESSAGE_FIELD_COUNT];
 /// `Kind` union 的固定 arity。
@@ -85,6 +90,8 @@ struct Message {
     title_: AbsString<Global>,
     tags_: Vec<AbsString<Global>>,
     kind_: Kind,
+    /// `opt` 字段：`None` = 缺席，`Some(None)` = 显式 `null`，`Some(Some(v))` = 有值。
+    opt_: Option<Option<u64>>,
 }
 
 /// 集成测试 enum：unit / newtype 两个 variant（JSON 统一写成 2 元数组）。
@@ -211,6 +218,7 @@ enum MessageDecodeState {
     TagsBegin,
     TagsElem,
     KindActive,
+    OptValue,
     Done,
 }
 
@@ -218,25 +226,34 @@ enum MessageDecodeState {
 #[derive(Debug)]
 struct MessageParser {
     state_: MessageDecodeState,
+    /// 解码策略（来自 `JsonFormatConfig.message`）。
+    policies_: MessageConfig,
+    /// `OrderPolicy::Fixed` 下上一个已知字段下标。
+    last_index_: Option<usize>,
     seen_: [bool; MESSAGE_FIELD_COUNT],
     id_: Option<u64>,
     title_: Option<AbsString<Global>>,
     tags_: Vec<AbsString<Global>>,
     kind_parser_: Option<KindParser>,
     kind_value_: Option<Kind>,
+    /// `opt` 字段：`None` = 缺席，`Some(None)` = 显式 null，`Some(Some(v))` = 有值。
+    opt_: Option<Option<u64>>,
     output_: Option<Message>,
 }
 
 impl MessageParser {
-    fn new_() -> Self {
+    fn new_(config: &JsonFormatConfig) -> Self {
         MessageParser {
             state_: MessageDecodeState::Start,
+            policies_: config.message,
+            last_index_: None,
             seen_: [false; MESSAGE_FIELD_COUNT],
             id_: None,
             title_: None,
             tags_: Vec::new(),
             kind_parser_: None,
             kind_value_: None,
+            opt_: None,
             output_: None,
         }
     }
@@ -252,6 +269,18 @@ impl MessageParser {
         MESSAGE_FIELD_NAMES
             .iter()
             .position(|candidate| *candidate == name)
+    }
+
+    /// 按字段下标进入对应值状态。
+    /// 清空某字段已收的值（`DuplicatePolicy::Last` 覆盖时使用）。
+    fn clear_field_(&mut self, index: usize) {
+        match index {
+            0usize => self.id_ = None,
+            1usize => self.title_ = None,
+            2usize => self.tags_ = Vec::new(),
+            3usize => self.kind_value_ = None,
+            _ => self.opt_ = None,
+        }
     }
 
     /// 按字段下标进入对应值状态。
@@ -273,13 +302,19 @@ impl MessageParser {
                 self.state_ = MessageDecodeState::TagsBegin;
                 DecodeAction::NeedSeqBegin
             }
-            _ => {
+            3usize => {
                 // A 风格组合：创建 enum 子机并交回它的首个动作。
                 let child = KindParser::new_();
                 let action = child.start();
                 self.kind_parser_ = Some(child);
                 self.state_ = MessageDecodeState::KindActive;
                 action
+            }
+            _ => {
+                self.state_ = MessageDecodeState::OptValue;
+                DecodeAction::NeedValue {
+                    kind: TokenKind::U64,
+                }
             }
         }
     }
@@ -299,21 +334,44 @@ impl TrMessageDecoder for MessageParser {
     fn on_event(&mut self, event: TokenEvent<'_>) -> Result<DecodeAction, TrMessageError> {
         match (self.state_, event) {
             (MessageDecodeState::Start, TokenEvent::StructBegin { count }) => {
+                // `opt` 可缺席，因此允许 present_count = 4 或 5（JSON 通常为 None）。
                 if let Some(count) = count
                     && count != MESSAGE_FIELD_COUNT
+                    && count != MESSAGE_REQUIRED_COUNT
                 {
                     return Err(TrMessageError::CountMismatch);
                 }
                 self.state_ = MessageDecodeState::Fields;
+                self.last_index_ = None;
                 Ok(DecodeAction::NeedFieldOrEnd)
             }
             (MessageDecodeState::Fields, TokenEvent::FieldKey(FieldKey::Name(name))) => {
                 let Some(index) = Self::field_index_(name) else {
-                    return Err(TrMessageError::UnknownField);
+                    // 未知字段：Skip 时交给 token 层跳过该值，状态留在 Fields。
+                    return match self.policies_.unknown {
+                        UnknownPolicy::Skip => Ok(DecodeAction::SkipValue),
+                        UnknownPolicy::Error => Err(TrMessageError::UnknownField),
+                    };
                 };
                 if self.seen_[index] {
-                    return Err(TrMessageError::DuplicateField);
+                    return match self.policies_.duplicate {
+                        DuplicatePolicy::Error => Err(TrMessageError::DuplicateField),
+                        // 保留第一次：跳过重复出现的值，状态留在 Fields。
+                        DuplicatePolicy::First => Ok(DecodeAction::SkipValue),
+                        // 保留最后一次：清空旧值后重新接收。
+                        DuplicatePolicy::Last => {
+                            self.clear_field_(index);
+                            Ok(self.enter_field_(index))
+                        }
+                    };
                 }
+                if self.policies_.order == OrderPolicy::Fixed
+                    && let Some(last_index) = self.last_index_
+                    && index <= last_index
+                {
+                    return Err(TrMessageError::OrderViolation);
+                }
+                self.last_index_ = Some(index);
                 self.seen_[index] = true;
                 Ok(self.enter_field_(index))
             }
@@ -365,6 +423,29 @@ impl TrMessageDecoder for MessageParser {
                 Err(TrMessageError::WrongType)
             }
             (MessageDecodeState::TagsElem, TokenEvent::SeqEnd) => Ok(self.after_value_()),
+            (
+                MessageDecodeState::OptValue,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(value),
+                },
+            ) => {
+                self.opt_ = Some(Some(value));
+                Ok(self.after_value_())
+            }
+            (
+                MessageDecodeState::OptValue,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: ValueRef::Null,
+                },
+            ) => {
+                self.opt_ = Some(None);
+                Ok(self.after_value_())
+            }
+            (MessageDecodeState::OptValue, TokenEvent::Value { .. }) => {
+                Err(TrMessageError::WrongType)
+            }
             (MessageDecodeState::KindActive, event) => {
                 // 子机 Done 是内部信号：父机拦截并 finish() 取回 Output。
                 let child = self
@@ -384,7 +465,10 @@ impl TrMessageDecoder for MessageParser {
                 Ok(self.after_value_())
             }
             (MessageDecodeState::Fields, TokenEvent::StructEnd) => {
-                if !self.seen_.iter().all(|seen| *seen) {
+                if !self.seen_[..MESSAGE_REQUIRED_COUNT]
+                    .iter()
+                    .all(|seen| *seen)
+                {
                     return Err(TrMessageError::MissingField);
                 }
                 let id = self.id_.take().ok_or(TrMessageError::MissingField)?;
@@ -394,11 +478,13 @@ impl TrMessageDecoder for MessageParser {
                     .kind_value_
                     .take()
                     .ok_or(TrMessageError::MissingField)?;
+                let opt = self.opt_.take();
                 self.output_ = Some(Message {
                     id_: id,
                     title_: title,
                     tags_: tags,
                     kind_: kind,
+                    opt_: opt,
                 });
                 self.state_ = MessageDecodeState::Done;
                 Ok(DecodeAction::Done)
@@ -551,7 +637,8 @@ impl<'v> TrMessageEncoder<'v> for MessageGen<'v> {
         let value: &'v Message = self.value_;
         match self.state_ {
             MessageEncodeState::Start => EncodeAction::WriteStructBegin {
-                count: MESSAGE_FIELD_COUNT,
+                // `opt` 缺席时少写一个字段（OptionRepr::Absent 的编码侧表现）。
+                count: MESSAGE_REQUIRED_COUNT + usize::from(value.opt_.is_some()),
                 key_width: Self::TAG_WIDTH,
             },
             MessageEncodeState::Fields => match self.cursor_ {
@@ -574,6 +661,15 @@ impl<'v> TrMessageEncoder<'v> for MessageGen<'v> {
                 3usize => EncodeAction::WriteFieldBegin {
                     field: message_field_ref_(3usize),
                     key_width: Self::TAG_WIDTH,
+                },
+                4usize if value.opt_.is_some() => EncodeAction::WriteField {
+                    field: message_field_ref_(4usize),
+                    key_width: Self::TAG_WIDTH,
+                    kind: TokenKind::U64,
+                    value: match value.opt_ {
+                        Some(Some(inner)) => ValueRef::U64(inner),
+                        Some(None) | None => ValueRef::Null,
+                    },
                 },
                 _ => {
                     self.state_ = MessageEncodeState::End;
@@ -651,7 +747,7 @@ impl<'v> TrMessageEncoder<'v> for MessageGen<'v> {
                 }
             }
             (MessageEncodeState::KindEnd, EncodeAck::FieldEnd) => {
-                self.cursor_ = MESSAGE_FIELD_COUNT;
+                self.cursor_ = MESSAGE_FIELD_OPT;
                 self.state_ = MessageEncodeState::Fields;
             }
             (MessageEncodeState::End, EncodeAck::StructEnd) => {
@@ -709,7 +805,7 @@ fn encode_sync_bytes_(
 /// EOF 视为 token 层截断：按驱动语义合成
 /// `JsonMessageDecodeKind::Token(UnexpectedEof)`，偏移为已消费字节数。
 fn decode_sync_bytes_(bytes: &[u8], config: &JsonFormatConfig) -> Result<Message, DecodeFailure> {
-    let mut parser = MessageParser::new_();
+    let mut parser = MessageParser::new_(config);
     let mut state = JsonDecodeState::new();
     let mut reader = BufReader::with_capacity(1usize, bytes);
     let mut consumed = 0usize;
@@ -775,7 +871,7 @@ fn encode_async_bytes_(message: &Message, config: &JsonFormatConfig) -> Result<V
 
 /// 真实异步解码（1 字节 demand 的 `SliceBuffRead`）。
 fn decode_async_bytes_(bytes: &[u8], config: &JsonFormatConfig) -> Result<Message, String> {
-    let mut parser = MessageParser::new_();
+    let mut parser = MessageParser::new_(config);
     let mut state = JsonDecodeState::new();
     let mut reader = SliceBuffRead::new(bytes);
     block_on_(decode_async_machine_(
@@ -957,6 +1053,7 @@ fn sample_unit_() -> Message {
         title_: AbsString::from("hi"),
         tags_: vec![AbsString::from("a"), AbsString::from("b")],
         kind_: Kind::Unit,
+        opt_: None,
     }
 }
 
@@ -967,6 +1064,7 @@ fn sample_num_() -> Message {
         title_: AbsString::from("t"),
         tags_: Vec::new(),
         kind_: Kind::Num(123u64),
+        opt_: None,
     }
 }
 
@@ -977,6 +1075,29 @@ fn sample_escape_() -> Message {
         title_: AbsString::from("a\"b\\c\nd"),
         tags_: vec![AbsString::from("x\"y")],
         kind_: Kind::Num(0u64),
+        opt_: None,
+    }
+}
+
+/// `opt = Some(None)` 样本：`{"id":3,"title":"","tags":[],"kind":["Num",0],"opt":null}`。
+fn sample_opt_null_() -> Message {
+    Message {
+        id_: 3u64,
+        title_: AbsString::from(""),
+        tags_: Vec::new(),
+        kind_: Kind::Num(0u64),
+        opt_: Some(None),
+    }
+}
+
+/// `opt = Some(Some(9))` 样本：`{"id":3,"title":"","tags":[],"kind":["Num",0],"opt":9}`。
+fn sample_opt_some_() -> Message {
+    Message {
+        id_: 3u64,
+        title_: AbsString::from(""),
+        tags_: Vec::new(),
+        kind_: Kind::Num(0u64),
+        opt_: Some(Some(9u64)),
     }
 }
 
@@ -993,6 +1114,59 @@ fn wire_num_() -> Vec<u8> {
 /// 转义样本的期望 wire 字节（`"`→`\"`、`\`→`\\`、换行→`\n`）。
 fn wire_escape_() -> Vec<u8> {
     br#"{"id":2,"title":"a\"b\\c\nd","tags":["x\"y"],"kind":["Num",0]}"#.to_vec()
+}
+
+/// 按四种策略组装 JSON 格式配置。
+fn policy_config_(
+    order: OrderPolicy,
+    unknown: UnknownPolicy,
+    duplicate: DuplicatePolicy,
+    option_repr: OptionRepr,
+) -> JsonFormatConfig {
+    JsonFormatConfig::new(MessageConfig {
+        order,
+        unknown,
+        duplicate,
+        option_repr,
+    })
+}
+
+/// 未知字段（值为嵌套对象/数组/转义字符串）的 wire。
+fn wire_unknown_skip_() -> Vec<u8> {
+    br#"{"id":1,"extra":{"a":[1,2,{"b":null}],"c":"x\"y"},"title":"hi","tags":["a","b"],"kind":["Unit",null]}"#
+        .to_vec()
+}
+
+/// 重复 `id` key（先 1 后 99）的 wire。
+fn wire_duplicate_id_() -> Vec<u8> {
+    br#"{"id":1,"title":"hi","tags":["a","b"],"kind":["Unit",null],"id":99}"#.to_vec()
+}
+
+/// 字段顺序颠倒（title 在 id 之前）的 wire。
+fn wire_title_before_id_() -> Vec<u8> {
+    br#"{"title":"hi","id":1,"tags":["a","b"],"kind":["Unit",null]}"#.to_vec()
+}
+
+/// `opt = Some(None)` 的 wire。
+fn wire_opt_null_() -> Vec<u8> {
+    br#"{"id":3,"title":"","tags":[],"kind":["Num",0],"opt":null}"#.to_vec()
+}
+
+/// `opt = Some(Some(9))` 的 wire。
+fn wire_opt_some_() -> Vec<u8> {
+    br#"{"id":3,"title":"","tags":[],"kind":["Num",0],"opt":9}"#.to_vec()
+}
+
+/// 未知字段值为非法 JSON（`{"a":[}`）的 wire（宽松跳过行为测试用）。
+fn wire_skip_nested_error_() -> Vec<u8> {
+    br#"{"id":1,"extra":{"a":[},"title":"hi","tags":["a","b"],"kind":["Unit",null]}"#.to_vec()
+}
+
+/// `id` 换成给定值的 Unit 样本。
+fn sample_unit_with_id_(id: u64) -> Message {
+    let mut sample = sample_unit_();
+    sample.id_ = id;
+    sample
 }
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
@@ -1296,5 +1470,233 @@ fn error_truncated_() {
             assert_eq!(error.sum(), 7usize);
         }
         other => panic!("期望 UnexpectedEof，实际 {other:?}"),
+    }
+}
+
+/// 验证 `UnknownPolicy::Skip` 跳过嵌套对象/数组/转义字符串未知字段。
+/// Verify `UnknownPolicy::Skip` for an unknown field whose value is a nested
+/// object/array/escaped string.
+///
+/// - 目标 / Goal：JSON 未知字段 `"extra"` 的值是嵌套对象/数组/转义字符串时，
+///   token 层 `SkipValue` 跨 1 字节窗口跳过恰好一个完整 JSON 值，输出不含未知
+///   字段；sync 1 字节与真实异步一致。
+///   / When the unknown `"extra"` value is a nested object/array/escaped string,
+///   `SkipValue` skips exactly one complete JSON value across 1-byte windows; the
+///   output excludes it and sync/async agree.
+/// - 手段 / Method：wire 为
+///   `{"id":1,"extra":{"a":[1,2,{"b":null}],"c":"x\"y"},"title":"hi",...}`，
+///   用 `unknown=Skip` 配置做 1 字节同步解码与真实异步解码。
+///   / Decode the wire with `unknown=Skip` through a 1-byte sync window and real
+///   async.
+/// - 判定 / Criteria：同步/异步结果都等于 4 字段样本（未知字段不落槽）。
+///   / Both equal the 4-field sample (no slot for the unknown field).
+#[test]
+fn unknown_field_skip_() {
+    let config = policy_config_(
+        OrderPolicy::Any,
+        UnknownPolicy::Skip,
+        DuplicatePolicy::Error,
+        OptionRepr::Absent,
+    );
+    let wire = wire_unknown_skip_();
+    let expected = sample_unit_();
+    let decoded = decode_sync_bytes_(&wire, &config).expect("Skip 同步解码不应失败");
+    assert_eq!(decoded, expected);
+    let async_decoded = decode_async_bytes_(&wire, &config).expect("Skip 异步解码不应失败");
+    assert_eq!(async_decoded, decoded);
+}
+
+/// 验证 `DuplicatePolicy::First`：重复 key 保留第一次的值。
+/// Verify `DuplicatePolicy::First` keeps the first occurrence's value.
+///
+/// - 目标 / Goal：同一 JSON key 出现两次时保留首值，第二次的值被 `SkipValue`
+///   跳过。
+///   / A duplicated key keeps its first value; the second value is skipped.
+/// - 手段 / Method：wire 为 `{"id":1,...,"id":99}`，用 `duplicate=First` 做 1
+///   字节同步解码。
+///   / Decode `{"id":1,...,"id":99}` with `duplicate=First` through a 1-byte window.
+/// - 判定 / Criteria：输出 `id == 1`，其余字段等于原样本。
+///   / Output `id == 1` and the other fields equal the original sample.
+#[test]
+fn duplicate_first_() {
+    let config = policy_config_(
+        OrderPolicy::Any,
+        UnknownPolicy::Error,
+        DuplicatePolicy::First,
+        OptionRepr::Absent,
+    );
+    let decoded = decode_sync_bytes_(&wire_duplicate_id_(), &config)
+        .expect("Duplicate First 同步解码不应失败");
+    assert_eq!(decoded, sample_unit_());
+    assert_eq!(decoded.id_, 1u64);
+}
+
+/// 验证 `DuplicatePolicy::Last`：重复 key 保留最后一次的值。
+/// Verify `DuplicatePolicy::Last` keeps the last occurrence's value.
+///
+/// - 目标 / Goal：同一 JSON key 出现两次时清空旧值并覆盖为新值。
+///   / A duplicated key clears the old value and overwrites it.
+/// - 手段 / Method：wire 为 `{"id":1,...,"id":99}`，用 `duplicate=Last` 做 1
+///   字节同步解码。
+///   / Decode `{"id":1,...,"id":99}` with `duplicate=Last` through a 1-byte window.
+/// - 判定 / Criteria：输出 `id == 99`，其余字段等于原样本。
+///   / Output `id == 99` and the other fields equal the original sample.
+#[test]
+fn duplicate_last_() {
+    let config = policy_config_(
+        OrderPolicy::Any,
+        UnknownPolicy::Error,
+        DuplicatePolicy::Last,
+        OptionRepr::Absent,
+    );
+    let decoded = decode_sync_bytes_(&wire_duplicate_id_(), &config)
+        .expect("Duplicate Last 同步解码不应失败");
+    assert_eq!(decoded, sample_unit_with_id_(99u64));
+    assert_eq!(decoded.id_, 99u64);
+}
+
+/// 验证 `OrderPolicy::Fixed` 的字段顺序违规与绝对偏移。
+/// Verify the `OrderPolicy::Fixed` field-order violation and absolute offset.
+///
+/// - 目标 / Goal：`title` 出现在 `id` 之前时 parser 报 `OrderViolation`，绝对
+///   偏移为 `id` 字段（名+冒号）结束处；同一 wire 在 `order=Any` 下成功。
+///   / When `title` precedes `id`, the parser reports `OrderViolation` with the
+///   offset at the end of `"id":`; the same wire decodes with `order=Any`.
+/// - 手段 / Method：wire 为 `{"title":"hi","id":1,...}`，分别用 `order=Fixed` 与
+///   `order=Any` 做 1 字节同步解码。
+///   / Decode the wire with `order=Fixed` and `order=Any` through 1-byte windows.
+/// - 判定 / Criteria：Fixed 下为 `Message(OrderViolation)` 且 `sum() == 19`
+///   （`{"title":"hi",`=14 + `"id"`=4 + `:`=1）；Any 下解码等于 4 字段样本。
+///   / Fixed yields `Message(OrderViolation)` with `sum() == 19`; Any decodes to
+///   the 4-field sample.
+#[test]
+fn order_fixed_violation_() {
+    let wire = wire_title_before_id_();
+    let fixed_config = policy_config_(
+        OrderPolicy::Fixed,
+        UnknownPolicy::Error,
+        DuplicatePolicy::Error,
+        OptionRepr::Absent,
+    );
+    match decode_sync_bytes_(&wire, &fixed_config) {
+        Err(DecodeFailure::Machine(error)) => {
+            assert_eq!(
+                error.kind(),
+                JsonMessageDecodeKind::Message(TrMessageError::OrderViolation)
+            );
+            assert_eq!(error.sum(), 19usize);
+        }
+        other => panic!("期望 OrderViolation，实际 {other:?}"),
+    }
+    let any_config = policy_config_(
+        OrderPolicy::Any,
+        UnknownPolicy::Error,
+        DuplicatePolicy::Error,
+        OptionRepr::Absent,
+    );
+    let decoded = decode_sync_bytes_(&wire, &any_config).expect("order=Any 解码不应失败");
+    assert_eq!(decoded, sample_unit_());
+}
+
+/// 验证 `OptionRepr::Null` 与 `OptionRepr::Absent` 的 `null`/有值/缺席语义。
+/// Verify `OptionRepr::Null` / `Absent` null, value and absent semantics.
+///
+/// - 目标 / Goal：`"opt":null` 解回 `Some(None)`；`"opt":9` 解回
+///   `Some(Some(9))`；字段缺席（Absent 配置）解回 `None`；sync/async 往返一致。
+///   / `"opt":null` decodes to `Some(None)`, `"opt":9` to `Some(Some(9))`, an
+///   absent field (Absent config) to `None`, and sync/async agree.
+/// - 手段 / Method：分别用 `option_repr=Null` / `Absent` 配置编解码三个样本。
+///   / Encode/decode three samples with `option_repr=Null` / `Absent`.
+/// - 判定 / Criteria：wire 逐字节等于手写 JSON；解码结果等于样本；异步与同步
+///   一致。
+///   / Wire equals hand-written JSON; decoded output equals samples; async equals
+///   sync.
+#[test]
+fn option_repr_null_() {
+    let null_config = policy_config_(
+        OrderPolicy::Any,
+        UnknownPolicy::Error,
+        DuplicatePolicy::Error,
+        OptionRepr::Null,
+    );
+
+    let sample_null = sample_opt_null_();
+    assert_eq!(
+        encode_sync_bytes_(&sample_null, &null_config).expect("null 编码不应失败"),
+        wire_opt_null_()
+    );
+    assert_eq!(
+        decode_sync_bytes_(&wire_opt_null_(), &null_config).expect("null 同步解码不应失败"),
+        sample_null
+    );
+    assert_eq!(
+        decode_async_bytes_(&wire_opt_null_(), &null_config).expect("null 异步解码不应失败"),
+        sample_null
+    );
+
+    let sample_some = sample_opt_some_();
+    assert_eq!(
+        encode_sync_bytes_(&sample_some, &null_config).expect("Some 编码不应失败"),
+        wire_opt_some_()
+    );
+    assert_eq!(
+        decode_sync_bytes_(&wire_opt_some_(), &null_config).expect("Some 同步解码不应失败"),
+        sample_some
+    );
+
+    let absent_config = policy_config_(
+        OrderPolicy::Any,
+        UnknownPolicy::Error,
+        DuplicatePolicy::Error,
+        OptionRepr::Absent,
+    );
+    let absent_wire = wire_unit_();
+    let absent_sample = sample_unit_();
+    assert_eq!(
+        decode_sync_bytes_(&absent_wire, &absent_config).expect("Absent 同步解码不应失败"),
+        absent_sample
+    );
+    assert_eq!(
+        encode_sync_bytes_(&absent_sample, &absent_config).expect("Absent 编码不应失败"),
+        absent_wire
+    );
+}
+
+/// 验证宽松跳过遇到非法嵌套 JSON 时的实际行为。
+/// Verify the actual behavior of permissive skipping on malformed nested JSON.
+///
+/// - 目标 / Goal：Phase B 的 `SkipValue` 是宽松扫描（只跟踪括号深度 /
+///   in_string / escape，不校验键/逗号/冒号）。因此 `"extra":{"a":[}` 这类非法
+///   嵌套值不会被跳过逻辑自身报错，而可能把后续输入一并吞掉，最终由外层结构/
+///   驱动报错。本测试如实固定该行为。
+///   / Phase B skipping is permissive (only bracket depth / in_string / escape),
+///   so a malformed value like `{"a":[}` is not rejected by the skip scanner
+///   itself; it may swallow following input and the outer structure/driver
+///   reports the error. This test pins the actual behavior.
+/// - 手段 / Method：wire 为 `{"id":1,"extra":{"a":[},"title":"hi",...}`，用
+///   `unknown=Skip` 做 1 字节同步解码。
+///   / Decode with `unknown=Skip` through a 1-byte sync window.
+/// - 判定 / Criteria：结果为 `Token(UnexpectedEof)`，`sum()` 等于整个 wire 长度
+///   （宽松扫描吞掉剩余输入后驱动在 EOF 处合成截断错误）。
+///   / The result is `Token(UnexpectedEof)` with `sum()` equal to the whole wire
+///   length (the permissive scan swallows the rest and the driver synthesizes EOF).
+#[test]
+fn skip_nested_error_() {
+    let config = policy_config_(
+        OrderPolicy::Any,
+        UnknownPolicy::Skip,
+        DuplicatePolicy::Error,
+        OptionRepr::Absent,
+    );
+    let wire = wire_skip_nested_error_();
+    match decode_sync_bytes_(&wire, &config) {
+        Err(DecodeFailure::Machine(error)) => {
+            assert_eq!(
+                error.kind(),
+                JsonMessageDecodeKind::Token(JsonDecodeKind::UnexpectedEof)
+            );
+            assert_eq!(error.sum(), wire.len());
+        }
+        other => panic!("期望宽松扫描后由驱动报 EOF，实际 {other:?}"),
     }
 }

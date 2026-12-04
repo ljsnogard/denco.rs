@@ -10,6 +10,11 @@
 //! 活跃叶子/字段名/变体名 decoder、`null` 字面量匹配进度、待消费的冒号与累计
 //! 偏移。对象字段名与 enum variant 名走同一套字符串 decoder；数组/对象元素之间
 //! 的逗号状态分别保存在各自容器帧里。
+//!
+//! [`DecodeAction::SkipValue`]（未知字段 / 重复字段策略）由本模块的跨 feed
+//! `JsonSkipState` 实现：先跳空白，再按 `null`/`true`/`false` 字面量、数字、
+//! 字符串、对象/数组（括号深度 + in_string + escape 扫描）跳过恰好一个完整
+//! JSON 值；扫描是**宽松**的，不校验键/逗号/冒号等内部语法。
 
 use alloc::{alloc::Global, vec::Vec};
 
@@ -112,6 +117,236 @@ struct NullMatcher {
     kind_: TokenKind,
 }
 
+/// `SkipValue` 的推进结果（`read_` 相对本次 `feed`）。
+enum SkipStatus {
+    Progress { read_: usize, needed_: usize },
+    Done { read_: usize },
+}
+
+/// 跳过时匹配的字面量种类。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SkipLiteral {
+    Null,
+    True,
+    False,
+}
+
+impl SkipLiteral {
+    fn bytes_(self) -> &'static [u8] {
+        match self {
+            SkipLiteral::Null => b"null",
+            SkipLiteral::True => b"true",
+            SkipLiteral::False => b"false",
+        }
+    }
+}
+
+/// `SkipValue` 的跨 feed 状态机阶段。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SkipStage {
+    /// 跳过值前空白（复用 JSON 空白定义）。
+    Ws,
+    /// 读值首字节并决定形态。
+    First,
+    /// 对象/数组/字符串扫描：括号深度 + in_string + escape。
+    Scan,
+    /// 字面量（`null`/`true`/`false`）逐字节匹配。
+    Literal { literal_: SkipLiteral, pos_: usize },
+    /// 数字扫描（字符集 `[-+.0-9eE]`，遇到集合外字符结束且不消费）。
+    Number,
+}
+
+/// `SkipValue` 的跨 feed 跳过状态机（Phase B 的宽松 JSON 跳过策略）。
+///
+/// 对象/数组用「括号深度 + in_string + escape」扫描：字符串内的括号不参与
+/// 深度；深度归零即被跳过值结束。不校验键/逗号/冒号等内部语法，因此非法
+/// JSON 的嵌套值可能被「吞掉」更多输入（测试中如实记录该行为）。
+struct JsonSkipState {
+    stage_: SkipStage,
+    depth_: usize,
+    in_string_: bool,
+    escape_: bool,
+}
+
+impl JsonSkipState {
+    fn new_() -> Self {
+        JsonSkipState {
+            stage_: SkipStage::Ws,
+            depth_: 0usize,
+            in_string_: false,
+            escape_: false,
+        }
+    }
+
+    /// 跳过恰好一个完整 JSON 值。
+    fn feed_(&mut self, rx: &[u8]) -> Result<SkipStatus, JsonDecodeError> {
+        let mut read = 0usize;
+        loop {
+            match self.stage_ {
+                SkipStage::Ws => {
+                    while read < rx.len() && is_ws_(rx[read]) {
+                        read += 1usize;
+                    }
+                    if read == rx.len() {
+                        return Ok(SkipStatus::Progress {
+                            read_: read,
+                            needed_: 1usize,
+                        });
+                    }
+                    self.stage_ = SkipStage::First;
+                }
+                SkipStage::First => {
+                    if read == rx.len() {
+                        return Ok(SkipStatus::Progress {
+                            read_: read,
+                            needed_: 1usize,
+                        });
+                    }
+                    match rx[read] {
+                        b'{' | b'[' => {
+                            self.depth_ = 1usize;
+                            self.in_string_ = false;
+                            self.escape_ = false;
+                            read += 1usize;
+                            self.stage_ = SkipStage::Scan;
+                        }
+                        b'"' => {
+                            self.depth_ = 0usize;
+                            self.in_string_ = true;
+                            self.escape_ = false;
+                            read += 1usize;
+                            self.stage_ = SkipStage::Scan;
+                        }
+                        b'n' => {
+                            read += 1usize;
+                            self.stage_ = SkipStage::Literal {
+                                literal_: SkipLiteral::Null,
+                                pos_: 1usize,
+                            };
+                        }
+                        b't' => {
+                            read += 1usize;
+                            self.stage_ = SkipStage::Literal {
+                                literal_: SkipLiteral::True,
+                                pos_: 1usize,
+                            };
+                        }
+                        b'f' => {
+                            read += 1usize;
+                            self.stage_ = SkipStage::Literal {
+                                literal_: SkipLiteral::False,
+                                pos_: 1usize,
+                            };
+                        }
+                        b'-' | b'0'..=b'9' => {
+                            read += 1usize;
+                            self.stage_ = SkipStage::Number;
+                        }
+                        _ => {
+                            return Err(JsonDecodeError::new_(
+                                JsonDecodeKind::InvalidSyntax,
+                                read,
+                                0usize,
+                            ));
+                        }
+                    }
+                }
+                SkipStage::Scan => {
+                    while read < rx.len() {
+                        let byte = rx[read];
+                        if self.in_string_ {
+                            if self.escape_ {
+                                self.escape_ = false;
+                                read += 1usize;
+                            } else if byte == b'\\' {
+                                self.escape_ = true;
+                                read += 1usize;
+                            } else if byte == b'"' {
+                                self.in_string_ = false;
+                                read += 1usize;
+                                if self.depth_ == 0usize {
+                                    return Ok(SkipStatus::Done { read_: read });
+                                }
+                            } else {
+                                read += 1usize;
+                            }
+                        } else if byte == b'"' {
+                            self.in_string_ = true;
+                            read += 1usize;
+                        } else if byte == b'{' || byte == b'[' {
+                            self.depth_ += 1usize;
+                            read += 1usize;
+                        } else if byte == b'}' || byte == b']' {
+                            if self.depth_ == 0usize {
+                                return Err(JsonDecodeError::new_(
+                                    JsonDecodeKind::InvalidSyntax,
+                                    read,
+                                    0usize,
+                                ));
+                            }
+                            self.depth_ -= 1usize;
+                            read += 1usize;
+                            if self.depth_ == 0usize {
+                                return Ok(SkipStatus::Done { read_: read });
+                            }
+                        } else {
+                            read += 1usize;
+                        }
+                    }
+                    return Ok(SkipStatus::Progress {
+                        read_: read,
+                        needed_: 1usize,
+                    });
+                }
+                SkipStage::Literal { literal_, pos_ } => {
+                    let bytes = literal_.bytes_();
+                    let mut pos = pos_;
+                    while pos < bytes.len() && read < rx.len() {
+                        if rx[read] != bytes[pos] {
+                            return Err(JsonDecodeError::new_(
+                                JsonDecodeKind::InvalidSyntax,
+                                read,
+                                0usize,
+                            ));
+                        }
+                        read += 1usize;
+                        pos += 1usize;
+                    }
+                    if pos < bytes.len() {
+                        self.stage_ = SkipStage::Literal {
+                            literal_,
+                            pos_: pos,
+                        };
+                        return Ok(SkipStatus::Progress {
+                            read_: read,
+                            needed_: bytes.len() - pos,
+                        });
+                    }
+                    return Ok(SkipStatus::Done { read_: read });
+                }
+                SkipStage::Number => {
+                    while read < rx.len() && is_number_byte_(rx[read]) {
+                        read += 1usize;
+                    }
+                    if read == rx.len() {
+                        // 窗口耗尽：数字可能继续，需更多输入才能判定结束。
+                        return Ok(SkipStatus::Progress {
+                            read_: read,
+                            needed_: 1usize,
+                        });
+                    }
+                    return Ok(SkipStatus::Done { read_: read });
+                }
+            }
+        }
+    }
+}
+
+/// JSON 数字字符集（宽松：符号/小数点/指数标记与 digits）。
+fn is_number_byte_(byte: u8) -> bool {
+    matches!(byte, b'-' | b'+' | b'.' | b'0'..=b'9' | b'e' | b'E')
+}
+
 /// JSON 消息层解码状态：容器栈、跨 feed 的 token 解码器、scratch 与累计偏移。
 ///
 /// 该类型只保存 token 层状态，不感知用户类型；一个状态实例可配合一个 parser
@@ -141,6 +376,8 @@ pub struct JsonDecodeState {
     null_: Option<NullMatcher>,
     /// 字段名后已消费、等待冒号。
     colon_pending_: bool,
+    /// 活跃 `SkipValue` 状态机（未知/重复字段跳过，可能跨 feed）。
+    skip_: Option<JsonSkipState>,
     /// 自解码开始累计消费的字节数。
     total_: usize,
     /// 当前动作；`None` 表示尚未取首个动作。
@@ -158,6 +395,7 @@ impl JsonDecodeState {
             scratch_: ScratchValue::Empty,
             null_: None,
             colon_pending_: false,
+            skip_: None,
             total_: 0usize,
             action_: None,
         }
@@ -434,6 +672,32 @@ fn feed_impl_<P: TrMessageDecoder>(
                 action
             }
         };
+        // 0) SkipValue：跳过一个完整 JSON 值（可能嵌套、跨 feed），完成后
+        //    回到 `NeedFieldOrEnd`（未知/重复字段只可能出现在对象字段位置）。
+        if state_.skip_.is_some() {
+            let status = match state_.skip_.as_mut() {
+                Some(skip_) => skip_.feed_(&rx[read..]),
+                None => continue,
+            };
+            match status {
+                Ok(SkipStatus::Progress {
+                    read_: skip_read,
+                    needed_: needed,
+                }) => {
+                    read += skip_read;
+                    return Ok(progress_(state_, read, needed));
+                }
+                Ok(SkipStatus::Done { read_: skip_read }) => {
+                    read += skip_read;
+                    state_.skip_ = None;
+                    state_.action_ = Some(DecodeAction::NeedFieldOrEnd);
+                    continue;
+                }
+                Err(error) => {
+                    return Err(token_error_(state_, error, read));
+                }
+            }
+        }
         // 1) `null` 字面量（跨 feed 逐字节匹配）。
         if state_.null_.is_some() {
             let mut matched = 0usize;
@@ -817,12 +1081,11 @@ fn feed_impl_<P: TrMessageDecoder>(
                 close_struct_(parser_, state_, read)?;
             }
             DecodeAction::SkipValue => {
-                // Phase A 未实现：SkipValue 需要未知字段策略（Phase B）。
-                return Err(message_error_(
-                    state_,
-                    TrMessageError::UnexpectedToken,
-                    read,
-                ));
+                // 未知/重复字段：跳过一个完整 JSON 值，完成后由 skip 完成分支
+                // 把动作设为 `NeedFieldOrEnd`。
+                if state_.skip_.is_none() {
+                    state_.skip_ = Some(JsonSkipState::new_());
+                }
             }
             DecodeAction::Done => {
                 state_.total_ += read;
