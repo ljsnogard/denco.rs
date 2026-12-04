@@ -171,6 +171,132 @@ fn map_value_user_ty_(ty: &Type) -> Type {
     types.next().cloned().unwrap_or_else(|| ty.clone())
 }
 
+/// 嵌套内联序列内层用户类型元素的子 parser 槽信息。
+struct StructNestedUserDec {
+    slot: Ident,
+    factory_slot: Ident,
+    generic_ident: Ident,
+    factory_generic_ident: Ident,
+    /// 子机是否已经收到过首个事件（用于区分「内层序列结束」与子机自身的容器
+    /// 结束事件，例如内层是 enum 时子机自己也要收 `SeqEnd`）。
+    active_slot: Ident,
+    user_ty: Type,
+}
+
+/// struct 的嵌套内联序列字段（`Vec<Vec<T>>` / `Vec<Option<Vec<T>>>`）解码信息。
+struct StructNestedChildDec {
+    field_index: usize,
+    /// 外层容器种类。
+    container: crate::schema_::SeqContainerKind,
+    /// 字段是否为 `Option<Vec<Vec<T>>>`（字段位置容器 Option）。
+    field_optional: bool,
+    /// 外层元素是否 `Option<Vec<T>>`（元素位置显式 null）。
+    elem_optional: bool,
+    /// 内层元素形态。
+    inner: crate::schema_::NestedInnerElem,
+    /// 内层累积缓冲 `Vec<T>` 的元素类型 `T`。
+    inner_elem_ty: Type,
+    /// 外层容器的 allocator 类型。
+    allocator: Option<Type>,
+    /// 内层用户类型元素的子机槽（内层为 leaf 时为 `None`）。
+    user: Option<StructNestedUserDec>,
+}
+
+/// 收集 struct 的嵌套内联序列字段。
+fn struct_nested_children_decode_(fields: &[FieldSchema]) -> Vec<StructNestedChildDec> {
+    let mut out = Vec::new();
+    for field in fields {
+        let WireShape::NestedSeq {
+            container,
+            elem_optional,
+            inner,
+        } = field.wire
+        else {
+            continue;
+        };
+        if field.presence == Presence::Skipped {
+            continue;
+        }
+        let ordinal = out.len();
+        let user = match inner {
+            crate::schema_::NestedInnerElem::User => Some(StructNestedUserDec {
+                slot: format_ident!("__nested_user_{}_", field.index),
+                factory_slot: format_ident!("__nested_user_factory_{}_", field.index),
+                generic_ident: format_ident!("__NU{}", ordinal),
+                factory_generic_ident: format_ident!("__NUF{}", ordinal),
+                active_slot: format_ident!("__nested_user_active_{}_", field.index),
+                user_ty: crate::schema_::nested_seq_inner_elem_ty_(&field.ty),
+            }),
+            crate::schema_::NestedInnerElem::Leaf(_) => None,
+        };
+        out.push(StructNestedChildDec {
+            field_index: field.index,
+            container,
+            field_optional: field.presence == Presence::Optional,
+            elem_optional,
+            inner,
+            inner_elem_ty: crate::schema_::nested_seq_inner_elem_ty_(&field.ty),
+            allocator: field.allocator.clone(),
+            user,
+        });
+    }
+    out
+}
+
+/// struct 的 map 内联序列字段（`BTreeMap<K, Vec<T>>`）解码信息。
+struct StructMapNestedChildDec {
+    field_index: usize,
+    /// map 容器种类。
+    container: crate::schema_::MapContainerKind,
+    /// key 的叶子 kind。
+    key: LeafKind,
+    /// 内层元素形态。
+    inner: crate::schema_::NestedInnerElem,
+    /// 内层累积缓冲 `Vec<T>` 的元素类型 `T`。
+    inner_elem_ty: Type,
+    /// 内层用户类型元素的子机槽。
+    user: Option<StructNestedUserDec>,
+}
+
+/// 收集 struct 的 map 内联序列字段。
+fn struct_map_nested_children_decode_(fields: &[FieldSchema]) -> Vec<StructMapNestedChildDec> {
+    let mut out = Vec::new();
+    for field in fields {
+        let WireShape::MapNestedSeq {
+            container,
+            key,
+            inner,
+        } = field.wire
+        else {
+            continue;
+        };
+        if field.presence == Presence::Skipped {
+            continue;
+        }
+        let ordinal = out.len();
+        let user = match inner {
+            crate::schema_::NestedInnerElem::User => Some(StructNestedUserDec {
+                slot: format_ident!("__map_nested_user_{}_", field.index),
+                factory_slot: format_ident!("__map_nested_user_factory_{}_", field.index),
+                generic_ident: format_ident!("__MNU{}", ordinal),
+                factory_generic_ident: format_ident!("__MNUF{}", ordinal),
+                active_slot: format_ident!("__map_nested_user_active_{}_", field.index),
+                user_ty: crate::schema_::map_nested_inner_elem_ty_(&field.ty),
+            }),
+            crate::schema_::NestedInnerElem::Leaf(_) => None,
+        };
+        out.push(StructMapNestedChildDec {
+            field_index: field.index,
+            container,
+            key,
+            inner,
+            inner_elem_ty: crate::schema_::map_nested_inner_elem_ty_(&field.ty),
+            user,
+        });
+    }
+    out
+}
+
 /// 生成 struct 的 parser 状态机与 `denco_decoder` 入口。
 fn expand_struct_decode_(
     schema: &TypeSchema,
@@ -196,10 +322,12 @@ fn expand_struct_decode_(
     let children = struct_children_decode_(fields)?;
     let vec_children = struct_vec_children_decode_(fields);
     let map_children = struct_map_children_decode_(fields);
+    let nested_children = struct_nested_children_decode_(fields);
+    let map_nested_children = struct_map_nested_children_decode_(fields);
     for field in fields {
         if matches!(
             field.wire,
-            WireShape::MapLeaf { .. } | WireShape::MapUser { .. }
+            WireShape::MapLeaf { .. } | WireShape::MapUser { .. } | WireShape::MapNestedSeq { .. }
         ) && field.presence == Presence::Optional
         {
             return Err(Error::new_spanned(
@@ -641,6 +769,7 @@ fn expand_struct_decode_(
         .filter_map(|field| match field.wire {
             WireShape::MapLeaf { .. }
             | WireShape::MapUser { .. }
+            | WireShape::MapNestedSeq { .. }
             | WireShape::WrappedLeaf { .. }
             | WireShape::WrappedUser { .. } => {
                 Some((field.index, crate::schema_::map_key_ty_(&field.ty)))
@@ -735,6 +864,216 @@ fn expand_struct_decode_(
             }
         })
         .collect();
+    // 嵌套内联序列与 map 内联序列：内层用户类型元素的子机泛型/槽/工厂。
+    let nested_user_generic_params: Vec<TokenStream2> = nested_children
+        .iter()
+        .filter_map(|child| child.user.as_ref())
+        .map(|user| {
+            let generic = &user.generic_ident;
+            let user_ty = &user.user_ty;
+            quote! {
+                #generic: ::abs_denco::message::TrMessageDecoder<Output = #user_ty>
+            }
+        })
+        .collect();
+    let nested_user_factory_generic_params: Vec<TokenStream2> = nested_children
+        .iter()
+        .filter_map(|child| child.user.as_ref())
+        .map(|user| {
+            let factory_generic = &user.factory_generic_ident;
+            let generic = &user.generic_ident;
+            quote! {
+                #factory_generic: ::core::ops::Fn(
+                    &::abs_denco::message::MessageConfig,
+                ) -> #generic
+            }
+        })
+        .collect();
+    let nested_user_generic_idents: Vec<&Ident> = nested_children
+        .iter()
+        .filter_map(|child| child.user.as_ref())
+        .map(|user| &user.generic_ident)
+        .collect();
+    let nested_user_factory_generic_idents: Vec<&Ident> = nested_children
+        .iter()
+        .filter_map(|child| child.user.as_ref())
+        .map(|user| &user.factory_generic_ident)
+        .collect();
+    let nested_user_child_decls: Vec<TokenStream2> = nested_children
+        .iter()
+        .filter_map(|child| child.user.as_ref())
+        .map(|user| {
+            let slot = &user.slot;
+            let generic = &user.generic_ident;
+            let factory_slot = &user.factory_slot;
+            let factory_generic = &user.factory_generic_ident;
+            let active_slot = &user.active_slot;
+            quote! {
+                #slot: ::core::option::Option<#generic>,
+                #factory_slot: #factory_generic,
+                #active_slot: bool,
+            }
+        })
+        .collect();
+    let nested_user_child_params: Vec<TokenStream2> = nested_children
+        .iter()
+        .filter_map(|child| child.user.as_ref())
+        .map(|user| {
+            let factory_slot = &user.factory_slot;
+            let factory_generic = &user.factory_generic_ident;
+            quote! { #factory_slot: #factory_generic }
+        })
+        .collect();
+    let nested_user_child_inits: Vec<TokenStream2> = nested_children
+        .iter()
+        .filter_map(|child| child.user.as_ref())
+        .map(|user| {
+            let slot = &user.slot;
+            let factory_slot = &user.factory_slot;
+            let active_slot = &user.active_slot;
+            quote! {
+                #slot: ::core::option::Option::None,
+                #factory_slot,
+                #active_slot: false,
+            }
+        })
+        .collect();
+    let nested_user_child_ctor_args: Vec<TokenStream2> = nested_children
+        .iter()
+        .filter_map(|child| child.user.as_ref())
+        .map(|user| {
+            let user_ty = &user.user_ty;
+            quote! {
+                |__config: &::abs_denco::message::MessageConfig| {
+                    <#user_ty>::denco_decoder(__config)
+                }
+            }
+        })
+        .collect();
+    let map_nested_user_generic_params: Vec<TokenStream2> = map_nested_children
+        .iter()
+        .filter_map(|child| child.user.as_ref())
+        .map(|user| {
+            let generic = &user.generic_ident;
+            let user_ty = &user.user_ty;
+            quote! {
+                #generic: ::abs_denco::message::TrMessageDecoder<Output = #user_ty>
+            }
+        })
+        .collect();
+    let map_nested_user_factory_generic_params: Vec<TokenStream2> = map_nested_children
+        .iter()
+        .filter_map(|child| child.user.as_ref())
+        .map(|user| {
+            let factory_generic = &user.factory_generic_ident;
+            let generic = &user.generic_ident;
+            quote! {
+                #factory_generic: ::core::ops::Fn(
+                    &::abs_denco::message::MessageConfig,
+                ) -> #generic
+            }
+        })
+        .collect();
+    let map_nested_user_generic_idents: Vec<&Ident> = map_nested_children
+        .iter()
+        .filter_map(|child| child.user.as_ref())
+        .map(|user| &user.generic_ident)
+        .collect();
+    let map_nested_user_factory_generic_idents: Vec<&Ident> = map_nested_children
+        .iter()
+        .filter_map(|child| child.user.as_ref())
+        .map(|user| &user.factory_generic_ident)
+        .collect();
+    let map_nested_user_child_decls: Vec<TokenStream2> = map_nested_children
+        .iter()
+        .filter_map(|child| child.user.as_ref())
+        .map(|user| {
+            let slot = &user.slot;
+            let generic = &user.generic_ident;
+            let factory_slot = &user.factory_slot;
+            let factory_generic = &user.factory_generic_ident;
+            let active_slot = &user.active_slot;
+            quote! {
+                #slot: ::core::option::Option<#generic>,
+                #factory_slot: #factory_generic,
+                #active_slot: bool,
+            }
+        })
+        .collect();
+    let map_nested_user_child_params: Vec<TokenStream2> = map_nested_children
+        .iter()
+        .filter_map(|child| child.user.as_ref())
+        .map(|user| {
+            let factory_slot = &user.factory_slot;
+            let factory_generic = &user.factory_generic_ident;
+            quote! { #factory_slot: #factory_generic }
+        })
+        .collect();
+    let map_nested_user_child_inits: Vec<TokenStream2> = map_nested_children
+        .iter()
+        .filter_map(|child| child.user.as_ref())
+        .map(|user| {
+            let slot = &user.slot;
+            let factory_slot = &user.factory_slot;
+            let active_slot = &user.active_slot;
+            quote! {
+                #slot: ::core::option::Option::None,
+                #factory_slot,
+                #active_slot: false,
+            }
+        })
+        .collect();
+    let map_nested_user_child_ctor_args: Vec<TokenStream2> = map_nested_children
+        .iter()
+        .filter_map(|child| child.user.as_ref())
+        .map(|user| {
+            let user_ty = &user.user_ty;
+            quote! {
+                |__config: &::abs_denco::message::MessageConfig| {
+                    <#user_ty>::denco_decoder(__config)
+                }
+            }
+        })
+        .collect();
+    // 内层累积缓冲槽：`Vec<T>`，每次内层序列头重置、内层结束时取走。
+    let mut inner_slots: Vec<(usize, Type)> = nested_children
+        .iter()
+        .map(|child| (child.field_index, child.inner_elem_ty.clone()))
+        .collect();
+    inner_slots.extend(
+        map_nested_children
+            .iter()
+            .map(|child| (child.field_index, child.inner_elem_ty.clone())),
+    );
+    let nested_inner_slot_decls: Vec<TokenStream2> = inner_slots
+        .iter()
+        .map(|(field_index, inner_elem_ty)| {
+            let accum = format_ident!("__nested_inner_{}_", field_index);
+            quote! {
+                #accum: ::abs_denco::allocator::Vec<#inner_elem_ty>,
+            }
+        })
+        .collect();
+    let nested_inner_slot_inits: Vec<TokenStream2> = inner_slots
+        .iter()
+        .map(|(field_index, _)| {
+            let accum = format_ident!("__nested_inner_{}_", field_index);
+            quote! {
+                #accum: ::abs_denco::allocator::Vec::new(),
+            }
+        })
+        .collect();
+    // 内层用户类型元素「请求下一个元素」的 helper 方法。
+    let nested_user_helpers: Vec<TokenStream2> = nested_children
+        .iter()
+        .filter_map(|child| child.user.as_ref().map(|user| (child, user)))
+        .map(|(child, user)| build_nested_elem_helper_(child.field_index, user, "nested"))
+        .collect();
+    let map_nested_user_helpers: Vec<TokenStream2> = map_nested_children
+        .iter()
+        .filter_map(|child| child.user.as_ref().map(|user| (child, user)))
+        .map(|(child, user)| build_nested_elem_helper_(child.field_index, user, "map_nested"))
+        .collect();
     let all_generic_params: Vec<TokenStream2> = generic_params
         .iter()
         .chain(vec_generic_params.iter())
@@ -745,6 +1084,10 @@ fn expand_struct_decode_(
         .chain(owned_user_factory_generic_params.iter())
         .chain(map_generic_params.iter())
         .chain(map_factory_generic_params.iter())
+        .chain(nested_user_generic_params.iter())
+        .chain(nested_user_factory_generic_params.iter())
+        .chain(map_nested_user_generic_params.iter())
+        .chain(map_nested_user_factory_generic_params.iter())
         .cloned()
         .collect();
     let all_generic_idents: Vec<&Ident> = generic_idents
@@ -758,6 +1101,10 @@ fn expand_struct_decode_(
         .chain(owned_user_factory_generic_idents.iter())
         .chain(map_generic_idents.iter().copied())
         .chain(map_factory_generic_idents.iter().copied())
+        .chain(nested_user_generic_idents.iter().copied())
+        .chain(nested_user_factory_generic_idents.iter().copied())
+        .chain(map_nested_user_generic_idents.iter().copied())
+        .chain(map_nested_user_factory_generic_idents.iter().copied())
         .collect();
     let all_child_decls: Vec<TokenStream2> = child_decls
         .iter()
@@ -765,6 +1112,8 @@ fn expand_struct_decode_(
         .chain(array_user_child_decls.iter())
         .chain(owned_user_child_decls.iter())
         .chain(map_child_decls.iter())
+        .chain(nested_user_child_decls.iter())
+        .chain(map_nested_user_child_decls.iter())
         .cloned()
         .collect();
     let all_child_params: Vec<TokenStream2> = child_params
@@ -773,6 +1122,8 @@ fn expand_struct_decode_(
         .chain(array_user_child_params.iter())
         .chain(owned_user_child_params.iter())
         .chain(map_child_params.iter())
+        .chain(nested_user_child_params.iter())
+        .chain(map_nested_user_child_params.iter())
         .cloned()
         .collect();
     let all_child_inits: Vec<TokenStream2> = child_inits
@@ -781,6 +1132,8 @@ fn expand_struct_decode_(
         .chain(array_user_child_inits.iter())
         .chain(owned_user_child_inits.iter())
         .chain(map_child_inits.iter())
+        .chain(nested_user_child_inits.iter())
+        .chain(map_nested_user_child_inits.iter())
         .cloned()
         .collect();
     let owned_slot_decls: Vec<TokenStream2> = owned_children
@@ -823,6 +1176,8 @@ fn expand_struct_decode_(
         .chain(array_user_child_ctor_args.iter())
         .chain(owned_user_child_ctor_args.iter())
         .chain(map_child_ctor_args.iter())
+        .chain(nested_user_child_ctor_args.iter())
+        .chain(map_nested_user_child_ctor_args.iter())
         .cloned()
         .collect();
     let child_field_slots: Vec<(usize, Ident, bool)> = children
@@ -907,6 +1262,17 @@ fn expand_struct_decode_(
     let map_leaf_value_arms = build_map_leaf_value_arms_(fields, &state_ident);
     let map_child_arms = build_map_child_arms_(fields, &map_children, &state_ident);
     let map_end_arms = build_map_end_arms_(fields, &state_ident);
+    // 嵌套内联序列 / map 内联序列的状态机分支。
+    seq_begin_arms.extend(build_nested_seq_begin_arms_(&nested_children, &state_ident));
+    seq_null_arms.extend(build_nested_seq_null_arms_(&nested_children, &state_ident));
+    let nested_outer_arms = build_nested_outer_arms_(&nested_children, &state_ident, &slot_idents);
+    let nested_inner_arms =
+        build_nested_inner_leaf_arms_(&nested_children, &state_ident, &slot_idents);
+    let nested_inner_user_arms = build_nested_inner_user_arms_(&nested_children, &state_ident);
+    let map_nested_begin_arms = build_map_nested_begin_arms_(&map_nested_children, &state_ident);
+    let map_nested_elem_arms =
+        build_map_nested_elem_arms_(&map_nested_children, &state_ident, &slot_idents);
+    let map_nested_user_arms = build_map_nested_user_arms_(&map_nested_children, &state_ident);
     let array_user_value_arms = build_array_user_value_arms_(
         &array_user_children,
         &array_user_child_slots,
@@ -1063,10 +1429,16 @@ fn expand_struct_decode_(
             SeqBeginOrNull(usize),
             SeqElem(usize),
             SeqUser(usize),
+            NestedOuterElem(usize),
+            NestedInnerElem(usize),
+            NestedInnerUser(usize),
             MapBegin(usize),
             MapKey(usize),
             MapLeafValue(usize),
             MapChild(usize),
+            MapNestedBegin(usize),
+            MapNestedElem(usize),
+            MapNestedUser(usize),
             ArrayBegin(usize),
             ArrayValue(usize, usize),
             ArrayEnd(usize),
@@ -1113,6 +1485,7 @@ fn expand_struct_decode_(
             #(#owned_slot_decls)*
             #(#owned_user_accum_decls)*
             #(#map_key_decls)*
+            #(#nested_inner_slot_decls)*
             #(#all_child_decls)*
         }
 
@@ -1133,11 +1506,14 @@ fn expand_struct_decode_(
                     #(#owned_slot_inits)*
                     #(#owned_user_accum_inits)*
                     #(#map_key_inits)*
+                    #(#nested_inner_slot_inits)*
                     #(#all_child_inits)*
                 }
             }
 
             #(#vec_elem_helpers)*
+            #(#nested_user_helpers)*
+            #(#map_nested_user_helpers)*
         }
 
         #[automatically_derived]
@@ -1280,6 +1656,18 @@ fn expand_struct_decode_(
                         #(#seq_user_arms)*
                         _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
                     },
+                    (#state_ident::NestedOuterElem(__index), __event) => match __index {
+                        #(#nested_outer_arms)*
+                        _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
+                    },
+                    (#state_ident::NestedInnerElem(__index), __event) => match __index {
+                        #(#nested_inner_arms)*
+                        _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
+                    },
+                    (#state_ident::NestedInnerUser(__index), __event) => match __index {
+                        #(#nested_inner_user_arms)*
+                        _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
+                    },
                     (
                         #state_ident::MapBegin(__index),
                         TokenEvent::MapBegin { .. },
@@ -1307,6 +1695,18 @@ fn expand_struct_decode_(
                     },
                     (#state_ident::MapChild(__index), __event) => match __index {
                         #(#map_child_arms)*
+                        _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
+                    },
+                    (#state_ident::MapNestedBegin(__index), __event) => match __index {
+                        #(#map_nested_begin_arms)*
+                        _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
+                    },
+                    (#state_ident::MapNestedElem(__index), __event) => match __index {
+                        #(#map_nested_elem_arms)*
+                        _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
+                    },
+                    (#state_ident::MapNestedUser(__index), __event) => match __index {
+                        #(#map_nested_user_arms)*
                         _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
                     },
                     (#state_ident::Child(__field), __event) => match __field {
@@ -1504,7 +1904,26 @@ fn build_field_dispatch_arms_(
                     }
                 }
             }
-            WireShape::MapLeaf { .. } | WireShape::MapUser { .. } => quote! {
+            WireShape::NestedSeq { .. } => {
+                if field.presence == Presence::Optional {
+                    quote! {
+                        #field_index => {
+                            self.state_ = #state_ident::SeqBeginOrNull(#field_index);
+                            ::core::result::Result::Ok(DecodeAction::NeedSeqBeginOrNull)
+                        }
+                    }
+                } else {
+                    quote! {
+                        #field_index => {
+                            self.state_ = #state_ident::SeqBegin(#field_index);
+                            ::core::result::Result::Ok(DecodeAction::NeedSeqBegin)
+                        }
+                    }
+                }
+            }
+            WireShape::MapLeaf { .. }
+            | WireShape::MapUser { .. }
+            | WireShape::MapNestedSeq { .. } => quote! {
                 #field_index => {
                     self.state_ = #state_ident::MapBegin(#field_index);
                     ::core::result::Result::Ok(DecodeAction::NeedMapBegin)
@@ -2004,11 +2423,13 @@ fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> 
                 | WireShape::OwnedSliceUser { .. }
                 | WireShape::MapLeaf { .. }
                 | WireShape::MapUser { .. }
+                | WireShape::NestedSeq { .. }
+                | WireShape::MapNestedSeq { .. }
                 | WireShape::WrappedLeaf { .. }
                 | WireShape::WrappedUser { .. } => {
                     return Err(Error::new_spanned(
                         &element.ty,
-                        "denco derive 暂不支持 enum payload 为数组/切片（P2c 后续）",
+                        "denco derive 暂不支持 enum payload 为容器类型（嵌套容器目前只在 struct 字段支持）",
                     ));
                 }
                 WireShape::Leaf(_) | WireShape::VecLeaf { .. } => {}
@@ -2036,6 +2457,8 @@ fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> 
                         | WireShape::OwnedSliceUser { .. }
                         | WireShape::MapLeaf { .. }
                         | WireShape::MapUser { .. }
+                        | WireShape::NestedSeq { .. }
+                        | WireShape::MapNestedSeq { .. }
                         | WireShape::WrappedLeaf { .. }
                         | WireShape::WrappedUser { .. } => {
                             return Err(Error::new_spanned(
@@ -2321,11 +2744,13 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     | WireShape::OwnedSliceUser { .. }
                     | WireShape::MapLeaf { .. }
                     | WireShape::MapUser { .. }
+                    | WireShape::NestedSeq { .. }
+                    | WireShape::MapNestedSeq { .. }
                     | WireShape::WrappedLeaf { .. }
                     | WireShape::WrappedUser { .. } => {
                         return Err(Error::new_spanned(
                             element_ty,
-                            "denco derive 暂不支持 enum payload 为数组/切片（P2c 后续）",
+                            "denco derive 暂不支持 enum payload 为容器类型（嵌套容器目前只在 struct 字段支持）",
                         ));
                     }
                     WireShape::UserType => {
@@ -2439,6 +2864,8 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         | WireShape::OwnedSliceUser { .. }
                         | WireShape::MapLeaf { .. }
                         | WireShape::MapUser { .. }
+                        | WireShape::NestedSeq { .. }
+                        | WireShape::MapNestedSeq { .. }
                         | WireShape::WrappedLeaf { .. }
                         | WireShape::WrappedUser { .. } => quote! {
                             ::core::result::Result::Err(TrMessageError::UnexpectedToken)
@@ -2564,6 +2991,8 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         | WireShape::OwnedSliceUser { .. }
                         | WireShape::MapLeaf { .. }
                         | WireShape::MapUser { .. }
+                        | WireShape::NestedSeq { .. }
+                        | WireShape::MapNestedSeq { .. }
                         | WireShape::WrappedLeaf { .. }
                         | WireShape::WrappedUser { .. } => {}
                     }
@@ -2780,11 +3209,13 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         | WireShape::OwnedSliceUser { .. }
                         | WireShape::MapLeaf { .. }
                         | WireShape::MapUser { .. }
+                        | WireShape::NestedSeq { .. }
+                        | WireShape::MapNestedSeq { .. }
                         | WireShape::WrappedLeaf { .. }
                         | WireShape::WrappedUser { .. } => {
                             return Err(Error::new_spanned(
                                 &field.ty,
-                                "denco derive 暂不支持 struct variant 字段为数组/切片（P2c 后续）",
+                                "denco derive 暂不支持 struct variant 字段为容器类型（嵌套容器目前只在 struct 字段支持）",
                             ));
                         }
                         WireShape::UserType => {
@@ -4159,9 +4590,9 @@ fn build_map_begin_event_arms_(
             continue;
         }
         let (container, key) = match field.wire {
-            WireShape::MapLeaf { container, key, .. } | WireShape::MapUser { container, key } => {
-                (container, key)
-            }
+            WireShape::MapLeaf { container, key, .. }
+            | WireShape::MapUser { container, key }
+            | WireShape::MapNestedSeq { container, key, .. } => (container, key),
             _ => continue,
         };
         let _ = map_children;
@@ -4245,6 +4676,20 @@ fn build_map_key_arms_(
                         let __action = __child.start();
                         self.state_ = #state_ident::MapChild(#field_index);
                         ::core::result::Result::Ok(__action)
+                    }
+                });
+            }
+            WireShape::MapNestedSeq { key, .. } => {
+                let key_tokens = key.token_kind();
+                let key_store = build_leaf_store_(key, &key_slot, false, None);
+                arms.push(quote! {
+                    #field_index => {
+                        if kind != #key_tokens {
+                            return ::core::result::Result::Err(TrMessageError::WrongType);
+                        }
+                        #key_store
+                        self.state_ = #state_ident::MapNestedBegin(#field_index);
+                        ::core::result::Result::Ok(DecodeAction::NeedSeqBegin)
                     }
                 });
             }
@@ -4417,7 +4862,9 @@ fn build_map_end_arms_(fields: &[FieldSchema], state_ident: &Ident) -> Vec<Token
         if field.presence == Presence::Skipped
             || !matches!(
                 field.wire,
-                WireShape::MapLeaf { .. } | WireShape::MapUser { .. }
+                WireShape::MapLeaf { .. }
+                    | WireShape::MapUser { .. }
+                    | WireShape::MapNestedSeq { .. }
             )
         {
             continue;
@@ -4431,4 +4878,650 @@ fn build_map_end_arms_(fields: &[FieldSchema], state_ident: &Ident) -> Vec<Token
         });
     }
     arms
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 嵌套内联序列与 map 内联序列
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 生成内层用户类型元素「请求下一个元素」的 helper 方法。
+///
+/// `prefix` 区分嵌套序列字段（`nested`）与 map 内联序列字段（`map_nested`），
+/// 避免同一 struct 内两种字段的 helper 名冲突。helper 惰性创建下一个子机并按其
+/// `start()` 形状返回 `ElemKind`，与 `Vec<用户类型>` 的元素请求完全同构。
+fn build_nested_elem_helper_(
+    field_index: usize,
+    user: &StructNestedUserDec,
+    prefix: &str,
+) -> TokenStream2 {
+    let helper_ident = format_ident!("__denco_{}_elem_field_{}", prefix, field_index);
+    let slot = &user.slot;
+    let factory_slot = &user.factory_slot;
+    let active_slot = &user.active_slot;
+    quote! {
+        fn #helper_ident(
+            &mut self,
+        ) -> ::core::result::Result<
+            ::abs_denco::message::DecodeAction,
+            ::abs_denco::message::TrMessageError,
+        > {
+            // 标记子机尚未收到事件：`SeqEnd` 只有在子机已开始时才属于子机自身。
+            self.#active_slot = false;
+            self.#slot = ::core::option::Option::Some((self.#factory_slot)(&self.config_));
+            let Some(__child) = self.#slot.as_ref() else {
+                return ::core::result::Result::Err(
+                    ::abs_denco::message::TrMessageError::UnexpectedToken,
+                );
+            };
+            let __elem = match __child.start() {
+                ::abs_denco::message::DecodeAction::NeedStructBegin { key_width } => {
+                    ::abs_denco::message::ElemKind::Struct { key_width }
+                }
+                ::abs_denco::message::DecodeAction::NeedSeqBegin => {
+                    ::abs_denco::message::ElemKind::Seq
+                }
+                _ => {
+                    return ::core::result::Result::Err(
+                        ::abs_denco::message::TrMessageError::UnexpectedToken,
+                    );
+                }
+            };
+            ::core::result::Result::Ok(
+                ::abs_denco::message::DecodeAction::NeedElemOrEnd {
+                    elem: __elem,
+                    allow_null: false,
+                },
+            )
+        }
+    }
+}
+
+/// 生成嵌套内联序列字段的「外层序列头」分支：构造外层容器并请求首个内层序列。
+///
+/// 该分支并入 `SeqBegin` / `SeqBeginOrNull` 状态组：字段位置是 `Option<...>` 时
+/// 槽写成 `Some(Some(outer))`，否则 `Some(outer)`。
+fn build_nested_seq_begin_arms_(
+    children: &[StructNestedChildDec],
+    state_ident: &Ident,
+) -> Vec<TokenStream2> {
+    children
+        .iter()
+        .map(|child| {
+            let field_index = child.field_index;
+            let slot = format_ident!("__slot_{}_", field_index);
+            let new_expr = child.container.new_expr_(child.allocator.as_ref());
+            let alloc = if child.field_optional {
+                quote! {
+                    self.#slot = ::core::option::Option::Some(
+                        ::core::option::Option::Some(#new_expr),
+                    );
+                }
+            } else {
+                quote! { self.#slot = ::core::option::Option::Some(#new_expr); }
+            };
+            let allow_null = child.elem_optional;
+            quote! {
+                #field_index => {
+                    #alloc
+                    self.state_ = #state_ident::NestedOuterElem(#field_index);
+                    ::core::result::Result::Ok(DecodeAction::NeedElemOrEnd {
+                        elem: ::abs_denco::message::ElemKind::Seq,
+                        allow_null: #allow_null,
+                    })
+                }
+            }
+        })
+        .collect()
+}
+
+/// 生成 `Option<Vec<Vec<T>>>` 字段的显式 null 分支（字段位置 None）。
+fn build_nested_seq_null_arms_(
+    children: &[StructNestedChildDec],
+    state_ident: &Ident,
+) -> Vec<TokenStream2> {
+    children
+        .iter()
+        .filter(|child| child.field_optional)
+        .map(|child| {
+            let field_index = child.field_index;
+            let slot = format_ident!("__slot_{}_", field_index);
+            quote! {
+                #field_index => {
+                    self.#slot = ::core::option::Option::Some(::core::option::Option::None);
+                    self.state_ = #state_ident::Fields;
+                    ::core::result::Result::Ok(DecodeAction::NeedFieldOrEnd)
+                }
+            }
+        })
+        .collect()
+}
+
+/// 生成嵌套内联序列外层元素位的分支（外层元素 / 内层序列头 / 外层结束）。
+///
+/// 外层元素位由 `ElemKind::Seq` 驱动：token 层读内层数组头并发 `SeqBegin`，
+/// `allow_null` 时发 `TokenEvent::Null`；外层结束发 `SeqEnd`。
+fn build_nested_outer_arms_(
+    children: &[StructNestedChildDec],
+    state_ident: &Ident,
+    slot_idents: &[Ident],
+) -> Vec<TokenStream2> {
+    children
+        .iter()
+        .map(|child| {
+            let field_index = child.field_index;
+            let slot = &slot_idents[field_index];
+            let accum = format_ident!("__nested_inner_{}_", field_index);
+            let elem_optional = child.elem_optional;
+            let slot_pattern = if child.field_optional {
+                quote! { ::core::option::Option::Some(::core::option::Option::Some(__vec)) }
+            } else {
+                quote! { ::core::option::Option::Some(__vec) }
+            };
+            let push_none = child
+                .container
+                .push_stmt_(quote! { __vec }, quote! { ::core::option::Option::None });
+            let null_arm = if elem_optional {
+                quote! {
+                    match self.#slot.as_mut() {
+                        #slot_pattern => {
+                            #push_none
+                        }
+                        _ => {
+                            return ::core::result::Result::Err(
+                                TrMessageError::UnexpectedToken,
+                            );
+                        }
+                    }
+                    return ::core::result::Result::Ok(
+                        DecodeAction::NeedElemOrEnd {
+                            elem: ::abs_denco::message::ElemKind::Seq,
+                            allow_null: true,
+                        },
+                    );
+                }
+            } else {
+                quote! {
+                    return ::core::result::Result::Err(
+                        ::abs_denco::message::TrMessageError::UnexpectedToken,
+                    );
+                }
+            };
+            let inner_begin = match child.inner {
+                crate::schema_::NestedInnerElem::Leaf(kind) => {
+                    let kind_tokens = kind.token_kind();
+                    quote! {
+                        self.state_ = #state_ident::NestedInnerElem(#field_index);
+                        return ::core::result::Result::Ok(
+                            DecodeAction::NeedElemOrEnd {
+                                elem: ::abs_denco::message::ElemKind::Value(#kind_tokens),
+                                allow_null: false,
+                            },
+                        );
+                    }
+                }
+                crate::schema_::NestedInnerElem::User => {
+                    let user = child.user.as_ref().expect("用户类型内层必须有子机槽");
+                    let user_slot = &user.slot;
+                    let factory_slot = &user.factory_slot;
+                    let active_slot = &user.active_slot;
+                    quote! {
+                        self.#user_slot = ::core::option::Option::Some(
+                            (self.#factory_slot)(&self.config_),
+                        );
+                        let Some(__child) = self.#user_slot.as_ref() else {
+                            return ::core::result::Result::Err(
+                                ::abs_denco::message::TrMessageError::UnexpectedToken,
+                            );
+                        };
+                        let __elem = match __child.start() {
+                            ::abs_denco::message::DecodeAction::NeedStructBegin {
+                                key_width,
+                            } => ::abs_denco::message::ElemKind::Struct { key_width },
+                            ::abs_denco::message::DecodeAction::NeedSeqBegin => {
+                                ::abs_denco::message::ElemKind::Seq
+                            }
+                            _ => {
+                                return ::core::result::Result::Err(
+                                    ::abs_denco::message::TrMessageError::UnexpectedToken,
+                                );
+                            }
+                        };
+                        self.#active_slot = false;
+                        self.state_ = #state_ident::NestedInnerUser(#field_index);
+                        return ::core::result::Result::Ok(
+                            DecodeAction::NeedElemOrEnd {
+                                elem: __elem,
+                                allow_null: false,
+                            },
+                        );
+                    }
+                }
+            };
+            quote! {
+                #field_index => {
+                    if matches!(__event, TokenEvent::SeqEnd) {
+                        match self.#slot.as_ref() {
+                            ::core::option::Option::Some(_) => {
+                                self.state_ = #state_ident::Fields;
+                                return ::core::result::Result::Ok(
+                                    DecodeAction::NeedFieldOrEnd,
+                                );
+                            }
+                            ::core::option::Option::None => {
+                                return ::core::result::Result::Err(
+                                    TrMessageError::UnexpectedToken,
+                                );
+                            }
+                        }
+                    }
+                    if matches!(__event, TokenEvent::Null) {
+                        #null_arm
+                    }
+                    if matches!(__event, TokenEvent::SeqBegin { .. }) {
+                        self.#accum = ::abs_denco::allocator::Vec::new();
+                        #inner_begin
+                    }
+                    ::core::result::Result::Err(TrMessageError::UnexpectedToken)
+                }
+            }
+        })
+        .collect()
+}
+
+/// 生成内层 leaf 元素位的分支（元素值 / 内层序列结束）。
+fn build_nested_inner_leaf_arms_(
+    children: &[StructNestedChildDec],
+    state_ident: &Ident,
+    slot_idents: &[Ident],
+) -> Vec<TokenStream2> {
+    children
+        .iter()
+        .filter_map(|child| {
+            let crate::schema_::NestedInnerElem::Leaf(kind) = child.inner else {
+                return None;
+            };
+            let field_index = child.field_index;
+            let slot = &slot_idents[field_index];
+            let accum = format_ident!("__nested_inner_{}_", field_index);
+            let kind_tokens = kind.token_kind();
+            let elem_optional = child.elem_optional;
+            let slot_pattern = if child.field_optional {
+                quote! { ::core::option::Option::Some(::core::option::Option::Some(__vec)) }
+            } else {
+                quote! { ::core::option::Option::Some(__vec) }
+            };
+            let pushed_inner = if elem_optional {
+                quote! { ::core::option::Option::Some(__inner_vec) }
+            } else {
+                quote! { __inner_vec }
+            };
+            let push_inner = child.container.push_stmt_(quote! { __vec }, pushed_inner);
+            let element_expr = build_element_expr_(kind, false);
+            Some(quote! {
+                #field_index => {
+                    if matches!(__event, TokenEvent::SeqEnd) {
+                        let __inner_vec = ::core::mem::take(&mut self.#accum);
+                        match self.#slot.as_mut() {
+                            #slot_pattern => {
+                                #push_inner
+                            }
+                            _ => {
+                                return ::core::result::Result::Err(
+                                    TrMessageError::UnexpectedToken,
+                                );
+                            }
+                        }
+                        self.state_ = #state_ident::NestedOuterElem(#field_index);
+                        return ::core::result::Result::Ok(
+                            DecodeAction::NeedElemOrEnd {
+                                elem: ::abs_denco::message::ElemKind::Seq,
+                                allow_null: #elem_optional,
+                            },
+                        );
+                    }
+                    if let TokenEvent::Value { kind, value } = __event {
+                        if kind != #kind_tokens {
+                            return ::core::result::Result::Err(
+                                TrMessageError::WrongType,
+                            );
+                        }
+                        #element_expr
+                        self.#accum.push(__element);
+                        return ::core::result::Result::Ok(
+                            DecodeAction::NeedElemOrEnd {
+                                elem: ::abs_denco::message::ElemKind::Value(#kind_tokens),
+                                allow_null: false,
+                            },
+                        );
+                    }
+                    ::core::result::Result::Err(TrMessageError::UnexpectedToken)
+                }
+            })
+        })
+        .collect()
+}
+
+/// 生成内层用户类型元素位的分支（路由子机 / 内层序列结束 / 下一个元素）。
+fn build_nested_inner_user_arms_(
+    children: &[StructNestedChildDec],
+    state_ident: &Ident,
+) -> Vec<TokenStream2> {
+    children
+        .iter()
+        .filter_map(|child| {
+            let crate::schema_::NestedInnerElem::User = child.inner else {
+                return None;
+            };
+            let user = child.user.as_ref().expect("用户类型内层必须有子机槽");
+            let field_index = child.field_index;
+            let slot = format_ident!("__slot_{}_", field_index);
+            let accum = format_ident!("__nested_inner_{}_", field_index);
+            let user_slot = &user.slot;
+            let active_slot = &user.active_slot;
+            let helper_ident = format_ident!("__denco_nested_elem_field_{}", field_index);
+            let elem_optional = child.elem_optional;
+            let slot_pattern = if child.field_optional {
+                quote! { ::core::option::Option::Some(::core::option::Option::Some(__vec)) }
+            } else {
+                quote! { ::core::option::Option::Some(__vec) }
+            };
+            let pushed_inner = if elem_optional {
+                quote! { ::core::option::Option::Some(__inner_vec) }
+            } else {
+                quote! { __inner_vec }
+            };
+            let push_inner = child.container.push_stmt_(quote! { __vec }, pushed_inner);
+            Some(quote! {
+                #field_index => {
+                    if matches!(__event, TokenEvent::SeqEnd) && !self.#active_slot {
+                        let _ = self.#user_slot.take();
+                        let __inner_vec = ::core::mem::take(&mut self.#accum);
+                        match self.#slot.as_mut() {
+                            #slot_pattern => {
+                                #push_inner
+                            }
+                            _ => {
+                                return ::core::result::Result::Err(
+                                    TrMessageError::UnexpectedToken,
+                                );
+                            }
+                        }
+                        self.state_ = #state_ident::NestedOuterElem(#field_index);
+                        return ::core::result::Result::Ok(
+                            DecodeAction::NeedElemOrEnd {
+                                elem: ::abs_denco::message::ElemKind::Seq,
+                                allow_null: #elem_optional,
+                            },
+                        );
+                    }
+                    self.#active_slot = true;
+                    let __action = match self.#user_slot.as_mut() {
+                        ::core::option::Option::Some(__child) => {
+                            __child.on_event(__event)?
+                        }
+                        ::core::option::Option::None => {
+                            return ::core::result::Result::Err(
+                                TrMessageError::UnexpectedToken,
+                            );
+                        }
+                    };
+                    if matches!(__action, DecodeAction::Done) {
+                        let Some(__child) = self.#user_slot.take() else {
+                            return ::core::result::Result::Err(
+                                TrMessageError::UnexpectedToken,
+                            );
+                        };
+                        let __output = match __child.finish() {
+                            ::core::result::Result::Ok(__output) => __output,
+                            ::core::result::Result::Err(_) => {
+                                return ::core::result::Result::Err(
+                                    TrMessageError::UnexpectedToken,
+                                );
+                            }
+                        };
+                        self.#accum.push(__output);
+                        let __next = self.#helper_ident()?;
+                        return ::core::result::Result::Ok(__next);
+                    }
+                    ::core::result::Result::Ok(__action)
+                }
+            })
+        })
+        .collect()
+}
+
+/// 生成 map 内联序列的 value 内层序列头分支（`MapNestedBegin` + `SeqBegin`）。
+fn build_map_nested_begin_arms_(
+    children: &[StructMapNestedChildDec],
+    state_ident: &Ident,
+) -> Vec<TokenStream2> {
+    children
+        .iter()
+        .map(|child| {
+            let field_index = child.field_index;
+            let accum = format_ident!("__nested_inner_{}_", field_index);
+            let inner_begin = match child.inner {
+                crate::schema_::NestedInnerElem::Leaf(kind) => {
+                    let kind_tokens = kind.token_kind();
+                    quote! {
+                        self.state_ = #state_ident::MapNestedElem(#field_index);
+                        return ::core::result::Result::Ok(
+                            DecodeAction::NeedElemOrEnd {
+                                elem: ::abs_denco::message::ElemKind::Value(#kind_tokens),
+                                allow_null: false,
+                            },
+                        );
+                    }
+                }
+                crate::schema_::NestedInnerElem::User => {
+                    let user = child.user.as_ref().expect("用户类型内层必须有子机槽");
+                    let user_slot = &user.slot;
+                    let factory_slot = &user.factory_slot;
+                    let active_slot = &user.active_slot;
+                    quote! {
+                        self.#user_slot = ::core::option::Option::Some(
+                            (self.#factory_slot)(&self.config_),
+                        );
+                        let Some(__child) = self.#user_slot.as_ref() else {
+                            return ::core::result::Result::Err(
+                                ::abs_denco::message::TrMessageError::UnexpectedToken,
+                            );
+                        };
+                        let __elem = match __child.start() {
+                            ::abs_denco::message::DecodeAction::NeedStructBegin {
+                                key_width,
+                            } => ::abs_denco::message::ElemKind::Struct { key_width },
+                            ::abs_denco::message::DecodeAction::NeedSeqBegin => {
+                                ::abs_denco::message::ElemKind::Seq
+                            }
+                            _ => {
+                                return ::core::result::Result::Err(
+                                    ::abs_denco::message::TrMessageError::UnexpectedToken,
+                                );
+                            }
+                        };
+                        self.#active_slot = false;
+                        self.state_ = #state_ident::MapNestedUser(#field_index);
+                        return ::core::result::Result::Ok(
+                            DecodeAction::NeedElemOrEnd {
+                                elem: __elem,
+                                allow_null: false,
+                            },
+                        );
+                    }
+                }
+            };
+            quote! {
+                #field_index => {
+                    if matches!(__event, TokenEvent::SeqBegin { .. }) {
+                        self.#accum = ::abs_denco::allocator::Vec::new();
+                        #inner_begin
+                    }
+                    ::core::result::Result::Err(TrMessageError::UnexpectedToken)
+                }
+            }
+        })
+        .collect()
+}
+
+/// 生成 map 内联序列的内层 leaf 元素位分支（元素值 / 内层结束并插入 entry）。
+fn build_map_nested_elem_arms_(
+    children: &[StructMapNestedChildDec],
+    state_ident: &Ident,
+    slot_idents: &[Ident],
+) -> Vec<TokenStream2> {
+    children
+        .iter()
+        .filter_map(|child| {
+            let crate::schema_::NestedInnerElem::Leaf(kind) = child.inner else {
+                return None;
+            };
+            let field_index = child.field_index;
+            let slot = &slot_idents[field_index];
+            let key_slot = format_ident!("__map_key_{}_", field_index);
+            let accum = format_ident!("__nested_inner_{}_", field_index);
+            let kind_tokens = kind.token_kind();
+            let key_tokens = child.key.token_kind();
+            let insert = child.container.insert_stmt_(
+                quote! { __map },
+                quote! { __key },
+                quote! { __inner_vec },
+            );
+            let element_expr = build_element_expr_(kind, false);
+            Some(quote! {
+                #field_index => {
+                    if matches!(__event, TokenEvent::SeqEnd) {
+                        let __inner_vec = ::core::mem::take(&mut self.#accum);
+                        let __key = match self.#key_slot.take() {
+                            ::core::option::Option::Some(__key) => __key,
+                            ::core::option::Option::None => {
+                                return ::core::result::Result::Err(
+                                    TrMessageError::UnexpectedToken,
+                                );
+                            }
+                        };
+                        match self.#slot.as_mut() {
+                            ::core::option::Option::Some(__map) => {
+                                #insert
+                            }
+                            ::core::option::Option::None => {
+                                return ::core::result::Result::Err(
+                                    TrMessageError::UnexpectedToken,
+                                );
+                            }
+                        }
+                        self.state_ = #state_ident::MapKey(#field_index);
+                        return ::core::result::Result::Ok(
+                            DecodeAction::NeedEntryOrEnd { key: #key_tokens },
+                        );
+                    }
+                    if let TokenEvent::Value { kind, value } = __event {
+                        if kind != #kind_tokens {
+                            return ::core::result::Result::Err(
+                                TrMessageError::WrongType,
+                            );
+                        }
+                        #element_expr
+                        self.#accum.push(__element);
+                        return ::core::result::Result::Ok(
+                            DecodeAction::NeedElemOrEnd {
+                                elem: ::abs_denco::message::ElemKind::Value(#kind_tokens),
+                                allow_null: false,
+                            },
+                        );
+                    }
+                    ::core::result::Result::Err(TrMessageError::UnexpectedToken)
+                }
+            })
+        })
+        .collect()
+}
+
+/// 生成 map 内联序列的内层用户类型元素位分支。
+fn build_map_nested_user_arms_(
+    children: &[StructMapNestedChildDec],
+    state_ident: &Ident,
+) -> Vec<TokenStream2> {
+    children
+        .iter()
+        .filter_map(|child| {
+            let crate::schema_::NestedInnerElem::User = child.inner else {
+                return None;
+            };
+            let user = child.user.as_ref().expect("用户类型内层必须有子机槽");
+            let field_index = child.field_index;
+            let slot = format_ident!("__slot_{}_", field_index);
+            let key_slot = format_ident!("__map_key_{}_", field_index);
+            let accum = format_ident!("__nested_inner_{}_", field_index);
+            let user_slot = &user.slot;
+            let active_slot = &user.active_slot;
+            let key_tokens = child.key.token_kind();
+            let helper_ident = format_ident!("__denco_map_nested_elem_field_{}", field_index);
+            let insert = child.container.insert_stmt_(
+                quote! { __map },
+                quote! { __key },
+                quote! { __inner_vec },
+            );
+            Some(quote! {
+                #field_index => {
+                    if matches!(__event, TokenEvent::SeqEnd) && !self.#active_slot {
+                        let _ = self.#user_slot.take();
+                        let __inner_vec = ::core::mem::take(&mut self.#accum);
+                        let __key = match self.#key_slot.take() {
+                            ::core::option::Option::Some(__key) => __key,
+                            ::core::option::Option::None => {
+                                return ::core::result::Result::Err(
+                                    TrMessageError::UnexpectedToken,
+                                );
+                            }
+                        };
+                        match self.#slot.as_mut() {
+                            ::core::option::Option::Some(__map) => {
+                                #insert
+                            }
+                            ::core::option::Option::None => {
+                                return ::core::result::Result::Err(
+                                    TrMessageError::UnexpectedToken,
+                                );
+                            }
+                        }
+                        self.state_ = #state_ident::MapKey(#field_index);
+                        return ::core::result::Result::Ok(
+                            DecodeAction::NeedEntryOrEnd { key: #key_tokens },
+                        );
+                    }
+                    self.#active_slot = true;
+                    let __action = match self.#user_slot.as_mut() {
+                        ::core::option::Option::Some(__child) => {
+                            __child.on_event(__event)?
+                        }
+                        ::core::option::Option::None => {
+                            return ::core::result::Result::Err(
+                                TrMessageError::UnexpectedToken,
+                            );
+                        }
+                    };
+                    if matches!(__action, DecodeAction::Done) {
+                        let Some(__child) = self.#user_slot.take() else {
+                            return ::core::result::Result::Err(
+                                TrMessageError::UnexpectedToken,
+                            );
+                        };
+                        let __output = match __child.finish() {
+                            ::core::result::Result::Ok(__output) => __output,
+                            ::core::result::Result::Err(_) => {
+                                return ::core::result::Result::Err(
+                                    TrMessageError::UnexpectedToken,
+                                );
+                            }
+                        };
+                        self.#accum.push(__output);
+                        let __next = self.#helper_ident()?;
+                        return ::core::result::Result::Ok(__next);
+                    }
+                    ::core::result::Result::Ok(__action)
+                }
+            })
+        })
+        .collect()
 }

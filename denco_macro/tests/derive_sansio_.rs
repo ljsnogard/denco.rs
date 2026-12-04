@@ -2254,3 +2254,313 @@ fn derive_wrapped_containers_() {
     let decoded = decode_1byte_::<_, WrappedHolder>(decoder, &mp_bytes).expect("解码不应失败");
     assert_eq!(decoded, value);
 }
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// P2：嵌套容器（Vec<Vec<T>> / Vec<Option<Vec<T>>> / BTreeMap<K, Vec<T>>）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 含嵌套内联序列（leaf 内层）的派生结构体；覆盖空内层与可选外层字段。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct NestedSeqHolder {
+    matrix: Vec<Vec<u64>>,
+    empty_rows: Vec<Vec<u64>>,
+    opt_rows: Vec<Option<Vec<u64>>>,
+    maybe_matrix: Option<Vec<Vec<u64>>>,
+}
+
+/// 含嵌套内联序列（用户类型内层）的派生结构体。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct NestedSeqUserHolder {
+    rows: Vec<Vec<NestedLeaf>>,
+    maybe_rows: Vec<Option<Vec<NestedLeaf>>>,
+}
+
+/// 含 map 内联序列（`BTreeMap<K, Vec<T>>`）的派生结构体。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct MapNestedSeqHolder {
+    rows: BTreeMap<abs_str::String<Global>, Vec<u64>>,
+    users: BTreeMap<u64, Vec<NestedLeaf>>,
+    empty: BTreeMap<abs_str::String<Global>, Vec<u64>>,
+}
+
+/// 验证 `Vec<Vec<u64>>` / `Vec<Option<Vec<u64>>>` / `Option<Vec<Vec<u64>>>`
+/// 的 JSON/MP 1 字节窗口编解码、空内层与精确 wire。
+/// Verify leaf nested inline sequences: JSON/MP 1-byte round-trip, empty inner
+/// sequences, optional outer elements/fields, exact wire.
+///
+/// - 目标 / Goal：外层序列元素位用 `ElemKind::Seq` 读内层数组头，内层元素用
+///   同一 parser 枚举；`Option<Vec<T>>` 元素显式 null → `None`；空内层写
+///   `[]`；`Option<Vec<Vec<T>>>` 字段在 Absent 下省略、Null 下写 null。
+///   / The outer element position uses `ElemKind::Seq` to read the inner array
+///   header and the same parser enumerates inner elements; `Option<Vec<T>>`
+///   elements map an explicit null to `None`; empty inner sequences write `[]`;
+///   `Option<Vec<Vec<T>>>` fields are absent under Absent and null under Null.
+/// - 手段 / Method：构造含三层/四层字段的样例，JSON/MP 1 字节窗口编码后解码；
+///   再断言 JSON 文本与由 FNV tag 拼出的 MP wire 完全一致，并单独验证可选外层
+///   字段为 `None` 时 JSON 省略 key。
+///   / Build a sample with these fields, encode/decode with JSON/MP 1-byte
+///   windows; assert exact JSON text and the MP wire built from FNV tags, then
+///   verify a `None` optional outer field omits its JSON key.
+/// - 判定 / Criteria：编码字节与预期 wire 完全相等；两种格式解码结果等于原值。
+///   / Encoded bytes equal the expected wire; both formats decode back to the
+///   value.
+#[test]
+fn derive_nested_seq_leaf_() {
+    let value = NestedSeqHolder {
+        matrix: vec![vec![1u64, 2u64], Vec::new(), vec![3u64]],
+        empty_rows: vec![Vec::new()],
+        opt_rows: vec![None, Some(vec![4u64, 5u64])],
+        maybe_matrix: Some(vec![vec![9u64], vec![10u64, 11u64]]),
+    };
+    let json = json_config_();
+    let bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, NestedSeqHolder>(&mut encoder)
+    };
+    assert_eq!(
+        bytes.as_slice(),
+        concat!(
+            r#"{"matrix":[[1,2],[],[3]],"empty_rows":[[]],"#,
+            r#""opt_rows":[null,[4,5]],"maybe_matrix":[[9],[10,11]]}"#,
+        )
+        .as_bytes()
+    );
+    let parser = NestedSeqHolder::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, NestedSeqHolder>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+
+    let absent = NestedSeqHolder {
+        matrix: vec![Vec::new()],
+        empty_rows: Vec::new(),
+        opt_rows: Vec::new(),
+        maybe_matrix: None,
+    };
+    let absent_bytes = {
+        let generator = absent.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, NestedSeqHolder>(&mut encoder)
+    };
+    assert_eq!(
+        absent_bytes.as_slice(),
+        br#"{"matrix":[[]],"empty_rows":[],"opt_rows":[]}"#
+    );
+    let parser = NestedSeqHolder::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded =
+        decode_1byte_::<_, NestedSeqHolder>(decoder, &absent_bytes).expect("解码不应失败");
+    assert_eq!(decoded, absent);
+
+    // `OptionRepr::Null` 下可选外层字段写显式 null，解码走 `SeqBeginOrNull`。
+    let null_config = JsonFormatConfig::new(abs_denco::message::MessageConfig {
+        order: abs_denco::message::OrderPolicy::Any,
+        unknown: abs_denco::message::UnknownPolicy::Error,
+        duplicate: abs_denco::message::DuplicatePolicy::Error,
+        option_repr: OptionRepr::Null,
+    });
+    let null_bytes = {
+        let generator = absent.denco_encoder(&null_config.message);
+        let mut encoder = JsonEncoder::new(generator, null_config);
+        encode_1byte_::<_, NestedSeqHolder>(&mut encoder)
+    };
+    assert_eq!(
+        null_bytes.as_slice(),
+        br#"{"matrix":[[]],"empty_rows":[],"opt_rows":[],"maybe_matrix":null}"#
+    );
+    let parser = NestedSeqHolder::denco_decoder(&null_config.message);
+    let decoder = JsonDecoder::new(parser, null_config);
+    let decoded = decode_1byte_::<_, NestedSeqHolder>(decoder, &null_bytes).expect("解码不应失败");
+    assert_eq!(decoded, absent);
+
+    let mp = mp_map_tag_config_();
+    let tags = resolve_tags16_(&["matrix", "empty_rows", "opt_rows", "maybe_matrix"]);
+    let mut expected = vec![0x84u8];
+    let push_tag = |expected: &mut Vec<u8>, tag: u32| {
+        let tag_bytes = (tag as u16).to_be_bytes();
+        expected.extend_from_slice(&[0xcd, tag_bytes[0], tag_bytes[1]]);
+    };
+    push_tag(&mut expected, tags[0]);
+    expected.extend_from_slice(&[0x93, 0x92, 1, 2, 0x90, 0x91, 3]);
+    push_tag(&mut expected, tags[1]);
+    expected.extend_from_slice(&[0x91, 0x90]);
+    push_tag(&mut expected, tags[2]);
+    expected.extend_from_slice(&[0x92, 0xc0, 0x92, 4, 5]);
+    push_tag(&mut expected, tags[3]);
+    expected.extend_from_slice(&[0x92, 0x91, 9, 0x92, 10, 11]);
+    let mp_bytes = {
+        let generator = value.denco_encoder(&mp.message);
+        let mut encoder = MpEncoder::new(generator, mp);
+        encode_1byte_::<_, NestedSeqHolder>(&mut encoder)
+    };
+    assert_eq!(mp_bytes, expected);
+    let parser = NestedSeqHolder::denco_decoder(&mp.message);
+    let decoder = MpDecoder::new(parser, mp);
+    let decoded = decode_1byte_::<_, NestedSeqHolder>(decoder, &mp_bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+}
+
+/// 验证用户类型内层的 `Vec<Vec<Inner>>` / `Vec<Option<Vec<Inner>>>` 编解码。
+/// Verify nested inline sequences with user-type inner elements.
+///
+/// - 目标 / Goal：内层用户类型元素复用子机槽（child slot + factory），子机
+///   `Done` 后把输出推入内层缓冲；可选外层元素 `None` 写 null。
+///   / Inner user-type elements reuse the child slot + factory; a finished child
+///   is pushed into the inner buffer; an optional outer element `None` writes
+///   null.
+/// - 手段 / Method：JSON/MP 1 字节窗口编码解码含用户类型内层的样例，并断言
+///   JSON 文本。
+///   / Encode/decode a sample with user-type inner elements through JSON/MP
+///   1-byte windows and assert the JSON text.
+/// - 判定 / Criteria：JSON 文本一致；两种格式解码结果等于原值。
+///   / JSON text matches; both formats decode back to the value.
+#[test]
+fn derive_nested_seq_user_() {
+    let value = NestedSeqUserHolder {
+        rows: vec![vec![nested_leaf_()], Vec::new()],
+        maybe_rows: vec![None, Some(vec![nested_leaf_()])],
+    };
+    let json = json_config_();
+    let bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, NestedSeqUserHolder>(&mut encoder)
+    };
+    assert_eq!(
+        bytes.as_slice(),
+        concat!(
+            r#"{"rows":[[{"id":5,"name":"x"}],[]],"#,
+            r#""maybe_rows":[null,[{"id":5,"name":"x"}]]}"#,
+        )
+        .as_bytes()
+    );
+    let parser = NestedSeqUserHolder::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, NestedSeqUserHolder>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+
+    let mp = mp_map_tag_config_();
+    let mp_bytes = {
+        let generator = value.denco_encoder(&mp.message);
+        let mut encoder = MpEncoder::new(generator, mp);
+        encode_1byte_::<_, NestedSeqUserHolder>(&mut encoder)
+    };
+    let parser = NestedSeqUserHolder::denco_decoder(&mp.message);
+    let decoder = MpDecoder::new(parser, mp);
+    let decoded =
+        decode_1byte_::<_, NestedSeqUserHolder>(decoder, &mp_bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+}
+
+/// 验证 `BTreeMap<K, Vec<T>>` 的 JSON/MP 往返与精确 wire。
+/// Verify `BTreeMap<K, Vec<T>>` JSON/MP round-trip and exact wire.
+///
+/// - 目标 / Goal：map entry 的 value 是内联序列：解码在 entry value 位置发
+///   `NeedSeqBegin`，内层结束后插入 entry 并回到 `NeedEntryOrEnd`；编码用
+///   `WriteEntryBegin` + 内层 `WriteSeq*` + `WriteEntryEnd`。
+///   / Map entry values are inline sequences: decoding requests `NeedSeqBegin`
+///   at the entry value position, inserts on inner completion, then returns to
+///   `NeedEntryOrEnd`; encoding uses `WriteEntryBegin` + inner `WriteSeq*` +
+///   `WriteEntryEnd`.
+/// - 手段 / Method：构造 String / u64 key 与 leaf / 用户类型内层的 map 字段，
+///   JSON/MP 1 字节窗口编码解码，并断言 JSON 文本。
+///   / Build maps keyed by String/u64 with leaf/user-type inner sequences,
+///   encode/decode with JSON/MP 1-byte windows and assert the JSON text.
+/// - 判定 / Criteria：JSON 文本按 key 有序；两种格式解码结果等于原值。
+///   / JSON text follows key order; both formats decode back to the value.
+#[test]
+fn derive_map_nested_seq_() {
+    let value = MapNestedSeqHolder {
+        rows: {
+            let mut map = BTreeMap::new();
+            map.insert(AbsString::from_str_in("a", Global), vec![1u64, 2u64]);
+            map.insert(AbsString::from_str_in("b", Global), Vec::new());
+            map
+        },
+        users: {
+            let mut map = BTreeMap::new();
+            map.insert(7u64, vec![nested_leaf_()]);
+            map
+        },
+        empty: BTreeMap::new(),
+    };
+    let json = json_config_();
+    let bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, MapNestedSeqHolder>(&mut encoder)
+    };
+    assert_eq!(
+        bytes.as_slice(),
+        concat!(
+            r#"{"rows":{"a":[1,2],"b":[]},"users":{"7":[{"id":5,"name":"x"}]},"#,
+            r#""empty":{}}"#,
+        )
+        .as_bytes()
+    );
+    let parser = MapNestedSeqHolder::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, MapNestedSeqHolder>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+
+    let mp = mp_map_tag_config_();
+    let mp_bytes = {
+        let generator = value.denco_encoder(&mp.message);
+        let mut encoder = MpEncoder::new(generator, mp);
+        encode_1byte_::<_, MapNestedSeqHolder>(&mut encoder)
+    };
+    let parser = MapNestedSeqHolder::denco_decoder(&mp.message);
+    let decoder = MpDecoder::new(parser, mp);
+    let decoded = decode_1byte_::<_, MapNestedSeqHolder>(decoder, &mp_bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+}
+
+/// 含内层 enum 元素的嵌套序列（验证子机自身 `SeqEnd` 与内层序列结束的区分）。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct NestedSeqEnumHolder {
+    rows: Vec<Vec<Kind>>,
+}
+
+/// 验证 `Vec<Vec<enum>>` 的 JSON/MP 往返（内层是 union，子机自身也要收
+/// `SeqEnd`）。
+/// Verify `Vec<Vec<enum>>` round-trip: the inner element is a union whose child
+/// machine consumes its own `SeqEnd`, distinct from the inline sequence end.
+///
+/// - 目标 / Goal：内层用户类型是 enum 时，父机用 active 标记区分「子机自己的
+///   union 结束」与「内层序列结束」，不能把子机的 `SeqEnd` 误判为序列结束。
+///   / When the inner user type is an enum, the active flag distinguishes the
+///   child's own union end from the inline sequence end.
+/// - 手段 / Method：JSON/MP 1 字节窗口编码解码 `Vec<Vec<Kind>>`（含空内层）。
+///   / Encode/decode `Vec<Vec<Kind>>` (including an empty inner row) with
+///   JSON/MP 1-byte windows.
+/// - 判定 / Criteria：JSON 文本一致；两种格式解码结果等于原值。
+///   / JSON text matches; both formats decode back to the value.
+#[test]
+fn derive_nested_seq_enum_inner_() {
+    let value = NestedSeqEnumHolder {
+        rows: vec![vec![Kind::Num(42u64)], Vec::new()],
+    };
+    let json = json_config_();
+    let bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, NestedSeqEnumHolder>(&mut encoder)
+    };
+    assert_eq!(bytes.as_slice(), br#"{"rows":[[["Num",42]],[]]}"#);
+    let parser = NestedSeqEnumHolder::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, NestedSeqEnumHolder>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+
+    let mp = mp_map_tag_config_();
+    let mp_bytes = {
+        let generator = value.denco_encoder(&mp.message);
+        let mut encoder = MpEncoder::new(generator, mp);
+        encode_1byte_::<_, NestedSeqEnumHolder>(&mut encoder)
+    };
+    let parser = NestedSeqEnumHolder::denco_decoder(&mp.message);
+    let decoder = MpDecoder::new(parser, mp);
+    let decoded =
+        decode_1byte_::<_, NestedSeqEnumHolder>(decoder, &mp_bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+}

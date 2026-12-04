@@ -311,6 +311,19 @@ pub(crate) fn is_map_key_kind_(kind: LeafKind) -> bool {
     )
 }
 
+/// 内联序列（嵌套容器）的元素形态。
+///
+/// 用于 `Vec<Vec<T>>` / `Vec<Option<Vec<T>>>` / `BTreeMap<K, Vec<T>>` 的内层
+/// 序列：内层元素可以是 leaf，也可以是已派生用户类型；内层序列本身只支持一层
+/// `Vec<T>`，不支持再嵌套。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NestedInnerElem {
+    /// leaf 元素。
+    Leaf(LeafKind),
+    /// 已派生用户类型元素。
+    User,
+}
+
 /// owned 切片容器种类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OwnedSliceContainer {
@@ -344,6 +357,20 @@ pub(crate) enum WireShape {
         container: SeqContainerKind,
         /// 元素类型是否 `Option<Inner>`（元素位置接受容器显式 null）。
         elem_optional: bool,
+    },
+    /// 嵌套内联序列（`Vec<Vec<T>>` / `Vec<Option<Vec<T>>>`）：外层是未知长度
+    /// 序列，元素是内联的 `Vec<T>`（`T` 为 leaf 或已派生用户类型）。
+    ///
+    /// 内层序列只支持一层 `Vec<T>`，不支持内层再嵌套容器；wire 上是「数组的
+    /// 数组」，解码用 `ElemKind::Seq` 读内层数组头，然后在同一 parser 内枚举内层
+    /// 元素（不构造子机；内层用户类型元素才复用子机槽）。
+    NestedSeq {
+        /// 外层容器种类。
+        container: SeqContainerKind,
+        /// 外层元素类型是否 `Option<Vec<T>>`（元素位置接受容器显式 null）。
+        elem_optional: bool,
+        /// 内层序列的元素形态。
+        inner: NestedInnerElem,
     },
     /// 定长数组 `[T; N]`，元素是 leaf。wire 上是定长数组。
     ArrayLeaf {
@@ -408,6 +435,16 @@ pub(crate) enum WireShape {
         container: MapContainerKind,
         /// key 的叶子 kind（只允许 String 与整数 kind）。
         key: LeafKind,
+    },
+    /// 自由 map，value 是内联序列（`BTreeMap<K, Vec<T>>`）：wire 上 entry 的
+    /// value 是数组，解码在同一 parser 内枚举内层元素。
+    MapNestedSeq {
+        /// 容器种类。
+        container: MapContainerKind,
+        /// key 的叶子 kind（只允许 String 与整数 kind）。
+        key: LeafKind,
+        /// 内层序列的元素形态。
+        inner: NestedInnerElem,
     },
     /// 嵌套用户类型（子状态机由 derive 生成的 `denco_decoder`/`denco_encoder`
     /// 提供）。
@@ -1047,6 +1084,77 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                 "denco derive 暂不支持 Option<...> 作为集合元素",
             ));
         }
+        // 嵌套容器：外层序列的元素是一层内联 `Vec<T>`（`Vec<Vec<T>>` /
+        // `Vec<Option<Vec<T>>>`）。内层只允许 `Vec<T>`，T 为 leaf 或已派生用户
+        // 类型；内层再嵌套、内层 Option 元素、内层显式 allocator 都拒绝。
+        match element.wire {
+            WireShape::VecLeaf {
+                container: inner_container,
+                kind,
+                elem_optional,
+            } => {
+                if inner_container != SeqContainerKind::Vec {
+                    return Err(Error::new_spanned(
+                        ty,
+                        "denco derive 的嵌套序列目前只支持内层为 Vec<T>（内层 VecDeque/LinkedList/BTreeSet/BinaryHeap 暂不支持）",
+                    ));
+                }
+                if elem_optional {
+                    return Err(Error::new_spanned(
+                        ty,
+                        "denco derive 暂不支持内层序列的元素为 Option<...>（如 Vec<Vec<Option<T>>>）",
+                    ));
+                }
+                if element.allocator.is_some() {
+                    return Err(Error::new_spanned(
+                        ty,
+                        "denco derive 暂不支持内层序列的显式 allocator（如 Vec<Vec<T, A>>）",
+                    ));
+                }
+                return Ok(AnalyzedType {
+                    optional: false,
+                    wire: WireShape::NestedSeq {
+                        container,
+                        elem_optional: element.optional,
+                        inner: NestedInnerElem::Leaf(kind),
+                    },
+                    allocator,
+                });
+            }
+            WireShape::VecUser {
+                container: inner_container,
+                elem_optional,
+            } => {
+                if inner_container != SeqContainerKind::Vec {
+                    return Err(Error::new_spanned(
+                        ty,
+                        "denco derive 的嵌套序列目前只支持内层为 Vec<T>（内层 VecDeque/LinkedList/BTreeSet/BinaryHeap 暂不支持）",
+                    ));
+                }
+                if elem_optional {
+                    return Err(Error::new_spanned(
+                        ty,
+                        "denco derive 暂不支持内层序列的元素为 Option<Inner>（如 Vec<Vec<Option<Inner>>>）",
+                    ));
+                }
+                if element.allocator.is_some() {
+                    return Err(Error::new_spanned(
+                        ty,
+                        "denco derive 暂不支持内层序列的显式 allocator（如 Vec<Vec<Inner, A>>）",
+                    ));
+                }
+                return Ok(AnalyzedType {
+                    optional: false,
+                    wire: WireShape::NestedSeq {
+                        container,
+                        elem_optional: element.optional,
+                        inner: NestedInnerElem::User,
+                    },
+                    allocator,
+                });
+            }
+            _ => {}
+        }
         let wire = match (element.optional, element.wire) {
             (true, WireShape::Leaf(kind)) => WireShape::VecLeaf {
                 container,
@@ -1065,7 +1173,7 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
             _ => {
                 return Err(Error::new_spanned(
                     ty,
-                    "denco derive 的序列容器元素只支持 leaf 或已派生用户类型",
+                    "denco derive 的序列容器元素只支持 leaf、已派生用户类型或一层内联序列 Vec<Vec<T>>；更深的嵌套与 map/数组元素暂不支持",
                 ));
             }
         };
@@ -1115,6 +1223,67 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                 "denco derive 暂不支持 Option<...> 作为 map value",
             ));
         }
+        // 嵌套容器：map value 是一层内联 `Vec<T>`（`BTreeMap<K, Vec<T>>`）。
+        match value.wire {
+            WireShape::VecLeaf {
+                container: inner_container,
+                kind,
+                elem_optional,
+            } => {
+                if inner_container != SeqContainerKind::Vec {
+                    return Err(Error::new_spanned(
+                        value_ty,
+                        "denco derive 的 map 内联序列 value 目前只支持内层为 Vec<T>（内层 VecDeque/LinkedList/BTreeSet/BinaryHeap 暂不支持）",
+                    ));
+                }
+                if elem_optional {
+                    return Err(Error::new_spanned(
+                        value_ty,
+                        "denco derive 暂不支持 map 内联序列的元素为 Option<...>（如 BTreeMap<K, Vec<Option<T>>>）",
+                    ));
+                }
+                if value.allocator.is_some() {
+                    return Err(Error::new_spanned(
+                        value_ty,
+                        "denco derive 暂不支持 map 内联序列的显式 allocator（如 BTreeMap<K, Vec<T, A>>）",
+                    ));
+                }
+                return Ok(AnalyzedType::plain_(WireShape::MapNestedSeq {
+                    container,
+                    key,
+                    inner: NestedInnerElem::Leaf(kind),
+                }));
+            }
+            WireShape::VecUser {
+                container: inner_container,
+                elem_optional,
+            } => {
+                if inner_container != SeqContainerKind::Vec {
+                    return Err(Error::new_spanned(
+                        value_ty,
+                        "denco derive 的 map 内联序列 value 目前只支持内层为 Vec<T>（内层 VecDeque/LinkedList/BTreeSet/BinaryHeap 暂不支持）",
+                    ));
+                }
+                if elem_optional {
+                    return Err(Error::new_spanned(
+                        value_ty,
+                        "denco derive 暂不支持 map 内联序列的元素为 Option<Inner>（如 BTreeMap<K, Vec<Option<Inner>>>）",
+                    ));
+                }
+                if value.allocator.is_some() {
+                    return Err(Error::new_spanned(
+                        value_ty,
+                        "denco derive 暂不支持 map 内联序列的显式 allocator（如 BTreeMap<K, Vec<Inner, A>>）",
+                    ));
+                }
+                return Ok(AnalyzedType::plain_(WireShape::MapNestedSeq {
+                    container,
+                    key,
+                    inner: NestedInnerElem::User,
+                }));
+            }
+            _ => {}
+        }
         let wire = match value.wire {
             WireShape::Leaf(value) => WireShape::MapLeaf {
                 container,
@@ -1125,7 +1294,7 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
             _ => {
                 return Err(Error::new_spanned(
                     value_ty,
-                    "denco derive 的 map value 目前只支持 leaf 与已派生用户类型",
+                    "denco derive 的 map value 目前只支持 leaf、已派生用户类型或一层内联序列 Vec<T>；更深的嵌套暂不支持",
                 ));
             }
         };
@@ -1620,4 +1789,41 @@ pub(crate) fn owned_slice_parts_(ty: &Type) -> Option<(Type, Option<Type>)> {
     };
     let allocator = types.next().cloned();
     Some(((*slice.elem).clone(), allocator))
+}
+
+/// 取嵌套内联序列（`Vec<Vec<T>>` / `Vec<Option<Vec<T>>>`）的内层元素类型 `T`。
+///
+/// 剥掉外层容器、外层元素的 `Option` 与内层 `Vec` 三层包装（按需）；剥不动时
+/// 返回当前类型。只用于生成内层累积缓冲 `Vec<T>` 的类型，不参与 wire 判断。
+pub(crate) fn nested_seq_inner_elem_ty_(ty: &Type) -> Type {
+    let mut current = ty.clone();
+    for _ in 0usize..3usize {
+        let Type::Path(path) = &current else {
+            break;
+        };
+        let Some(segment) = path.path.segments.last() else {
+            break;
+        };
+        if !matches!(segment.ident.to_string().as_str(), "Option" | "Vec") {
+            break;
+        }
+        let PathArguments::AngleBracketed(args) = &segment.arguments else {
+            break;
+        };
+        let Some(GenericArgument::Type(inner)) = args.args.first() else {
+            break;
+        };
+        current = inner.clone();
+    }
+    current
+}
+
+/// 取 map 内联序列（`BTreeMap<K, Vec<T>>`）的内层元素类型 `T`。
+///
+/// 先取 map 的 value 类型，再取其序列容器的第一个类型实参。
+pub(crate) fn map_nested_inner_elem_ty_(ty: &Type) -> Type {
+    let value_ty = map_value_ty_(ty);
+    path_type_args_(&value_ty)
+        .and_then(|args| args.first().map(|elem| (*elem).clone()))
+        .unwrap_or(value_ty)
 }
