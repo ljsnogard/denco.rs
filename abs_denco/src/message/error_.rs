@@ -21,6 +21,10 @@ use core::fmt;
 ///     format!("{}", TrMessageError::CountMismatch),
 ///     "容器声明的数量与实际元素数量不一致"
 /// );
+/// assert_eq!(
+///     format!("{}", TrMessageError::OrderViolation),
+///     "字段出现顺序违反 OrderPolicy::Fixed"
+/// );
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrMessageError {
@@ -34,6 +38,8 @@ pub enum TrMessageError {
     UnknownVariant,
     /// 同一字段出现了多次，且策略为 `DuplicatePolicy::Error`。
     DuplicateField,
+    /// 字段出现顺序违反 `OrderPolicy::Fixed`（要求声明顺序严格递增）。
+    OrderViolation,
     /// 缺少必需字段。
     MissingField,
     /// 容器声明的数量与实际元素数量不一致。
@@ -48,6 +54,7 @@ impl fmt::Display for TrMessageError {
             Self::UnknownField => "遇到 schema 未声明的字段",
             Self::UnknownVariant => "遇到 schema 未声明的 enum variant",
             Self::DuplicateField => "同一字段出现了多次",
+            Self::OrderViolation => "字段出现顺序违反 OrderPolicy::Fixed",
             Self::MissingField => "缺少必需字段",
             Self::CountMismatch => "容器声明的数量与实际元素数量不一致",
         };
@@ -133,6 +140,10 @@ mod tests_ {
         assert_eq!(
             render_(TrMessageError::DuplicateField).as_str_(),
             "同一字段出现了多次"
+        );
+        assert_eq!(
+            render_(TrMessageError::OrderViolation).as_str_(),
+            "字段出现顺序违反 OrderPolicy::Fixed"
         );
         assert_eq!(
             render_(TrMessageError::MissingField).as_str_(),

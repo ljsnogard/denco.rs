@@ -10,6 +10,10 @@
 //! 固定宽度 tag / MP str 读字段 key，`Array` 读 array 头并按位置发
 //! `FieldKey::Index`；`OptionRepr::Null` 时 `NeedValue` 位置的 `0xc0` 直接发
 //! `ValueRef::Null`。
+//!
+//! [`DecodeAction::SkipValue`]（未知字段 / 重复字段策略）由本模块的跨 feed
+//! `SkipState` 实现：跳过恰好一个完整 MP 值（含嵌套数组/map/ext），完成后把动作
+//! 回到 `NeedFieldOrEnd`。
 
 use alloc::{alloc::Global, vec::Vec};
 
@@ -267,6 +271,284 @@ enum ScratchValue {
     Bytes(Vec<u8>),
 }
 
+/// `SkipValue` 的推进结果（`read_` 相对本次 `feed`）。
+enum SkipStatus {
+    Progress { read_: usize, needed_: usize },
+    Done { read_: usize },
+}
+
+/// 长度前缀的语义（决定读完长度后进入 payload 还是子值计数）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SkipLengthKind {
+    Str,
+    Bin,
+    Array,
+    Map,
+    Ext,
+}
+
+/// `SkipValue` 状态机阶段。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SkipStage {
+    /// 读下一个值的 tag。
+    Tag,
+    /// 读长度前缀（`width_` ∈ {1,2,4} 字节大端）。
+    Length {
+        width_: u8,
+        pos_: usize,
+        buf_: [u8; 4usize],
+        kind_: SkipLengthKind,
+    },
+    /// ext：先读 1 字节类型，再读 `remaining_` 字节数据。
+    ExtType { remaining_: usize },
+    /// 读 `remaining_` 字节 payload。
+    Payload { remaining_: usize },
+}
+
+/// `SkipValue` 的跨 feed 跳过状态机。
+///
+/// 嵌套用「展平后的剩余值计数」表达：读到容器头时，把自己的 1 个计数换成其
+/// 子值计数（array 为 `count`、map 为 `2*count`），因此不需要递归、也不需要
+/// 额外栈；`pending_` 归零即被跳过的值结束。长度前缀、payload 剩余字节与嵌套
+/// 计数都在状态里，所以 1 字节窗口下可以安全跨 `feed`。
+struct SkipState {
+    stage_: SkipStage,
+    pending_: usize,
+}
+
+impl SkipState {
+    fn new_() -> Self {
+        SkipState {
+            stage_: SkipStage::Tag,
+            pending_: 1usize,
+        }
+    }
+
+    /// 跳过恰好一个完整 MP 值。
+    fn feed_(&mut self, rx: &[u8]) -> Result<SkipStatus, MpDecodeError> {
+        let mut read = 0usize;
+        loop {
+            match self.stage_ {
+                SkipStage::Tag => {
+                    let Some(&tag) = rx.get(read) else {
+                        return Ok(SkipStatus::Progress {
+                            read_: read,
+                            needed_: 1usize,
+                        });
+                    };
+                    read += 1usize;
+                    match tag {
+                        // positive/negative fixint、nil、bool：无 payload。
+                        0x00u8..=0x7fu8 | 0xe0u8..=0xffu8 | 0xc0u8 | 0xc2u8 | 0xc3u8 => {
+                            if self.complete_value_() {
+                                return Ok(SkipStatus::Done { read_: read });
+                            }
+                        }
+                        // uint8/16/32/64、int8/16/32/64、float32/64。
+                        0xccu8 => self.stage_ = SkipStage::Payload { remaining_: 1usize },
+                        0xcdu8 => self.stage_ = SkipStage::Payload { remaining_: 2usize },
+                        0xceu8 => self.stage_ = SkipStage::Payload { remaining_: 4usize },
+                        0xcfu8 => self.stage_ = SkipStage::Payload { remaining_: 8usize },
+                        0xd0u8 => self.stage_ = SkipStage::Payload { remaining_: 1usize },
+                        0xd1u8 => self.stage_ = SkipStage::Payload { remaining_: 2usize },
+                        0xd2u8 => self.stage_ = SkipStage::Payload { remaining_: 4usize },
+                        0xd3u8 => self.stage_ = SkipStage::Payload { remaining_: 8usize },
+                        0xcau8 => self.stage_ = SkipStage::Payload { remaining_: 4usize },
+                        0xcbu8 => self.stage_ = SkipStage::Payload { remaining_: 8usize },
+                        // fixstr / str8/16/32 / bin8/16/32。
+                        0xa0u8..=0xbfu8 => {
+                            self.stage_ = SkipStage::Payload {
+                                remaining_: (tag & 0x1fu8) as usize,
+                            };
+                        }
+                        0xd9u8 => self.stage_ = SkipStage::length_(1u8, SkipLengthKind::Str),
+                        0xdau8 => self.stage_ = SkipStage::length_(2u8, SkipLengthKind::Str),
+                        0xdbu8 => self.stage_ = SkipStage::length_(4u8, SkipLengthKind::Str),
+                        0xc4u8 => self.stage_ = SkipStage::length_(1u8, SkipLengthKind::Bin),
+                        0xc5u8 => self.stage_ = SkipStage::length_(2u8, SkipLengthKind::Bin),
+                        0xc6u8 => self.stage_ = SkipStage::length_(4u8, SkipLengthKind::Bin),
+                        // fixarray / array16/32。
+                        0x90u8..=0x9fu8 => {
+                            let count = (tag & 0x0fu8) as usize;
+                            if self.enter_container_(count, read)? {
+                                return Ok(SkipStatus::Done { read_: read });
+                            }
+                        }
+                        0xdcu8 => self.stage_ = SkipStage::length_(2u8, SkipLengthKind::Array),
+                        0xddu8 => self.stage_ = SkipStage::length_(4u8, SkipLengthKind::Array),
+                        // fixmap / map16/32（每个 entry 是 key+value 两个值）。
+                        0x80u8..=0x8fu8 => {
+                            let child_values = ((tag & 0x0fu8) as usize) * 2usize;
+                            if self.enter_container_(child_values, read)? {
+                                return Ok(SkipStatus::Done { read_: read });
+                            }
+                        }
+                        0xdeu8 => self.stage_ = SkipStage::length_(2u8, SkipLengthKind::Map),
+                        0xdfu8 => self.stage_ = SkipStage::length_(4u8, SkipLengthKind::Map),
+                        // fixext1/2/4/8/16（类型字节 + 固定 payload）。
+                        0xd4u8 => self.stage_ = SkipStage::ExtType { remaining_: 1usize },
+                        0xd5u8 => self.stage_ = SkipStage::ExtType { remaining_: 2usize },
+                        0xd6u8 => self.stage_ = SkipStage::ExtType { remaining_: 4usize },
+                        0xd7u8 => self.stage_ = SkipStage::ExtType { remaining_: 8usize },
+                        0xd8u8 => {
+                            self.stage_ = SkipStage::ExtType {
+                                remaining_: 16usize,
+                            }
+                        }
+                        // ext8/16/32（长度前缀 + 类型字节 + payload）。
+                        0xc7u8 => self.stage_ = SkipStage::length_(1u8, SkipLengthKind::Ext),
+                        0xc8u8 => self.stage_ = SkipStage::length_(2u8, SkipLengthKind::Ext),
+                        0xc9u8 => self.stage_ = SkipStage::length_(4u8, SkipLengthKind::Ext),
+                        // 0xc1 与其余未识别 tag：明确报错，不静默跳过。
+                        _ => {
+                            return Err(MpDecodeError::new_(
+                                MpDecodeKind::InvalidTag,
+                                read,
+                                0usize,
+                            ));
+                        }
+                    }
+                }
+                SkipStage::Length {
+                    width_,
+                    pos_,
+                    buf_,
+                    kind_,
+                } => {
+                    let width = width_ as usize;
+                    let mut pos = pos_;
+                    let mut buf = buf_;
+                    while pos < width && read < rx.len() {
+                        buf[pos] = rx[read];
+                        pos += 1usize;
+                        read += 1usize;
+                    }
+                    if pos < width {
+                        self.stage_ = SkipStage::Length {
+                            width_,
+                            pos_,
+                            buf_,
+                            kind_,
+                        };
+                        return Ok(SkipStatus::Progress {
+                            read_: read,
+                            needed_: width - pos,
+                        });
+                    }
+                    let len = match width {
+                        1usize => buf[0] as usize,
+                        2usize => u16::from_be_bytes([buf[0], buf[1]]) as usize,
+                        _ => u32::from_be_bytes(buf) as usize,
+                    };
+                    match kind_ {
+                        SkipLengthKind::Str | SkipLengthKind::Bin => {
+                            self.stage_ = SkipStage::Payload { remaining_: len };
+                        }
+                        SkipLengthKind::Ext => {
+                            self.stage_ = SkipStage::ExtType { remaining_: len };
+                        }
+                        SkipLengthKind::Array => {
+                            if self.enter_container_(len, read)? {
+                                return Ok(SkipStatus::Done { read_: read });
+                            }
+                        }
+                        SkipLengthKind::Map => {
+                            let Some(child_values) = len.checked_mul(2usize) else {
+                                return Err(MpDecodeError::new_(
+                                    MpDecodeKind::LengthOverflow,
+                                    read,
+                                    0usize,
+                                ));
+                            };
+                            if self.enter_container_(child_values, read)? {
+                                return Ok(SkipStatus::Done { read_: read });
+                            }
+                        }
+                    }
+                }
+                SkipStage::ExtType { remaining_ } => {
+                    if rx.get(read).is_none() {
+                        return Ok(SkipStatus::Progress {
+                            read_: read,
+                            needed_: 1usize,
+                        });
+                    }
+                    read += 1usize;
+                    self.stage_ = SkipStage::Payload { remaining_ };
+                }
+                SkipStage::Payload { remaining_ } => {
+                    if remaining_ == 0usize {
+                        self.stage_ = SkipStage::Tag;
+                        if self.complete_value_() {
+                            return Ok(SkipStatus::Done { read_: read });
+                        }
+                        continue;
+                    }
+                    let available = rx.len() - read;
+                    let take = remaining_.min(available);
+                    read += take;
+                    let remaining = remaining_ - take;
+                    if remaining == 0usize {
+                        self.stage_ = SkipStage::Tag;
+                        if self.complete_value_() {
+                            return Ok(SkipStatus::Done { read_: read });
+                        }
+                    } else {
+                        self.stage_ = SkipStage::Payload {
+                            remaining_: remaining,
+                        };
+                        return Ok(SkipStatus::Progress {
+                            read_: read,
+                            needed_: remaining,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// 完成一个叶子/字符串值；返回被跳过值是否整体结束。
+    fn complete_value_(&mut self) -> bool {
+        if self.pending_ > 0usize {
+            self.pending_ -= 1usize;
+        }
+        self.pending_ == 0usize
+    }
+
+    /// 进入容器：把容器自身计数换成子值计数；返回被跳过值是否整体结束。
+    fn enter_container_(
+        &mut self,
+        child_values: usize,
+        read: usize,
+    ) -> Result<bool, MpDecodeError> {
+        if self.pending_ > 0usize {
+            self.pending_ -= 1usize;
+        }
+        let Some(next) = self.pending_.checked_add(child_values) else {
+            return Err(MpDecodeError::new_(
+                MpDecodeKind::LengthOverflow,
+                read,
+                0usize,
+            ));
+        };
+        self.pending_ = next;
+        self.stage_ = SkipStage::Tag;
+        Ok(self.pending_ == 0usize)
+    }
+}
+
+impl SkipStage {
+    /// 构造长度前缀阶段。
+    fn length_(width: u8, kind: SkipLengthKind) -> Self {
+        SkipStage::Length {
+            width_: width,
+            pos_: 0usize,
+            buf_: [0u8; 4usize],
+            kind_: kind,
+        }
+    }
+}
+
 /// MP 消息层解码状态：容器栈、跨 feed 的 token 解码器、scratch 与累计偏移。
 ///
 /// 该类型只保存 token 层状态，不感知用户类型；一个状态实例可配合一个 parser
@@ -296,6 +578,8 @@ pub struct MpDecodeState {
     active_key_: Option<StrDecoder<Global>>,
     /// `ValueRef` 借用的临时槽（owned 输出；只在本次 `on_event` 内借出）。
     scratch_: ScratchValue,
+    /// 活跃 `SkipValue` 状态机（未知/重复字段跳过，可能跨 feed）。
+    skip_: Option<SkipState>,
     /// 自解码开始累计消费的字节数。
     total_: usize,
     /// 当前动作；`None` 表示尚未取首个动作。
@@ -313,6 +597,7 @@ impl MpDecodeState {
             active_value_: None,
             active_key_: None,
             scratch_: ScratchValue::Empty,
+            skip_: None,
             total_: 0usize,
             action_: None,
         }
@@ -486,6 +771,32 @@ fn feed_impl_<P: TrMessageDecoder>(
                 action
             }
         };
+        // 0) SkipValue：跳过恰好一个完整 MP 值（可能嵌套、跨 feed），完成后
+        //    回到 `NeedFieldOrEnd`（未知/重复字段只可能出现在 struct 字段位置）。
+        if state_.skip_.is_some() {
+            let status = match state_.skip_.as_mut() {
+                Some(skip_) => skip_.feed_(&rx[read..]),
+                None => continue,
+            };
+            match status {
+                Ok(SkipStatus::Progress {
+                    read_: skip_read,
+                    needed_: needed,
+                }) => {
+                    read += skip_read;
+                    return Ok(progress_(state_, read, needed));
+                }
+                Ok(SkipStatus::Done { read_: skip_read }) => {
+                    read += skip_read;
+                    state_.skip_ = None;
+                    state_.action_ = Some(DecodeAction::NeedFieldOrEnd);
+                    continue;
+                }
+                Err(error) => {
+                    return Err(token_error_(state_, error, read));
+                }
+            }
+        }
         // 1) 活跃叶子：先把它跨 feed 推进到完成，再发 Value 事件。
         if state_.active_value_.is_some() {
             let status = match state_.active_value_.as_mut() {
@@ -963,12 +1274,11 @@ fn feed_impl_<P: TrMessageDecoder>(
                 emit_(parser_, state_, TokenEvent::SeqEnd, read)?;
             }
             DecodeAction::SkipValue => {
-                // v1 未实现：未知字段策略只支持 Error，token 层没有通用跳过能力。
-                return Err(message_error_(
-                    state_,
-                    TrMessageError::UnexpectedToken,
-                    read,
-                ));
+                // 未知字段 / 重复字段：跳过恰好一个完整 MP 值，完成后由 skip
+                // 完成分支把动作设为 `NeedFieldOrEnd`。
+                if state_.skip_.is_none() {
+                    state_.skip_ = Some(SkipState::new_());
+                }
             }
             DecodeAction::Done => {
                 state_.total_ += read;

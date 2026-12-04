@@ -33,8 +33,9 @@ use abs_denco::{
     de::{DecodeMachineStatus, TrDecodeError, TrDecodeMachine},
     en::{EncodeMachineStatus, TrEncodeError, TrEncodeMachine},
     message::{
-        DecodeAction, EncodeAck, EncodeAction, FieldKey, FieldRef, OptionRepr, TagWidth,
-        TokenEvent, TokenKind, TrMessageDecoder, TrMessageEncoder, TrMessageError, ValueRef,
+        DecodeAction, DuplicatePolicy, EncodeAck, EncodeAction, FieldKey, FieldRef, MessageConfig,
+        OptionRepr, OrderPolicy, TagWidth, TokenEvent, TokenKind, TrMessageDecoder,
+        TrMessageEncoder, TrMessageError, UnknownPolicy, ValueRef,
     },
 };
 use abs_str::String as AbsString;
@@ -321,6 +322,10 @@ enum MessageDecodeState {
 #[derive(Debug)]
 struct MessageParser {
     state_: MessageDecodeState,
+    /// 解码策略（来自 `MpFormatConfig.message`）。
+    policies_: MessageConfig,
+    /// `OrderPolicy::Fixed` 下上一个已知字段下标。
+    last_index_: Option<usize>,
     seen_: [bool; MESSAGE_FIELD_COUNT],
     id_: Option<u64>,
     title_: Option<AbsString<Global>>,
@@ -333,9 +338,11 @@ struct MessageParser {
 }
 
 impl MessageParser {
-    fn new_() -> Self {
+    fn new_(config: &MpFormatConfig) -> Self {
         MessageParser {
             state_: MessageDecodeState::Start,
+            policies_: config.message,
+            last_index_: None,
             seen_: [false; MESSAGE_FIELD_COUNT],
             id_: None,
             title_: None,
@@ -351,6 +358,17 @@ impl MessageParser {
     fn after_value_(&mut self) -> DecodeAction {
         self.state_ = MessageDecodeState::Fields;
         DecodeAction::NeedFieldOrEnd
+    }
+
+    /// 清空某字段已收的值（`DuplicatePolicy::Last` 覆盖时使用）。
+    fn clear_field_(&mut self, index: usize) {
+        match index {
+            0usize => self.id_ = None,
+            1usize => self.title_ = None,
+            2usize => self.tags_ = Vec::new(),
+            3usize => self.kind_value_ = None,
+            _ => self.opt_ = None,
+        }
     }
 
     /// 按字段下标进入对应值状态。
@@ -404,23 +422,43 @@ impl TrMessageDecoder for MessageParser {
     fn on_event(&mut self, event: TokenEvent<'_>) -> Result<DecodeAction, TrMessageError> {
         match (self.state_, event) {
             (MessageDecodeState::Start, TokenEvent::StructBegin { count }) => {
-                // `opt` 可缺席，因此允许 present_count = 4 或 5。
+                // count 含未知/重复 entry，且 `opt` 可缺席；只要求不少于必需字段数。
                 if let Some(count) = count
-                    && count != MESSAGE_FIELD_COUNT
-                    && count != MESSAGE_REQUIRED_COUNT
+                    && count < MESSAGE_REQUIRED_COUNT
                 {
                     return Err(TrMessageError::CountMismatch);
                 }
                 self.state_ = MessageDecodeState::Fields;
+                self.last_index_ = None;
                 Ok(DecodeAction::NeedFieldOrEnd)
             }
             (MessageDecodeState::Fields, TokenEvent::FieldKey(key)) => {
                 let Some(index) = message_field_index_(key) else {
-                    return Err(TrMessageError::UnknownField);
+                    // 未知字段：Skip 时交给 token 层跳过该值，状态留在 Fields。
+                    return match self.policies_.unknown {
+                        UnknownPolicy::Skip => Ok(DecodeAction::SkipValue),
+                        UnknownPolicy::Error => Err(TrMessageError::UnknownField),
+                    };
                 };
                 if self.seen_[index] {
-                    return Err(TrMessageError::DuplicateField);
+                    return match self.policies_.duplicate {
+                        DuplicatePolicy::Error => Err(TrMessageError::DuplicateField),
+                        // 保留第一次：跳过重复出现的值，状态留在 Fields。
+                        DuplicatePolicy::First => Ok(DecodeAction::SkipValue),
+                        // 保留最后一次：清空旧值后重新接收。
+                        DuplicatePolicy::Last => {
+                            self.clear_field_(index);
+                            Ok(self.enter_field_(index))
+                        }
+                    };
                 }
+                if self.policies_.order == OrderPolicy::Fixed
+                    && let Some(last_index) = self.last_index_
+                    && index <= last_index
+                {
+                    return Err(TrMessageError::OrderViolation);
+                }
+                self.last_index_ = Some(index);
                 self.seen_[index] = true;
                 Ok(self.enter_field_(index))
             }
@@ -851,7 +889,7 @@ fn encode_sync_bytes_(
 /// EOF 视为 token 层截断：按驱动语义合成
 /// `MpMessageDecodeKind::Token(UnexpectedEof)`，偏移为已消费字节数。
 fn decode_sync_bytes_(bytes: &[u8], config: &MpFormatConfig) -> Result<Message, DecodeFailure> {
-    let mut parser = MessageParser::new_();
+    let mut parser = MessageParser::new_(config);
     let mut state = MpDecodeState::new();
     let mut reader = BufReader::with_capacity(1usize, bytes);
     let mut consumed = 0usize;
@@ -917,7 +955,7 @@ fn encode_async_bytes_(message: &Message, config: &MpFormatConfig) -> Result<Vec
 
 /// 真实异步解码（1 字节 demand 的 `SliceBuffRead`）。
 fn decode_async_bytes_(bytes: &[u8], config: &MpFormatConfig) -> Result<Message, String> {
-    let mut parser = MessageParser::new_();
+    let mut parser = MessageParser::new_(config);
     let mut state = MpDecodeState::new();
     let mut reader = SliceBuffRead::new(bytes);
     block_on_(decode_async_machine_(
@@ -1285,6 +1323,143 @@ fn prefix_until_kind_union_() -> Vec<u8> {
 /// MapTag 布局的默认配置（既有 MapTag 测试统一使用）。
 fn map_tag_config_() -> MpFormatConfig {
     MpFormatConfig::map_tag_default()
+}
+
+/// 按布局与三种策略组装格式配置（`option_repr` 固定 Absent）。
+fn policy_config_(
+    layout: MpStructLayout,
+    order: OrderPolicy,
+    unknown: UnknownPolicy,
+    duplicate: DuplicatePolicy,
+) -> MpFormatConfig {
+    MpFormatConfig::new(
+        layout,
+        MessageConfig {
+            order,
+            unknown,
+            duplicate,
+            option_repr: OptionRepr::Absent,
+        },
+    )
+}
+
+/// 选一个不在 `Message` schema 里的 u16 字段 tag（用于未知字段 wire）。
+fn unknown_message_tag_() -> u32 {
+    (0u32..=0xffffu32)
+        .find(|tag| !MESSAGE_TAGS.contains(tag))
+        .expect("u16 值域内一定存在未知字段 tag")
+}
+
+/// 跳过测试用嵌套值：array(2) [ array(1)[ map(1){"k": 42} ], nil ]。
+fn nested_array_value_() -> Vec<u8> {
+    let mut bytes = vec![0x92u8, 0x91u8, 0x81u8];
+    bytes.extend(str_bytes_("k"));
+    bytes.push(0x2au8);
+    bytes.push(0xc0u8);
+    bytes
+}
+
+/// 跳过测试用嵌套值：map(2) { "a": array(2)[1,2], "b": "hi" }。
+fn nested_map_value_() -> Vec<u8> {
+    let mut bytes = vec![0x82u8];
+    bytes.extend(str_bytes_("a"));
+    bytes.push(0x92u8);
+    bytes.push(0x01u8);
+    bytes.push(0x02u8);
+    bytes.extend(str_bytes_("b"));
+    bytes.extend(str_bytes_("hi"));
+    bytes
+}
+
+/// 未知字段（MapTag）wire：在两个已知字段之间插入嵌套 array/map 未知字段。
+fn wire_unknown_skip_map_tag_() -> Vec<u8> {
+    let unknown_a = unknown_message_tag_();
+    let unknown_b = (0u32..=0xffffu32)
+        .find(|tag| !MESSAGE_TAGS.contains(tag) && *tag != unknown_a)
+        .expect("u16 值域内一定存在第二个未知字段 tag");
+    let mut bytes = vec![0x86u8];
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[0], MESSAGE_TAG_WIDTH));
+    bytes.extend(u64_bytes_(1u64));
+    bytes.extend(tag_bytes_(unknown_a, MESSAGE_TAG_WIDTH));
+    bytes.extend(nested_array_value_());
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[1], MESSAGE_TAG_WIDTH));
+    bytes.extend(str_bytes_("hi"));
+    bytes.extend(tag_bytes_(unknown_b, MESSAGE_TAG_WIDTH));
+    bytes.extend(nested_map_value_());
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[2], MESSAGE_TAG_WIDTH));
+    bytes.push(0x92u8);
+    bytes.extend(str_bytes_("a"));
+    bytes.extend(str_bytes_("b"));
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[3], MESSAGE_TAG_WIDTH));
+    bytes.push(0x92u8);
+    bytes.extend(tag_bytes_(KIND_TAGS[0], KIND_TAG_WIDTH));
+    bytes.push(0xc0u8);
+    bytes
+}
+
+/// 未知字段名（MapName）wire：id 与 title 之间插入一个未知字段名 + 嵌套数组。
+fn wire_unknown_skip_map_name_() -> Vec<u8> {
+    let mut bytes = vec![0x85u8];
+    bytes.extend(str_bytes_("id"));
+    bytes.extend(u64_bytes_(1u64));
+    bytes.extend(str_bytes_("extra"));
+    bytes.extend(nested_array_value_());
+    bytes.extend(str_bytes_("title"));
+    bytes.extend(str_bytes_("hi"));
+    bytes.extend(str_bytes_("tags"));
+    bytes.push(0x92u8);
+    bytes.extend(str_bytes_("a"));
+    bytes.extend(str_bytes_("b"));
+    bytes.extend(str_bytes_("kind"));
+    bytes.push(0x92u8);
+    bytes.extend(tag_bytes_(KIND_TAGS[0], KIND_TAG_WIDTH));
+    bytes.push(0xc0u8);
+    bytes
+}
+
+/// 重复 `id` 字段（MapTag）wire：id 先 1 后 99，其余字段正常。
+fn wire_duplicate_id_() -> Vec<u8> {
+    let mut bytes = vec![0x85u8];
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[0], MESSAGE_TAG_WIDTH));
+    bytes.extend(u64_bytes_(1u64));
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[1], MESSAGE_TAG_WIDTH));
+    bytes.extend(str_bytes_("hi"));
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[2], MESSAGE_TAG_WIDTH));
+    bytes.push(0x92u8);
+    bytes.extend(str_bytes_("a"));
+    bytes.extend(str_bytes_("b"));
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[3], MESSAGE_TAG_WIDTH));
+    bytes.push(0x92u8);
+    bytes.extend(tag_bytes_(KIND_TAGS[0], KIND_TAG_WIDTH));
+    bytes.push(0xc0u8);
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[0], MESSAGE_TAG_WIDTH));
+    bytes.extend(u64_bytes_(99u64));
+    bytes
+}
+
+/// 字段顺序颠倒（title 在 id 之前）的 MapTag wire。
+fn wire_title_before_id_() -> Vec<u8> {
+    let mut bytes = vec![0x84u8];
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[1], MESSAGE_TAG_WIDTH));
+    bytes.extend(str_bytes_("hi"));
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[0], MESSAGE_TAG_WIDTH));
+    bytes.extend(u64_bytes_(1u64));
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[2], MESSAGE_TAG_WIDTH));
+    bytes.push(0x92u8);
+    bytes.extend(str_bytes_("a"));
+    bytes.extend(str_bytes_("b"));
+    bytes.extend(tag_bytes_(MESSAGE_TAGS[3], MESSAGE_TAG_WIDTH));
+    bytes.push(0x92u8);
+    bytes.extend(tag_bytes_(KIND_TAGS[0], KIND_TAG_WIDTH));
+    bytes.push(0xc0u8);
+    bytes
+}
+
+/// `id` 换成给定值的 Unit 样本。
+fn sample_unit_with_id_(id: u64) -> Message {
+    let mut sample = sample_unit_();
+    sample.id_ = id;
+    sample
 }
 
 /// 验证 1 字节窗口的同步编码 → 同步解码往返。
@@ -1668,4 +1843,170 @@ fn error_array_type_mismatch_() {
         }
         other => panic!("期望 InvalidTag，实际 {other:?}"),
     }
+}
+
+/// 验证 `UnknownPolicy::Skip` 遇到嵌套 array/map 未知字段时的跳值与跨窗口续读。
+/// Verify `UnknownPolicy::Skip` skips unknown fields whose values are nested
+/// arrays/maps, resuming across one-byte windows.
+///
+/// - 目标 / Goal：MapTag 布局下，未知字段的值是嵌套 array/map 时，token 层
+///   `SkipValue` 恰好跳过一个完整 MP 值（跨 1 字节窗口保留状态），输出不含未知
+///   字段。
+///   / Under MapTag, when an unknown field's value is a nested array/map,
+///   `SkipValue` skips exactly one complete MP value (state survives 1-byte
+///   windows) and the output excludes the unknown fields.
+/// - 手段 / Method：构造 `0x86` map，未知字段 A 的值为
+///   `array(2)[array(1)[map(1){"k":42}], nil]`、B 的值为
+///   `map(2){"a": array(2)[1,2], "b": "hi"}`，用 `unknown=Skip` 配置做 1 字节
+///   同步解码与真实异步解码。
+///   / Build a `0x86` map whose unknown A is
+///   `array(2)[array(1)[map(1){"k":42}], nil]` and unknown B is
+///   `map(2){"a": array(2)[1,2], "b": "hi"}`, then decode with `unknown=Skip`
+///   through a 1-byte sync window and real async.
+/// - 判定 / Criteria：同步/异步解码结果都等于 4 字段样本（未知字段不落槽）；异步
+///   与同步一致。
+///   / Both decodes equal the 4-field sample (unknown fields leave no slot), and
+///   async equals sync.
+#[test]
+fn unknown_field_skip_() {
+    let config = policy_config_(
+        MpStructLayout::MapTag,
+        OrderPolicy::Any,
+        UnknownPolicy::Skip,
+        DuplicatePolicy::Error,
+    );
+    let wire = wire_unknown_skip_map_tag_();
+    let expected = sample_unit_();
+    let decoded = decode_sync_bytes_(&wire, &config).expect("Skip 同步解码不应失败");
+    assert_eq!(decoded, expected);
+    let async_decoded = decode_async_bytes_(&wire, &config).expect("Skip 异步解码不应失败");
+    assert_eq!(async_decoded, decoded);
+}
+
+/// 验证 MapName 布局下未知字段名 + `SkipValue` 的 1 字节窗口解码。
+/// Verify unknown field names with `SkipValue` under the MapName layout.
+///
+/// - 目标 / Goal：MapName 布局中未知字段名（MP str）后的值被完整跳过，输出不含
+///   该字段，1 字节窗口可续读。
+///   / Under MapName, the value after an unknown str field name is skipped
+///   completely; the output excludes it and 1-byte windows resume correctly.
+/// - 手段 / Method：构造 `0x85` map，在 id 与 title 之间插入 `"extra"` +
+///   `array(2)[array(1)[map(1){"k":42}], nil]`，用 `unknown=Skip` 的 MapName 配置
+///   做同步/异步解码。
+///   / Build a `0x85` map, insert `"extra"` +
+///   `array(2)[array(1)[map(1){"k":42}], nil]` between id and title, and decode
+///   sync/async with a MapName config using `unknown=Skip`.
+/// - 判定 / Criteria：解码结果等于 4 字段样本；异步与同步一致。
+///   / The decoded result equals the 4-field sample and async equals sync.
+#[test]
+fn unknown_field_skip_map_name_() {
+    let config = policy_config_(
+        MpStructLayout::MapName,
+        OrderPolicy::Any,
+        UnknownPolicy::Skip,
+        DuplicatePolicy::Error,
+    );
+    let wire = wire_unknown_skip_map_name_();
+    let expected = sample_unit_();
+    let decoded = decode_sync_bytes_(&wire, &config).expect("MapName Skip 同步解码不应失败");
+    assert_eq!(decoded, expected);
+    let async_decoded = decode_async_bytes_(&wire, &config).expect("MapName Skip 异步解码不应失败");
+    assert_eq!(async_decoded, decoded);
+}
+
+/// 验证 `DuplicatePolicy::First`：重复字段保留第一次的值。
+/// Verify `DuplicatePolicy::First` keeps the first occurrence's value.
+///
+/// - 目标 / Goal：同一字段出现两次时保留首值，第二次的值被 `SkipValue` 跳过。
+///   / When a field appears twice, the first value is kept and the second is
+///   skipped via `SkipValue`.
+/// - 手段 / Method：构造 `id=1` 与末尾 `id=99` 的 MapTag wire，用
+///   `duplicate=First` 做 1 字节同步解码。
+///   / Build a MapTag wire with `id=1` and a trailing `id=99`, then decode through
+///   a 1-byte sync window with `duplicate=First`.
+/// - 判定 / Criteria：解码结果的 `id` 为 1，其余字段与原样本一致。
+///   / The decoded `id` is 1 and the remaining fields equal the original sample.
+#[test]
+fn duplicate_first_() {
+    let config = policy_config_(
+        MpStructLayout::MapTag,
+        OrderPolicy::Any,
+        UnknownPolicy::Error,
+        DuplicatePolicy::First,
+    );
+    let decoded = decode_sync_bytes_(&wire_duplicate_id_(), &config)
+        .expect("Duplicate First 同步解码不应失败");
+    assert_eq!(decoded, sample_unit_());
+    assert_eq!(decoded.id_, 1u64);
+}
+
+/// 验证 `DuplicatePolicy::Last`：重复字段保留最后一次的值。
+/// Verify `DuplicatePolicy::Last` keeps the last occurrence's value.
+///
+/// - 目标 / Goal：同一字段出现两次时清空旧值并覆盖为新值。
+///   / When a field appears twice, the old value is cleared and overwritten.
+/// - 手段 / Method：构造 `id=1` 与末尾 `id=99` 的 MapTag wire，用
+///   `duplicate=Last` 做 1 字节同步解码。
+///   / Build a MapTag wire with `id=1` and a trailing `id=99`, then decode through
+///   a 1-byte sync window with `duplicate=Last`.
+/// - 判定 / Criteria：解码结果的 `id` 为 99，其余字段与原样本一致。
+///   / The decoded `id` is 99 and the remaining fields equal the original sample.
+#[test]
+fn duplicate_last_() {
+    let config = policy_config_(
+        MpStructLayout::MapTag,
+        OrderPolicy::Any,
+        UnknownPolicy::Error,
+        DuplicatePolicy::Last,
+    );
+    let decoded = decode_sync_bytes_(&wire_duplicate_id_(), &config)
+        .expect("Duplicate Last 同步解码不应失败");
+    assert_eq!(decoded, sample_unit_with_id_(99u64));
+    assert_eq!(decoded.id_, 99u64);
+}
+
+/// 验证 `OrderPolicy::Fixed` 的字段顺序违规与绝对偏移。
+/// Verify the `OrderPolicy::Fixed` field-order violation and absolute offset.
+///
+/// - 目标 / Goal：`title` 出现在 `id` 之前时，parser 报 `OrderViolation`，产品机
+///   给出字段 key 结束处的绝对偏移；同一 wire 在 `order=Any` 下可成功解码。
+///   / When `title` precedes `id`, the parser reports `OrderViolation` with the
+///   absolute offset at the end of the field key; the same wire decodes fine with
+///   `order=Any`.
+/// - 手段 / Method：构造 title→id→tags→kind 的 MapTag wire，分别用
+///   `order=Fixed` 与 `order=Any` 做 1 字节同步解码。
+///   / Build a MapTag wire ordered title→id→tags→kind and decode it through 1-byte
+///   sync windows with `order=Fixed` and `order=Any`.
+/// - 判定 / Criteria：Fixed 下为 `Message(OrderViolation)` 且 `sum() == 10`
+///   （map 头 1 + title key 3 + title 值 3 + id key 3）；Any 下解码结果等于
+///   4 字段样本。
+///   / Fixed yields `Message(OrderViolation)` with `sum() == 10` (1 map header +
+///   3 title key + 3 title value + 3 id key); Any decodes to the 4-field sample.
+#[test]
+fn order_fixed_violation_() {
+    let wire = wire_title_before_id_();
+    let fixed_config = policy_config_(
+        MpStructLayout::MapTag,
+        OrderPolicy::Fixed,
+        UnknownPolicy::Error,
+        DuplicatePolicy::Error,
+    );
+    match decode_sync_bytes_(&wire, &fixed_config) {
+        Err(DecodeFailure::Machine(error)) => {
+            assert_eq!(
+                error.kind(),
+                MpMessageDecodeKind::Message(TrMessageError::OrderViolation)
+            );
+            assert_eq!(error.sum(), 10usize);
+        }
+        other => panic!("期望 OrderViolation，实际 {other:?}"),
+    }
+    let any_config = policy_config_(
+        MpStructLayout::MapTag,
+        OrderPolicy::Any,
+        UnknownPolicy::Error,
+        DuplicatePolicy::Error,
+    );
+    let decoded = decode_sync_bytes_(&wire, &any_config).expect("order=Any 解码不应失败");
+    assert_eq!(decoded, sample_unit_());
 }
