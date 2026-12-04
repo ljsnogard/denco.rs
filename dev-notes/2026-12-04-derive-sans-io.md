@@ -106,7 +106,6 @@ pub enum TokenKind {
     U64,
     String,
     Bytes,
-    Null, // OptionRepr::Null 时才使用
 }
 
 pub enum FieldKey<'k> {
@@ -197,8 +196,9 @@ pub enum MessageError {
 - `SkipValue` 让「未知字段跳过」成为可选能力；是否使用由配置决定，第一版可以
   先实现 `Error`。
 - `Value` / `ValueRef` 目前覆盖 owned；arena/borrow 时把 `String`/`Bytes`
-  换成 handle 类型，原语形状不变。`Null` 只在 `OptionRepr::Null` 时由 token 层
-  产出/写出。
+  换成 handle 类型，原语形状不变。显式 null 用 `Value::Null` 表示，
+  `TokenKind` 不含 `Null`：事件里的 `kind` 取字段期望的 kind；只有
+  `OptionRepr::Null` 时 token 层才产出/写出它。
 
 ### 2.4 产品机
 
@@ -705,7 +705,7 @@ parser 宽度不一致」的运行时状态。
    呈现。
 4. 未知字段跳过的 token 层能力（`SkipValue`）：第一版不做，只 `Error`；原语与
    配置位保留。
-5. `OptionRepr::Null` 的槽类型与 null token 的 kind。
+5. `OptionRepr::Null` 的槽类型；null 的 kind 已定为字段期望 kind。
 6. 位置模式中间 Optional 的 `HolePolicy` 默认值（已定 Array = NullPlaceholder，
    其它组合仍待定）。
 7. enum / 嵌套用户类型：事件流扁平化 + parser 栈/子机；本轮不做，但原语要能
