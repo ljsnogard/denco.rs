@@ -1,0 +1,836 @@
+//! JSON 复合层解码产品机：把 JSON token 层与
+//! `abs_denco::message::TrMessageDecoder` 组装起来。
+//!
+//! 产品机是唯一知道窗口与累计偏移的层：它把 JSON 字节解析成语义 token 喂给
+//! parser，把 parser 返回的 [`DecodeAction`] 翻译成下一次 token 读取，并在错误处
+//! 附加绝对偏移。parser 只看到 [`TokenEvent`]，事件里的 `ValueRef` 借用本模块
+//! 的 scratch 槽，只在本次 `on_event` 内有效。
+//!
+//! token 层跨 feed 状态全部保存在 [`JsonDecodeState`]：容器栈（含各自逗号状态）、
+//! 活跃叶子/字段名/变体名 decoder、`null` 字面量匹配进度、待消费的冒号与累计
+//! 偏移。对象字段名与 enum variant 名走同一套字符串 decoder；数组/对象元素之间
+//! 的逗号状态分别保存在各自容器帧里。
+
+use alloc::{alloc::Global, vec::Vec};
+
+use abs_denco::{
+    de::{DecodeMachineStatus, TrDecodeError, TrDecodeMachine, TrDecoder},
+    message::{
+        DecodeAction, FieldKey, OptionRepr, TokenEvent, TokenKind, TrMessageDecoder,
+        TrMessageError, ValueRef,
+    },
+};
+use abs_str::String;
+
+use crate::{
+    JsonDecodeError, JsonDecodeKind,
+    de::{BytesDecoder, StrDecoder, U64Decoder},
+};
+
+use super::{
+    config_::JsonFormatConfig,
+    error_::{JsonMessageDecodeError, JsonMessageDecodeKind},
+};
+
+/// 容器内「逗号状态」。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommaState {
+    /// 还没有任何字段/元素。
+    Start,
+    /// 刚刚完成一个字段/元素，下一个之前需要逗号。
+    AfterValue,
+    /// 已消费逗号，下一个必须是字段/元素（`]`/`}` 是尾逗号，非法）。
+    AfterComma,
+}
+
+/// JSON 容器帧。
+enum ContainerFrame {
+    Struct { entries_: usize, comma_: CommaState },
+    Seq { entries_: usize, comma_: CommaState },
+}
+
+/// 跨 feed 的叶子解码器（复用 json_denco 的 owned leaf codec）。
+enum LeafDecoder {
+    U64(U64Decoder),
+    Str(StrDecoder<Global>),
+    Bytes(BytesDecoder<Global>),
+}
+
+/// 叶子解码输出（owned；先落 scratch 再借出 `ValueRef`）。
+enum LeafOutput {
+    U64(u64),
+    Str(String<Global>),
+    Bytes(Vec<u8>),
+}
+
+impl LeafDecoder {
+    /// 按语义种类创建叶子解码器；`Unit` 不走这里（`null` 字面量单独匹配）。
+    fn new_for_(kind: TokenKind) -> Option<Self> {
+        match kind {
+            TokenKind::U64 => Some(LeafDecoder::U64(U64Decoder::new())),
+            TokenKind::String => Some(LeafDecoder::Str(StrDecoder::new())),
+            TokenKind::Bytes => Some(LeafDecoder::Bytes(BytesDecoder::new())),
+            TokenKind::Unit => None,
+        }
+    }
+
+    fn feed_(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, JsonDecodeError> {
+        match self {
+            LeafDecoder::U64(decoder) => decoder.machine().feed(rx),
+            LeafDecoder::Str(decoder) => decoder.machine().feed(rx),
+            LeafDecoder::Bytes(decoder) => decoder.machine().feed(rx),
+        }
+    }
+
+    /// 取出解码输出；状态未完成时返回 `None`（防御路径）。
+    fn take_output_(self) -> Option<LeafOutput> {
+        match self {
+            LeafDecoder::U64(decoder) => decoder.try_into_output().ok().map(LeafOutput::U64),
+            LeafDecoder::Str(decoder) => decoder.try_into_output().ok().map(LeafOutput::Str),
+            LeafDecoder::Bytes(decoder) => decoder.try_into_output().ok().map(LeafOutput::Bytes),
+        }
+    }
+}
+
+/// 叶子值落槽位置：让 `ValueRef::String/Bytes` 与字段名借用产品机自有的 scratch。
+enum ScratchValue {
+    Empty,
+    Str(String<Global>),
+    Bytes(Vec<u8>),
+}
+
+/// 正在解码的字符串 token 的派发目标。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyTarget {
+    FieldName,
+    VariantName,
+}
+
+/// `null` 字面量的跨 feed 匹配进度。
+struct NullMatcher {
+    pos_: usize,
+    kind_: TokenKind,
+}
+
+/// JSON 消息层解码状态：容器栈、跨 feed 的 token 解码器、scratch 与累计偏移。
+///
+/// 该类型只保存 token 层状态，不感知用户类型；一个状态实例可配合一个 parser
+/// 使用（`JsonMessageDecoder::new`）。
+///
+/// # Examples
+///
+/// ```
+/// use json_denco::message::JsonDecodeState;
+///
+/// let state = JsonDecodeState::new();
+/// let default_state = JsonDecodeState::default();
+/// // 两者都是空状态，可直接交给 `JsonMessageDecoder::new` 使用。
+/// let _ = (state, default_state);
+/// ```
+pub struct JsonDecodeState {
+    stack_: Vec<ContainerFrame>,
+    /// 活跃叶子解码器（数字/字符串/字节数组）。
+    active_value_: Option<LeafDecoder>,
+    /// 活跃字段名/variant 名解码器（JSON 字符串）。
+    active_key_: Option<StrDecoder<Global>>,
+    /// 活跃字符串 token 的派发目标。
+    key_target_: KeyTarget,
+    /// `ValueRef`/字段名借用的临时槽（owned 输出；只在本次 `on_event` 内借出）。
+    scratch_: ScratchValue,
+    /// `null` 字面量匹配进度（kind 为最终要发出的语义种类）。
+    null_: Option<NullMatcher>,
+    /// 字段名后已消费、等待冒号。
+    colon_pending_: bool,
+    /// 自解码开始累计消费的字节数。
+    total_: usize,
+    /// 当前动作；`None` 表示尚未取首个动作。
+    action_: Option<DecodeAction>,
+}
+
+impl JsonDecodeState {
+    /// 创建一个空的解码状态。
+    pub fn new() -> Self {
+        JsonDecodeState {
+            stack_: Vec::new(),
+            active_value_: None,
+            active_key_: None,
+            key_target_: KeyTarget::FieldName,
+            scratch_: ScratchValue::Empty,
+            null_: None,
+            colon_pending_: false,
+            total_: 0usize,
+            action_: None,
+        }
+    }
+}
+
+impl Default for JsonDecodeState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// 泛型化的 JSON 解码产品机：token 层状态 + parser 引用 + 格式配置引用。
+///
+/// 产品机是唯一知道窗口与累计偏移的层；`P` 只看到语义 token 与动作。成功时
+/// 产品机不直接产出用户类型：调用方需在机器释放后调用 `parser.finish()` 取回
+/// 输出。
+pub struct JsonMessageDecoder<'a, P: TrMessageDecoder> {
+    parser_: &'a mut P,
+    state_: &'a mut JsonDecodeState,
+    config_: &'a JsonFormatConfig,
+}
+
+impl<'a, P: TrMessageDecoder> JsonMessageDecoder<'a, P> {
+    /// 用 parser、解码状态与 JSON 格式配置构造产品机。
+    ///
+    /// 构造时会把 `parser.start()` 记入状态作为首个动作；
+    /// `config.message.option_repr` 决定 `Option` 的 `null` 表示。
+    pub fn new(
+        parser: &'a mut P,
+        state: &'a mut JsonDecodeState,
+        config: &'a JsonFormatConfig,
+    ) -> Self {
+        if state.action_.is_none() {
+            state.action_ = Some(parser.start());
+        }
+        JsonMessageDecoder {
+            parser_: parser,
+            state_: state,
+            config_: config,
+        }
+    }
+}
+
+impl<P: TrMessageDecoder> TrDecodeMachine for JsonMessageDecoder<'_, P> {
+    type Error = JsonMessageDecodeError;
+
+    fn feed(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
+        let parser_ = &mut *self.parser_;
+        let state_ = &mut *self.state_;
+        feed_impl_(parser_, state_, self.config_, rx)
+    }
+}
+
+/// 解析器语义错误 → 消息层错误（绝对偏移 = 累计 + 本次已消费）。
+fn message_error_(
+    state_: &JsonDecodeState,
+    error: TrMessageError,
+    read: usize,
+) -> JsonMessageDecodeError {
+    JsonMessageDecodeError::new(
+        JsonMessageDecodeKind::Message(error),
+        read,
+        state_.total_ + read,
+    )
+}
+
+/// token 层错误 → 消息层错误（token 内 `read` 相对本次 feed 末尾做 rebase）。
+fn token_error_(
+    state_: &JsonDecodeState,
+    error: JsonDecodeError,
+    read: usize,
+) -> JsonMessageDecodeError {
+    JsonMessageDecodeError::new(
+        JsonMessageDecodeKind::Token(error.kind()),
+        error.read(),
+        0usize,
+    )
+    .rebase_(read, state_.total_ + read)
+}
+
+/// 在本次 feed 已消费 `read` 字节处报 JSON 语法错误。
+fn syntax_error_(state_: &JsonDecodeState, read: usize) -> JsonMessageDecodeError {
+    token_error_(
+        state_,
+        JsonDecodeError::new_(JsonDecodeKind::InvalidSyntax, 0usize, 0usize),
+        read,
+    )
+}
+
+fn progress_(state_: &mut JsonDecodeState, read: usize, needed: usize) -> DecodeMachineStatus {
+    state_.total_ += read;
+    DecodeMachineStatus::Progress { read, needed }
+}
+
+/// JSON 结构性空白。
+fn is_ws_(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
+}
+
+/// 跳过 JSON 空白；窗口耗尽返回 `true`（调用方应返回 `Progress`）。
+fn skip_ws_(rx: &[u8], read: &mut usize) -> bool {
+    while *read < rx.len() && is_ws_(rx[*read]) {
+        *read += 1usize;
+    }
+    *read == rx.len()
+}
+
+/// 发事件并记录 parser 返回的动作；事件不借用状态。
+fn emit_<P: TrMessageDecoder>(
+    parser_: &mut P,
+    state_: &mut JsonDecodeState,
+    event: TokenEvent<'_>,
+    read: usize,
+) -> Result<(), JsonMessageDecodeError> {
+    let total_before = state_.total_;
+    let outcome = parser_.on_event(event);
+    let action = match outcome {
+        Ok(action) => action,
+        Err(error) => {
+            return Err(JsonMessageDecodeError::new(
+                JsonMessageDecodeKind::Message(error),
+                read,
+                total_before + read,
+            ));
+        }
+    };
+    state_.action_ = Some(action);
+    Ok(())
+}
+
+/// 完成一个 seq 元素：计数 +1，并把 seq 的逗号状态置为「需要逗号」。
+fn consume_element_(state_: &mut JsonDecodeState) {
+    if let Some(ContainerFrame::Seq { entries_, comma_ }) = state_.stack_.last_mut() {
+        *entries_ += 1usize;
+        *comma_ = CommaState::AfterValue;
+    }
+}
+
+/// 完成一个 struct 字段名：计数 +1，并置「需要逗号」，等待冒号与值。
+fn consume_key_(state_: &mut JsonDecodeState) {
+    if let Some(ContainerFrame::Struct { entries_, comma_ }) = state_.stack_.last_mut() {
+        *entries_ += 1usize;
+        *comma_ = CommaState::AfterValue;
+    }
+}
+
+/// 当前 top seq 的逗号状态（非 seq 返回 `None`）。
+fn current_seq_comma_(state_: &JsonDecodeState) -> Option<CommaState> {
+    match state_.stack_.last() {
+        Some(ContainerFrame::Seq { comma_, .. }) => Some(*comma_),
+        _ => None,
+    }
+}
+
+/// 设置 top seq 的逗号状态。
+fn set_seq_comma_(state_: &mut JsonDecodeState, comma: CommaState) {
+    if let Some(ContainerFrame::Seq { comma_, .. }) = state_.stack_.last_mut() {
+        *comma_ = comma;
+    }
+}
+
+/// 若当前动作是 seq 元素且已有元素，消费必要的逗号。
+///
+/// 返回 `Ok(true)` 表示窗口耗尽、调用方应返回 `Progress`。
+fn take_seq_comma_(
+    state_: &mut JsonDecodeState,
+    rx: &[u8],
+    read: &mut usize,
+) -> Result<bool, JsonMessageDecodeError> {
+    match current_seq_comma_(state_) {
+        Some(CommaState::AfterValue) => {
+            if skip_ws_(rx, read) {
+                return Ok(true);
+            }
+            if rx[*read] != b',' {
+                return Err(syntax_error_(state_, *read));
+            }
+            *read += 1usize;
+            set_seq_comma_(state_, CommaState::AfterComma);
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// 把 scratch 借出为 `ValueRef`；`Empty` 只作为防御回退（正常路径不会命中）。
+fn scratch_ref_(state_: &JsonDecodeState) -> ValueRef<'_> {
+    match &state_.scratch_ {
+        ScratchValue::Str(text) => ValueRef::String(text),
+        ScratchValue::Bytes(bytes) => ValueRef::Bytes(bytes),
+        ScratchValue::Empty => ValueRef::Null,
+    }
+}
+
+/// 启动 `null` 字面量匹配。
+fn start_null_(state_: &mut JsonDecodeState, kind: TokenKind) {
+    state_.null_ = Some(NullMatcher {
+        pos_: 0usize,
+        kind_: kind,
+    });
+}
+
+/// 按语义种类启动叶子解码；`Unit` 走 `null` 匹配。
+fn start_leaf_(
+    state_: &mut JsonDecodeState,
+    kind: TokenKind,
+    read: usize,
+) -> Result<(), JsonMessageDecodeError> {
+    match kind {
+        TokenKind::Unit => {
+            start_null_(state_, kind);
+            Ok(())
+        }
+        _ => match LeafDecoder::new_for_(kind) {
+            Some(decoder) => {
+                state_.active_value_ = Some(decoder);
+                Ok(())
+            }
+            None => Err(message_error_(
+                state_,
+                TrMessageError::UnexpectedToken,
+                read,
+            )),
+        },
+    }
+}
+
+/// 关闭 top Struct 帧并发 `StructEnd`。
+fn close_struct_<P: TrMessageDecoder>(
+    parser_: &mut P,
+    state_: &mut JsonDecodeState,
+    read: usize,
+) -> Result<(), JsonMessageDecodeError> {
+    let Some(ContainerFrame::Struct { .. }) = state_.stack_.pop() else {
+        return Err(message_error_(
+            state_,
+            TrMessageError::UnexpectedToken,
+            read,
+        ));
+    };
+    emit_(parser_, state_, TokenEvent::StructEnd, read)
+}
+
+/// 关闭 top Seq 帧并发 `SeqEnd`。
+fn close_seq_<P: TrMessageDecoder>(
+    parser_: &mut P,
+    state_: &mut JsonDecodeState,
+    read: usize,
+) -> Result<(), JsonMessageDecodeError> {
+    let Some(ContainerFrame::Seq { .. }) = state_.stack_.pop() else {
+        return Err(message_error_(
+            state_,
+            TrMessageError::UnexpectedToken,
+            read,
+        ));
+    };
+    emit_(parser_, state_, TokenEvent::SeqEnd, read)
+}
+
+fn feed_impl_<P: TrMessageDecoder>(
+    parser_: &mut P,
+    state_: &mut JsonDecodeState,
+    config_: &JsonFormatConfig,
+    rx: &[u8],
+) -> Result<DecodeMachineStatus, JsonMessageDecodeError> {
+    let mut read = 0usize;
+    loop {
+        let action = match state_.action_ {
+            Some(action) => action,
+            None => {
+                let action = parser_.start();
+                state_.action_ = Some(action);
+                action
+            }
+        };
+        // 1) `null` 字面量（跨 feed 逐字节匹配）。
+        if state_.null_.is_some() {
+            let mut matched = 0usize;
+            let mut done_kind = None;
+            if let Some(matcher) = state_.null_.as_mut() {
+                let literal = b"null";
+                while matcher.pos_ < literal.len() && read + matched < rx.len() {
+                    if rx[read + matched] != literal[matcher.pos_] {
+                        return Err(token_error_(
+                            state_,
+                            JsonDecodeError::new_(JsonDecodeKind::InvalidSyntax, matched, 0usize),
+                            read,
+                        ));
+                    }
+                    matched += 1usize;
+                    matcher.pos_ += 1usize;
+                }
+                if matcher.pos_ == literal.len() {
+                    done_kind = Some(matcher.kind_);
+                }
+            }
+            read += matched;
+            match done_kind {
+                Some(kind) => {
+                    state_.null_ = None;
+                    consume_element_(state_);
+                    emit_(
+                        parser_,
+                        state_,
+                        TokenEvent::Value {
+                            kind,
+                            value: ValueRef::Null,
+                        },
+                        read,
+                    )?;
+                    continue;
+                }
+                None => return Ok(progress_(state_, read, 1usize)),
+            }
+        }
+        // 2) 活跃叶子（数字 / 字符串 / 字节数组）。
+        if state_.active_value_.is_some() {
+            let status = match state_.active_value_.as_mut() {
+                Some(decoder) => decoder.feed_(&rx[read..]),
+                None => continue,
+            };
+            match status {
+                Ok(DecodeMachineStatus::Progress {
+                    read: value_read,
+                    needed,
+                }) => {
+                    read += value_read;
+                    return Ok(progress_(state_, read, needed));
+                }
+                Ok(DecodeMachineStatus::Success {
+                    read: value_read, ..
+                }) => {
+                    read += value_read;
+                    let Some(decoder) = state_.active_value_.take() else {
+                        continue;
+                    };
+                    let Some(output) = decoder.take_output_() else {
+                        return Err(syntax_error_(state_, read));
+                    };
+                    consume_element_(state_);
+                    let total_before = state_.total_;
+                    let event = match output {
+                        LeafOutput::U64(value) => TokenEvent::Value {
+                            kind: TokenKind::U64,
+                            value: ValueRef::U64(value),
+                        },
+                        LeafOutput::Str(value) => {
+                            state_.scratch_ = ScratchValue::Str(value);
+                            TokenEvent::Value {
+                                kind: TokenKind::String,
+                                value: scratch_ref_(state_),
+                            }
+                        }
+                        LeafOutput::Bytes(value) => {
+                            state_.scratch_ = ScratchValue::Bytes(value);
+                            TokenEvent::Value {
+                                kind: TokenKind::Bytes,
+                                value: scratch_ref_(state_),
+                            }
+                        }
+                    };
+                    let outcome = parser_.on_event(event);
+                    let action = match outcome {
+                        Ok(action) => action,
+                        Err(error) => {
+                            return Err(JsonMessageDecodeError::new(
+                                JsonMessageDecodeKind::Message(error),
+                                read,
+                                total_before + read,
+                            ));
+                        }
+                    };
+                    state_.action_ = Some(action);
+                    continue;
+                }
+                Err(error) => {
+                    return Err(token_error_(state_, error, read));
+                }
+            }
+        }
+        // 3) 活跃字段名 / variant 名（JSON 字符串）。
+        if state_.active_key_.is_some() {
+            let status = match state_.active_key_.as_mut() {
+                Some(decoder) => decoder.machine().feed(&rx[read..]),
+                None => continue,
+            };
+            match status {
+                Ok(DecodeMachineStatus::Progress {
+                    read: key_read,
+                    needed,
+                }) => {
+                    read += key_read;
+                    return Ok(progress_(state_, read, needed));
+                }
+                Ok(DecodeMachineStatus::Success { read: key_read, .. }) => {
+                    read += key_read;
+                    let Some(decoder) = state_.active_key_.take() else {
+                        continue;
+                    };
+                    let Some(text) = decoder.try_into_output().ok() else {
+                        return Err(syntax_error_(state_, read));
+                    };
+                    state_.scratch_ = ScratchValue::Str(text);
+                    match state_.key_target_ {
+                        KeyTarget::FieldName => {
+                            consume_key_(state_);
+                            state_.colon_pending_ = true;
+                        }
+                        KeyTarget::VariantName => {
+                            consume_element_(state_);
+                            let total_before = state_.total_;
+                            let outcome = match &state_.scratch_ {
+                                ScratchValue::Str(text) => {
+                                    parser_.on_event(TokenEvent::VariantName(text))
+                                }
+                                _ => {
+                                    return Err(syntax_error_(state_, read));
+                                }
+                            };
+                            let action = match outcome {
+                                Ok(action) => action,
+                                Err(error) => {
+                                    return Err(JsonMessageDecodeError::new(
+                                        JsonMessageDecodeKind::Message(error),
+                                        read,
+                                        total_before + read,
+                                    ));
+                                }
+                            };
+                            state_.action_ = Some(action);
+                        }
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    return Err(token_error_(state_, error, read));
+                }
+            }
+        }
+        // 4) 字段名后待消费的冒号；消费后发出 `FieldKey(Name)`。
+        if state_.colon_pending_ {
+            if skip_ws_(rx, &mut read) {
+                return Ok(progress_(state_, read, 1usize));
+            }
+            if rx[read] != b':' {
+                return Err(syntax_error_(state_, read));
+            }
+            read += 1usize;
+            state_.colon_pending_ = false;
+            let total_before = state_.total_;
+            let outcome = match &state_.scratch_ {
+                ScratchValue::Str(text) => {
+                    parser_.on_event(TokenEvent::FieldKey(FieldKey::Name(text)))
+                }
+                _ => return Err(syntax_error_(state_, read)),
+            };
+            let action = match outcome {
+                Ok(action) => action,
+                Err(error) => {
+                    return Err(JsonMessageDecodeError::new(
+                        JsonMessageDecodeKind::Message(error),
+                        read,
+                        total_before + read,
+                    ));
+                }
+            };
+            state_.action_ = Some(action);
+            continue;
+        }
+        // 5) 动作派发。
+        match action {
+            DecodeAction::NeedStructBegin { .. } => {
+                if take_seq_comma_(state_, rx, &mut read)? {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                if skip_ws_(rx, &mut read) {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                if rx[read] != b'{' {
+                    return Err(syntax_error_(state_, read));
+                }
+                read += 1usize;
+                consume_element_(state_);
+                state_.stack_.push(ContainerFrame::Struct {
+                    entries_: 0usize,
+                    comma_: CommaState::Start,
+                });
+                emit_(
+                    parser_,
+                    state_,
+                    TokenEvent::StructBegin { count: None },
+                    read,
+                )?;
+            }
+            DecodeAction::NeedSeqBegin => {
+                if take_seq_comma_(state_, rx, &mut read)? {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                if skip_ws_(rx, &mut read) {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                if rx[read] != b'[' {
+                    return Err(syntax_error_(state_, read));
+                }
+                read += 1usize;
+                consume_element_(state_);
+                state_.stack_.push(ContainerFrame::Seq {
+                    entries_: 0usize,
+                    comma_: CommaState::Start,
+                });
+                emit_(parser_, state_, TokenEvent::SeqBegin { count: None }, read)?;
+            }
+            DecodeAction::NeedVariantTag { .. } => {
+                if take_seq_comma_(state_, rx, &mut read)? {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                if skip_ws_(rx, &mut read) {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                if rx[read] != b'"' {
+                    return Err(syntax_error_(state_, read));
+                }
+                state_.key_target_ = KeyTarget::VariantName;
+                state_.active_key_ = Some(StrDecoder::new());
+            }
+            DecodeAction::NeedFieldOrEnd => {
+                if skip_ws_(rx, &mut read) {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                let (entries, comma) = match state_.stack_.last() {
+                    Some(ContainerFrame::Struct { entries_, comma_ }) => (*entries_, *comma_),
+                    _ => {
+                        return Err(message_error_(
+                            state_,
+                            TrMessageError::UnexpectedToken,
+                            read,
+                        ));
+                    }
+                };
+                match comma {
+                    CommaState::Start => match rx[read] {
+                        b'}' => {
+                            read += 1usize;
+                            close_struct_(parser_, state_, read)?;
+                        }
+                        b'"' => {
+                            state_.key_target_ = KeyTarget::FieldName;
+                            state_.active_key_ = Some(StrDecoder::new());
+                        }
+                        _ => return Err(syntax_error_(state_, read)),
+                    },
+                    CommaState::AfterValue => match rx[read] {
+                        b'}' => {
+                            read += 1usize;
+                            close_struct_(parser_, state_, read)?;
+                        }
+                        b',' if entries > 0usize => {
+                            read += 1usize;
+                            if let Some(ContainerFrame::Struct { comma_, .. }) =
+                                state_.stack_.last_mut()
+                            {
+                                *comma_ = CommaState::AfterComma;
+                            }
+                        }
+                        _ => return Err(syntax_error_(state_, read)),
+                    },
+                    CommaState::AfterComma => match rx[read] {
+                        b'"' => {
+                            state_.key_target_ = KeyTarget::FieldName;
+                            state_.active_key_ = Some(StrDecoder::new());
+                        }
+                        _ => return Err(syntax_error_(state_, read)),
+                    },
+                }
+            }
+            DecodeAction::NeedValue { kind } => {
+                if take_seq_comma_(state_, rx, &mut read)? {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                if skip_ws_(rx, &mut read) {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                let null_like = kind == TokenKind::Unit
+                    || (config_.message.option_repr == OptionRepr::Null && rx[read] == b'n');
+                if null_like {
+                    start_null_(state_, kind);
+                } else {
+                    start_leaf_(state_, kind, read)?;
+                }
+            }
+            DecodeAction::NeedElemOrEnd { kind } => {
+                if skip_ws_(rx, &mut read) {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                match current_seq_comma_(state_) {
+                    Some(CommaState::Start) => match rx[read] {
+                        b']' => {
+                            read += 1usize;
+                            close_seq_(parser_, state_, read)?;
+                        }
+                        _ => {
+                            start_leaf_(state_, kind, read)?;
+                        }
+                    },
+                    Some(CommaState::AfterValue) => match rx[read] {
+                        b']' => {
+                            read += 1usize;
+                            close_seq_(parser_, state_, read)?;
+                        }
+                        b',' => {
+                            read += 1usize;
+                            set_seq_comma_(state_, CommaState::AfterComma);
+                        }
+                        _ => return Err(syntax_error_(state_, read)),
+                    },
+                    Some(CommaState::AfterComma) => match rx[read] {
+                        b']' => {
+                            // 尾逗号：`[1,]` / `[1, ]` 非法。
+                            return Err(syntax_error_(state_, read));
+                        }
+                        _ => {
+                            start_leaf_(state_, kind, read)?;
+                        }
+                    },
+                    None => {
+                        return Err(message_error_(
+                            state_,
+                            TrMessageError::UnexpectedToken,
+                            read,
+                        ));
+                    }
+                }
+            }
+            DecodeAction::NeedSeqEnd => {
+                if skip_ws_(rx, &mut read) {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                if rx[read] == b',' {
+                    // 逗号后还有元素：固定 arity 的 union/数组元素超量。
+                    return Err(syntax_error_(state_, read));
+                }
+                if rx[read] != b']' {
+                    return Err(syntax_error_(state_, read));
+                }
+                read += 1usize;
+                close_seq_(parser_, state_, read)?;
+            }
+            DecodeAction::NeedStructEnd => {
+                if skip_ws_(rx, &mut read) {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                if rx[read] != b'}' {
+                    return Err(syntax_error_(state_, read));
+                }
+                read += 1usize;
+                close_struct_(parser_, state_, read)?;
+            }
+            DecodeAction::SkipValue => {
+                // Phase A 未实现：SkipValue 需要未知字段策略（Phase B）。
+                return Err(message_error_(
+                    state_,
+                    TrMessageError::UnexpectedToken,
+                    read,
+                ));
+            }
+            DecodeAction::Done => {
+                state_.total_ += read;
+                return Ok(DecodeMachineStatus::Success {
+                    read,
+                    sum: state_.total_,
+                });
+            }
+        }
+    }
+}
