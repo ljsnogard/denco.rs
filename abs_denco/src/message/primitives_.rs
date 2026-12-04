@@ -1,0 +1,332 @@
+//! 复合层原语：跨格式共享的语义 token、动作与借用引用类型。
+//!
+//! 本文件只定义与 wire 格式无关的公共类型。`ValueRef` / `TokenEvent` 借用
+//! token 层在本次调用内解析出的临时值，生命周期契约见各类型文档；消息层必须
+//! 在 `on_event` 内把需要保留的值拷贝到自己的槽里。
+
+/// tag / key 的固定宽度。
+///
+/// 宽度是类型 schema 的属性（`TrMessageDecoder::TAG_WIDTH` /
+/// `TrMessageEncoder::TAG_WIDTH`），随动作与容器帧流动；token 层只据此读写固定
+/// 宽度 uint，不参与「哪个名字对应哪个 tag」的判断。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TagWidth {
+    /// 16 位固定宽度（MP wire 写作 `0xcd` + 2 字节）。
+    U16,
+    /// 32 位固定宽度（MP wire 写作 `0xce` + 4 字节）。
+    U32,
+}
+
+impl TagWidth {
+    /// 该宽度在 wire 上占用的字节数。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use abs_denco::message::TagWidth;
+    ///
+    /// assert_eq!(TagWidth::U16.bytes(), 2);
+    /// assert_eq!(TagWidth::U32.bytes(), 4);
+    /// ```
+    pub const fn bytes(self) -> usize {
+        match self {
+            TagWidth::U16 => 2usize,
+            TagWidth::U32 => 4usize,
+        }
+    }
+
+    /// 该宽度对应的 tag 值掩码，用于把哈希截断到该宽度。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use abs_denco::message::TagWidth;
+    ///
+    /// assert_eq!(0x1234_5678u32 & TagWidth::U16.mask(), 0x5678u32);
+    /// assert_eq!(0x1234_5678u32 & TagWidth::U32.mask(), 0x1234_5678u32);
+    /// ```
+    pub const fn mask(self) -> u32 {
+        match self {
+            TagWidth::U16 => 0xffffu32,
+            TagWidth::U32 => 0xffff_ffffu32,
+        }
+    }
+}
+
+/// 叶子值的语义种类。
+///
+/// 新增变体视为 breaking（公共枚举封闭）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenKind {
+    /// 无符号 64 位整数。
+    U64,
+    /// UTF-8 字符串。
+    String,
+    /// 字节串。
+    Bytes,
+    /// 空值（unit variant 的 nil payload）。
+    Unit,
+}
+
+/// 解码侧的容器 / 字段 key。
+///
+/// 数字 tag（MP MapTag）与字符串名字（JSON 对象 key）是同一字段/variant 的两种
+/// wire 表示；parser/schema 同时持有 tag 与 name，两种事件都应接受。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldKey<'k> {
+    /// JSON 对象 key；借用 token 层本次解析出的名字。
+    Name(&'k str),
+    /// MP MapTag。
+    Tag(u32),
+    /// 位置容器（数组下标）key。
+    Index(usize),
+}
+
+/// 编码侧字段身份：同时给出 index / name / tag。
+///
+/// token 层按 layout 选用其中一项（MP 用 `tag`、JSON 用 `name`、位置容器用
+/// `index`），复合层不感知具体 layout。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FieldRef {
+    /// 字段在声明顺序中的下标。
+    pub index: usize,
+    /// 字段名（Rust 标识符）。
+    pub name: &'static str,
+    /// 字段 tag。
+    pub tag: u32,
+}
+
+/// 事件里借出的叶子值。
+///
+/// # 生命周期契约
+///
+/// `'k` 只在本次 `TrMessageDecoder::on_event` 调用内有效；parser 不得把借用
+/// 保存进状态或槽。需要保留时必须在 `on_event` 内拷贝。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueRef<'k> {
+    /// 无符号 64 位整数。
+    U64(u64),
+    /// 借用的 UTF-8 字符串。
+    String(&'k str),
+    /// 借用的字节串。
+    Bytes(&'k [u8]),
+    /// 空值（unit variant 的 nil payload）。
+    Null,
+}
+
+/// 字节层 → 复合层：一个语义 token。
+///
+/// # 生命周期契约
+///
+/// `'k` 的借用（`VariantName` / `FieldKey::Name` / `ValueRef`）只在本次
+/// `on_event` 调用内有效；parser 生成物不得把它们存进状态。
+///
+/// `StructBegin` / `SeqBegin` 的 `count` 表达格式是否提供长度头：JSON 为
+/// `None`，MP 为 `Some(len)`。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TokenEvent<'k> {
+    /// 进入 struct / map；`count` 为声明的字段数（未知时为 `None`）。
+    StructBegin {
+        /// 声明的字段数；格式没有长度头时为 `None`。
+        count: Option<usize>,
+    },
+    /// 离开 struct / map。
+    StructEnd,
+    /// 进入序列 / 数组；`count` 为声明的元素数（未知时为 `None`）。
+    SeqBegin {
+        /// 声明的元素数；格式没有长度头时为 `None`。
+        count: Option<usize>,
+    },
+    /// 离开序列 / 数组。
+    SeqEnd,
+    /// MP union 的 variant tag。
+    VariantTag(u32),
+    /// JSON union 的 variant 名字；借用本次 token 解析出的字符串。
+    VariantName(&'k str),
+    /// 容器内的 key（字段或位置）。
+    FieldKey(FieldKey<'k>),
+    /// 一个叶子值。
+    Value {
+        /// 值的语义种类。
+        kind: TokenKind,
+        /// 借出的值。
+        value: ValueRef<'k>,
+    },
+}
+
+/// 复合层 → 字节层：下一步读什么。
+///
+/// 公共枚举封闭：新增变体视为 breaking（derive 生成物可以穷尽 `match`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecodeAction {
+    /// 读一个 struct / map 头；字段 key 宽度为 `key_width`。
+    NeedStructBegin {
+        /// 字段 key 的固定宽度。
+        key_width: TagWidth,
+    },
+    /// 读 struct 结束。
+    ///
+    /// v1 不构造：MP 由 token 层在 `entries == count` 时合成 `StructEnd`，
+    /// JSON 由 token 层按 `}` 合成；保留该动作给未来的严格校验扩展。
+    NeedStructEnd,
+    /// 读一个序列 / 数组头。
+    NeedSeqBegin,
+    /// 读序列结束。
+    NeedSeqEnd,
+    /// 读 union 的 variant tag；tag 宽度为 `tag_width`。
+    NeedVariantTag {
+        /// variant tag 的固定宽度。
+        tag_width: TagWidth,
+    },
+    /// 未知长度 struct 的字段位置：下一 token 可能是字段 key，也可能是
+    /// struct 结束（MP 无 end tag 时由 token 层按 count 合成，JSON 按 `}` 合成）。
+    NeedFieldOrEnd,
+    /// 未知长度序列的元素位置：下一 token 可能是元素，也可能是序列结束。
+    ///
+    /// `kind` 是元素 leaf 的语义种类（当前子集 `Vec<T>` 的 `T` 限定为
+    /// u64 / str / [u8]）。
+    NeedElemOrEnd {
+        /// 元素 leaf 的语义种类。
+        kind: TokenKind,
+    },
+    /// 读一个已知种类的叶子值。
+    NeedValue {
+        /// 叶子值的语义种类。
+        kind: TokenKind,
+    },
+    /// 解码完成。
+    Done,
+    /// 跳过当前位置的值。
+    ///
+    /// v1 未实现（未知字段策略只支持 `Error`）；保留该动作给 `UnknownPolicy::Skip`
+    /// 扩展，需要 token 层具备通用跳过能力后再启用。
+    SkipValue,
+}
+
+/// 复合层 → 字节层：下一步写什么。
+///
+/// `count` 用 `usize`：写出方永远知道实际数量；解码事件才用
+/// `Option<usize>`（格式可能没有长度头）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncodeAction<'v> {
+    /// 写一个 struct / map 头。
+    WriteStructBegin {
+        /// 字段数。
+        count: usize,
+        /// 字段 key 的固定宽度。
+        key_width: TagWidth,
+    },
+    /// 写 struct 结束。
+    WriteStructEnd,
+    /// 写一个序列 / 数组头。
+    WriteSeqBegin {
+        /// 元素数。
+        count: usize,
+    },
+    /// 写序列结束。
+    WriteSeqEnd,
+    /// 写 union 的 variant 标识。
+    ///
+    /// `tag` / `width` 供 MP token 层写固定宽度 uint，`name` 供 JSON token 层写
+    /// 字符串；两侧都忽略对方需要的字段。
+    WriteVariantTag {
+        /// variant tag。
+        tag: u32,
+        /// tag 的固定宽度。
+        width: TagWidth,
+        /// variant 名（Rust 标识符）。
+        name: &'static str,
+    },
+    /// 写字段 key，字段值的容器随后写出。
+    WriteFieldBegin {
+        /// 字段身份。
+        field: FieldRef,
+        /// 字段 key 的固定宽度。
+        key_width: TagWidth,
+    },
+    /// 结束一个 `WriteFieldBegin` 开始的字段。
+    WriteFieldEnd,
+    /// 一次写字段 key 与叶子值。
+    WriteField {
+        /// 字段身份。
+        field: FieldRef,
+        /// 字段 key 的固定宽度。
+        key_width: TagWidth,
+        /// 叶子值的语义种类。
+        kind: TokenKind,
+        /// 借出的叶子值。
+        value: ValueRef<'v>,
+    },
+    /// 写一个叶子值（容器元素 / union payload）。
+    WriteValue {
+        /// 叶子值的语义种类。
+        kind: TokenKind,
+        /// 借出的叶子值。
+        value: ValueRef<'v>,
+    },
+    /// 编码完成。
+    Done,
+}
+
+/// 字节层 → 复合层：上一个写动作已经完成。
+///
+/// generator 据此推进 cursor；每个 `EncodeAction` 对应一个 ack。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncodeAck {
+    /// `WriteStructBegin` 完成。
+    StructBegin,
+    /// `WriteStructEnd` 完成。
+    StructEnd,
+    /// `WriteSeqBegin` 完成。
+    SeqBegin,
+    /// `WriteSeqEnd` 完成。
+    SeqEnd,
+    /// `WriteVariantTag` 完成。
+    VariantTag,
+    /// `WriteFieldBegin` 完成。
+    FieldBegin,
+    /// `WriteFieldEnd` 完成。
+    FieldEnd,
+    /// `WriteField` 完成。
+    Field,
+    /// `WriteValue` 完成。
+    Value,
+}
+
+#[cfg(test)]
+mod tests_ {
+    use super::TagWidth;
+
+    /// 验证 `TagWidth` 的 wire 字节数与掩码。
+    /// Verify `TagWidth` byte width and mask.
+    ///
+    /// - 目标 / Goal：U16 为 2 字节 / `0xffff`，U32 为 4 字节 / `0xffff_ffff`。
+    ///   / U16 is 2 bytes / `0xffff`; U32 is 4 bytes / `0xffff_ffff`.
+    /// - 手段 / Method：分别对两个变体调用 `bytes()` 与 `mask()`。
+    ///   / Call `bytes()` and `mask()` on both variants.
+    /// - 判定 / Criteria：返回值等于预期常量。
+    ///   / The results equal the expected constants.
+    #[test]
+    fn tag_width_bytes_and_mask_() {
+        assert_eq!(TagWidth::U16.bytes(), 2usize);
+        assert_eq!(TagWidth::U32.bytes(), 4usize);
+        assert_eq!(TagWidth::U16.mask(), 0xffffu32);
+        assert_eq!(TagWidth::U32.mask(), 0xffff_ffffu32);
+    }
+
+    /// 验证 `TagWidth` 掩码能按宽度截断 tag 值。
+    /// Verify `TagWidth::mask` truncates a tag value to the width.
+    ///
+    /// - 目标 / Goal：u16 值域只保留低 16 位。
+    ///   / Only the low 16 bits survive for u16.
+    /// - 手段 / Method：对 `0x1234_5678` 分别做两种掩码。
+    ///   / Apply both masks to `0x1234_5678`.
+    /// - 判定 / Criteria：结果分别为 `0x5678` 与 `0x1234_5678`。
+    ///   / The results are `0x5678` and `0x1234_5678`.
+    #[test]
+    fn tag_width_mask_truncates_() {
+        let value = 0x1234_5678u32;
+        assert_eq!(value & TagWidth::U16.mask(), 0x5678u32);
+        assert_eq!(value & TagWidth::U32.mask(), value);
+    }
+}

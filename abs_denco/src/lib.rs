@@ -7,3 +7,4 @@ extern crate std;
 
 pub mod de;
 pub mod en;
+pub mod message;
