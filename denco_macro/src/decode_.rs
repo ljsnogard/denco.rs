@@ -119,6 +119,38 @@ fn expand_struct_decode_(
     }
     let children = struct_children_decode_(fields)?;
     let vec_children = struct_vec_children_decode_(fields);
+    for field in fields {
+        match field.wire {
+            WireShape::SliceLeaf { .. } => {
+                return Err(Error::new_spanned(
+                    &field.ty,
+                    "denco derive 暂不支持切片解码（&[T]/&mut [T] 属 P3 arena/借用输出；P2 可编码）",
+                ));
+            }
+            WireShape::ArrayLeaf { .. } if field.presence == Presence::Optional => {
+                return Err(Error::new_spanned(
+                    &field.ty,
+                    "denco derive 暂不支持 Option<[T; N]> 字段（P2c 后续）",
+                ));
+            }
+            _ => {}
+        }
+    }
+    let array_children: Vec<(usize, Ident, Type, usize, LeafKind)> = fields
+        .iter()
+        .filter_map(|field| match field.wire {
+            WireShape::ArrayLeaf { kind, len } => {
+                let Type::Array(array) = &field.ty else {
+                    return None;
+                };
+                let elem_ty = (*array.elem).clone();
+                let slot = format_ident!("__array_{}_", field.index);
+                Some((field.index, slot, elem_ty, len, kind))
+            }
+            _ => None,
+        })
+        .collect();
+    let array_field_slots: Vec<(usize, Ident, Type, usize, LeafKind)> = array_children;
     let generic_params: Vec<TokenStream2> = children
         .iter()
         .map(|child| {
@@ -264,6 +296,22 @@ fn expand_struct_decode_(
         .chain(vec_child_inits.iter())
         .cloned()
         .collect();
+    let array_slot_decls: Vec<TokenStream2> = array_field_slots
+        .iter()
+        .map(|(_, slot, elem_ty, len, _)| {
+            quote! {
+                #slot: [::core::option::Option<#elem_ty>; #len],
+            }
+        })
+        .collect();
+    let array_slot_inits: Vec<TokenStream2> = array_field_slots
+        .iter()
+        .map(|(_, slot, _, _, _)| {
+            quote! {
+                #slot: ::core::array::from_fn(|_| ::core::option::Option::None),
+            }
+        })
+        .collect();
     let all_child_ctor_args: Vec<TokenStream2> = child_ctor_args
         .iter()
         .chain(vec_child_ctor_args.iter())
@@ -306,8 +354,13 @@ fn expand_struct_decode_(
         tag: match_tag_arms,
         index: match_index_arms,
     } = build_match_arms_(fields);
-    let field_dispatch_arms =
-        build_field_dispatch_arms_(fields, &state_ident, &child_field_slots, &vec_children);
+    let field_dispatch_arms = build_field_dispatch_arms_(
+        fields,
+        &state_ident,
+        &child_field_slots,
+        &vec_children,
+        &array_field_slots,
+    );
     let value_arms = build_value_arms_(fields, &slot_idents, &state_ident);
     let mut seq_begin_arms = build_seq_begin_arms_(fields, &slot_idents, &state_ident);
     let mut seq_null_arms = build_seq_null_arms_(fields, &slot_idents, &state_ident);
@@ -316,6 +369,9 @@ fn expand_struct_decode_(
     seq_begin_arms.extend(build_vec_seq_begin_arms_(&vec_children, &state_ident));
     seq_null_arms.extend(build_vec_seq_null_arms_(&vec_children, &state_ident));
     let seq_user_arms = build_vec_seq_user_arms_(&vec_children, &state_ident);
+    let array_begin_arms = build_array_begin_arms_(&array_field_slots, &state_ident);
+    let array_value_arms = build_array_value_arms_(&array_field_slots, &state_ident);
+    let array_end_arms = build_array_end_arms_(&array_field_slots, &state_ident);
     let child_event_arms: Vec<TokenStream2> = children
         .iter()
         .filter(|child| !child.optional)
@@ -447,6 +503,9 @@ fn expand_struct_decode_(
             SeqBeginOrNull(usize),
             SeqElem(usize),
             SeqUser(usize),
+            ArrayBegin(usize),
+            ArrayValue(usize, usize),
+            ArrayEnd(usize),
             Child(usize),
             ChildOpt(usize),
             Done,
@@ -481,6 +540,7 @@ fn expand_struct_decode_(
             last_index_: ::core::option::Option<usize>,
             output_: ::core::option::Option<#ident>,
             #(#slot_decls)*
+            #(#array_slot_decls)*
             #(#all_child_decls)*
         }
 
@@ -496,6 +556,7 @@ fn expand_struct_decode_(
                     last_index_: ::core::option::Option::None,
                     output_: ::core::option::Option::None,
                     #(#slot_inits)*
+                    #(#array_slot_inits)*
                     #(#all_child_inits)*
                 }
             }
@@ -598,6 +659,24 @@ fn expand_struct_decode_(
                         #(#seq_end_arms)*
                         _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
                     },
+                    (
+                        #state_ident::ArrayBegin(__index),
+                        TokenEvent::SeqBegin { count },
+                    ) => match __index {
+                        #(#array_begin_arms)*
+                        _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
+                    },
+                    (
+                        #state_ident::ArrayValue(__index, __offset),
+                        TokenEvent::Value { kind, value },
+                    ) => match (__index, __offset) {
+                        #(#array_value_arms)*
+                        _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
+                    },
+                    (#state_ident::ArrayEnd(__index), TokenEvent::SeqEnd) => match __index {
+                        #(#array_end_arms)*
+                        _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
+                    },
                     (#state_ident::SeqUser(__field), __event) => match __field {
                         #(#seq_user_arms)*
                         _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
@@ -692,6 +771,7 @@ fn build_field_dispatch_arms_(
     state_ident: &Ident,
     child_field_slots: &[(usize, Ident, bool)],
     _vec_children: &[StructVecChildDec],
+    _array_children: &[(usize, Ident, Type, usize, LeafKind)],
 ) -> Vec<TokenStream2> {
     let mut arms = Vec::new();
     for field in fields {
@@ -732,6 +812,17 @@ fn build_field_dispatch_arms_(
                     }
                 }
             }
+            WireShape::ArrayLeaf { .. } => quote! {
+                #field_index => {
+                    self.state_ = #state_ident::ArrayBegin(#field_index);
+                    ::core::result::Result::Ok(DecodeAction::NeedSeqBegin)
+                }
+            },
+            WireShape::SliceLeaf { .. } => quote! {
+                #field_index => {
+                    ::core::result::Result::Err(TrMessageError::UnexpectedToken)
+                }
+            },
             WireShape::VecUser { .. } => {
                 if field.presence == Presence::Optional {
                     quote! {
@@ -1136,6 +1227,12 @@ fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> 
                         "denco derive 暂不支持 enum newtype payload 为 Vec<用户类型>（P2c 后续）",
                     ));
                 }
+                WireShape::ArrayLeaf { .. } | WireShape::SliceLeaf { .. } => {
+                    return Err(Error::new_spanned(
+                        &element.ty,
+                        "denco derive 暂不支持 enum payload 为数组/切片（P2c 后续）",
+                    ));
+                }
                 WireShape::Leaf(_) | WireShape::VecLeaf { .. } => {}
             },
             VariantShape::Tuple(elements) => {
@@ -1150,10 +1247,13 @@ fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> 
                                 user_ty: inner_user_ty_(&element.ty),
                             });
                         }
-                        WireShape::VecLeaf { .. } | WireShape::VecUser { .. } => {
+                        WireShape::VecLeaf { .. }
+                        | WireShape::VecUser { .. }
+                        | WireShape::ArrayLeaf { .. }
+                        | WireShape::SliceLeaf { .. } => {
                             return Err(Error::new_spanned(
                                 &element.ty,
-                                "denco derive 暂不支持 tuple variant 元素为 Vec",
+                                "denco derive 暂不支持 tuple variant 元素为容器类型",
                             ));
                         }
                         WireShape::Leaf(_) => {}
@@ -1417,6 +1517,12 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             "denco derive 暂不支持 enum newtype payload 为 Vec<用户类型>（P2c 后续）",
                         ));
                     }
+                    WireShape::ArrayLeaf { .. } | WireShape::SliceLeaf { .. } => {
+                        return Err(Error::new_spanned(
+                            element_ty,
+                            "denco derive 暂不支持 enum payload 为数组/切片（P2c 后续）",
+                        ));
+                    }
                     WireShape::UserType => {
                         let child_slot = child_slot_for(EnumChildContext::Newtype(variant_index));
                         payload_begin_arms.push(quote! {
@@ -1517,7 +1623,10 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 }
                             }
                         }
-                        WireShape::VecLeaf { .. } | WireShape::VecUser { .. } => quote! {
+                        WireShape::VecLeaf { .. }
+                        | WireShape::VecUser { .. }
+                        | WireShape::ArrayLeaf { .. }
+                        | WireShape::SliceLeaf { .. } => quote! {
                             ::core::result::Result::Err(TrMessageError::UnexpectedToken)
                         },
                     }
@@ -1629,7 +1738,10 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 }
                             });
                         }
-                        WireShape::VecLeaf { .. } | WireShape::VecUser { .. } => {}
+                        WireShape::VecLeaf { .. }
+                        | WireShape::VecUser { .. }
+                        | WireShape::ArrayLeaf { .. }
+                        | WireShape::SliceLeaf { .. } => {}
                     }
                 }
                 tuple_value_arms.push(quote! {
@@ -1830,6 +1942,12 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             return Err(Error::new_spanned(
                                 &field.ty,
                                 "denco derive 暂不支持 struct variant 字段为 Vec<用户类型>（P2c 后续）",
+                            ));
+                        }
+                        WireShape::ArrayLeaf { .. } | WireShape::SliceLeaf { .. } => {
+                            return Err(Error::new_spanned(
+                                &field.ty,
+                                "denco derive 暂不支持 struct variant 字段为数组/切片（P2c 后续）",
                             ));
                         }
                         WireShape::UserType => {
@@ -2617,4 +2735,131 @@ fn build_vec_seq_user_arms_(
         });
     }
     arms
+}
+
+/// 生成数组字段的序列头分支：校验定长并请求首元素。
+fn build_array_begin_arms_(
+    arrays: &[(usize, Ident, Type, usize, LeafKind)],
+    state_ident: &Ident,
+) -> Vec<TokenStream2> {
+    arrays
+        .iter()
+        .map(|(field_index, slot, _elem_ty, len, kind)| {
+            let kind_tokens = kind.token_kind();
+            quote! {
+                #field_index => {
+                    if let ::core::option::Option::Some(__count) = count
+                        && __count != #len
+                    {
+                        return ::core::result::Result::Err(TrMessageError::CountMismatch);
+                    }
+                    self.#slot =
+                        ::core::array::from_fn(|_| ::core::option::Option::None);
+                    self.state_ = #state_ident::ArrayValue(#field_index, 0usize);
+                    ::core::result::Result::Ok(DecodeAction::NeedValue {
+                        kind: #kind_tokens,
+                    })
+                }
+            }
+        })
+        .collect()
+}
+
+/// 生成数组元素值分支：落槽并推进到下一个位置或数组结束。
+fn build_array_value_arms_(
+    arrays: &[(usize, Ident, Type, usize, LeafKind)],
+    state_ident: &Ident,
+) -> Vec<TokenStream2> {
+    let mut arms = Vec::new();
+    for (field_index, slot, _elem_ty, len, kind) in arrays {
+        let kind_tokens = kind.token_kind();
+        let conversion = if *kind == LeafKind::Unit {
+            quote! {
+                match value {
+                    ::abs_denco::message::ValueRef::Null => (),
+                    _ => {
+                        return ::core::result::Result::Err(TrMessageError::WrongType);
+                    }
+                }
+            }
+        } else {
+            let variant = kind.value_variant();
+            quote! {
+                match value {
+                    #variant(__payload) => ::core::convert::Into::into(__payload),
+                    _ => {
+                        return ::core::result::Result::Err(TrMessageError::WrongType);
+                    }
+                }
+            }
+        };
+        for offset in 0usize..*len {
+            let advance = if offset + 1usize < *len {
+                quote! {
+                    self.state_ = #state_ident::ArrayValue(#field_index, #offset + 1usize);
+                    ::core::result::Result::Ok(DecodeAction::NeedValue {
+                        kind: #kind_tokens,
+                    })
+                }
+            } else {
+                quote! {
+                    self.state_ = #state_ident::ArrayEnd(#field_index);
+                    ::core::result::Result::Ok(DecodeAction::NeedSeqEnd)
+                }
+            };
+            arms.push(quote! {
+                (#field_index, #offset) => {
+                    if kind != #kind_tokens {
+                        return ::core::result::Result::Err(TrMessageError::WrongType);
+                    }
+                    let __value = #conversion;
+                    match self.#slot.get_mut(#offset) {
+                        ::core::option::Option::Some(__slot) => {
+                            *__slot = ::core::option::Option::Some(__value);
+                        }
+                        ::core::option::Option::None => {
+                            return ::core::result::Result::Err(
+                                TrMessageError::UnexpectedToken,
+                            );
+                        }
+                    }
+                    #advance
+                }
+            });
+        }
+    }
+    arms
+}
+
+/// 生成数组结束分支：把槽里的元素装配成数组并回到字段循环。
+fn build_array_end_arms_(
+    arrays: &[(usize, Ident, Type, usize, LeafKind)],
+    state_ident: &Ident,
+) -> Vec<TokenStream2> {
+    arrays
+        .iter()
+        .map(|(field_index, slot, _elem_ty, len, _kind)| {
+            let value_slot = format_ident!("__slot_{}_", field_index);
+            quote! {
+                #field_index => {
+                    let mut __slots = ::core::mem::replace(
+                        &mut self.#slot,
+                        ::core::array::from_fn(|_| ::core::option::Option::None),
+                    );
+                    let __array = ::core::array::from_fn(|__i| {
+                        match __slots[__i].take() {
+                            ::core::option::Option::Some(__value) => __value,
+                            ::core::option::Option::None => {
+                                ::core::default::Default::default()
+                            }
+                        }
+                    });
+                    let _ = #len;
+                    self.#value_slot = ::core::option::Option::Some(__array);
+                    self.state_ = #state_ident::Fields;
+                    ::core::result::Result::Ok(DecodeAction::NeedFieldOrEnd)
+                }
+            }
+        })
+        .collect()
 }

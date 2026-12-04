@@ -187,7 +187,7 @@ pub enum DecodeAction {
 
 | 形态 | 方向 | 存储/所有权 | 阶段 |
 |---|---|---|---|
-| `[T; N]` | 编码 + 解码 | 栈上 owned，定长 arity；解码要求恰好 N 个元素，不做 allocator 分配 | P2 |
+| `[T; N]` | 编码 + 解码 | 栈上 owned，定长 arity；解码要求恰好 N 个元素，不做 allocator 分配（已实现 leaf 元素，见提交记录） | P2 |
 | `&'v [T]` | 编码 | 借用用户输入，无分配 | P2 |
 | `&'v mut [T]` | 编码 | 借用用户输入，无分配 | P2 |
 | `Box<[T], A>` / `Rc<[T], A>` / `Arc<[T], A>` | 编码 + 解码 | owned 切片容器，`A: Allocator + Default`（P2 假设）/ P3 上下文供给 | P2 |

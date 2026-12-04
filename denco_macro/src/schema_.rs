@@ -133,6 +133,19 @@ pub(crate) enum WireShape {
         /// 元素类型是否 `Option<Inner>`（元素位置接受容器显式 null）。
         elem_optional: bool,
     },
+    /// 定长数组 `[T; N]`，元素是 leaf。wire 上是定长数组。
+    ArrayLeaf {
+        /// 元素 kind。
+        kind: LeafKind,
+        /// 数组长度（要求字面量，生成物用常量长度填充）。
+        len: usize,
+    },
+    /// 切片 `&[T]` / `&mut [T]`，元素是 leaf。P2 只支持**编码**（借用输入），
+    /// 解码需要 arena/借用输出（P3）。
+    SliceLeaf {
+        /// 元素 kind。
+        kind: LeafKind,
+    },
     /// 嵌套用户类型（子状态机由 derive 生成的 `denco_decoder`/`denco_encoder`
     /// 提供）。
     UserType,
@@ -510,6 +523,73 @@ fn analyze_type_(ty: &Type) -> Result<AnalyzedType> {
             optional: false,
             wire: WireShape::Leaf(LeafKind::Unit),
         });
+    }
+    // 定长数组 `[T; N]`（元素 leaf；用户类型元素属 P2c 后续）。
+    if let Type::Array(array) = ty {
+        let element = analyze_type_(&array.elem)?;
+        if element.optional {
+            return Err(Error::new_spanned(
+                ty,
+                "denco derive 暂不支持 Option<...> 作为数组元素",
+            ));
+        }
+        let kind = match element.wire {
+            WireShape::Leaf(kind) => kind,
+            _ => {
+                return Err(Error::new_spanned(
+                    ty,
+                    "denco derive 暂不支持用户类型作为数组元素（P2c 后续）",
+                ));
+            }
+        };
+        let len = match &array.len {
+            zyn::syn::Expr::Lit(lit) => match &lit.lit {
+                zyn::syn::Lit::Int(int) => int.base10_parse::<usize>()?,
+                _ => {
+                    return Err(Error::new_spanned(
+                        &array.len,
+                        "denco derive 的数组长度只支持整数字面量",
+                    ));
+                }
+            },
+            _ => {
+                return Err(Error::new_spanned(
+                    &array.len,
+                    "denco derive 的数组长度只支持整数字面量",
+                ));
+            }
+        };
+        return Ok(AnalyzedType {
+            optional: false,
+            wire: WireShape::ArrayLeaf { kind, len },
+        });
+    }
+    // 切片 `&[T]` / `&mut [T]`：P2 只支持编码（解码属 P3 arena/借用输出）。
+    if let Type::Reference(reference) = ty
+        && let Type::Slice(slice) = &*reference.elem
+    {
+        {
+            let element = analyze_type_(&slice.elem)?;
+            if element.optional {
+                return Err(Error::new_spanned(
+                    ty,
+                    "denco derive 暂不支持 Option<...> 作为切片元素",
+                ));
+            }
+            let kind = match element.wire {
+                WireShape::Leaf(kind) => kind,
+                _ => {
+                    return Err(Error::new_spanned(
+                        ty,
+                        "denco derive 暂不支持用户类型作为切片元素（P2c 后续）",
+                    ));
+                }
+            };
+            return Ok(AnalyzedType {
+                optional: false,
+                wire: WireShape::SliceLeaf { kind },
+            });
+        }
     }
     let Some(ident) = path_last_ident_(ty) else {
         return Err(Error::new_spanned(

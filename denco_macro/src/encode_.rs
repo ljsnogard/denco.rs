@@ -132,6 +132,24 @@ fn expand_struct_encode_(
     let field_count = fields.len();
     let children = struct_children_(fields)?;
     let vec_children = struct_vec_children_(fields);
+    for field in fields {
+        if matches!(field.wire, WireShape::ArrayLeaf { .. }) && field.presence == Presence::Optional
+        {
+            return Err(Error::new_spanned(
+                &field.ty,
+                "denco derive 暂不支持 Option<[T; N]> 字段（P2c 后续）",
+            ));
+        }
+    }
+    let array_children: Vec<(usize, Ident, usize, LeafKind)> = fields
+        .iter()
+        .filter_map(|field| match field.wire {
+            WireShape::ArrayLeaf { kind, len } => {
+                Some((field.index, field.ident.clone(), len, kind))
+            }
+            _ => None,
+        })
+        .collect();
 
     let generic_params: Vec<TokenStream2> = children
         .iter()
@@ -265,6 +283,11 @@ fn expand_struct_encode_(
     let vec_child_arms = build_vec_child_arms_(&vec_children, &state_ident);
     let vec_next_arms = build_vec_next_arms_(&vec_children, &state_ident);
     let vec_begin_ack_arms = build_vec_begin_ack_arms_(&vec_children, &state_ident);
+    let array_begin_arms = build_array_begin_arms_encode_(&array_children, &state_ident);
+    let array_seq_arms = build_array_seq_arms_encode_(&array_children, &state_ident);
+    let array_start_arms = build_array_start_arms_encode_(&array_children, &state_ident);
+    let array_next_arms = build_array_next_arms_encode_(&array_children, &state_ident);
+    let array_begin_ack_arms = build_array_begin_ack_arms_encode_(&array_children, &state_ident);
     let all_generic_params: Vec<TokenStream2> = generic_params
         .iter()
         .chain(vec_generic_params.iter())
@@ -405,6 +428,10 @@ fn expand_struct_encode_(
             VecStart(usize, usize),
             VecChild(usize, usize),
             VecNext(usize, usize),
+            ArrayBegin(usize),
+            ArraySeq(usize),
+            ArrayStart(usize, usize),
+            ArrayNext(usize, usize),
             Done,
         }
 
@@ -522,6 +549,22 @@ fn expand_struct_encode_(
                             #(#vec_next_arms)*
                             _ => return EncodeAction::Done,
                         },
+                        #state_ident::ArrayBegin(__index) => match __index {
+                            #(#array_begin_arms)*
+                            _ => return EncodeAction::Done,
+                        },
+                        #state_ident::ArraySeq(__index) => match __index {
+                            #(#array_seq_arms)*
+                            _ => return EncodeAction::Done,
+                        },
+                        #state_ident::ArrayStart(__index, __offset) => match __index {
+                            #(#array_start_arms)*
+                            _ => return EncodeAction::Done,
+                        },
+                        #state_ident::ArrayNext(__index, __offset) => match __index {
+                            #(#array_next_arms)*
+                            _ => return EncodeAction::Done,
+                        },
                         #state_ident::Done => return EncodeAction::Done,
                     }
                 }
@@ -543,6 +586,10 @@ fn expand_struct_encode_(
                     },
                     #state_ident::VecChild(__index, _) => match __index {
                         #(#vec_child_ack_arms)*
+                        _ => {}
+                    },
+                    #state_ident::ArrayBegin(__index) => match __index {
+                        #(#array_begin_ack_arms)*
                         _ => {}
                     },
                     _ => {}
@@ -619,6 +666,26 @@ fn build_encode_field_arm_(field: &FieldSchema, state_ident: Ident) -> TokenStre
                 }
             }
         }
+        WireShape::ArrayLeaf { .. } => {
+            quote! {
+                #index => {
+                    self.state_ = #state_ident::ArrayBegin(#index);
+                    EncodeAction::WriteFieldBegin {
+                        field: #field_ref,
+                        key_width: __tag_width,
+                    }
+                }
+            }
+        }
+        WireShape::SliceLeaf { .. } => quote! {
+            #index => {
+                self.state_ = #state_ident::FieldBegin(#index);
+                EncodeAction::WriteFieldBegin {
+                    field: #field_ref,
+                    key_width: __tag_width,
+                }
+            }
+        },
         WireShape::UserType => {
             if field.presence == Presence::Optional {
                 let field_ident = &field.ident;
@@ -663,7 +730,8 @@ fn build_encode_field_arm_(field: &FieldSchema, state_ident: Ident) -> TokenStre
 fn field_kind_tokens_(field: &FieldSchema) -> TokenStream2 {
     match field.wire {
         WireShape::Leaf(kind) => kind.token_kind(),
-        WireShape::VecLeaf { kind, .. } => kind.token_kind(),
+        WireShape::VecLeaf { kind, .. } | WireShape::SliceLeaf { kind } => kind.token_kind(),
+        WireShape::ArrayLeaf { kind, .. } => kind.token_kind(),
         WireShape::UserType | WireShape::VecUser { .. } => {
             quote!(::abs_denco::message::TokenKind::Unit)
         }
@@ -712,12 +780,18 @@ fn leaf_payload_from_ref_(kind: LeafKind, reference: TokenStream2) -> TokenStrea
 /// 生成 `FieldBegin` 状态的动作：序列写 `WriteSeqBegin`，Optional 容器 None
 /// 在 `OptionRepr::Null` 下写 `WriteValue{Null}`。
 fn build_encode_seq_begin_arm_(field: &FieldSchema, state_ident: Ident) -> Option<TokenStream2> {
-    let WireShape::VecLeaf { kind, .. } = field.wire else {
-        return None;
+    let (kind, elem_optional) = match field.wire {
+        WireShape::VecLeaf {
+            kind,
+            elem_optional,
+        } => (kind, elem_optional),
+        WireShape::SliceLeaf { kind } => (kind, false),
+        _ => return None,
     };
     let index = field.index;
     let field_ident = &field.ident;
     let kind_tokens = kind.token_kind();
+    let _ = elem_optional;
     let body = if field.presence == Presence::Optional {
         quote! {
             match __value.#field_ident.as_ref() {
@@ -805,7 +879,10 @@ fn build_encode_seq_elem_arm_(field: &FieldSchema, state_ident: Ident) -> Option
 
 /// 生成 `FieldEnd` 状态的动作：写 `WriteFieldEnd` 并推进到下一个字段。
 fn build_encode_field_end_arm_(field: &FieldSchema, state_ident: Ident) -> Option<TokenStream2> {
-    if !matches!(field.wire, WireShape::VecLeaf { .. }) {
+    if !matches!(
+        field.wire,
+        WireShape::VecLeaf { .. } | WireShape::SliceLeaf { .. }
+    ) {
         return None;
     }
     let index = field.index;
@@ -933,6 +1010,12 @@ fn enum_children_(enum_schema: &EnumSchema) -> Result<Vec<EnumChild>> {
                         "denco derive 暂不支持 enum newtype payload 为 Vec<用户类型>（P2c 后续）",
                     ));
                 }
+                WireShape::ArrayLeaf { .. } | WireShape::SliceLeaf { .. } => {
+                    return Err(Error::new_spanned(
+                        &element.ty,
+                        "denco derive 暂不支持 enum payload 为数组/切片（P2c 后续）",
+                    ));
+                }
                 WireShape::Leaf(_) | WireShape::VecLeaf { .. } => {}
             },
             VariantShape::Tuple(elements) => {
@@ -947,16 +1030,24 @@ fn enum_children_(enum_schema: &EnumSchema) -> Result<Vec<EnumChild>> {
                                 "denco derive 暂不支持 tuple variant 元素为 Vec<用户类型>",
                             ));
                         }
-                        WireShape::Leaf(_) | WireShape::VecLeaf { .. } => {}
+                        WireShape::Leaf(_)
+                        | WireShape::VecLeaf { .. }
+                        | WireShape::ArrayLeaf { .. }
+                        | WireShape::SliceLeaf { .. } => {}
                     }
                 }
             }
             VariantShape::Struct(struct_schema) => {
                 for field in &struct_schema.fields {
-                    if matches!(field.wire, WireShape::VecUser { .. }) {
+                    if matches!(
+                        field.wire,
+                        WireShape::VecUser { .. }
+                            | WireShape::ArrayLeaf { .. }
+                            | WireShape::SliceLeaf { .. }
+                    ) {
                         return Err(Error::new_spanned(
                             &field.ty,
-                            "denco derive 暂不支持 struct variant 字段为 Vec<用户类型>（P2c 后续）",
+                            "denco derive 暂不支持 struct variant 字段为序列容器（P2c 后续）",
                         ));
                     }
                     if field.wire == WireShape::UserType && field.presence != Presence::Skipped {
@@ -1135,6 +1226,12 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         "denco derive 暂不支持 enum newtype payload 为 Vec<用户类型>（P2c 后续）",
                     ));
                 }
+                WireShape::ArrayLeaf { .. } | WireShape::SliceLeaf { .. } => {
+                    return Err(Error::new_spanned(
+                        &element.ty,
+                        "denco derive 暂不支持 enum payload 为数组/切片（P2c 后续）",
+                    ));
+                }
                 WireShape::UserType => {
                     let context = EnumChildContext::Newtype(variant_index);
                     let slot = child_slot_for(context).expect("嵌套子槽必须存在");
@@ -1201,10 +1298,13 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 }
                             });
                         }
-                        WireShape::VecLeaf { .. } | WireShape::VecUser { .. } => {
+                        WireShape::VecLeaf { .. }
+                        | WireShape::VecUser { .. }
+                        | WireShape::ArrayLeaf { .. }
+                        | WireShape::SliceLeaf { .. } => {
                             return Err(Error::new_spanned(
                                 &element.ty,
-                                "denco derive 暂不支持 tuple variant 元素为 Vec",
+                                "denco derive 暂不支持 tuple variant 元素为容器类型",
                             ));
                         }
                         WireShape::UserType => {
@@ -1321,6 +1421,12 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             return Err(Error::new_spanned(
                                 &field.ty,
                                 "denco derive 暂不支持 struct variant 字段为 Vec<用户类型>（P2c 后续）",
+                            ));
+                        }
+                        WireShape::ArrayLeaf { .. } | WireShape::SliceLeaf { .. } => {
+                            return Err(Error::new_spanned(
+                                &field.ty,
+                                "denco derive 暂不支持 struct variant 字段为数组/切片（P2c 后续）",
                             ));
                         }
                         WireShape::Leaf(kind) => {
@@ -2004,6 +2110,115 @@ fn build_vec_child_ack_arms_(vec_children: &[StructVecChild]) -> Vec<TokenStream
                 #field_index => {
                     if let ::core::option::Option::Some(__child) = self.#slot.as_mut() {
                         __child.ack(__ack);
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
+/// 数组字段的 `ArrayBegin` 状态（防御：正常由 ack 转 `ArraySeq`）。
+fn build_array_begin_arms_encode_(
+    arrays: &[(usize, Ident, usize, LeafKind)],
+    state_ident: &Ident,
+) -> Vec<TokenStream2> {
+    arrays
+        .iter()
+        .map(|(field_index, _field_ident, _len, _kind)| {
+            quote! {
+                #field_index => {
+                    self.state_ = #state_ident::ArraySeq(#field_index);
+                    continue;
+                }
+            }
+        })
+        .collect()
+}
+
+/// 数组字段的 `ArraySeq` 状态：写 `WriteSeqBegin`。
+fn build_array_seq_arms_encode_(
+    arrays: &[(usize, Ident, usize, LeafKind)],
+    state_ident: &Ident,
+) -> Vec<TokenStream2> {
+    arrays
+        .iter()
+        .map(|(field_index, _field_ident, len, _kind)| {
+            quote! {
+                #field_index => {
+                    self.state_ = #state_ident::ArrayStart(#field_index, 0usize);
+                    return ::abs_denco::message::EncodeAction::WriteSeqBegin { count: #len };
+                }
+            }
+        })
+        .collect()
+}
+
+/// 数组字段的 `ArrayStart` 状态：写当前元素或收尾。
+fn build_array_start_arms_encode_(
+    arrays: &[(usize, Ident, usize, LeafKind)],
+    state_ident: &Ident,
+) -> Vec<TokenStream2> {
+    arrays
+        .iter()
+        .map(|(field_index, field_ident, len, kind)| {
+            let kind_tokens = kind.token_kind();
+            let value_expr = if *kind == LeafKind::Unit {
+                quote! { ::abs_denco::message::ValueRef::Null }
+            } else {
+                leaf_payload_from_ref_(*kind, quote! { (&__value.#field_ident[__offset]) })
+            };
+            quote! {
+                #field_index => {
+                    if __offset < #len {
+                        let __value_ref = #value_expr;
+                        self.state_ = #state_ident::ArrayNext(#field_index, __offset + 1usize);
+                        return ::abs_denco::message::EncodeAction::WriteValue {
+                            kind: #kind_tokens,
+                            value: __value_ref,
+                        };
+                    }
+                    self.state_ = #state_ident::FieldEnd(#field_index);
+                    return ::abs_denco::message::EncodeAction::WriteSeqEnd;
+                }
+            }
+        })
+        .collect()
+}
+
+/// 数组字段的 `ArrayNext` 状态：继续下一个元素或收尾。
+fn build_array_next_arms_encode_(
+    arrays: &[(usize, Ident, usize, LeafKind)],
+    state_ident: &Ident,
+) -> Vec<TokenStream2> {
+    arrays
+        .iter()
+        .map(|(field_index, _field_ident, len, _kind)| {
+            quote! {
+                #field_index => {
+                    if __offset < #len {
+                        self.state_ = #state_ident::ArrayStart(#field_index, __offset);
+                        continue;
+                    }
+                    self.state_ = #state_ident::FieldEnd(#field_index);
+                    return ::abs_denco::message::EncodeAction::WriteSeqEnd;
+                }
+            }
+        })
+        .collect()
+}
+
+/// 数组字段的 ack：`FieldBegin` 完成后进入 `ArraySeq`。
+fn build_array_begin_ack_arms_encode_(
+    arrays: &[(usize, Ident, usize, LeafKind)],
+    state_ident: &Ident,
+) -> Vec<TokenStream2> {
+    arrays
+        .iter()
+        .map(|(field_index, _field_ident, _len, _kind)| {
+            quote! {
+                #field_index => {
+                    if matches!(__ack, ::abs_denco::message::EncodeAck::FieldBegin) {
+                        self.state_ = #state_ident::ArraySeq(#field_index);
                     }
                 }
             }

@@ -1318,3 +1318,80 @@ fn derive_vec_user_type_() {
     let decoded = decode_1byte_::<_, VecHolder>(decoder, &bytes).expect("解码不应失败");
     assert_eq!(decoded, value);
 }
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// P2：定长数组 [T; N]
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 含定长数组字段的派生结构体。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct Arrays {
+    head: u64,
+    bytes: [u8; 3],
+    nums: [u64; 2],
+    empty: [u64; 0],
+    tail: bool,
+}
+
+/// 验证 `[T; N]` 字段的定长数组 wire 与往返（含 N = 0）。
+/// Verify fixed-size array fields round-trip, including N = 0.
+///
+/// - 目标 / Goal：数组按定长 arity 编解码；解码要求 MP count 恰为 N；`[T; 0]`
+///   写成空数组。
+///   / Arrays are encoded/decoded with fixed arity; MP count must equal N;
+///   `[T; 0]` is an empty array.
+/// - 手段 / Method：JSON/MP 编码 `Arrays` 后 1 字节窗口解码，并断言 JSON 文本。
+///   / Encode `Arrays` as JSON/MP, decode with 1-byte windows, assert JSON text.
+/// - 判定 / Criteria：JSON 文本一致；两种格式解码结果等于原值。
+///   / JSON text matches; both decodes return the value.
+#[test]
+fn derive_array_fields_() {
+    let value = Arrays {
+        head: 1u64,
+        bytes: [1u8, 2u8, 3u8],
+        nums: [7u64, 8u64],
+        empty: [],
+        tail: true,
+    };
+    let json = json_config_();
+    let bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, Arrays>(&mut encoder)
+    };
+    assert_eq!(
+        bytes.as_slice(),
+        br#"{"head":1,"bytes":[1,2,3],"nums":[7,8],"empty":[],"tail":true}"#
+    );
+    let parser = Arrays::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, Arrays>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+
+    let mp = mp_map_tag_config_();
+    let mp_bytes = {
+        let generator = value.denco_encoder(&mp.message);
+        let mut encoder = MpEncoder::new(generator, mp);
+        encode_1byte_::<_, Arrays>(&mut encoder)
+    };
+    let parser = Arrays::denco_decoder(&mp.message);
+    let decoder = MpDecoder::new(parser, mp);
+    let decoded = decode_1byte_::<_, Arrays>(decoder, &mp_bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+
+    // 数组长度不符（MP count 与 N 不同）报 CountMismatch。
+    let mut wrong = mp_bytes.clone();
+    // 找到 bytes 字段的数组头 `0x93` 改为 `0x92`（第一个 0x93 即 bytes 的 fixarray(3)）。
+    let position = wrong
+        .iter()
+        .position(|byte| *byte == 0x93u8)
+        .expect("wire 中应存在 fixarray(3)");
+    wrong[position] = 0x92u8;
+    let parser = Arrays::denco_decoder(&mp.message);
+    let decoder = MpDecoder::new(parser, mp);
+    let error = decode_1byte_::<_, Arrays>(decoder, &wrong).expect_err("数组长度不符必须失败");
+    assert_eq!(
+        error.kind(),
+        mp_denco::message::MpMessageDecodeKind::Message(TrMessageError::CountMismatch)
+    );
+}
