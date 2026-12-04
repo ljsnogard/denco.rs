@@ -36,8 +36,8 @@ use abs_denco::{
     de::{DecodeMachineStatus, TrDecodeError, TrDecodeMachine},
     en::{EncodeMachineStatus, TrEncodeError, TrEncodeMachine},
     message::{
-        DecodeAction, EncodeAck, EncodeAction, OptionRepr, TagWidth, TokenEvent, TokenKind,
-        TrMessageDecoder, TrMessageEncoder, TrMessageError, ValueRef,
+        DecodeAction, ElemKind, EncodeAck, EncodeAction, OptionRepr, TagWidth, TokenEvent,
+        TokenKind, TrMessageDecoder, TrMessageEncoder, TrMessageError, ValueRef,
     },
 };
 use json_denco::{
@@ -339,7 +339,7 @@ impl TrMessageDecoder for OptionalElemsParser {
     fn on_event(&mut self, event: TokenEvent<'_>) -> Result<DecodeAction, TrMessageError> {
         match event {
             TokenEvent::SeqBegin { .. } => Ok(DecodeAction::NeedElemOrEnd {
-                kind: self.kind_,
+                elem: ElemKind::Value(self.kind_),
                 allow_null: true,
             }),
             TokenEvent::Value { kind, value } if kind == self.kind_ => {
@@ -352,7 +352,7 @@ impl TrMessageDecoder for OptionalElemsParser {
                     }
                 }
                 Ok(DecodeAction::NeedElemOrEnd {
-                    kind: self.kind_,
+                    elem: ElemKind::Value(self.kind_),
                     allow_null: true,
                 })
             }

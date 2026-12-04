@@ -677,7 +677,7 @@ fn build_seq_begin_arms_(
                 #alloc
                 self.state_ = #state_ident::SeqElem(#field_index);
                 ::core::result::Result::Ok(DecodeAction::NeedElemOrEnd {
-                    kind: #kind_tokens,
+                    elem: ::abs_denco::message::ElemKind::Value(#kind_tokens),
                     allow_null: #elem_optional,
                 })
             }
@@ -797,7 +797,7 @@ fn build_seq_value_arms_(
                     }
                 }
                 ::core::result::Result::Ok(DecodeAction::NeedElemOrEnd {
-                    kind: #kind_tokens,
+                    elem: ::abs_denco::message::ElemKind::Value(#kind_tokens),
                     allow_null: #elem_optional,
                 })
             }
@@ -1100,7 +1100,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 );
                                 self.state_ = #state_ident::PayloadSeqElem(#variant_index);
                                 ::core::result::Result::Ok(DecodeAction::NeedElemOrEnd {
-                                    kind: #kind_tokens,
+                                    elem: ::abs_denco::message::ElemKind::Value(#kind_tokens),
                                     allow_null: #elem_optional,
                                 })
                             }
@@ -1121,7 +1121,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                     }
                                 }
                                 ::core::result::Result::Ok(DecodeAction::NeedElemOrEnd {
-                                    kind: #kind_tokens,
+                                    elem: ::abs_denco::message::ElemKind::Value(#kind_tokens),
                                     allow_null: #elem_optional,
                                 })
                             }
@@ -1496,7 +1496,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                         #field_index,
                                     );
                                     ::core::result::Result::Ok(DecodeAction::NeedElemOrEnd {
-                                        kind: #kind_tokens,
+                                        elem: ::abs_denco::message::ElemKind::Value(#kind_tokens),
                                         allow_null: #elem_optional,
                                     })
                                 }
@@ -1542,7 +1542,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                         }
                                     }
                                     ::core::result::Result::Ok(DecodeAction::NeedElemOrEnd {
-                                        kind: #kind_tokens,
+                                        elem: ::abs_denco::message::ElemKind::Value(#kind_tokens),
                                         allow_null: #elem_optional,
                                     })
                                 }

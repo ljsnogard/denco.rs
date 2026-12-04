@@ -18,7 +18,10 @@
 //! - 容器型 `Option<struct>` / `Option<seq>`：发 [`TokenEvent::Null`]（无 kind）。
 //!   token 层在 [`DecodeAction::NeedStructBeginOrNull`] /
 //!   [`DecodeAction::NeedSeqBeginOrNull`] 下探测到格式显式 null 时发出，否则按
-//!   普通 begin 动作继续。
+//!   普通 begin 动作继续；
+//! - 序列元素位置的容器 null（`Vec<Option<Inner>>`）：由
+//!   [`DecodeAction::NeedElemOrEnd`] 的 `allow_null` + [`ElemKind`] 决定，也发
+//!   [`TokenEvent::Null`]（与字段位置容器 Option 一致）。
 //!
 //! # 封闭枚举
 //!
@@ -41,6 +44,6 @@ pub use decoder_::TrMessageDecoder;
 pub use encoder_::TrMessageEncoder;
 pub use error_::TrMessageError;
 pub use primitives_::{
-    DecodeAction, EncodeAck, EncodeAction, FieldKey, FieldRef, TagWidth, TokenEvent, TokenKind,
-    ValueRef,
+    DecodeAction, ElemKind, EncodeAck, EncodeAction, FieldKey, FieldRef, TagWidth, TokenEvent,
+    TokenKind, ValueRef,
 };

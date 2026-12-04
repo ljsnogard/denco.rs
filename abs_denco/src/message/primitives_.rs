@@ -227,6 +227,28 @@ pub enum TokenEvent<'k> {
     Null,
 }
 
+/// 未知长度序列的元素形态。
+///
+/// [`DecodeAction::NeedElemOrEnd`] 用它表达「元素位置下一个 token 是什么」：
+/// leaf 值、嵌套 struct 头、嵌套 array/union 头。元素形状由 parser 从子机
+/// `start()` 得到（token 层不感知 schema）。
+///
+/// 公共枚举封闭：新增变体视为 breaking（derive 生成物可以穷尽 `match`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ElemKind {
+    /// leaf 元素：token 层直接解码该标量。
+    Value(TokenKind),
+    /// 嵌套 struct：token 层按 layout 读 map/array 头，push Struct 帧并发出
+    /// [`TokenEvent::StructBegin`]。
+    Struct {
+        /// struct 字段 key 的固定宽度。
+        key_width: TagWidth,
+    },
+    /// 嵌套序列 / enum union：token 层读 array 头，push Seq 帧并发出
+    /// [`TokenEvent::SeqBegin`]。
+    Seq,
+}
+
 /// 复合层 → 字节层：下一步读什么。
 ///
 /// 公共枚举封闭：新增变体视为 breaking（derive 生成物可以穷尽 `match`）。
@@ -273,15 +295,19 @@ pub enum DecodeAction {
     /// 未知长度序列的元素位置：下一 token 可能是元素、显式 null（当
     /// `allow_null == true` 时），也可能是序列结束。
     ///
-    /// `kind` 是元素 leaf 的语义种类（当前子集 `Vec<T>` 的 `T` 限定为
-    /// u64 / str / [u8]）。`allow_null` 用于 `Vec<Option<T>>`：为 `true` 时
-    /// 元素位置额外接受格式显式 null，并发出
-    /// `Value { kind, value: ValueRef::Null }`（与字段位置 leaf `Option<T>`
-    /// 的 null 表示一致）；为 `false` 时保持旧语义（只接受正常元素或 SeqEnd）。
+    /// `elem` 描述元素形态（leaf / 嵌套 struct / 嵌套 seq）；结束判定与元素
+    /// 形态无关（MP 由 Seq 帧 `entries >= count` 合成，JSON peek `]`/`,`）。
+    ///
+    /// `allow_null` 的 null 事件按 `elem` 分流（用于 `Vec<Option<T>>` /
+    /// `Vec<Option<Inner>>`）：
+    /// - `ElemKind::Value(kind)`：发 `Value { kind, value: ValueRef::Null }`
+    ///   （与字段位置 leaf `Option<T>` 一致）；
+    /// - `ElemKind::Struct` / `ElemKind::Seq`：发 [`TokenEvent::Null`]
+    ///   （与字段位置容器型 Option 一致，无 kind）。
     NeedElemOrEnd {
-        /// 元素 leaf 的语义种类。
-        kind: TokenKind,
-        /// 元素位置是否接受显式 null（`Vec<Option<T>>`）。
+        /// 元素形态。
+        elem: ElemKind,
+        /// 元素位置是否接受显式 null。
         allow_null: bool,
     },
     /// 读一个已知种类的叶子值。

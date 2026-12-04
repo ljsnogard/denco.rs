@@ -23,8 +23,8 @@ use alloc::{alloc::Global, vec::Vec};
 use abs_denco::{
     de::{DecodeMachineStatus, TrDecodeError, TrDecodeMachine, TrDecoder},
     message::{
-        DecodeAction, FieldKey, OptionRepr, TagWidth, TokenEvent, TokenKind, TrMessageDecoder,
-        TrMessageError, ValueRef,
+        DecodeAction, ElemKind, FieldKey, OptionRepr, TagWidth, TokenEvent, TokenKind,
+        TrMessageDecoder, TrMessageError, ValueRef,
     },
 };
 use abs_str::String;
@@ -1166,7 +1166,7 @@ fn feed_impl_<P: TrMessageDecoder>(
                     }
                 }
             }
-            DecodeAction::NeedElemOrEnd { kind, allow_null } => {
+            DecodeAction::NeedElemOrEnd { elem, allow_null } => {
                 // MP 有 count 头：Seq 帧 entries < count 时读元素，用尽时合成 SeqEnd。
                 let (count, entries) = match state_.stack_.last() {
                     Some(ContainerFrame::Seq { count_, entries_ }) => (*count_, *entries_),
@@ -1197,16 +1197,18 @@ fn feed_impl_<P: TrMessageDecoder>(
                         return Err(message_error_(state_, TrMessageError::CountMismatch, read));
                     }
                     emit_(parser_, state_, TokenEvent::SeqEnd, read)?;
-                } else if allow_null {
-                    // `Vec<Option<T>>`：元素位置可接受显式 null，null 事件仍是
-                    // `Value { kind, value: Null }`（与字段位置 leaf Option 一致）。
-                    let Some(&tag) = rx.get(read) else {
-                        return Ok(progress_(state_, read, 1usize));
-                    };
-                    if tag == 0xc0u8 {
-                        read += 1usize;
-                        consume_element_(state_);
-                        emit_(
+                    continue;
+                }
+                let Some(&tag) = rx.get(read) else {
+                    return Ok(progress_(state_, read, 1usize));
+                };
+                if allow_null && tag == 0xc0u8 {
+                    // 元素位置显式 null：leaf 发 `Value{kind,Null}`，容器发
+                    // `TokenEvent::Null`（与字段位置容器 Option 一致）。
+                    read += 1usize;
+                    consume_element_(state_);
+                    match elem {
+                        ElemKind::Value(kind) => emit_(
                             parser_,
                             state_,
                             TokenEvent::Value {
@@ -1214,35 +1216,119 @@ fn feed_impl_<P: TrMessageDecoder>(
                                 value: ValueRef::Null,
                             },
                             read,
-                        )?;
-                    } else {
-                        start_leaf_(state_, kind, read)?;
+                        )?,
+                        ElemKind::Struct { .. } | ElemKind::Seq => {
+                            emit_(parser_, state_, TokenEvent::Null, read)?;
+                        }
                     }
-                } else if kind == TokenKind::Unit {
-                    // `Vec<Unit>` 不在当前子集；防御路径与 NeedValue{Unit} 相同。
-                    let Some(&tag) = rx.get(read) else {
-                        return Ok(progress_(state_, read, 1usize));
-                    };
-                    if tag != 0xc0u8 {
-                        return Err(synthetic_token_error_(
+                    continue;
+                }
+                match elem {
+                    ElemKind::Value(TokenKind::Unit) => {
+                        // `Vec<Unit>` 不在当前子集；防御路径与 `NeedValue{Unit}`
+                        // 相同。
+                        if tag != 0xc0u8 {
+                            return Err(synthetic_token_error_(
+                                state_,
+                                MpDecodeKind::InvalidTag,
+                                read,
+                            ));
+                        }
+                        read += 1usize;
+                        consume_element_(state_);
+                        emit_(
+                            parser_,
                             state_,
-                            MpDecodeKind::InvalidTag,
+                            TokenEvent::Value {
+                                kind: TokenKind::Unit,
+                                value: ValueRef::Null,
+                            },
                             read,
-                        ));
+                        )?;
                     }
-                    read += 1usize;
-                    consume_element_(state_);
-                    emit_(
-                        parser_,
-                        state_,
-                        TokenEvent::Value {
-                            kind: TokenKind::Unit,
-                            value: ValueRef::Null,
-                        },
-                        read,
-                    )?;
-                } else {
-                    start_leaf_(state_, kind, read)?;
+                    ElemKind::Value(kind) => start_leaf_(state_, kind, read)?,
+                    ElemKind::Struct { key_width } => {
+                        let container_kind = match config_.layout {
+                            MpStructLayout::MapTag | MpStructLayout::MapName => ContainerKind::Map,
+                            MpStructLayout::Array => ContainerKind::Array,
+                        };
+                        let mut decoder = match state_.active_header_.take() {
+                            Some(decoder) => decoder,
+                            None => ContainerHeaderDec::new_(container_kind),
+                        };
+                        match decoder.feed_(&rx[read..]) {
+                            Ok(HeaderStatus::Progress {
+                                read_: header_read,
+                                needed_: needed,
+                            }) => {
+                                state_.active_header_ = Some(decoder);
+                                read += header_read;
+                                return Ok(progress_(state_, read, needed));
+                            }
+                            Ok(HeaderStatus::Done {
+                                read_: header_read,
+                                count_: inner_count,
+                            }) => {
+                                read += header_read;
+                                consume_element_(state_);
+                                state_.stack_.push(ContainerFrame::Struct {
+                                    count_: inner_count,
+                                    entries_: 0usize,
+                                    layout_: config_.layout,
+                                    key_width_: key_width,
+                                });
+                                emit_(
+                                    parser_,
+                                    state_,
+                                    TokenEvent::StructBegin {
+                                        count: Some(inner_count),
+                                    },
+                                    read,
+                                )?;
+                            }
+                            Err(error) => {
+                                return Err(token_error_(state_, error, read));
+                            }
+                        }
+                    }
+                    ElemKind::Seq => {
+                        let mut decoder = match state_.active_header_.take() {
+                            Some(decoder) => decoder,
+                            None => ContainerHeaderDec::new_(ContainerKind::Array),
+                        };
+                        match decoder.feed_(&rx[read..]) {
+                            Ok(HeaderStatus::Progress {
+                                read_: header_read,
+                                needed_: needed,
+                            }) => {
+                                state_.active_header_ = Some(decoder);
+                                read += header_read;
+                                return Ok(progress_(state_, read, needed));
+                            }
+                            Ok(HeaderStatus::Done {
+                                read_: header_read,
+                                count_: inner_count,
+                            }) => {
+                                read += header_read;
+                                consume_element_(state_);
+                                state_.stack_.push(ContainerFrame::Seq {
+                                    count_: inner_count,
+                                    entries_: 0usize,
+                                });
+                                emit_(
+                                    parser_,
+                                    state_,
+                                    TokenEvent::SeqBegin {
+                                        count: Some(inner_count),
+                                    },
+                                    read,
+                                )?;
+                            }
+                            Err(error) => {
+                                return Err(token_error_(state_, error, read));
+                            }
+                        }
+                    }
                 }
             }
             DecodeAction::NeedValue { kind } => {

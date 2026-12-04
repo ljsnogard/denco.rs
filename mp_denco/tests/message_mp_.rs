@@ -33,8 +33,8 @@ use abs_denco::{
     de::{DecodeMachineStatus, TrDecodeError, TrDecodeMachine, TrDecoder},
     en::{EncodeMachineStatus, TrEncodeError, TrEncodeMachine, TrEncoder},
     message::{
-        DecodeAction, DuplicatePolicy, EncodeAck, EncodeAction, FieldKey, FieldRef, MessageConfig,
-        OptionRepr, OrderPolicy, TagWidth, TokenEvent, TokenKind, TrMessageDecoder,
+        DecodeAction, DuplicatePolicy, ElemKind, EncodeAck, EncodeAction, FieldKey, FieldRef,
+        MessageConfig, OptionRepr, OrderPolicy, TagWidth, TokenEvent, TokenKind, TrMessageDecoder,
         TrMessageEncoder, TrMessageError, UnknownPolicy, ValueRef,
     },
 };
@@ -492,7 +492,7 @@ impl TrMessageDecoder for MessageParser {
                 // 未知长度语义：parser 不记录 count/left，只表达「元素 or 结束」。
                 self.state_ = MessageDecodeState::TagsElem;
                 Ok(DecodeAction::NeedElemOrEnd {
-                    kind: TokenKind::String,
+                    elem: ElemKind::Value(TokenKind::String),
                     allow_null: false,
                 })
             }
@@ -505,7 +505,7 @@ impl TrMessageDecoder for MessageParser {
             ) => {
                 self.tags_.push(AbsString::from_str_in(text, Global));
                 Ok(DecodeAction::NeedElemOrEnd {
-                    kind: TokenKind::String,
+                    elem: ElemKind::Value(TokenKind::String),
                     allow_null: false,
                 })
             }
@@ -3545,7 +3545,7 @@ impl TrMessageDecoder for ContainerMsgParser {
                 self.state_ = ContainerMsgDecodeState::NumsActive;
                 self.nums_ = Some(Vec::new());
                 Ok(DecodeAction::NeedElemOrEnd {
-                    kind: TokenKind::U64,
+                    elem: ElemKind::Value(TokenKind::U64),
                     allow_null: false,
                 })
             }
@@ -3560,7 +3560,7 @@ impl TrMessageDecoder for ContainerMsgParser {
                     nums.push(value);
                 }
                 Ok(DecodeAction::NeedElemOrEnd {
-                    kind: TokenKind::U64,
+                    elem: ElemKind::Value(TokenKind::U64),
                     allow_null: false,
                 })
             }
@@ -4140,7 +4140,7 @@ impl TrMessageDecoder for OptElemsParser {
             (OptElemsDecodeState::NumsBegin, TokenEvent::SeqBegin { .. }) => {
                 self.state_ = OptElemsDecodeState::NumsElem;
                 Ok(DecodeAction::NeedElemOrEnd {
-                    kind: TokenKind::U64,
+                    elem: ElemKind::Value(TokenKind::U64),
                     allow_null: true,
                 })
             }
@@ -4153,7 +4153,7 @@ impl TrMessageDecoder for OptElemsParser {
             ) => {
                 self.nums_.push(Some(value));
                 Ok(DecodeAction::NeedElemOrEnd {
-                    kind: TokenKind::U64,
+                    elem: ElemKind::Value(TokenKind::U64),
                     allow_null: true,
                 })
             }
@@ -4166,7 +4166,7 @@ impl TrMessageDecoder for OptElemsParser {
             ) => {
                 self.nums_.push(None);
                 Ok(DecodeAction::NeedElemOrEnd {
-                    kind: TokenKind::U64,
+                    elem: ElemKind::Value(TokenKind::U64),
                     allow_null: true,
                 })
             }
@@ -4174,7 +4174,7 @@ impl TrMessageDecoder for OptElemsParser {
             (OptElemsDecodeState::NamesBegin, TokenEvent::SeqBegin { .. }) => {
                 self.state_ = OptElemsDecodeState::NamesElem;
                 Ok(DecodeAction::NeedElemOrEnd {
-                    kind: TokenKind::String,
+                    elem: ElemKind::Value(TokenKind::String),
                     allow_null: true,
                 })
             }
@@ -4187,7 +4187,7 @@ impl TrMessageDecoder for OptElemsParser {
             ) => {
                 self.names_.push(Some(AbsString::from_str_in(text, Global)));
                 Ok(DecodeAction::NeedElemOrEnd {
-                    kind: TokenKind::String,
+                    elem: ElemKind::Value(TokenKind::String),
                     allow_null: true,
                 })
             }
@@ -4200,7 +4200,7 @@ impl TrMessageDecoder for OptElemsParser {
             ) => {
                 self.names_.push(None);
                 Ok(DecodeAction::NeedElemOrEnd {
-                    kind: TokenKind::String,
+                    elem: ElemKind::Value(TokenKind::String),
                     allow_null: true,
                 })
             }

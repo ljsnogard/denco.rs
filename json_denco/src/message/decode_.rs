@@ -26,7 +26,7 @@ use alloc::{alloc::Global, vec::Vec};
 use abs_denco::{
     de::{DecodeMachineStatus, TrDecodeError, TrDecodeMachine, TrDecoder},
     message::{
-        DecodeAction, FieldKey, OptionRepr, TokenEvent, TokenKind, TrMessageDecoder,
+        DecodeAction, ElemKind, FieldKey, OptionRepr, TokenEvent, TokenKind, TrMessageDecoder,
         TrMessageError, ValueRef,
     },
 };
@@ -730,6 +730,61 @@ fn close_seq_<P: TrMessageDecoder>(
     emit_(parser_, state_, TokenEvent::SeqEnd, read)
 }
 
+/// 启动一个序列元素：leaf / 嵌套 struct / 嵌套 seq / 显式 null。
+///
+/// `ElemKind` 的 null 语义与消息层约定一致：leaf Option 元素发
+/// `Value{kind,Null}`，容器 Option 元素发 `TokenEvent::Null`。
+fn start_seq_elem_<P: TrMessageDecoder>(
+    parser_: &mut P,
+    state_: &mut JsonDecodeState,
+    elem: ElemKind,
+    allow_null: bool,
+    rx: &[u8],
+    read: &mut usize,
+) -> Result<(), JsonMessageDecodeError> {
+    if allow_null && rx[*read] == b'n' {
+        match elem {
+            ElemKind::Value(kind) => start_null_(state_, kind),
+            ElemKind::Struct { .. } | ElemKind::Seq => start_container_null_(state_),
+        }
+        return Ok(());
+    }
+    match elem {
+        ElemKind::Value(kind) => start_leaf_(state_, kind, *read),
+        ElemKind::Struct { .. } => {
+            if rx[*read] != b'{' {
+                return Err(syntax_error_(state_, *read));
+            }
+            *read += 1usize;
+            consume_element_(state_);
+            state_.stack_.push(ContainerFrame::Struct {
+                entries_: 0usize,
+                comma_: CommaState::Start,
+            });
+            emit_(
+                parser_,
+                state_,
+                TokenEvent::StructBegin { count: None },
+                *read,
+            )?;
+            Ok(())
+        }
+        ElemKind::Seq => {
+            if rx[*read] != b'[' {
+                return Err(syntax_error_(state_, *read));
+            }
+            *read += 1usize;
+            consume_element_(state_);
+            state_.stack_.push(ContainerFrame::Seq {
+                entries_: 0usize,
+                comma_: CommaState::Start,
+            });
+            emit_(parser_, state_, TokenEvent::SeqBegin { count: None }, *read)?;
+            Ok(())
+        }
+    }
+}
+
 fn feed_impl_<P: TrMessageDecoder>(
     parser_: &mut P,
     state_: &mut JsonDecodeState,
@@ -1122,7 +1177,7 @@ fn feed_impl_<P: TrMessageDecoder>(
                     start_leaf_(state_, kind, read)?;
                 }
             }
-            DecodeAction::NeedElemOrEnd { kind, allow_null } => {
+            DecodeAction::NeedElemOrEnd { elem, allow_null } => {
                 if skip_ws_(rx, &mut read) {
                     return Ok(progress_(state_, read, 1usize));
                 }
@@ -1133,12 +1188,7 @@ fn feed_impl_<P: TrMessageDecoder>(
                             close_seq_(parser_, state_, read)?;
                         }
                         _ => {
-                            if allow_null && rx[read] == b'n' {
-                                // `Vec<Option<T>>`：元素位置接受跨 feed 的 `null`。
-                                start_null_(state_, kind);
-                            } else {
-                                start_leaf_(state_, kind, read)?;
-                            }
+                            start_seq_elem_(parser_, state_, elem, allow_null, rx, &mut read)?;
                         }
                     },
                     Some(CommaState::AfterValue) => match rx[read] {
@@ -1158,12 +1208,7 @@ fn feed_impl_<P: TrMessageDecoder>(
                             return Err(syntax_error_(state_, read));
                         }
                         _ => {
-                            if allow_null && rx[read] == b'n' {
-                                // `Vec<Option<T>>`：逗号之后的 null 元素。
-                                start_null_(state_, kind);
-                            } else {
-                                start_leaf_(state_, kind, read)?;
-                            }
+                            start_seq_elem_(parser_, state_, elem, allow_null, rx, &mut read)?;
                         }
                     },
                     None => {

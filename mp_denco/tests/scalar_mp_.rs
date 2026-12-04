@@ -30,8 +30,8 @@ use abs_denco::{
     de::{DecodeMachineStatus, TrDecodeError, TrDecodeMachine},
     en::{EncodeMachineStatus, TrEncodeError, TrEncodeMachine},
     message::{
-        DecodeAction, EncodeAck, EncodeAction, OptionRepr, TagWidth, TokenEvent, TokenKind,
-        TrMessageDecoder, TrMessageEncoder, TrMessageError, ValueRef,
+        DecodeAction, ElemKind, EncodeAck, EncodeAction, OptionRepr, TagWidth, TokenEvent,
+        TokenKind, TrMessageDecoder, TrMessageEncoder, TrMessageError, ValueRef,
     },
 };
 use mp_denco::{
@@ -255,7 +255,7 @@ impl SeqParser {
     /// 元素位置的动作。
     fn element_action_(&self) -> DecodeAction {
         DecodeAction::NeedElemOrEnd {
-            kind: self.kind_,
+            elem: ElemKind::Value(self.kind_),
             allow_null: self.allow_null_,
         }
     }
