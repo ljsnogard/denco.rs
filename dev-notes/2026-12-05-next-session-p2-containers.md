@@ -41,7 +41,15 @@
   wrapper、raw 机器、策略（order/unknown/duplicate/option_repr）、SkipValue 均
   沿用并已覆盖。
 
-## 2. 下一阶段：P2 — 通用容器与 allocator 投影
+## 2. 下一阶段：P2 — 通用容器与 allocator 投影（部分已落地）
+
+**已在本次会话落地**（提交见 §7）：`ElemKind` + MP/JSON 产品机、
+`Option<用户类型>`、`Vec<用户类型>` / `Vec<Option<用户类型>>`、
+`[T; N]` 定长数组（leaf 元素）、切片编码（`&[T]`/`&mut [T]`，leaf 元素，
+derive 允许生命周期泛型）。
+
+**仍待做**：Map 协议与 Map/Set 容器、`Box/Rc/Arc`/owned 切片容器、数组/切片
+的用户类型元素、`VecQueue` 等其余标准容器、allocator 泛型用户类型与 P3 arena。
 
 设计前置（需要先定，再动手）：
 

@@ -146,6 +146,9 @@ pub(crate) enum WireShape {
         /// 元素 kind。
         kind: LeafKind,
     },
+    /// `&[u8]` / `&mut [u8]`：编码为 Bytes（JSON 数字数组 / MP bin），与
+    /// `Vec<u8>` 的约定一致。只支持编码（解码属 P3）。
+    SliceBytes,
     /// 嵌套用户类型（子状态机由 derive 生成的 `denco_decoder`/`denco_encoder`
     /// 提供）。
     UserType,
@@ -247,6 +250,8 @@ pub(crate) enum TypeShape {
 pub(crate) struct TypeSchema {
     /// 用户类型名。
     pub ident: Ident,
+    /// 用户类型的生命周期参数（P2 起允许；类型/const 参数仍拒绝）。
+    pub lifetimes: Vec<zyn::syn::LifetimeParam>,
     /// 类型级 tag 宽度。
     pub tag_width: SchemaTagWidth,
     /// 解码入口方法名。
@@ -569,6 +574,12 @@ fn analyze_type_(ty: &Type) -> Result<AnalyzedType> {
         && let Type::Slice(slice) = &*reference.elem
     {
         {
+            if is_u8_(&slice.elem) {
+                return Ok(AnalyzedType {
+                    optional: false,
+                    wire: WireShape::SliceBytes,
+                });
+            }
             let element = analyze_type_(&slice.elem)?;
             if element.optional {
                 return Err(Error::new_spanned(
@@ -839,11 +850,17 @@ fn enum_schema_(
 
 /// 解析 `derive` 输入。
 pub(crate) fn parse_schema_(input: &DeriveInput) -> Result<TypeSchema> {
-    if !input.generics.params.is_empty() {
-        return Err(Error::new_spanned(
-            &input.generics,
-            "denco derive 暂不支持泛型、生命周期或 const 参数",
-        ));
+    let mut lifetimes: Vec<zyn::syn::LifetimeParam> = Vec::new();
+    for param in &input.generics.params {
+        match param {
+            zyn::syn::GenericParam::Lifetime(lifetime) => lifetimes.push(lifetime.clone()),
+            _ => {
+                return Err(Error::new_spanned(
+                    param,
+                    "denco derive 暂只支持生命周期泛型参数（类型/const 参数尚未支持）",
+                ));
+            }
+        }
     }
     let attrs = type_attrs_(&input.attrs)?;
     let shape = match &input.data {
@@ -868,6 +885,7 @@ pub(crate) fn parse_schema_(input: &DeriveInput) -> Result<TypeSchema> {
         .unwrap_or_else(|| Ident::new("denco_encoder", input.ident.span()));
     Ok(TypeSchema {
         ident: input.ident.clone(),
+        lifetimes,
         tag_width: attrs.tag_width,
         decoder_name,
         encoder_name,

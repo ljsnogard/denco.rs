@@ -187,9 +187,9 @@ pub enum DecodeAction {
 
 | 形态 | 方向 | 存储/所有权 | 阶段 |
 |---|---|---|---|
-| `[T; N]` | 编码 + 解码 | 栈上 owned，定长 arity；解码要求恰好 N 个元素，不做 allocator 分配（已实现 leaf 元素，见提交记录） | P2 |
-| `&'v [T]` | 编码 | 借用用户输入，无分配 | P2 |
-| `&'v mut [T]` | 编码 | 借用用户输入，无分配 | P2 |
+| `[T; N]` | 编码 + 解码 | 栈上 owned，定长 arity；解码要求恰好 N 个元素，不做 allocator 分配（leaf 元素已实现） | P2 已实现（leaf） |
+| `&'v [T]` | 编码 | 借用用户输入，无分配（derive 已允许生命周期泛型；leaf 元素已实现；`&[u8]` 映射 Bytes，与 `Vec<u8>` 一致） | P2 已实现（leaf） |
+| `&'v mut [T]` | 编码 | 借用用户输入，无分配（同上） | P2 已实现（leaf） |
 | `Box<[T], A>` / `Rc<[T], A>` / `Arc<[T], A>` | 编码 + 解码 | owned 切片容器，`A: Allocator + Default`（P2 假设）/ P3 上下文供给 | P2 |
 | `&'a [T]` | 解码 | 输入 span 零拷贝仅当元素可直接借用（`[u8]` 等）；一般情形由 decoder 的 arena 分配后借出（P3） | P3 |
 | `&'a mut [T]` | 解码 | placement / arena（P3） | P3 |

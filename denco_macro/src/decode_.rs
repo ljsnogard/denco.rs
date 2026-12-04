@@ -121,7 +121,7 @@ fn expand_struct_decode_(
     let vec_children = struct_vec_children_decode_(fields);
     for field in fields {
         match field.wire {
-            WireShape::SliceLeaf { .. } => {
+            WireShape::SliceLeaf { .. } | WireShape::SliceBytes => {
                 return Err(Error::new_spanned(
                     &field.ty,
                     "denco derive 暂不支持切片解码（&[T]/&mut [T] 属 P3 arena/借用输出；P2 可编码）",
@@ -818,7 +818,7 @@ fn build_field_dispatch_arms_(
                     ::core::result::Result::Ok(DecodeAction::NeedSeqBegin)
                 }
             },
-            WireShape::SliceLeaf { .. } => quote! {
+            WireShape::SliceLeaf { .. } | WireShape::SliceBytes => quote! {
                 #field_index => {
                     ::core::result::Result::Err(TrMessageError::UnexpectedToken)
                 }
@@ -1227,7 +1227,9 @@ fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> 
                         "denco derive 暂不支持 enum newtype payload 为 Vec<用户类型>（P2c 后续）",
                     ));
                 }
-                WireShape::ArrayLeaf { .. } | WireShape::SliceLeaf { .. } => {
+                WireShape::ArrayLeaf { .. }
+                | WireShape::SliceLeaf { .. }
+                | WireShape::SliceBytes => {
                     return Err(Error::new_spanned(
                         &element.ty,
                         "denco derive 暂不支持 enum payload 为数组/切片（P2c 后续）",
@@ -1250,7 +1252,8 @@ fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> 
                         WireShape::VecLeaf { .. }
                         | WireShape::VecUser { .. }
                         | WireShape::ArrayLeaf { .. }
-                        | WireShape::SliceLeaf { .. } => {
+                        | WireShape::SliceLeaf { .. }
+                        | WireShape::SliceBytes => {
                             return Err(Error::new_spanned(
                                 &element.ty,
                                 "denco derive 暂不支持 tuple variant 元素为容器类型",
@@ -1517,7 +1520,9 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             "denco derive 暂不支持 enum newtype payload 为 Vec<用户类型>（P2c 后续）",
                         ));
                     }
-                    WireShape::ArrayLeaf { .. } | WireShape::SliceLeaf { .. } => {
+                    WireShape::ArrayLeaf { .. }
+                    | WireShape::SliceLeaf { .. }
+                    | WireShape::SliceBytes => {
                         return Err(Error::new_spanned(
                             element_ty,
                             "denco derive 暂不支持 enum payload 为数组/切片（P2c 后续）",
@@ -1626,7 +1631,8 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         WireShape::VecLeaf { .. }
                         | WireShape::VecUser { .. }
                         | WireShape::ArrayLeaf { .. }
-                        | WireShape::SliceLeaf { .. } => quote! {
+                        | WireShape::SliceLeaf { .. }
+                        | WireShape::SliceBytes => quote! {
                             ::core::result::Result::Err(TrMessageError::UnexpectedToken)
                         },
                     }
@@ -1741,7 +1747,8 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         WireShape::VecLeaf { .. }
                         | WireShape::VecUser { .. }
                         | WireShape::ArrayLeaf { .. }
-                        | WireShape::SliceLeaf { .. } => {}
+                        | WireShape::SliceLeaf { .. }
+                        | WireShape::SliceBytes => {}
                     }
                 }
                 tuple_value_arms.push(quote! {
@@ -1944,7 +1951,9 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 "denco derive 暂不支持 struct variant 字段为 Vec<用户类型>（P2c 后续）",
                             ));
                         }
-                        WireShape::ArrayLeaf { .. } | WireShape::SliceLeaf { .. } => {
+                        WireShape::ArrayLeaf { .. }
+                        | WireShape::SliceLeaf { .. }
+                        | WireShape::SliceBytes => {
                             return Err(Error::new_spanned(
                                 &field.ty,
                                 "denco derive 暂不支持 struct variant 字段为数组/切片（P2c 后续）",
@@ -2755,6 +2764,12 @@ fn build_array_begin_arms_(
                     }
                     self.#slot =
                         ::core::array::from_fn(|_| ::core::option::Option::None);
+                    if #len == 0usize {
+                        self.state_ = #state_ident::ArrayEnd(#field_index);
+                        return ::core::result::Result::Ok(
+                            DecodeAction::NeedSeqEnd,
+                        );
+                    }
                     self.state_ = #state_ident::ArrayValue(#field_index, 0usize);
                     ::core::result::Result::Ok(DecodeAction::NeedValue {
                         kind: #kind_tokens,

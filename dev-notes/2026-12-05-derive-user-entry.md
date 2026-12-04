@@ -372,11 +372,12 @@ opaque 类型，父机无法命名，因此改为：
   struct 字段、enum newtype payload、tuple 元素、struct variant 字段为另一个
   已派生用户类型（嵌套深度不限，已测两层与跨模块）。
 - 支持（P2 起）：
+  - 用户类型允许**生命周期泛型参数**（仍拒绝类型/const 参数）；生成物把
+    生命周期转发到私有 parser/generator 与入口方法（RPIT 使用精确捕获）；
   - `[T; N]` 定长数组字段（元素为 leaf；`N` 须为整数字面量；解码要求 MP
     count 恰为 N，元素缺失按 `Default` 兜底但正常情况下必满）；
   - `&[T]` / `&mut [T]` 字段的**编码**（元素为 leaf，复用 Vec 的序列写出）；
-    解码属 P3 arena/借用输出；且 derive 目前仍拒绝生命周期泛型参数，因此
-    带切片字段的用户类型尚未可用（等 P3 的生命周期转发）。
+    解码属 P3 arena/借用输出。
   - `Option<用户类型>` 字段：父机在字段位置调用子机 `start()`，把返回的 begin
     动作改写为 `NeedStructBeginOrNull`/`NeedSeqBeginOrNull`；显式 null 解为
     `None`（容器位置 null 走 `TokenEvent::Null`），容器解为 `Some`；编码侧
@@ -385,6 +386,8 @@ opaque 类型，父机无法命名，因此改为：
   - `Vec<用户类型>` / `Vec<Option<用户类型>>`：P2c（ElemKind + 每元素子机，含
     元素位置容器 null）。
 - 暂不支持（编译期明确报错或文档化）：
+  - 切片解码（`&[T]` / `&mut [T]`）与数组/切片的用户类型元素；`Option<[T; N]>`；
+  - 类型/const 泛型参数（只允许生命周期参数）；
   - `Vec<用户类型>`（P2 `ElemKind`）；
   - tuple variant 元素为 `Vec`；
   - 泛型用户类型、tuple struct、union、字段数 > 64（seen 位图）。

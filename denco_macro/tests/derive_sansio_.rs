@@ -1395,3 +1395,53 @@ fn derive_array_fields_() {
         mp_denco::message::MpMessageDecodeKind::Message(TrMessageError::CountMismatch)
     );
 }
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// P2：切片编码（&[T] / &mut [T]）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 含切片字段的派生类型（只 derive Encode；切片解码属 P3）。
+#[derive(Debug, PartialEq, Encode)]
+struct SliceEnc<'a> {
+    data: &'a [u8],
+    n: u64,
+}
+
+/// 验证 `&[T]` 字段的编码（从借用输入直接写序列）。
+/// Verify encoding of `&[T]` fields from borrowed input.
+///
+/// - 目标 / Goal：切片编码复用序列写出（JSON 数组 / MP array），长度来自切片；
+///   不需要 allocator（借用输入）。
+///   / Slice encoding reuses sequence writing (JSON array / MP array); length
+///   comes from the slice and no allocator is needed.
+/// - 手段 / Method：用 JSON/MP encoder 1 字节窗口编码 `SliceEnc`。
+///   / Encode `SliceEnc` through JSON/MP encoders with 1-byte windows.
+/// - 判定 / Criteria：JSON 文本完全一致；MP 字节以 map 头开始且包含 bin/uint。
+///   / JSON text matches; MP bytes start with a map header and contain the value.
+#[test]
+fn derive_slice_encode_() {
+    let value = SliceEnc {
+        data: &[1u8, 2u8, 3u8],
+        n: 9u64,
+    };
+    let json = json_config_();
+    let bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, SliceEnc<'_>>(&mut encoder)
+    };
+    assert_eq!(bytes.as_slice(), br#"{"data":[1,2,3],"n":9}"#);
+    let mp = mp_map_tag_config_();
+    let mp_bytes = {
+        let generator = value.denco_encoder(&mp.message);
+        let mut encoder = MpEncoder::new(generator, mp);
+        encode_1byte_::<_, SliceEnc<'_>>(&mut encoder)
+    };
+    assert_eq!(mp_bytes.first(), Some(&0x82u8));
+    // data 是 `&[u8]`，映射 Bytes（MP bin8）：0xc4 0x03 01 02 03。
+    assert!(
+        mp_bytes
+            .windows(5usize)
+            .any(|window| window == [0xc4, 0x03, 0x01, 0x02, 0x03])
+    );
+}
