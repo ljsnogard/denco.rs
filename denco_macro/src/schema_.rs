@@ -206,6 +206,59 @@ impl SeqContainerKind {
     }
 }
 
+/// 自由 map 容器种类（运行时任意 key 的 map）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MapContainerKind {
+    /// `BTreeMap<K, V>`（默认 allocator；`BTreeMap<K, V, A>` 的自定义
+    /// allocator 仍是 nightly `btreemap_alloc`，留 P3）。
+    BTreeMap,
+}
+
+impl MapContainerKind {
+    /// 容器类型在生成物中的路径。
+    pub(crate) fn path_tokens_(self) -> TokenStream2 {
+        match self {
+            MapContainerKind::BTreeMap => quote! { ::abs_denco::allocator::BTreeMap },
+        }
+    }
+
+    /// 解码侧「构造空 map」表达式。
+    pub(crate) fn new_expr_(self) -> TokenStream2 {
+        let path = self.path_tokens_();
+        quote! { #path::new() }
+    }
+
+    /// 解码侧插入 entry 的语句。
+    pub(crate) fn insert_stmt_(
+        self,
+        recv: TokenStream2,
+        key: TokenStream2,
+        value: TokenStream2,
+    ) -> TokenStream2 {
+        match self {
+            MapContainerKind::BTreeMap => quote! { #recv.insert(#key, #value); },
+        }
+    }
+}
+
+/// 判断 leaf kind 是否可作为自由 map 的 key。
+pub(crate) fn is_map_key_kind_(kind: LeafKind) -> bool {
+    matches!(
+        kind,
+        LeafKind::String
+            | LeafKind::U8
+            | LeafKind::U16
+            | LeafKind::U32
+            | LeafKind::U64
+            | LeafKind::U128
+            | LeafKind::I8
+            | LeafKind::I16
+            | LeafKind::I32
+            | LeafKind::I64
+            | LeafKind::I128
+    )
+}
+
 /// owned 切片容器种类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OwnedSliceContainer {
@@ -276,6 +329,22 @@ pub(crate) enum WireShape {
     },
     /// 借入切片 `&[T]` / `&mut [T]`，元素是已派生用户类型（只支持编码）。
     SliceUser,
+    /// 自由 map，key 与 value 都是 leaf（`BTreeMap<K, V>` 的 leaf 组合）。
+    MapLeaf {
+        /// 容器种类。
+        container: MapContainerKind,
+        /// key 的叶子 kind（只允许 String 与整数 kind）。
+        key: LeafKind,
+        /// value 的叶子 kind。
+        value: LeafKind,
+    },
+    /// 自由 map，key 是 leaf、value 是已派生用户类型。
+    MapUser {
+        /// 容器种类。
+        container: MapContainerKind,
+        /// key 的叶子 kind（只允许 String 与整数 kind）。
+        key: LeafKind,
+    },
     /// 嵌套用户类型（子状态机由 derive 生成的 `denco_decoder`/`denco_encoder`
     /// 提供）。
     UserType,
@@ -940,6 +1009,51 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
             allocator,
         });
     }
+    // 自由 map 容器 `BTreeMap<K, V>`（P2 只支持默认 allocator；value 支持
+    // leaf 与已派生用户类型）。
+    if ident == "BTreeMap" {
+        let [key_ty, value_ty] = args.as_slice() else {
+            return Err(Error::new_spanned(
+                ty,
+                "denco derive 的 BTreeMap 需要恰好两个类型实参（K, V）；allocator 参数属 P3",
+            ));
+        };
+        let Some(key) = leaf_kind_(key_ty) else {
+            return Err(Error::new_spanned(
+                key_ty,
+                "denco derive 的 map key 只支持 String 与整数标量",
+            ));
+        };
+        if !is_map_key_kind_(key) {
+            return Err(Error::new_spanned(
+                key_ty,
+                "denco derive 的 map key 只支持 String 与整数标量",
+            ));
+        }
+        let value = analyze_type_(value_ty, type_params)?;
+        if value.optional {
+            return Err(Error::new_spanned(
+                value_ty,
+                "denco derive 暂不支持 Option<...> 作为 map value",
+            ));
+        }
+        let container = MapContainerKind::BTreeMap;
+        let wire = match value.wire {
+            WireShape::Leaf(value) => WireShape::MapLeaf {
+                container,
+                key,
+                value,
+            },
+            WireShape::UserType => WireShape::MapUser { container, key },
+            _ => {
+                return Err(Error::new_spanned(
+                    value_ty,
+                    "denco derive 的 map value 目前只支持 leaf 与已派生用户类型",
+                ));
+            }
+        };
+        return Ok(AnalyzedType::plain_(wire));
+    }
     // owned 切片容器 `Box<[T], A>` / `Rc<[T], A>` / `Arc<[T], A>`。
     if matches!(ident.to_string().as_str(), "Box" | "Rc" | "Arc") {
         let container = match ident.to_string().as_str() {
@@ -1291,6 +1405,44 @@ pub(crate) fn sequence_user_ty_(ty: &Type) -> Type {
         current = inner.clone();
     }
     current
+}
+
+/// 取 `BTreeMap<K, V>` 的 key 类型 `K`。
+pub(crate) fn map_key_ty_(ty: &Type) -> Type {
+    let Type::Path(path) = ty else {
+        return ty.clone();
+    };
+    let Some(segment) = path.path.segments.last() else {
+        return ty.clone();
+    };
+    let PathArguments::AngleBracketed(args) = &segment.arguments else {
+        return ty.clone();
+    };
+    for arg in &args.args {
+        if let GenericArgument::Type(inner) = arg {
+            return inner.clone();
+        }
+    }
+    ty.clone()
+}
+
+/// 取 `BTreeMap<K, V>` 的 value 类型 `V`。
+pub(crate) fn map_value_ty_(ty: &Type) -> Type {
+    let Type::Path(path) = ty else {
+        return ty.clone();
+    };
+    let Some(segment) = path.path.segments.last() else {
+        return ty.clone();
+    };
+    let PathArguments::AngleBracketed(args) = &segment.arguments else {
+        return ty.clone();
+    };
+    let mut types = args.args.iter().filter_map(|arg| match arg {
+        GenericArgument::Type(inner) => Some(inner),
+        _ => None,
+    });
+    let _key = types.next();
+    types.next().cloned().unwrap_or_else(|| ty.clone())
 }
 
 /// 取用户类型序列元素的类型（`Vec<Inner>` / `[Inner; N]` / `Box<[Inner], A>` /

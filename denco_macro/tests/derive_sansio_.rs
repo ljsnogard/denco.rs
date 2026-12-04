@@ -2027,3 +2027,86 @@ fn derive_slice_user_encode_() {
     assert_eq!(mp_bytes.first(), Some(&0x81u8));
     assert!(mp_bytes.len() > 4usize);
 }
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// P2：自由 map（BTreeMap<K, V>）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+use std::collections::BTreeMap;
+
+/// 含自由 map 字段的派生结构体（String / 整数 key；leaf / 用户类型 value）。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct MapHolder {
+    counts: BTreeMap<abs_str::String<Global>, u64>,
+    by_id: BTreeMap<u64, NestedLeaf>,
+    ints: BTreeMap<i64, u64>,
+    empty: BTreeMap<u64, u64>,
+}
+
+/// 验证 `BTreeMap<K, V>` 的 JSON/MP 往返与精确 wire。
+/// Verify `BTreeMap<K, V>` JSON/MP round-trip and exact wire.
+///
+/// - 目标 / Goal：map 用自由 key 协议读写；JSON key 只能是字符串（整数 key
+///   格式化/解析为十进制），MP 是普通 map；空 map 写 `{}`/fixmap(0)。
+///   / Maps use the free-key protocol; JSON keys are strings (integer keys are
+///   formatted/parsed as decimal), MP uses a normal map; empty maps write
+///   `{}`/fixmap(0).
+/// - 手段 / Method：构造含 String / u64 / i64 key、leaf 与用户类型 value 的
+///   `MapHolder`，JSON/MP 1 字节窗口编码后解码。
+///   / Build a `MapHolder` with String/u64/i64 keys and leaf/user-type values,
+///   encode and decode with JSON/MP 1-byte windows.
+/// - 判定 / Criteria：JSON 文本按 key 有序迭代；两种格式解码结果等于原值。
+///   / JSON text follows sorted key iteration; both formats decode back to the
+///   value.
+#[test]
+fn derive_btree_map_() {
+    let value = MapHolder {
+        counts: {
+            let mut map = BTreeMap::new();
+            map.insert(AbsString::from_str_in("b", Global), 2u64);
+            map.insert(AbsString::from_str_in("a", Global), 1u64);
+            map
+        },
+        by_id: {
+            let mut map = BTreeMap::new();
+            map.insert(7u64, nested_leaf_());
+            map
+        },
+        ints: {
+            let mut map = BTreeMap::new();
+            map.insert(-2i64, 3u64);
+            map.insert(1i64, 4u64);
+            map
+        },
+        empty: BTreeMap::new(),
+    };
+    let json = json_config_();
+    let bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, MapHolder>(&mut encoder)
+    };
+    assert_eq!(
+        bytes.as_slice(),
+        concat!(
+            r#"{"counts":{"a":1,"b":2},"by_id":{"7":{"id":5,"name":"x"}},"#,
+            r#""ints":{"-2":3,"1":4},"empty":{}}"#,
+        )
+        .as_bytes()
+    );
+    let parser = MapHolder::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, MapHolder>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+
+    let mp = mp_map_tag_config_();
+    let mp_bytes = {
+        let generator = value.denco_encoder(&mp.message);
+        let mut encoder = MpEncoder::new(generator, mp);
+        encode_1byte_::<_, MapHolder>(&mut encoder)
+    };
+    let parser = MapHolder::denco_decoder(&mp.message);
+    let decoder = MpDecoder::new(parser, mp);
+    let decoded = decode_1byte_::<_, MapHolder>(decoder, &mp_bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+}
