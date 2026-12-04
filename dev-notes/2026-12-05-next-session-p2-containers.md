@@ -12,7 +12,7 @@
 
 - 仓库：`/root/projects/me.noli/old-cantare/denco`
 - 分支：`feat/packer-reformer`
-- 基线：`4866b6d`（本次会话末 HEAD；提交列表见 §6）。
+- 基线：`ba7ae22`（本次会话末 HEAD；提交列表见 §6）。
 - 工作区应干净；`cargo test --workspace --offline` 全绿（20 个 test target，
   `derive_sansio_` 42 个用例）。
 
@@ -118,14 +118,14 @@ rustfmt --check --edition 2024 <改动文件>
 python3 ../format_use_imports.py --check <改动目录>
 ```
 
-注意：`abs_denco` 既有 manifest 告警（`unused dependency abs_mm/abs_str/
-abs_cancel/gen_mcf2`）非本次引入；单元/集成测试按仓库约定设置超时（单测
-≤1 分钟，全量 300 秒足够）。
+注意：`abs_denco` 的 v0.1 未使用依赖已在 `ba7ae22` 清理；单元/集成测试按
+仓库约定设置超时（单测 ≤1 分钟，全量 300 秒足够）。
 
 ## 6. 本次会话提交（新→旧）
 
 ### 修复与 P2 容器
 
+- `ba7ae22` 清理：移除 `abs_denco` 未使用的 v0.1 依赖
 - `4866b6d` 修复：`Vec<enum>`/`Box<[enum]>` 解码把子机 SeqEnd 误判为外层结束
 - `235daa4` P2-⑪：derive 支持嵌套容器（`Vec<Vec<T>>` / `Vec<Option<Vec<T>>>` /
   `BTreeMap<K, Vec<T>>`）

@@ -18,8 +18,9 @@ use zyn::{
 };
 
 use crate::schema_::{
-    EnumSchema, FieldSchema, LeafKind, Presence, StructSchema, TypeSchema, TypeShape, VariantShape,
-    WireShape, inner_user_ty_, sequence_user_ty_,
+    self,
+    EnumSchema, FieldSchema, LeafKind, Presence,
+    StructSchema, TypeSchema, TypeShape, VariantShape, WireShape,
 };
 
 /// 生成解码侧代码（trait impl + inherent 入口）。
@@ -52,7 +53,7 @@ fn struct_children_decode_(fields: &[FieldSchema]) -> Result<Vec<StructChildDec>
             continue;
         }
         let (wrapper, user_ty) = match field.wire {
-            WireShape::UserType => (None, inner_user_ty_(&field.ty)),
+            WireShape::UserType => (None, schema_::inner_user_ty_(&field.ty)),
             WireShape::WrappedUser { container } => (
                 Some(container),
                 crate::schema_::wrapper_inner_ty_(&field.ty),
@@ -112,7 +113,7 @@ fn struct_vec_children_decode_(fields: &[FieldSchema]) -> Vec<StructVecChildDec>
             generic_ident: format_ident!("__CV{}", ordinal),
             factory_generic_ident: format_ident!("__CVF{}", ordinal),
             factory_slot: format_ident!("__child_vec_factory_{}_", ordinal),
-            user_ty: sequence_user_ty_(&field.ty),
+            user_ty: schema_::sequence_user_ty_(&field.ty),
             field_optional: field.presence == Presence::Optional,
             elem_optional,
             container,
@@ -2420,7 +2421,7 @@ fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> 
                         context: EnumChildContext::Newtype(variant_index),
                         slot_ident: format_ident!("__child_{}_", ordinal),
                         generic_ident: format_ident!("__C{}", ordinal),
-                        user_ty: inner_user_ty_(&element.ty),
+                        user_ty: schema_::inner_user_ty_(&element.ty),
                     });
                 }
                 WireShape::VecUser { .. } => {
@@ -2458,7 +2459,7 @@ fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> 
                                 context: EnumChildContext::Tuple(variant_index, element_index),
                                 slot_ident: format_ident!("__child_{}_", ordinal),
                                 generic_ident: format_ident!("__C{}", ordinal),
-                                user_ty: inner_user_ty_(&element.ty),
+                                user_ty: schema_::inner_user_ty_(&element.ty),
                             });
                         }
                         WireShape::VecLeaf { .. }
@@ -2495,7 +2496,7 @@ fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> 
                         context: EnumChildContext::StructField(variant_index, field.index),
                         slot_ident: format_ident!("__child_{}_", ordinal),
                         generic_ident: format_ident!("__C{}", ordinal),
-                        user_ty: inner_user_ty_(&field.ty),
+                        user_ty: schema_::inner_user_ty_(&field.ty),
                     });
                 }
             }
