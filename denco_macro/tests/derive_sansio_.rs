@@ -1208,3 +1208,113 @@ fn derive_option_user_type_in_variant_() {
         assert_eq!(&decoded, value);
     }
 }
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// P2：Vec<用户类型>
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 元素为嵌套用户类型的派生结构体。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct VecHolder {
+    head: u64,
+    items: Vec<NestedLeaf>,
+    opt_items: Option<Vec<NestedLeaf>>,
+    maybe_items: Vec<Option<NestedLeaf>>,
+}
+
+/// 验证 `Vec<用户类型>` / `Vec<Option<用户类型>>` / `Option<Vec<用户类型>>`
+/// 的 JSON/MP 往返与精确 wire。
+/// Verify user-type sequences and optional user-type sequences for JSON/MP.
+///
+/// - 目标 / Goal：元素位置用 `ElemKind` 表达嵌套容器；每个元素刷新子机，元素
+///   Option 的显式 null 发 `TokenEvent::Null` 并解为 `None`。
+///   / Element positions use `ElemKind`; each element refreshes the child machine;
+///   explicit null elements emit `TokenEvent::Null` and decode to `None`.
+/// - 手段 / Method：构造含全部三种序列字段的样例，JSON/MP Absent 编码后 1 字节
+///   窗口解码；另用 JSON Null 表示验证 None 序列写 null。
+///   / Build a sample with all three sequence fields, encode with JSON/MP Absent,
+///   decode with 1-byte windows; also verify Null repr writes null.
+/// - 判定 / Criteria：JSON 文本完全一致；MP/JSON 解码结果等于原值；异步与同步
+///   字节一致。
+///   / JSON text matches; decodes return the value; async matches sync.
+#[test]
+fn derive_vec_user_type_() {
+    let value = VecHolder {
+        head: 1u64,
+        items: vec![
+            NestedLeaf {
+                id: 10u64,
+                name: AbsString::from_str_in("a", Global),
+            },
+            NestedLeaf {
+                id: 11u64,
+                name: AbsString::from_str_in("b", Global),
+            },
+        ],
+        opt_items: None,
+        maybe_items: vec![
+            Some(NestedLeaf {
+                id: 12u64,
+                name: AbsString::from_str_in("c", Global),
+            }),
+            None,
+        ],
+    };
+    let json = json_config_();
+    let bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, VecHolder>(&mut encoder)
+    };
+    assert_eq!(
+        bytes.as_slice(),
+        concat!(
+            r#"{"head":1,"items":[{"id":10,"name":"a"},{"id":11,"name":"b"}],"#,
+            r#""maybe_items":[{"id":12,"name":"c"},null]}"#,
+        )
+        .as_bytes()
+    );
+    let parser = VecHolder::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, VecHolder>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+
+    // 真实异步与同步一致。
+    let async_bytes = encode_async_bytes_::<VecHolder, _>({
+        let generator = value.denco_encoder(&json.message);
+        JsonEncoder::new(generator, json)
+    });
+    assert_eq!(async_bytes, bytes);
+    let async_decoded = decode_async_bytes_(VecHolder::denco_decoder(&json.message), json, &bytes);
+    assert_eq!(async_decoded, value);
+
+    // MP MapTag 往返。
+    let mp = mp_map_tag_config_();
+    let mp_bytes = {
+        let generator = value.denco_encoder(&mp.message);
+        let mut encoder = MpEncoder::new(generator, mp);
+        encode_1byte_::<_, VecHolder>(&mut encoder)
+    };
+    let parser = VecHolder::denco_decoder(&mp.message);
+    let decoder = MpDecoder::new(parser, mp);
+    let decoded = decode_1byte_::<_, VecHolder>(decoder, &mp_bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+
+    // JSON Null 表示：None 序列写 null。
+    let json = json_null_config_();
+    let bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, VecHolder>(&mut encoder)
+    };
+    assert!(
+        bytes
+            .windows(8usize)
+            .any(|window| window == b"\"opt_items\":null"[..8].as_ref()
+                || window == b"\"opt_items\":null"[..8].as_ref())
+    );
+    let parser = VecHolder::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, VecHolder>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+}

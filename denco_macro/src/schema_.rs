@@ -127,6 +127,12 @@ pub(crate) enum WireShape {
         /// 元素类型是否 `Option<T>`（元素位置接受显式 null）。
         elem_optional: bool,
     },
+    /// 未知长度序列，元素是已派生用户类型（`Vec<Inner>` /
+    /// `Vec<Option<Inner>>`）。
+    VecUser {
+        /// 元素类型是否 `Option<Inner>`（元素位置接受容器显式 null）。
+        elem_optional: bool,
+    },
     /// 嵌套用户类型（子状态机由 derive 生成的 `denco_decoder`/`denco_encoder`
     /// 提供）。
     UserType,
@@ -558,33 +564,28 @@ fn analyze_type_(ty: &Type) -> Result<AnalyzedType> {
             ));
         }
         let element = analyze_type_(first)?;
-        // Vec<Option<leaf>>：元素位置允许显式 null。
-        if element.optional {
-            return match element.wire {
-                WireShape::Leaf(kind) => Ok(AnalyzedType {
-                    optional: false,
-                    wire: WireShape::VecLeaf {
-                        kind,
-                        elem_optional: true,
-                    },
-                }),
-                _ => Err(Error::new_spanned(
-                    ty,
-                    "denco derive 只支持 Vec<Option<leaf>>；非 leaf 元素属 P2 扩展",
-                )),
-            };
-        }
-        return match element.wire {
-            WireShape::Leaf(kind) => Ok(AnalyzedType {
+        return match (element.optional, element.wire) {
+            (true, WireShape::Leaf(kind)) => Ok(AnalyzedType {
+                optional: false,
+                wire: WireShape::VecLeaf {
+                    kind,
+                    elem_optional: true,
+                },
+            }),
+            (false, WireShape::Leaf(kind)) => Ok(AnalyzedType {
                 optional: false,
                 wire: WireShape::VecLeaf {
                     kind,
                     elem_optional: false,
                 },
             }),
+            (elem_optional, WireShape::UserType) => Ok(AnalyzedType {
+                optional: false,
+                wire: WireShape::VecUser { elem_optional },
+            }),
             _ => Err(Error::new_spanned(
                 ty,
-                "denco derive 暂不支持非 leaf 元素序列（Vec<用户类型> 属 P2 ElemKind 扩展）",
+                "denco derive 的 Vec 元素只支持 leaf 或已派生用户类型",
             )),
         };
     }
@@ -817,4 +818,31 @@ pub(crate) fn inner_user_ty_(ty: &Type) -> Type {
         }
     }
     ty.clone()
+}
+
+/// 取序列字段的元素用户类型（剥掉外层 `Option<...>` / `Vec<...>`）。
+///
+/// 适用于 `Vec<Inner>`、`Vec<Option<Inner>>`、`Option<Vec<Inner>>`、
+/// `Option<Vec<Option<Inner>>>`；只剥一层 Option 与一层 Vec（顺序无关）。
+pub(crate) fn sequence_user_ty_(ty: &Type) -> Type {
+    let mut current = ty.clone();
+    for _ in 0usize..2usize {
+        let Type::Path(path) = &current else {
+            break;
+        };
+        let Some(segment) = path.path.segments.last() else {
+            break;
+        };
+        if segment.ident != "Option" && segment.ident != "Vec" {
+            break;
+        }
+        let PathArguments::AngleBracketed(args) = &segment.arguments else {
+            break;
+        };
+        let Some(GenericArgument::Type(inner)) = args.args.first() else {
+            break;
+        };
+        current = inner.clone();
+    }
+    current
 }
