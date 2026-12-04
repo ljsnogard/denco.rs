@@ -4,21 +4,27 @@
 //! 产品机负责对象框架（`{`、`,`、`:`、`}`）并把标量/字符串/字节数组交给现有
 //! `U64Decoder` / `StrDecoder` / `BytesDecoder` 叶子 codec。
 //!
-//! 当前覆盖解码方向：全 Optional、空容器、任意顺序、未知/重复字段、1 字节
-//! 同步 + 真实异步驱动、错误偏移。编码方向与 MP 在后续提交接入。
+//! 当前覆盖解码与编码方向：全 Optional、空容器、任意顺序、未知/重复字段、
+//! 1 字节同步 + 真实异步驱动、错误偏移、解码往返。MP 在后续提交接入。
 
-use core::fmt;
+use core::{fmt, mem::MaybeUninit, ops::DerefMut, ptr::slice_from_raw_parts_mut};
 use std::alloc::Global;
 
 use abs_buff::{
-    Demand, SliceBuffRead, TrBuffRead, TrBuffTryRead, buffer::TrSegmRef, error::TrTaggedError,
+    Demand, SliceBuffRead, SliceBuffWrite, TrBuffRead, TrBuffTryRead, TrBuffTryWrite, TrBuffWrite,
+    buffer::{TrSegmMut, TrSegmRef},
+    error::TrTaggedError,
 };
 use abs_cancel::{NonCancellableToken, TrCancellationToken, TrMayCancel};
-use abs_denco::de::{DecodeMachineStatus, TrDecodeError, TrDecodeMachine, TrDecoder};
+use abs_denco::{
+    de::{DecodeMachineStatus, TrDecodeError, TrDecodeMachine, TrDecoder},
+    en::{EncodeMachineStatus, TrEncodeError, TrEncodeMachine, TrEncoder},
+};
 use abs_str::String;
 use json_denco::{
-    JsonDecodeKind,
+    JsonDecodeKind, JsonEncodeError, JsonEncodeKind,
     de::{BytesDecoder, StrDecoder, U64Decoder},
+    en::{BytesEncoder, StrEncoder, U64Encoder},
 };
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
@@ -404,6 +410,22 @@ impl ProbeDecodeParser for MaybeDecodeParser {
     }
 }
 
+trait ProbeEncodeGenerator<'v> {
+    fn next_(&mut self) -> EncodeAction<'v>;
+
+    fn ack_(&mut self, ack: EncodeAck);
+}
+
+impl<'v> ProbeEncodeGenerator<'v> for MaybeEncodeGenerator<'v> {
+    fn next_(&mut self) -> EncodeAction<'v> {
+        MaybeEncodeGenerator::next_(self)
+    }
+
+    fn ack_(&mut self, ack: EncodeAck) {
+        MaybeEncodeGenerator::ack_(self, ack)
+    }
+}
+
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 // 产品机错误
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
@@ -442,6 +464,41 @@ impl core::error::Error for ProbeError {}
 impl TrDecodeError for ProbeError {
     fn read(&self) -> usize {
         self.read
+    }
+
+    fn sum(&self) -> usize {
+        self.sum
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EncodeProbeError {
+    kind: JsonEncodeKind,
+    written: usize,
+    sum: usize,
+}
+
+impl EncodeProbeError {
+    fn new_(kind: JsonEncodeKind, written: usize, sum: usize) -> Self {
+        EncodeProbeError { kind, written, sum }
+    }
+}
+
+impl fmt::Display for EncodeProbeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "JSON 编码产品机错误（{:?}），本次写入 {}，累计 {} 字节",
+            self.kind, self.written, self.sum
+        )
+    }
+}
+
+impl core::error::Error for EncodeProbeError {}
+
+impl TrEncodeError for EncodeProbeError {
+    fn written(&self) -> usize {
+        self.written
     }
 
     fn sum(&self) -> usize {
@@ -733,6 +790,331 @@ impl TrDecoder<MaybeSample> for MaybeSampleDecoder {
 }
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 编码：JSON token 层 + 产品机
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EncodeTokenStatus {
+    Progress { written: usize, needed: usize },
+    Done { written: usize },
+}
+
+struct FieldError {
+    kind: JsonEncodeKind,
+    written: usize,
+}
+
+enum LeafEncoder<'v> {
+    U64(U64Encoder),
+    Str(StrEncoder<'v>),
+    Bytes(BytesEncoder<'v>),
+}
+
+impl<'v> LeafEncoder<'v> {
+    fn new_(value: ValueRef<'v>) -> Self {
+        match value {
+            ValueRef::U64(value) => LeafEncoder::U64(U64Encoder::new(value)),
+            ValueRef::String(value) => LeafEncoder::Str(StrEncoder::new(value)),
+            ValueRef::Bytes(value) => LeafEncoder::Bytes(BytesEncoder::new(value)),
+        }
+    }
+
+    fn feed_(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, JsonEncodeError> {
+        match self {
+            LeafEncoder::U64(encoder) => encoder.machine().feed(tx),
+            LeafEncoder::Str(encoder) => encoder.machine().feed(tx),
+            LeafEncoder::Bytes(encoder) => encoder.machine().feed(tx),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FieldStage {
+    CommaOrName,
+    Name,
+    Colon,
+    Value,
+}
+
+struct FieldWriter<'v> {
+    field: FieldRef,
+    value: ValueRef<'v>,
+    first: bool,
+    stage: FieldStage,
+    name: Option<StrEncoder<'static>>,
+    leaf: Option<LeafEncoder<'v>>,
+}
+
+impl<'v> FieldWriter<'v> {
+    fn new_(field: FieldRef, value: ValueRef<'v>, first: bool) -> Self {
+        FieldWriter {
+            field,
+            value,
+            first,
+            stage: FieldStage::CommaOrName,
+            name: None,
+            leaf: None,
+        }
+    }
+
+    fn feed_(&mut self, tx: &mut [u8]) -> Result<EncodeTokenStatus, FieldError> {
+        let mut written = 0usize;
+        loop {
+            match self.stage {
+                FieldStage::CommaOrName => {
+                    if self.first {
+                        self.stage = FieldStage::Name;
+                        continue;
+                    }
+                    if written == tx.len() {
+                        return Ok(EncodeTokenStatus::Progress {
+                            written,
+                            needed: 1usize,
+                        });
+                    }
+                    tx[written] = b',';
+                    written += 1usize;
+                    self.stage = FieldStage::Name;
+                }
+                FieldStage::Name => {
+                    if self.name.is_none() {
+                        self.name = Some(StrEncoder::new(self.field.name));
+                    }
+                    let status = {
+                        let name = self.name.as_mut().expect("name 已创建");
+                        name.machine().feed(&mut tx[written..])
+                    };
+                    match status {
+                        Ok(EncodeMachineStatus::Progress {
+                            written: name_written,
+                            needed,
+                        }) => {
+                            written += name_written;
+                            return Ok(EncodeTokenStatus::Progress { written, needed });
+                        }
+                        Ok(EncodeMachineStatus::Success {
+                            written: name_written,
+                            ..
+                        }) => {
+                            written += name_written;
+                            self.stage = FieldStage::Colon;
+                        }
+                        Err(err) => {
+                            return Err(FieldError {
+                                kind: err.kind(),
+                                written: written + err.written(),
+                            });
+                        }
+                    }
+                }
+                FieldStage::Colon => {
+                    if written == tx.len() {
+                        return Ok(EncodeTokenStatus::Progress {
+                            written,
+                            needed: 1usize,
+                        });
+                    }
+                    tx[written] = b':';
+                    written += 1usize;
+                    self.stage = FieldStage::Value;
+                }
+                FieldStage::Value => {
+                    if self.leaf.is_none() {
+                        self.leaf = Some(LeafEncoder::new_(self.value));
+                    }
+                    let status = {
+                        let leaf = self.leaf.as_mut().expect("leaf 已创建");
+                        leaf.feed_(&mut tx[written..])
+                    };
+                    match status {
+                        Ok(EncodeMachineStatus::Progress {
+                            written: leaf_written,
+                            needed,
+                        }) => {
+                            written += leaf_written;
+                            return Ok(EncodeTokenStatus::Progress { written, needed });
+                        }
+                        Ok(EncodeMachineStatus::Success {
+                            written: leaf_written,
+                            ..
+                        }) => {
+                            written += leaf_written;
+                            return Ok(EncodeTokenStatus::Done { written });
+                        }
+                        Err(err) => {
+                            return Err(FieldError {
+                                kind: err.kind(),
+                                written: written + err.written(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+enum JsonTokenWriter<'v> {
+    Literal { byte: u8, pos: usize },
+    Field(FieldWriter<'v>),
+}
+
+impl<'v> JsonTokenWriter<'v> {
+    fn feed_(&mut self, tx: &mut [u8]) -> Result<EncodeTokenStatus, FieldError> {
+        match self {
+            JsonTokenWriter::Literal { byte, pos } => {
+                if *pos == 0 {
+                    if tx.is_empty() {
+                        return Ok(EncodeTokenStatus::Progress {
+                            written: 0usize,
+                            needed: 1usize,
+                        });
+                    }
+                    tx[0] = *byte;
+                    *pos = 1usize;
+                    return Ok(EncodeTokenStatus::Done { written: 1usize });
+                }
+                Ok(EncodeTokenStatus::Done { written: 0usize })
+            }
+            JsonTokenWriter::Field(writer) => writer.feed_(tx),
+        }
+    }
+}
+
+struct JsonEncodeState<'v> {
+    active: Option<(JsonTokenWriter<'v>, EncodeAck)>,
+    total: usize,
+    fields_written: usize,
+}
+
+struct JsonMessageEncoder<'a, 'v, G: ProbeEncodeGenerator<'v>> {
+    generator: &'a mut G,
+    state: &'a mut JsonEncodeState<'v>,
+}
+
+fn make_writer_<'v, G: ProbeEncodeGenerator<'v>>(
+    action: EncodeAction<'v>,
+    fields_written: usize,
+) -> (JsonTokenWriter<'v>, EncodeAck) {
+    match action {
+        EncodeAction::WriteStructBegin { count: _ } => (
+            JsonTokenWriter::Literal {
+                byte: b'{',
+                pos: 0usize,
+            },
+            EncodeAck::StructBegin,
+        ),
+        EncodeAction::WriteField {
+            field,
+            kind: _,
+            value,
+        } => (
+            JsonTokenWriter::Field(FieldWriter::new_(field, value, fields_written == 0usize)),
+            EncodeAck::Field,
+        ),
+        EncodeAction::WriteStructEnd => (
+            JsonTokenWriter::Literal {
+                byte: b'}',
+                pos: 0usize,
+            },
+            EncodeAck::StructEnd,
+        ),
+        EncodeAction::Done => unreachable!("Done 不创建 writer"),
+    }
+}
+
+impl<'v, G: ProbeEncodeGenerator<'v>> TrEncodeMachine for JsonMessageEncoder<'_, 'v, G> {
+    type Error = EncodeProbeError;
+
+    fn feed(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, Self::Error> {
+        let mut written = 0usize;
+        loop {
+            if self.state.active.is_some() {
+                let status = {
+                    let (writer, _) = self.state.active.as_mut().expect("active 存在");
+                    writer.feed_(&mut tx[written..])
+                };
+                match status {
+                    Ok(EncodeTokenStatus::Progress {
+                        written: token_written,
+                        needed,
+                    }) => {
+                        written += token_written;
+                        self.state.total += written;
+                        return Ok(EncodeMachineStatus::Progress { written, needed });
+                    }
+                    Ok(EncodeTokenStatus::Done {
+                        written: token_written,
+                    }) => {
+                        written += token_written;
+                        let (_, ack) = self.state.active.take().expect("active 存在");
+                        if ack == EncodeAck::Field {
+                            self.state.fields_written += 1usize;
+                        }
+                        self.generator.ack_(ack);
+                    }
+                    Err(err) => {
+                        return Err(EncodeProbeError::new_(
+                            err.kind,
+                            written + err.written,
+                            self.state.total + written + err.written,
+                        ));
+                    }
+                }
+                continue;
+            }
+            match self.generator.next_() {
+                EncodeAction::Done => {
+                    self.state.total += written;
+                    return Ok(EncodeMachineStatus::Success {
+                        written,
+                        sum: self.state.total,
+                    });
+                }
+                action => {
+                    let (writer, ack) = make_writer_::<G>(action, self.state.fields_written);
+                    self.state.active = Some((writer, ack));
+                }
+            }
+        }
+    }
+}
+
+struct MaybeSampleEncoder<'v> {
+    generator: MaybeEncodeGenerator<'v>,
+    state: JsonEncodeState<'v>,
+}
+
+impl<'v> MaybeSampleEncoder<'v> {
+    fn new_(value: &'v MaybeSample) -> Self {
+        MaybeSampleEncoder {
+            generator: MaybeEncodeGenerator::new_(value),
+            state: JsonEncodeState {
+                active: None,
+                total: 0usize,
+                fields_written: 0usize,
+            },
+        }
+    }
+}
+
+impl<'v> TrEncoder<MaybeSample> for MaybeSampleEncoder<'v> {
+    type Error = EncodeProbeError;
+    type Machine<'a>
+        = JsonMessageEncoder<'a, 'v, MaybeEncodeGenerator<'v>>
+    where
+        Self: 'a;
+
+    fn machine(&mut self) -> Self::Machine<'_> {
+        JsonMessageEncoder {
+            generator: &mut self.generator,
+            state: &mut self.state,
+        }
+    }
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 // 同步 / 异步驱动
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
@@ -880,6 +1262,108 @@ where
     }
 }
 
+fn encode_sync_<E, T, W>(
+    encoder: &mut E,
+    writer: &mut W,
+) -> Result<usize, DriveError<E::Error, std::io::Error>>
+where
+    E: TrEncoder<T>,
+    T: ?Sized,
+    W: std::io::Write,
+{
+    let mut machine = encoder.machine();
+    let mut buff = [0u8; 64usize];
+    let mut pending = 0usize;
+    loop {
+        match machine.feed(&mut buff[pending..]) {
+            Ok(EncodeMachineStatus::Progress { written, needed: _ }) => {
+                pending += written;
+                if pending == buff.len() {
+                    writer.write_all(&buff[..pending]).map_err(DriveError::Io)?;
+                    pending = 0usize;
+                }
+            }
+            Ok(EncodeMachineStatus::Success { written, sum }) => {
+                pending += written;
+                writer.write_all(&buff[..pending]).map_err(DriveError::Io)?;
+                return Ok(sum);
+            }
+            Err(err) => {
+                let written = err.written();
+                if pending + written > buff.len() {
+                    return Err(DriveError::Contract);
+                }
+                pending += written;
+                writer.write_all(&buff[..pending]).map_err(DriveError::Io)?;
+                return Err(DriveError::Machine(err));
+            }
+        }
+    }
+}
+
+async fn encode_async_<E, T, W, C>(
+    encoder: &mut E,
+    writer: &mut W,
+    cancel: C,
+) -> Result<usize, DriveError<E::Error, <W as TrBuffTryWrite<u8>>::Err>>
+where
+    E: TrEncoder<T>,
+    T: ?Sized,
+    W: TrBuffWrite<u8>,
+    C: TrCancellationToken,
+{
+    let mut machine = encoder.machine();
+    let mut st = machine.status().map_err(DriveError::Machine)?;
+    loop {
+        if let Some(needed) = st.needed_count() {
+            let cap = match needed {
+                0usize => 1usize,
+                needed => needed.min(1usize),
+            };
+            let demand = Demand::no_more_than(cap);
+            let mut x = writer
+                .write_async(&demand)
+                .may_cancel_with(cancel.child_token())
+                .await;
+            if let Some(segm) = x.as_mut().pick_left() {
+                'segm_loop: while let Some(dst_segm) = segm.first_segm_mut() {
+                    let mut buff = dst_segm.into_manual_commit();
+                    let tx = unsafe {
+                        let p = &mut buff.deref_mut()[0] as *mut MaybeUninit<u8> as *mut u8;
+                        &mut *slice_from_raw_parts_mut(p, buff.len())
+                    };
+                    match machine.feed(tx) {
+                        Ok(next) => {
+                            st = next;
+                            let _ = unsafe { buff.commit_unchecked(st.written_count()) };
+                            if st.total_consumed().is_some() {
+                                break 'segm_loop;
+                            }
+                        }
+                        Err(err) => {
+                            let written = err.written();
+                            if written > buff.len() {
+                                let _ = unsafe { buff.commit_unchecked(0usize) };
+                                return Err(DriveError::Contract);
+                            }
+                            let _ = unsafe { buff.commit_unchecked(written) };
+                            return Err(DriveError::Machine(err));
+                        }
+                    }
+                }
+            }
+            if let Some(err) = x.pick_right()
+                && err.err_tag().should_terminate()
+            {
+                return Err(DriveError::Io(err));
+            }
+        }
+        if let Some(consumed) = st.total_consumed() {
+            return Ok(consumed);
+        }
+    }
+}
+
 fn block_on_<F>(fut: F) -> F::Output
 where
     F: core::future::Future,
@@ -893,6 +1377,35 @@ where
         }
     }
     panic!("future 在 8192 次轮询内仍未就绪");
+}
+
+fn encode_sync_bytes_(sample: &MaybeSample) -> Vec<u8> {
+    match encode_sync_result_(sample) {
+        Ok(bytes) => bytes,
+        Err(err) => panic!("同步编码失败：{err}"),
+    }
+}
+
+fn encode_sync_result_(
+    sample: &MaybeSample,
+) -> Result<Vec<u8>, DriveError<EncodeProbeError, std::io::Error>> {
+    let mut encoder = MaybeSampleEncoder::new_(sample);
+    let mut out = Vec::new();
+    encode_sync_(&mut encoder, &mut out)?;
+    Ok(out)
+}
+
+fn encode_async_bytes_(sample: &MaybeSample) -> Vec<u8> {
+    let mut encoder = MaybeSampleEncoder::new_(sample);
+    let mut buf = [0u8; 256usize];
+    let mut writer = SliceBuffWrite::new(&mut buf[..]);
+    let sum = block_on_(encode_async_(
+        &mut encoder,
+        &mut writer,
+        NonCancellableToken::new(),
+    ))
+    .unwrap_or_else(|err| panic!("异步编码失败：{err}"));
+    buf[..sum].to_vec()
 }
 
 fn decode_sync_bytes_(bytes: &[u8]) -> Result<MaybeSample, ProbeError> {
@@ -1303,4 +1816,125 @@ fn decode_json_number_overflow_() {
         decode_sync_bytes_(br#"{"id":999999999999999999999999999999}"#).expect_err("数字溢出");
     assert_eq!(err.kind, ErrorKind::Json(JsonDecodeKind::NumberOverflow));
     assert!(err.sum >= 6usize && err.sum < 40usize);
+}
+
+/// 验证完整 JSON 对象在 1 字节同步/异步写侧得到同一字节并可解回。
+/// Verify a full JSON object encodes to identical bytes under 1-byte sync/async
+/// writers and decodes back.
+///
+/// - 测试目标 / Goal：同一个 `MaybeSampleEncoder` 产品机同时服务同步与异步驱动，
+///   且写出的字节能被解码产品机原样读回。
+///   / One `MaybeSampleEncoder` serves both drivers; the bytes round-trip through
+///   the decode product machine.
+/// - 测试手段 / Method：编码 `id=42, name="hi", data=[1,2,3]`；同步写 `Vec`，
+///   异步用 `abs_buff` + 1 字节 demand，再同步解码。
+///   / Encode the full sample with `Vec` and `abs_buff` at 1-byte demand, then
+///   decode the result synchronously.
+/// - 判定标准 / Criteria：两侧字节相等且等于预期 JSON；解码结果等于原值。
+///   / Both byte strings equal the expected JSON; decoding yields the original.
+#[test]
+fn encode_json_full_sync_async_1byte_() {
+    let sample = MaybeSample {
+        id: Some(42u64),
+        name: Some(String::from("hi")),
+        data: Some(vec![1u8, 2u8, 3u8]),
+    };
+    let expected = br#"{"id":42,"name":"hi","data":[1,2,3]}"#;
+    let sync_bytes = encode_sync_bytes_(&sample);
+    let async_bytes = encode_async_bytes_(&sample);
+    assert_eq!(sync_bytes, expected);
+    assert_eq!(async_bytes, expected);
+    assert_eq!(decode_sync_bytes_(&sync_bytes).expect("往返解码"), sample);
+}
+
+/// 验证空对象编码只写出 `{}`，且同步/异步一致。
+/// Verify an empty object encodes to `{}` under both drivers.
+///
+/// - 测试目标 / Goal：全 Optional 全 None 时 present 扫描得到 count 0。
+///   / When all optional fields are `None`, the present scan yields count 0.
+/// - 测试手段 / Method：编码 `MaybeSample::empty_()`，再解码回读。
+///   / Encode `MaybeSample::empty_()` and decode it back.
+/// - 判定标准 / Criteria：字节是 `{}`；解码结果是全 None。
+///   / Bytes are `{}`; decoding yields all `None`.
+#[test]
+fn encode_json_empty_object_() {
+    let sample = MaybeSample::empty_();
+    let sync_bytes = encode_sync_bytes_(&sample);
+    assert_eq!(sync_bytes, br#"{}"#);
+    assert_eq!(encode_async_bytes_(&sample), br#"{}"#);
+    assert_eq!(
+        decode_sync_bytes_(&sync_bytes).expect("空对象往返"),
+        MaybeSample::empty_()
+    );
+}
+
+/// 验证部分 Some 时写出 present 字段，字段之间用逗号连接。
+/// Verify partial `Some` writes only present fields with comma separation.
+///
+/// - 测试目标 / Goal：present 扫描与 JSON 逗号的配合。
+///   / Present-field scan interacts correctly with the JSON comma.
+/// - 测试手段 / Method：编码 `id=7, data=[9]`（name 缺失），再解码回读。
+///   / Encode `id=7, data=[9]` with `name` absent, then decode it back.
+/// - 判定标准 / Criteria：字节是 `{"id":7,"data":[9]}`；解码结果等于原值。
+///   / Bytes are `{"id":7,"data":[9]}`; decoding yields the original.
+#[test]
+fn encode_json_partial_() {
+    let sample = MaybeSample {
+        id: Some(7u64),
+        name: None,
+        data: Some(vec![9u8]),
+    };
+    let sync_bytes = encode_sync_bytes_(&sample);
+    assert_eq!(sync_bytes, br#"{"id":7,"data":[9]}"#);
+    assert_eq!(encode_async_bytes_(&sample), sync_bytes);
+    assert_eq!(
+        decode_sync_bytes_(&sync_bytes).expect("部分字段往返"),
+        sample
+    );
+}
+
+/// 验证字符串转义沿用现有 `StrEncoder`。
+/// Verify string escaping reuses the existing `StrEncoder`.
+///
+/// - 测试目标 / Goal：引号与换行被写成 JSON 转义，而不是原样输出。
+///   / Quotes and newlines are written as JSON escapes, not raw bytes.
+/// - 测试手段 / Method：编码 `name = "hi\"\n"`，检查字节。
+///   / Encode `name = "hi\"\n"` and inspect the bytes.
+/// - 判定标准 / Criteria：字节等于 `{"name":"hi\"\n"}` 的转义形式。
+///   / Bytes equal the escaped form `{"name":"hi\"\n"}`.
+#[test]
+fn encode_json_escapes_() {
+    let sample = MaybeSample {
+        id: None,
+        name: Some(String::from("hi\"\n")),
+        data: None,
+    };
+    assert_eq!(encode_sync_bytes_(&sample), br#"{"name":"hi\"\n"}"#);
+}
+
+/// 验证叶子编码错误（控制字符）能带偏移透传到产品机。
+/// Verify a leaf encode error (control character) propagates with offsets.
+///
+/// - 测试目标 / Goal：`StrEncoder` 的 `InvalidString` 不被产品机吞掉。
+///   / The product machine does not swallow `StrEncoder`'s `InvalidString`.
+/// - 测试手段 / Method：编码包含 `\u{1}` 的 name。
+///   / Encode a `name` containing `\u{1}`.
+/// - 判定标准 / Criteria：错误 kind 是 `InvalidString`，`written`/`sum` 非零且
+///   `sum >= written`。
+///   / The kind is `InvalidString`; `written`/`sum` are non-zero and
+///   `sum >= written`.
+#[test]
+fn encode_json_control_char_error_() {
+    let sample = MaybeSample {
+        id: None,
+        name: Some(String::from("a\u{1}b")),
+        data: None,
+    };
+    let err = match encode_sync_result_(&sample) {
+        Err(DriveError::Machine(err)) => err,
+        other => panic!("预期状态机错误，实际：{other:?}"),
+    };
+    assert_eq!(err.kind, JsonEncodeKind::InvalidString);
+    assert!(err.written > 0usize);
+    assert!(err.sum >= err.written);
 }
