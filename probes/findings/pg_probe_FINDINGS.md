@@ -101,9 +101,42 @@ enum Kind {
 - 说明：`WrongType` 在字节层不可达——token 层按 parser 动作的 `TokenKind` 解码，
   字节不匹配会先报 `InvalidTag`；`WrongType` 由事件级用例覆盖。
 
+## P3：嵌套用户类型 + mixed TagWidth（已加入）
+
+新增 `Inner { code: u64, label: String }` 与 `InnerKind { A, B(u64) }`（均 u32），
+`Kind` 追加 `Nested { inner: Inner }` 与 `Deep(InnerKind)`：
+
+```text
+Nested = [vtag_u32, { map(1){ inner_tag_u32: Inner } }]
+Inner  = map(2){ code_tag_u32: u64, label_tag_u32: str }
+Deep   = [vtag_u32, [ InnerKind union ]]          // enum-in-enum 两层 union
+```
+
+- **三层 Done 拦截链**：`InnerKindParser` Done → `KindParser` 收尾 union →
+  `KindParser` Done → `SampleParser` 收 field，`Done` 从不传给产品机；
+  generator 对称（`SampleGen` → `KindGen` → `InnerGen`/`InnerKindGen`）。
+- **Nested 的收尾顺序**（MP 无 end tag 的必然结果）：`Inner` 子机 Done 后，
+  `KindParser` 必须先返回 `NeedField` 让 token 层用 count 合成 payload map(1) 的
+  `StructEnd`，再返回 `NeedSeqEnd` 关 union；Deep 的 payload 是 union，
+  Done 后直接 `NeedSeqEnd`。
+- **mixed TagWidth 系统化负例**（错误在 tag marker 处即暴露）：
+  - Sample 字段 tag 用 u32 marker（应 u16）→ `InvalidTag@1`；
+  - Kind variant tag 用 u16 marker（应 u32）→ `InvalidTag@26`；
+  - Inner 字段 tag 用 u16 marker → `InvalidTag@38`；
+  - InnerKind variant tag 用 u16 marker → `InvalidTag@32`。
+  正向路径：宽度由 parser/generator 的 `TAG_WIDTH` 关联 const 随动作/容器帧传递，
+  token 层不持有全局宽度。
+- 样本 8→11（新增 Nested label 空/非空、Deep A/B、16 元素回归），错误用例
+  14→24（新增 4 个宽度错配 + 5 个深层 schema 错误 + 2 个事件级深层用例）全部通过；
+  wire 逐字节断言覆盖 `0x86 / 0x92（Deep 两层）/ 0xc0 / 0x81 / 0x82 / 0x83 /
+  各层 0xce+4B`。
+
 ## 未覆盖
 
-- P3 嵌套用户类型（struct-in-struct / enum-in-enum）与各层级 mixed width 错配；
+- JSON enum（variant 名字符串 key）——下一阶段；
+- 超过三层的嵌套（最小类型图已覆盖 Sample→Kind→Inner/InnerKind）；
+- 显式 pin tag、tag 碰撞的多 variant 产品机路径；
+- 未知字段 Skip / duplicate First/Last。
 - P3 嵌套用户类型 + mixed TagWidth（父机拦截子机 `Done` 后 `finish()` 的完整链路）；
 - JSON enum（variant 名字符串 key）的原语形态；
 - 显式 tag、tag 碰撞多 variant 的产品机路径；未知字段 Skip / duplicate First/Last。

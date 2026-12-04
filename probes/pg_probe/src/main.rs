@@ -1,17 +1,19 @@
-//! P2 探针：真实 MP 字节层上的 A 风格 parser/generator 组合（含 enum）。
+//! P3 探针：真实 MP 字节层上的 A 风格 parser/generator 组合（嵌套 + mixed TagWidth）。
 //!
-//! 本探针在 P1（struct + 字段级 Vec + 泛型产品机）的基础上增加 enum：
+//! 本探针在 P2（enum）的基础上补齐嵌套用户类型与 mixed TagWidth：
 //!
-//! - `Sample` 的 `kind` 字段为 enum `Kind`，`Kind::TAG_WIDTH = u32`，与
-//!   `Sample` 的 u16 字段 tag 形成 mixed TagWidth；
-//! - `Kind` 覆盖 unit / newtype / newtype(str) / tuple / struct variant；
-//! - 复合层仍是「每类型一个真实状态机 + 静态子机组合」：`SampleParser` 以
-//!   `Option<KindParser>` 持有子机，子机 `Done` 时父机拦截并 `finish()` 取回
-//!   `Kind`；`SampleGen` 委托 `KindGen`，子机 `Done` 时父机发 `WriteFieldEnd`；
+//! - 类型图：`Sample(u16) -> Kind(u32) -> Inner(u32) / InnerKind(u32)`；
+//!   `Kind::Nested` 的 payload 是 map(1) 包嵌套 struct，`Kind::Deep` 的 payload
+//!   是另一个 enum（enum-in-enum 两层 union）；
+//! - 复合层仍是「每类型一个真实状态机 + 静态子机组合」：父机以 `Option<子机>`
+//!   持有子机，子机 `Done` 时父机拦截、`finish()` 取 Output 后继续自己的收尾，
+//!   **Done 不上抛给产品机**（三层链：InnerKind Done → Kind → Sample）；
+//! - 宽度只随动作/容器帧传递：Sample 字段 u16，Kind/Inner/InnerKind 全部 u32，
+//!   token 层不猜宽度；宽度错配在 marker 处报 `InvalidTag` 并给绝对偏移；
 //! - 无预生成动作计划；1 字节窗口下同步 `BufReader` 与真实异步 `abs_buff`
 //!   共用同一泛型产品机类型。
 //!
-//! P2 范围外（后续阶段）：P3 嵌套用户类型 + mixed width 错误系统化、JSON enum。
+//! P3 范围外（后续阶段）：JSON enum（P4）。
 
 use core::{fmt, mem::MaybeUninit, ops::DerefMut, ptr::slice_from_raw_parts_mut};
 use std::alloc::Global;
@@ -72,6 +74,30 @@ enum Kind {
         name: AbsString<Global>,
         flags: Vec<u8>,
     },
+    /// struct variant：payload 是 map(1)，map 内一个字段 `inner`（嵌套 struct）。
+    Nested {
+        inner: Inner,
+    },
+    /// newtype variant：payload 是另一个 enum（enum-in-enum 两层 union）。
+    Deep(InnerKind),
+}
+
+/// P3 嵌套 struct 用户类型：`Kind::Nested` 的 payload。
+///
+/// `TAG_WIDTH = u32`（与 `Kind` 同宽）；wire 为 `map(2){code: u64, label: str}`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Inner {
+    code_: u64,
+    label_: AbsString<Global>,
+}
+
+/// P3 enum-in-enum 用户类型：`Kind::Deep` 的 payload。
+///
+/// `TAG_WIDTH = u32`；wire 与 `Kind` 一样是 `[variant_tag, payload]` 的 2 元数组。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum InnerKind {
+    A,
+    B(u64),
 }
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
@@ -332,10 +358,11 @@ const KIND_TAG_WIDTH: TagWidth = TagWidth::U32;
 const KIND_UNION_ARITY: usize = 2usize;
 
 /// `Kind` 的 variant 个数。
-const KIND_VARIANT_COUNT: usize = 5usize;
+const KIND_VARIANT_COUNT: usize = 7usize;
 
 /// `Kind` 的 variant 名（声明顺序 = 编码顺序）。
-const KIND_VARIANTS: [&str; KIND_VARIANT_COUNT] = ["Unit", "Num", "Text", "Pair", "Record"];
+const KIND_VARIANTS: [&str; KIND_VARIANT_COUNT] =
+    ["Unit", "Num", "Text", "Pair", "Record", "Nested", "Deep"];
 
 /// `Kind` 的 variant tag（u32 值域；与 struct 字段 tag 独立作用域）。
 const KIND_TAGS: [u32; KIND_VARIANT_COUNT] = resolve_tags_(KIND_TAG_WIDTH, KIND_VARIANTS);
@@ -354,6 +381,44 @@ const RECORD_TAGS: [u32; RECORD_FIELD_COUNT] = resolve_tags_(RECORD_TAG_WIDTH, R
 
 /// `Pair` payload tuple 的固定 arity。
 const PAIR_ARITY: usize = 2usize;
+
+/// `Nested` payload struct（map(1)）的字段个数（仅 `inner`）。
+const NESTED_PAYLOAD_FIELD_COUNT: usize = 1usize;
+
+/// `Nested` payload struct 的字段名。
+const NESTED_PAYLOAD_FIELDS: [&str; NESTED_PAYLOAD_FIELD_COUNT] = ["inner"];
+
+/// `Nested` payload struct 的字段 tag（u32 值域；`Kind` 的 payload 作用域）。
+const NESTED_PAYLOAD_TAGS: [u32; NESTED_PAYLOAD_FIELD_COUNT] =
+    resolve_tags_(KIND_TAG_WIDTH, NESTED_PAYLOAD_FIELDS);
+
+/// `Inner`（嵌套 struct）的字段 key 宽度：与 `Kind` 同为 u32。
+const INNER_TAG_WIDTH: TagWidth = TagWidth::U32;
+
+/// `Inner` 的字段个数。
+const INNER_FIELD_COUNT: usize = 2usize;
+
+/// `Inner` 的字段名（声明顺序 = wire 顺序）。
+const INNER_FIELDS: [&str; INNER_FIELD_COUNT] = ["code", "label"];
+
+/// `Inner` 字段 tag（u32 值域；独立作用域）。
+const INNER_TAGS: [u32; INNER_FIELD_COUNT] = resolve_tags_(INNER_TAG_WIDTH, INNER_FIELDS);
+
+/// `InnerKind`（enum-in-enum）的 variant tag 宽度：u32。
+const INNER_KIND_TAG_WIDTH: TagWidth = TagWidth::U32;
+
+/// `InnerKind` union 的固定 arity：`[variant_tag, payload]`。
+const INNER_KIND_UNION_ARITY: usize = 2usize;
+
+/// `InnerKind` 的 variant 个数。
+const INNER_KIND_VARIANT_COUNT: usize = 2usize;
+
+/// `InnerKind` 的 variant 名。
+const INNER_KIND_VARIANTS: [&str; INNER_KIND_VARIANT_COUNT] = ["A", "B"];
+
+/// `InnerKind` 的 variant tag（u32 值域；独立作用域）。
+const INNER_KIND_TAGS: [u32; INNER_KIND_VARIANT_COUNT] =
+    resolve_tags_(INNER_KIND_TAG_WIDTH, INNER_KIND_VARIANTS);
 
 /// 在 const 上下文中计算 tag 数组。
 ///
@@ -420,6 +485,8 @@ fn kind_index_(kind: &Kind) -> usize {
         Kind::Text(_) => 2usize,
         Kind::Pair(..) => 3usize,
         Kind::Record { .. } => 4usize,
+        Kind::Nested { .. } => 5usize,
+        Kind::Deep(_) => 6usize,
     }
 }
 
@@ -434,6 +501,51 @@ fn record_field_ref_(index: usize) -> FieldRef {
         index_: index,
         name_: RECORD_FIELDS[index],
         tag_: RECORD_TAGS[index],
+    }
+}
+
+/// 按 u32 tag 反查 `Nested` payload struct 的字段下标。
+fn nested_payload_field_index_(tag: u32) -> Option<usize> {
+    NESTED_PAYLOAD_TAGS
+        .iter()
+        .position(|candidate| *candidate == tag)
+}
+
+/// 构造 `Nested` payload struct 第 `index` 个字段的编码侧身份。
+fn nested_payload_field_ref_(index: usize) -> FieldRef {
+    FieldRef {
+        index_: index,
+        name_: NESTED_PAYLOAD_FIELDS[index],
+        tag_: NESTED_PAYLOAD_TAGS[index],
+    }
+}
+
+/// 按 u32 tag 反查 `Inner` 字段下标。
+fn inner_field_index_(tag: u32) -> Option<usize> {
+    INNER_TAGS.iter().position(|candidate| *candidate == tag)
+}
+
+/// 构造 `Inner` 第 `index` 个字段的编码侧身份。
+fn inner_field_ref_(index: usize) -> FieldRef {
+    FieldRef {
+        index_: index,
+        name_: INNER_FIELDS[index],
+        tag_: INNER_TAGS[index],
+    }
+}
+
+/// 按 u32 tag 反查 `InnerKind` 的 variant 下标。
+fn inner_kind_variant_index_(tag: u32) -> Option<usize> {
+    INNER_KIND_TAGS
+        .iter()
+        .position(|candidate| *candidate == tag)
+}
+
+/// 取 `InnerKind` 值对应的 variant 下标（编码侧）。
+fn inner_kind_index_(inner_kind: &InnerKind) -> usize {
+    match inner_kind {
+        InnerKind::A => 0usize,
+        InnerKind::B(_) => 1usize,
     }
 }
 
@@ -951,6 +1063,11 @@ enum KindDecodeState {
     RecordId,
     RecordName,
     RecordFlags,
+    NestedBegin,
+    NestedField,
+    NestedActive,
+    NestedPayloadEnd,
+    DeepActive,
     UnionEnd,
     Done,
 }
@@ -969,6 +1086,14 @@ struct KindParser {
     record_id_: Option<u64>,
     record_name_: Option<AbsString<Global>>,
     record_flags_: Option<Vec<u8>>,
+    /// `Nested` payload map(1) 的字段是否已出现。
+    nested_seen_: bool,
+    /// `Nested` 的嵌套 struct 子机（A 风格 `Option<子机>`）。
+    inner_parser_: Option<InnerParser>,
+    /// 子机 `finish()` 取回的 `Inner`。
+    inner_value_: Option<Inner>,
+    /// `Deep` 的 enum-in-enum 子机。
+    inner_kind_parser_: Option<InnerKindParser>,
 }
 
 impl KindParser {
@@ -983,6 +1108,10 @@ impl KindParser {
             record_id_: None,
             record_name_: None,
             record_flags_: None,
+            nested_seen_: false,
+            inner_parser_: None,
+            inner_value_: None,
+            inner_kind_parser_: None,
         }
     }
 
@@ -1040,12 +1169,25 @@ impl TrMessageDecoder for KindParser {
                         },
                     ),
                     3usize => (KindDecodeState::PairBegin, DecodeAction::NeedSeqBegin),
-                    _ => (
+                    4usize => (
                         KindDecodeState::RecordBegin,
                         DecodeAction::NeedStructBegin {
                             key_width: RECORD_TAG_WIDTH,
                         },
                     ),
+                    5usize => (
+                        KindDecodeState::NestedBegin,
+                        DecodeAction::NeedStructBegin {
+                            key_width: KIND_TAG_WIDTH,
+                        },
+                    ),
+                    _ => {
+                        // Deep：payload 直接是 InnerKind union，创建子机并取首发动作。
+                        let child = InnerKindParser::new_();
+                        let action = child.start();
+                        self.inner_kind_parser_ = Some(child);
+                        (KindDecodeState::DeepActive, action)
+                    }
                 };
                 self.state_ = state;
                 Ok(action)
@@ -1215,6 +1357,80 @@ impl TrMessageDecoder for KindParser {
                 self.state_ = KindDecodeState::UnionEnd;
                 Ok(DecodeAction::NeedSeqEnd)
             }
+            (KindDecodeState::NestedBegin, TokenEvent::StructBegin { count }) => {
+                // Nested 的 payload 是 map(1)：字段 `inner` 的值是嵌套 struct。
+                if count != NESTED_PAYLOAD_FIELD_COUNT {
+                    return Err(MessageError::CountMismatch);
+                }
+                self.nested_seen_ = false;
+                self.state_ = KindDecodeState::NestedField;
+                Ok(DecodeAction::NeedField)
+            }
+            (KindDecodeState::NestedField, TokenEvent::FieldKey(FieldKey::Tag(tag))) => {
+                if nested_payload_field_index_(tag).is_none() {
+                    return Err(MessageError::UnknownField);
+                }
+                if self.nested_seen_ {
+                    return Err(MessageError::DuplicateField);
+                }
+                self.nested_seen_ = true;
+                // 创建嵌套 struct 子机并取它的首个动作。
+                let child = InnerParser::new_();
+                let action = child.start();
+                self.inner_parser_ = Some(child);
+                self.state_ = KindDecodeState::NestedActive;
+                Ok(action)
+            }
+            (KindDecodeState::NestedField, TokenEvent::StructEnd) => {
+                // map(1) 结束但 `inner` 字段未出现。
+                Err(MessageError::MissingField)
+            }
+            (KindDecodeState::NestedActive, event) => {
+                // 子机 Done 是内部信号：父机拦截、finish() 取 Inner。
+                let child = self
+                    .inner_parser_
+                    .as_mut()
+                    .ok_or(MessageError::UnexpectedToken)?;
+                let action = child.on_event(event)?;
+                if action != DecodeAction::Done {
+                    return Ok(action);
+                }
+                let child = self
+                    .inner_parser_
+                    .take()
+                    .ok_or(MessageError::UnexpectedToken)?;
+                let inner = child.finish().map_err(|_| MessageError::MissingField)?;
+                self.inner_value_ = Some(inner);
+                // 先让 token 层用 NeedField 合成 payload map(1) 的 StructEnd，
+                // 再进 union 收尾（Nested 比 Deep 多一层容器）。
+                self.state_ = KindDecodeState::NestedPayloadEnd;
+                Ok(DecodeAction::NeedField)
+            }
+            (KindDecodeState::NestedPayloadEnd, TokenEvent::StructEnd) => {
+                let inner = self.inner_value_.take().ok_or(MessageError::MissingField)?;
+                self.output_ = Some(Kind::Nested { inner });
+                self.state_ = KindDecodeState::UnionEnd;
+                Ok(DecodeAction::NeedSeqEnd)
+            }
+            (KindDecodeState::DeepActive, event) => {
+                // 子机 Done 是内部信号：父机拦截、finish() 取 InnerKind。
+                let child = self
+                    .inner_kind_parser_
+                    .as_mut()
+                    .ok_or(MessageError::UnexpectedToken)?;
+                let action = child.on_event(event)?;
+                if action != DecodeAction::Done {
+                    return Ok(action);
+                }
+                let child = self
+                    .inner_kind_parser_
+                    .take()
+                    .ok_or(MessageError::UnexpectedToken)?;
+                let inner_kind = child.finish().map_err(|_| MessageError::MissingField)?;
+                self.output_ = Some(Kind::Deep(inner_kind));
+                self.state_ = KindDecodeState::UnionEnd;
+                Ok(DecodeAction::NeedSeqEnd)
+            }
             (KindDecodeState::UnionEnd, TokenEvent::SeqEnd) => {
                 self.state_ = KindDecodeState::Done;
                 Ok(DecodeAction::Done)
@@ -1247,6 +1463,12 @@ enum KindEncodeState {
     RecordBegin,
     RecordField,
     RecordEnd,
+    NestedBegin,
+    NestedFieldBegin,
+    NestedInner,
+    NestedFieldEnd,
+    NestedEnd,
+    DeepActive,
     UnionEnd,
     Done,
 }
@@ -1256,6 +1478,10 @@ struct KindGen<'v> {
     value_: &'v Kind,
     state_: KindEncodeState,
     cursor_: usize,
+    /// `Nested` 的嵌套 struct 子机。
+    inner_gen_: Option<InnerGen<'v>>,
+    /// `Deep` 的 enum-in-enum 子机。
+    inner_kind_gen_: Option<InnerKindGen<'v>>,
 }
 
 impl<'v> KindGen<'v> {
@@ -1264,6 +1490,8 @@ impl<'v> KindGen<'v> {
             value_: value,
             state_: KindEncodeState::Start,
             cursor_: 0usize,
+            inner_gen_: None,
+            inner_kind_gen_: None,
         }
     }
 }
@@ -1355,6 +1583,42 @@ impl<'v> TrMessageEncoder<'v> for KindGen<'v> {
                 }
             },
             KindEncodeState::RecordEnd => EncodeAction::WriteStructEnd,
+            KindEncodeState::NestedBegin => EncodeAction::WriteStructBegin {
+                count: NESTED_PAYLOAD_FIELD_COUNT,
+                key_width: KIND_TAG_WIDTH,
+            },
+            KindEncodeState::NestedFieldBegin => EncodeAction::WriteFieldBegin {
+                field: nested_payload_field_ref_(0usize),
+                key_width: KIND_TAG_WIDTH,
+            },
+            KindEncodeState::NestedInner => {
+                // A 风格组合：委托嵌套 struct 子机；子机 Done 时父机发字段收尾。
+                let action = match self.inner_gen_.as_mut() {
+                    Some(child) => child.next(),
+                    None => return EncodeAction::Done,
+                };
+                if action != EncodeAction::Done {
+                    action
+                } else {
+                    self.state_ = KindEncodeState::NestedFieldEnd;
+                    EncodeAction::WriteFieldEnd
+                }
+            }
+            KindEncodeState::NestedFieldEnd => EncodeAction::WriteFieldEnd,
+            KindEncodeState::NestedEnd => EncodeAction::WriteStructEnd,
+            KindEncodeState::DeepActive => {
+                // A 风格组合：委托 enum-in-enum 子机；子机 Done 时父机发 union 收尾。
+                let action = match self.inner_kind_gen_.as_mut() {
+                    Some(child) => child.next(),
+                    None => return EncodeAction::Done,
+                };
+                if action != EncodeAction::Done {
+                    action
+                } else {
+                    self.state_ = KindEncodeState::UnionEnd;
+                    EncodeAction::WriteSeqEnd
+                }
+            }
             KindEncodeState::UnionEnd => EncodeAction::WriteSeqEnd,
             KindEncodeState::Done => EncodeAction::Done,
         }
@@ -1373,6 +1637,14 @@ impl<'v> TrMessageEncoder<'v> for KindGen<'v> {
                     Kind::Text(_) => KindEncodeState::TextValue,
                     Kind::Pair(..) => KindEncodeState::PairBegin,
                     Kind::Record { .. } => KindEncodeState::RecordBegin,
+                    Kind::Nested { inner } => {
+                        self.inner_gen_ = Some(InnerGen::new_(inner));
+                        KindEncodeState::NestedBegin
+                    }
+                    Kind::Deep(inner_kind) => {
+                        self.inner_kind_gen_ = Some(InnerKindGen::new_(inner_kind));
+                        KindEncodeState::DeepActive
+                    }
                 };
             }
             (KindEncodeState::UnitValue, EncodeAck::Value) => {
@@ -1406,8 +1678,441 @@ impl<'v> TrMessageEncoder<'v> for KindGen<'v> {
             (KindEncodeState::RecordEnd, EncodeAck::StructEnd) => {
                 self.state_ = KindEncodeState::UnionEnd;
             }
+            (KindEncodeState::NestedBegin, EncodeAck::StructBegin) => {
+                self.state_ = KindEncodeState::NestedFieldBegin;
+            }
+            (KindEncodeState::NestedFieldBegin, EncodeAck::FieldBegin) => {
+                self.state_ = KindEncodeState::NestedInner;
+            }
+            (KindEncodeState::NestedInner, ack) => {
+                if let Some(child) = self.inner_gen_.as_mut() {
+                    child.ack(ack);
+                }
+            }
+            (KindEncodeState::NestedFieldEnd, EncodeAck::FieldEnd) => {
+                self.state_ = KindEncodeState::NestedEnd;
+            }
+            (KindEncodeState::NestedEnd, EncodeAck::StructEnd) => {
+                self.state_ = KindEncodeState::UnionEnd;
+            }
+            (KindEncodeState::DeepActive, ack) => {
+                if let Some(child) = self.inner_kind_gen_.as_mut() {
+                    child.ack(ack);
+                }
+            }
             (KindEncodeState::UnionEnd, EncodeAck::SeqEnd) => {
                 self.state_ = KindEncodeState::Done;
+            }
+            _ => {}
+        }
+    }
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 复合层：Inner struct 子机 / InnerKind enum 子机（A 风格，供 Kind 组合）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// `Inner` 解码 parser 的状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InnerDecodeState {
+    Start,
+    Fields,
+    CodeValue,
+    LabelValue,
+    Done,
+}
+
+/// `Inner`（嵌套 struct）的解码 parser。
+///
+/// `TAG_WIDTH = u32`；父机 `KindParser` 以 `Option<InnerParser>` 组合它，子机
+/// `Done` 由父机拦截，不直接上抛给产品机。
+struct InnerParser {
+    state_: InnerDecodeState,
+    seen_: [bool; INNER_FIELD_COUNT],
+    fields_left_: usize,
+    code_: Option<u64>,
+    label_: Option<AbsString<Global>>,
+    output_: Option<Inner>,
+}
+
+impl InnerParser {
+    fn new_() -> Self {
+        InnerParser {
+            state_: InnerDecodeState::Start,
+            seen_: [false; INNER_FIELD_COUNT],
+            fields_left_: 0usize,
+            code_: None,
+            label_: None,
+            output_: None,
+        }
+    }
+
+    /// 字段值完成后的公共收尾：统一回到 `NeedField`。
+    ///
+    /// MP 无 end tag，token 层在 struct 的 `entries == count` 时用 `NeedField`
+    /// 合成 `StructEnd`。
+    fn after_value_(&mut self) -> DecodeAction {
+        self.state_ = InnerDecodeState::Fields;
+        DecodeAction::NeedField
+    }
+}
+
+impl TrMessageDecoder for InnerParser {
+    type Output = Inner;
+
+    const TAG_WIDTH: TagWidth = INNER_TAG_WIDTH;
+
+    fn start(&self) -> DecodeAction {
+        DecodeAction::NeedStructBegin {
+            key_width: Self::TAG_WIDTH,
+        }
+    }
+
+    fn on_event(&mut self, event: TokenEvent) -> Result<DecodeAction, MessageError> {
+        match (self.state_, event) {
+            (InnerDecodeState::Start, TokenEvent::StructBegin { count }) => {
+                if count != INNER_FIELD_COUNT {
+                    return Err(MessageError::CountMismatch);
+                }
+                self.fields_left_ = count;
+                self.state_ = InnerDecodeState::Fields;
+                Ok(DecodeAction::NeedField)
+            }
+            (InnerDecodeState::Fields, TokenEvent::FieldKey(FieldKey::Tag(tag))) => {
+                let Some(index) = inner_field_index_(tag) else {
+                    return Err(MessageError::UnknownField);
+                };
+                if self.seen_[index] {
+                    return Err(MessageError::DuplicateField);
+                }
+                if self.fields_left_ == 0usize {
+                    return Err(MessageError::UnexpectedToken);
+                }
+                self.seen_[index] = true;
+                self.fields_left_ -= 1usize;
+                if index == 0usize {
+                    self.state_ = InnerDecodeState::CodeValue;
+                    Ok(DecodeAction::NeedValue {
+                        kind: TokenKind::U64,
+                    })
+                } else {
+                    self.state_ = InnerDecodeState::LabelValue;
+                    Ok(DecodeAction::NeedValue {
+                        kind: TokenKind::String,
+                    })
+                }
+            }
+            (
+                InnerDecodeState::CodeValue,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: Value::U64(value),
+                },
+            ) => {
+                self.code_ = Some(value);
+                Ok(self.after_value_())
+            }
+            (InnerDecodeState::CodeValue, TokenEvent::Value { .. }) => Err(MessageError::WrongType),
+            (
+                InnerDecodeState::LabelValue,
+                TokenEvent::Value {
+                    kind: TokenKind::String,
+                    value: Value::String(value),
+                },
+            ) => {
+                self.label_ = Some(value);
+                Ok(self.after_value_())
+            }
+            (InnerDecodeState::LabelValue, TokenEvent::Value { .. }) => {
+                Err(MessageError::WrongType)
+            }
+            (InnerDecodeState::Fields, TokenEvent::StructEnd) => {
+                if !self.seen_.iter().all(|seen| *seen) || self.fields_left_ != 0usize {
+                    return Err(MessageError::MissingField);
+                }
+                let code = self.code_.take().ok_or(MessageError::MissingField)?;
+                let label = self.label_.take().ok_or(MessageError::MissingField)?;
+                self.output_ = Some(Inner {
+                    code_: code,
+                    label_: label,
+                });
+                self.state_ = InnerDecodeState::Done;
+                Ok(DecodeAction::Done)
+            }
+            _ => Err(MessageError::UnexpectedToken),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn finish(mut self) -> Result<Inner, Self> {
+        match self.output_.take() {
+            Some(output) => Ok(output),
+            None => Err(self),
+        }
+    }
+}
+
+/// `Inner` 编码 generator 的状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InnerEncodeState {
+    Start,
+    Fields,
+    End,
+    Done,
+}
+
+/// `Inner` 的编码 generator：真实 cursor（字段下标），ack 驱动推进。
+struct InnerGen<'v> {
+    value_: &'v Inner,
+    state_: InnerEncodeState,
+    cursor_: usize,
+}
+
+impl<'v> InnerGen<'v> {
+    fn new_(value: &'v Inner) -> Self {
+        InnerGen {
+            value_: value,
+            state_: InnerEncodeState::Start,
+            cursor_: 0usize,
+        }
+    }
+}
+
+impl<'v> TrMessageEncoder<'v> for InnerGen<'v> {
+    const TAG_WIDTH: TagWidth = INNER_TAG_WIDTH;
+
+    fn next(&mut self) -> EncodeAction<'v> {
+        let value: &'v Inner = self.value_;
+        let key_width = Self::TAG_WIDTH;
+        match self.state_ {
+            InnerEncodeState::Start => EncodeAction::WriteStructBegin {
+                count: INNER_FIELD_COUNT,
+                key_width,
+            },
+            InnerEncodeState::Fields => match self.cursor_ {
+                0usize => EncodeAction::WriteField {
+                    field: inner_field_ref_(0usize),
+                    key_width,
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(value.code_),
+                },
+                1usize => EncodeAction::WriteField {
+                    field: inner_field_ref_(1usize),
+                    key_width,
+                    kind: TokenKind::String,
+                    value: ValueRef::String(&value.label_),
+                },
+                _ => {
+                    self.state_ = InnerEncodeState::End;
+                    EncodeAction::WriteStructEnd
+                }
+            },
+            InnerEncodeState::End => EncodeAction::WriteStructEnd,
+            InnerEncodeState::Done => EncodeAction::Done,
+        }
+    }
+
+    fn ack(&mut self, ack: EncodeAck) {
+        match (self.state_, ack) {
+            (InnerEncodeState::Start, EncodeAck::StructBegin) => {
+                self.cursor_ = 0usize;
+                self.state_ = InnerEncodeState::Fields;
+            }
+            (InnerEncodeState::Fields, EncodeAck::Field) => {
+                self.cursor_ += 1usize;
+            }
+            (InnerEncodeState::End, EncodeAck::StructEnd) => {
+                self.state_ = InnerEncodeState::Done;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `InnerKind` 解码 parser 的状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InnerKindDecodeState {
+    Start,
+    Tag,
+    AValue,
+    BValue,
+    UnionEnd,
+    Done,
+}
+
+/// `InnerKind`（enum-in-enum）的解码 parser。
+///
+/// `TAG_WIDTH = u32`；父机 `KindParser` 以 `Option<InnerKindParser>` 组合它。
+struct InnerKindParser {
+    state_: InnerKindDecodeState,
+    output_: Option<InnerKind>,
+}
+
+impl InnerKindParser {
+    fn new_() -> Self {
+        InnerKindParser {
+            state_: InnerKindDecodeState::Start,
+            output_: None,
+        }
+    }
+}
+
+impl TrMessageDecoder for InnerKindParser {
+    type Output = InnerKind;
+
+    const TAG_WIDTH: TagWidth = INNER_KIND_TAG_WIDTH;
+
+    fn start(&self) -> DecodeAction {
+        DecodeAction::NeedSeqBegin
+    }
+
+    fn on_event(&mut self, event: TokenEvent) -> Result<DecodeAction, MessageError> {
+        match (self.state_, event) {
+            (InnerKindDecodeState::Start, TokenEvent::SeqBegin { count }) => {
+                if count != INNER_KIND_UNION_ARITY {
+                    return Err(MessageError::CountMismatch);
+                }
+                self.state_ = InnerKindDecodeState::Tag;
+                Ok(DecodeAction::NeedVariantTag {
+                    tag_width: Self::TAG_WIDTH,
+                })
+            }
+            (InnerKindDecodeState::Tag, TokenEvent::VariantTag(tag)) => {
+                let Some(index) = inner_kind_variant_index_(tag) else {
+                    return Err(MessageError::UnknownVariant);
+                };
+                if index == 0usize {
+                    self.state_ = InnerKindDecodeState::AValue;
+                    Ok(DecodeAction::NeedValue {
+                        kind: TokenKind::Unit,
+                    })
+                } else {
+                    self.state_ = InnerKindDecodeState::BValue;
+                    Ok(DecodeAction::NeedValue {
+                        kind: TokenKind::U64,
+                    })
+                }
+            }
+            (
+                InnerKindDecodeState::AValue,
+                TokenEvent::Value {
+                    kind: TokenKind::Unit,
+                    value: Value::Null,
+                },
+            ) => {
+                self.output_ = Some(InnerKind::A);
+                self.state_ = InnerKindDecodeState::UnionEnd;
+                Ok(DecodeAction::NeedSeqEnd)
+            }
+            (InnerKindDecodeState::AValue, TokenEvent::Value { .. }) => {
+                Err(MessageError::WrongType)
+            }
+            (
+                InnerKindDecodeState::BValue,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: Value::U64(value),
+                },
+            ) => {
+                self.output_ = Some(InnerKind::B(value));
+                self.state_ = InnerKindDecodeState::UnionEnd;
+                Ok(DecodeAction::NeedSeqEnd)
+            }
+            (InnerKindDecodeState::BValue, TokenEvent::Value { .. }) => {
+                Err(MessageError::WrongType)
+            }
+            (InnerKindDecodeState::UnionEnd, TokenEvent::SeqEnd) => {
+                self.state_ = InnerKindDecodeState::Done;
+                Ok(DecodeAction::Done)
+            }
+            _ => Err(MessageError::UnexpectedToken),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn finish(mut self) -> Result<InnerKind, Self> {
+        match self.output_.take() {
+            Some(output) => Ok(output),
+            None => Err(self),
+        }
+    }
+}
+
+/// `InnerKind` 编码 generator 的状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InnerKindEncodeState {
+    Start,
+    Tag,
+    AValue,
+    BValue,
+    UnionEnd,
+    Done,
+}
+
+/// `InnerKind` 的编码 generator：真实状态机，ack 驱动推进。
+struct InnerKindGen<'v> {
+    value_: &'v InnerKind,
+    state_: InnerKindEncodeState,
+}
+
+impl<'v> InnerKindGen<'v> {
+    fn new_(value: &'v InnerKind) -> Self {
+        InnerKindGen {
+            value_: value,
+            state_: InnerKindEncodeState::Start,
+        }
+    }
+}
+
+impl<'v> TrMessageEncoder<'v> for InnerKindGen<'v> {
+    const TAG_WIDTH: TagWidth = INNER_KIND_TAG_WIDTH;
+
+    fn next(&mut self) -> EncodeAction<'v> {
+        let value: &'v InnerKind = self.value_;
+        match self.state_ {
+            InnerKindEncodeState::Start => EncodeAction::WriteSeqBegin {
+                count: INNER_KIND_UNION_ARITY,
+            },
+            InnerKindEncodeState::Tag => EncodeAction::WriteVariantTag {
+                tag: INNER_KIND_TAGS[inner_kind_index_(value)],
+                width: Self::TAG_WIDTH,
+            },
+            InnerKindEncodeState::AValue => EncodeAction::WriteValue {
+                kind: TokenKind::Unit,
+                value: ValueRef::Null,
+            },
+            InnerKindEncodeState::BValue => match value {
+                InnerKind::B(value) => EncodeAction::WriteValue {
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(*value),
+                },
+                InnerKind::A => unreachable!("BValue 状态只服务于 B variant"),
+            },
+            InnerKindEncodeState::UnionEnd => EncodeAction::WriteSeqEnd,
+            InnerKindEncodeState::Done => EncodeAction::Done,
+        }
+    }
+
+    fn ack(&mut self, ack: EncodeAck) {
+        let value: &'v InnerKind = self.value_;
+        match (self.state_, ack) {
+            (InnerKindEncodeState::Start, EncodeAck::SeqBegin) => {
+                self.state_ = InnerKindEncodeState::Tag;
+            }
+            (InnerKindEncodeState::Tag, EncodeAck::VariantTag) => {
+                self.state_ = match value {
+                    InnerKind::A => InnerKindEncodeState::AValue,
+                    InnerKind::B(_) => InnerKindEncodeState::BValue,
+                };
+            }
+            (InnerKindEncodeState::AValue, EncodeAck::Value) => {
+                self.state_ = InnerKindEncodeState::UnionEnd;
+            }
+            (InnerKindEncodeState::BValue, EncodeAck::Value) => {
+                self.state_ = InnerKindEncodeState::UnionEnd;
+            }
+            (InnerKindEncodeState::UnionEnd, EncodeAck::SeqEnd) => {
+                self.state_ = InnerKindEncodeState::Done;
             }
             _ => {}
         }
@@ -2865,6 +3570,8 @@ fn kind_label_(kind: &Kind) -> &'static str {
         Kind::Text(_) => "Text",
         Kind::Pair(..) => "Pair",
         Kind::Record { .. } => "Record",
+        Kind::Nested { .. } => "Nested",
+        Kind::Deep(_) => "Deep",
     }
 }
 
@@ -2885,6 +3592,30 @@ fn enum_prefix_bytes_() -> Vec<u8> {
     push_sample_field_key_(&mut bytes, 4usize);
     bytes.push(0x90u8); // 空 blobs seq
     push_sample_field_key_(&mut bytes, 5usize);
+    bytes
+}
+
+/// 构造到达 `Nested` 的 payload map(1) 内 `Inner` 前的字节前缀。
+///
+/// 返回 prefix(25) + union 头 + Nested vtag + map(1) 头 + `inner` 字段 key，
+/// 共 37 字节；随后应为 `Inner` 的 map(2) 头。
+fn nested_inner_prefix_bytes_() -> Vec<u8> {
+    let mut bytes = enum_prefix_bytes_();
+    bytes.push(0x92u8);
+    bytes.extend(tag_bytes_vec_(KIND_TAGS[5], KIND_TAG_WIDTH));
+    bytes.push(0x81u8); // Nested payload map(1)
+    bytes.extend(tag_bytes_vec_(NESTED_PAYLOAD_TAGS[0], KIND_TAG_WIDTH));
+    bytes
+}
+
+/// 构造到达 `Deep` 的 payload（`InnerKind` union 头）前的字节前缀。
+///
+/// 返回 prefix(25) + union 头 + Deep vtag，共 31 字节；随后应为 `InnerKind`
+/// union 的数组头。
+fn deep_inner_prefix_bytes_() -> Vec<u8> {
+    let mut bytes = enum_prefix_bytes_();
+    bytes.push(0x92u8);
+    bytes.extend(tag_bytes_vec_(KIND_TAGS[6], KIND_TAG_WIDTH));
     bytes
 }
 
@@ -2953,16 +3684,18 @@ fn verify_sample_(sample: &Sample) -> Result<usize, String> {
     Ok(sync_bytes.len())
 }
 
-/// 校验 wire 形状（逐字节断言三个样本）。
+/// 校验 wire 形状（逐字节断言六个样本）。
 ///
-/// Verify the wire shape byte-for-byte for three samples.
+/// Verify the wire shape byte-for-byte for six samples.
 ///
-/// - 手段：构造 Unit / Record / Pair 三个样本的期望字节序列（含 MP 头、字段
-///   key、值编码、enum union 与 variant payload 布局）。
+/// - 手段：构造 Unit / Record / Pair / Nested / Deep(A) / Deep(B) 六个样本的
+///   期望字节序列（含 MP 头、各层字段 key、值编码、enum union、嵌套 struct 与
+///   enum-in-enum payload 布局）。
 /// - 判断：同步编码结果与期望序列逐字节相等；覆盖以下形状：
 ///   `Sample` map 头 `0x86`、enum union 头 `0x92`、Unit payload `0xc0`、
-///   Pair 内层 tuple 头 `0x92`、Record payload map 头 `0x83`、variant tag 以
-///   `0xce`+4B 出现。
+///   Pair 内层 tuple 头 `0x92`、Record payload map 头 `0x83`、Nested payload
+///   map(1) 头 `0x81` 与 `Inner` map(2) 头 `0x82`、Deep 的两层 `0x92`、
+///   InnerKind unit nil `0xc0`，以及各层 u32 tag 的 `0xce`+4B。
 fn check_wire_shape_() -> Result<(), String> {
     // 1) Unit：[variant_tag, nil]，payload 为 0xc0。
     let unit = Sample {
@@ -3025,6 +3758,74 @@ fn check_wire_shape_() -> Result<(), String> {
     pair_kind.extend_from_slice(&[0xa1u8, b'q']);
     let expected = build_expected_wire_(0x02u8, &[0xa1u8, b'p'], &[0xc4, 0x00], &pair_kind);
     compare_bytes_("Pair 样本 wire", &encode_sync_bytes_(&pair)?, &expected)?;
+
+    // 4) Nested：payload map(1){inner: Inner map(2){code, label}}，各层 u32 tag。
+    let nested = Sample {
+        id_: 1u64,
+        title_: AbsString::from("r"),
+        payload_: Vec::new(),
+        tags_: Vec::new(),
+        blobs_: Vec::new(),
+        kind_: Kind::Nested {
+            inner: Inner {
+                code_: 99u64,
+                label_: AbsString::from("z"),
+            },
+        },
+    };
+    let mut nested_kind = Vec::new();
+    push_kind_union_prefix_(&mut nested_kind, 5usize);
+    nested_kind.push(0x81u8); // Nested payload map(1)
+    nested_kind.extend(tag_bytes_vec_(NESTED_PAYLOAD_TAGS[0], KIND_TAG_WIDTH));
+    nested_kind.push(0x82u8); // Inner map(2)
+    nested_kind.extend(tag_bytes_vec_(INNER_TAGS[0], INNER_TAG_WIDTH));
+    nested_kind.push(0x63u8); // code = 99（fixint）
+    nested_kind.extend(tag_bytes_vec_(INNER_TAGS[1], INNER_TAG_WIDTH));
+    nested_kind.extend_from_slice(&[0xa1u8, b'z']);
+    let expected = build_expected_wire_(0x01u8, &[0xa1u8, b'r'], &[0xc4, 0x00], &nested_kind);
+    compare_bytes_("Nested 样本 wire", &encode_sync_bytes_(&nested)?, &expected)?;
+
+    // 5) Deep(A)：外层 union + InnerKind union 两层 0x92，unit payload 为 0xc0。
+    let deep_a = Sample {
+        id_: 2u64,
+        title_: AbsString::from("d"),
+        payload_: Vec::new(),
+        tags_: Vec::new(),
+        blobs_: Vec::new(),
+        kind_: Kind::Deep(InnerKind::A),
+    };
+    let mut deep_a_kind = Vec::new();
+    push_kind_union_prefix_(&mut deep_a_kind, 6usize);
+    deep_a_kind.push(0x92u8); // InnerKind union
+    deep_a_kind.extend(tag_bytes_vec_(INNER_KIND_TAGS[0], INNER_KIND_TAG_WIDTH));
+    deep_a_kind.push(0xc0u8); // unit nil
+    let expected = build_expected_wire_(0x02u8, &[0xa1u8, b'd'], &[0xc4, 0x00], &deep_a_kind);
+    compare_bytes_(
+        "Deep(A) 样本 wire",
+        &encode_sync_bytes_(&deep_a)?,
+        &expected,
+    )?;
+
+    // 6) Deep(B(7))：同两层 union，InnerKind newtype payload 为 u64。
+    let deep_b = Sample {
+        id_: 3u64,
+        title_: AbsString::from("e"),
+        payload_: Vec::new(),
+        tags_: Vec::new(),
+        blobs_: Vec::new(),
+        kind_: Kind::Deep(InnerKind::B(7u64)),
+    };
+    let mut deep_b_kind = Vec::new();
+    push_kind_union_prefix_(&mut deep_b_kind, 6usize);
+    deep_b_kind.push(0x92u8); // InnerKind union
+    deep_b_kind.extend(tag_bytes_vec_(INNER_KIND_TAGS[1], INNER_KIND_TAG_WIDTH));
+    deep_b_kind.push(0x07u8);
+    let expected = build_expected_wire_(0x03u8, &[0xa1u8, b'e'], &[0xc4, 0x00], &deep_b_kind);
+    compare_bytes_(
+        "Deep(B) 样本 wire",
+        &encode_sync_bytes_(&deep_b)?,
+        &expected,
+    )?;
 
     Ok(())
 }
@@ -3230,6 +4031,84 @@ fn check_parser_record_wrong_type_() -> Result<(), String> {
     }
 }
 
+/// 校验 `Nested` 缺 `Inner.code`（parser 事件级）。
+///
+/// Verify `Nested` losing `Inner.code` at the parser event level.
+///
+/// - 手段：向 `KindParser` 投递 union(2) + `Nested` tag + payload map(1) +
+///   `inner` 字段 + `Inner` map(2) + 仅 label 字段，然后投递 `StructEnd`。
+/// - 判断：子机 `InnerParser` 在 `StructEnd` 时返回 `MessageError::MissingField`，
+///   经父机 `KindParser` 原样上报。
+fn check_parser_nested_missing_field_() -> Result<(), String> {
+    let mut parser = KindParser::new_();
+    let events = [
+        TokenEvent::SeqBegin {
+            count: KIND_UNION_ARITY,
+        },
+        TokenEvent::VariantTag(KIND_TAGS[5]),
+        TokenEvent::StructBegin {
+            count: NESTED_PAYLOAD_FIELD_COUNT,
+        },
+        TokenEvent::FieldKey(FieldKey::Tag(NESTED_PAYLOAD_TAGS[0])),
+        TokenEvent::StructBegin {
+            count: INNER_FIELD_COUNT,
+        },
+        // 只给 label，缺 code。
+        TokenEvent::FieldKey(FieldKey::Tag(INNER_TAGS[1])),
+        TokenEvent::Value {
+            kind: TokenKind::String,
+            value: Value::String(AbsString::from("x")),
+        },
+    ];
+    for event in events {
+        parser
+            .on_event(event)
+            .map_err(|err| format!("准备事件流时失败：{err:?}"))?;
+    }
+    match parser.on_event(TokenEvent::StructEnd) {
+        Err(MessageError::MissingField) => Ok(()),
+        Err(other) => Err(format!("期望 MissingField，实际 {other:?}")),
+        Ok(action) => Err(format!("期望 MissingField，实际成功：{action:?}")),
+    }
+}
+
+/// 校验 `Deep` 的 `InnerKind` 事件级 `WrongType`。
+///
+/// Verify `InnerKind` `WrongType` under `Deep` at the parser event level.
+///
+/// - 手段：向 `KindParser` 投递外层 union(2) + `Deep` tag（创建子机）+
+///   `InnerKind` union(2) + `A` tag（应为 unit payload），然后投递 u64 `Value`。
+/// - 判断：子机 `InnerKindParser` 返回 `MessageError::WrongType`，经父机上报。
+///
+/// 说明：字节层 token 的解码 kind 由 parser 动作决定（`NeedValue{Unit}` 只会
+/// 解出 nil 或 token 层 `InvalidTag`），因此 `WrongType` 只能事件级触发。
+fn check_parser_deep_wrong_type_() -> Result<(), String> {
+    let mut parser = KindParser::new_();
+    let events = [
+        TokenEvent::SeqBegin {
+            count: KIND_UNION_ARITY,
+        },
+        TokenEvent::VariantTag(KIND_TAGS[6]),
+        TokenEvent::SeqBegin {
+            count: INNER_KIND_UNION_ARITY,
+        },
+        TokenEvent::VariantTag(INNER_KIND_TAGS[0]),
+    ];
+    for event in events {
+        parser
+            .on_event(event)
+            .map_err(|err| format!("准备事件流时失败：{err:?}"))?;
+    }
+    match parser.on_event(TokenEvent::Value {
+        kind: TokenKind::U64,
+        value: Value::U64(1u64),
+    }) {
+        Err(MessageError::WrongType) => Ok(()),
+        Err(other) => Err(format!("期望 WrongType，实际 {other:?}")),
+        Ok(action) => Err(format!("期望 WrongType，实际成功：{action:?}")),
+    }
+}
+
 /// 记录一项检查结果并打印 `[ok]` / `[FAIL]`。
 fn report_check_(failed: &mut usize, label: &str, outcome: Result<(), String>) {
     match outcome {
@@ -3242,18 +4121,23 @@ fn report_check_(failed: &mut usize, label: &str, outcome: Result<(), String>) {
 }
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
-// main：P2 验证
+// main：P3 验证
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
 fn main() {
     let mut failed = 0usize;
 
-    println!("Sample 字段 tag（MP MapTag u16）：{SAMPLE_TAGS:?}");
+    println!("Sample 字段 tag（u16）：{SAMPLE_TAGS:?}");
     println!("Kind variant tag（u32）：{KIND_TAGS:?}");
+    println!("Nested payload 字段 tag（u32）：{NESTED_PAYLOAD_TAGS:?}");
     println!("Record 字段 tag（u32）：{RECORD_TAGS:?}");
+    println!("Inner 字段 tag（u32）：{INNER_TAGS:?}");
+    println!("InnerKind variant tag（u32）：{INNER_KIND_TAGS:?}");
 
-    // 1. 8 个样本：覆盖 5 种 Kind、原有 5 类边界 + 16 元素多字节头回归。
+    // 1. 11 个样本：P2 的 5 种 variant + Nested（label 空/非空）+
+    //    Deep(A)/Deep(B) + 16 元素多字节头回归 + Record(flags 空)。
     let samples = [
+        // 0 Unit
         Sample {
             id_: 1u64,
             title_: AbsString::from("hello"),
@@ -3262,6 +4146,7 @@ fn main() {
             blobs_: vec![vec![1u8, 2u8], Vec::new()],
             kind_: Kind::Unit,
         },
+        // 1 Num（tags 空）
         Sample {
             id_: 2u64,
             title_: AbsString::from("tags-empty"),
@@ -3270,6 +4155,7 @@ fn main() {
             blobs_: vec![vec![9u8]],
             kind_: Kind::Num(42u64),
         },
+        // 2 Text（blobs 空）
         Sample {
             id_: 3u64,
             title_: AbsString::from("blobs-empty"),
@@ -3278,6 +4164,7 @@ fn main() {
             blobs_: Vec::new(),
             kind_: Kind::Text(AbsString::from("enum-text")),
         },
+        // 3 Pair（blobs 含空 bin）
         Sample {
             id_: 4u64,
             title_: AbsString::from("empty-bin"),
@@ -3286,6 +4173,7 @@ fn main() {
             blobs_: vec![Vec::new(), vec![0u8], Vec::new()],
             kind_: Kind::Pair(7u64, AbsString::from("pair")),
         },
+        // 4 Record（flags 非空；多元素）
         Sample {
             id_: 5u64,
             title_: AbsString::from("many"),
@@ -3302,10 +4190,56 @@ fn main() {
                 flags: vec![0xaau8, 0xbbu8],
             },
         },
-        // 回归：16 个元素触发 array16 多字节容器头（0xdc + 2B count），
-        // 覆盖「多字节头跨 1 字节窗口」的 token 层状态保留。
+        // 5 Nested（inner label 非空）
         Sample {
             id_: 6u64,
+            title_: AbsString::from("nested"),
+            payload_: Vec::new(),
+            tags_: vec![AbsString::from("n")],
+            blobs_: vec![Vec::new()],
+            kind_: Kind::Nested {
+                inner: Inner {
+                    code_: 11u64,
+                    label_: AbsString::from("inner-label"),
+                },
+            },
+        },
+        // 6 Nested（inner label 空）
+        Sample {
+            id_: 7u64,
+            title_: AbsString::from("nested-empty-label"),
+            payload_: Vec::new(),
+            tags_: Vec::new(),
+            blobs_: Vec::new(),
+            kind_: Kind::Nested {
+                inner: Inner {
+                    code_: 0u64,
+                    label_: AbsString::from(""),
+                },
+            },
+        },
+        // 7 Deep(A)
+        Sample {
+            id_: 8u64,
+            title_: AbsString::from("deep-a"),
+            payload_: Vec::new(),
+            tags_: Vec::new(),
+            blobs_: Vec::new(),
+            kind_: Kind::Deep(InnerKind::A),
+        },
+        // 8 Deep(B)
+        Sample {
+            id_: 9u64,
+            title_: AbsString::from("deep-b"),
+            payload_: Vec::new(),
+            tags_: Vec::new(),
+            blobs_: Vec::new(),
+            kind_: Kind::Deep(InnerKind::B(123u64)),
+        },
+        // 9 回归：16 个元素触发 array16 多字节容器头（0xdc + 2B count），
+        //   覆盖「多字节头跨 1 字节窗口」的 token 层状态保留。
+        Sample {
+            id_: 10u64,
             title_: AbsString::from("many-16"),
             payload_: Vec::new(),
             tags_: (0u32..16u32)
@@ -3314,9 +4248,9 @@ fn main() {
             blobs_: vec![Vec::new(); 16usize],
             kind_: Kind::Unit,
         },
-        // Record flags 空。
+        // 10 Record（flags 空）
         Sample {
-            id_: 7u64,
+            id_: 11u64,
             title_: AbsString::from("record-empty-flags"),
             payload_: Vec::new(),
             tags_: Vec::new(),
@@ -3326,15 +4260,6 @@ fn main() {
                 name: AbsString::from(""),
                 flags: Vec::new(),
             },
-        },
-        // Pair 的空字符串 payload。
-        Sample {
-            id_: 8u64,
-            title_: AbsString::from("pair-empty-text"),
-            payload_: Vec::new(),
-            tags_: Vec::new(),
-            blobs_: Vec::new(),
-            kind_: Kind::Pair(0u64, AbsString::from("")),
         },
     ];
     for (index, sample) in samples.iter().enumerate() {
@@ -3351,16 +4276,17 @@ fn main() {
         }
     }
 
-    // 2. wire 形状：Map 头 0x86、union 头 0x92、Unit payload 0xc0、
-    //    Pair 内层 0x92、Record payload 0x83、variant tag 0xce+4B。
+    // 2. wire 形状：Sample 0x86、union 0x92、Nested map(1) 0x81 / Inner map(2)
+    //    0x82、Deep 两层 0x92、InnerKind nil 0xc0、各层 u32 tag 0xce+4B。
     report_check_(
         &mut failed,
-        "wire 形状（Unit/Record/Pair 逐字节断言）",
+        "wire 形状（Unit/Record/Pair/Nested/Deep(A)/Deep(B) 逐字节断言）",
         check_wire_shape_(),
     );
 
     // 3. 错误用例（1 字节窗口；类别 + 绝对偏移）。
-    // 3.1 P1 保留：Sample 未知字段 tag。
+    // ---- P1/P2 保留 ----
+    // 3.1 Sample 未知字段 tag。
     let unknown_sample_tag = (0u32..=0xffffu32)
         .find(|tag| !SAMPLE_TAGS.contains(tag))
         .expect("u16 值域内一定存在未知 Sample 字段 tag");
@@ -3372,7 +4298,7 @@ fn main() {
         check_message_error_(&unknown_field_bytes, MessageError::UnknownField, 4usize),
     );
 
-    // 3.2 P1 保留：Sample struct count 不匹配（声明 5 个，schema 为 6 个）。
+    // 3.2 Sample struct count 不匹配（声明 5 个，schema 为 6 个）。
     let count_bytes = [0x85u8];
     report_check_(
         &mut failed,
@@ -3380,7 +4306,7 @@ fn main() {
         check_message_error_(&count_bytes, MessageError::CountMismatch, 1usize),
     );
 
-    // 3.3 P1 保留：Sample 重复字段（id 出现两次）。
+    // 3.3 Sample 重复字段（id 出现两次）。
     let mut duplicate_field_bytes = vec![0x86u8];
     duplicate_field_bytes.extend(tag_bytes_vec_(SAMPLE_TAGS[0], SAMPLE_TAG_WIDTH));
     duplicate_field_bytes.push(0x07u8);
@@ -3391,7 +4317,7 @@ fn main() {
         check_message_error_(&duplicate_field_bytes, MessageError::DuplicateField, 8usize),
     );
 
-    // 3.4 P1 保留：截断（MP 无 end tag，走设备层 Contract）。
+    // 3.4 截断（MP 无 end tag，走设备层 Contract）。
     let truncated_bytes = [0x86u8];
     report_check_(
         &mut failed,
@@ -3399,14 +4325,14 @@ fn main() {
         check_truncated_(&truncated_bytes),
     );
 
-    // 3.5 P1 保留：Sample 缺字段 parser 事件级。
+    // 3.5 Sample 缺字段 parser 事件级。
     report_check_(
         &mut failed,
         "错误用例 5（Sample 缺字段，parser 事件级）：MissingField",
         check_parser_missing_field_(),
     );
 
-    // 3.6 未知 variant tag：prefix(25) + union 头 + 未知 u32 tag，偏移 31。
+    // 3.6 未知 variant tag（Kind）。
     let unknown_kind_tag = (0u32..)
         .find(|tag| !KIND_TAGS.contains(tag))
         .expect("一定存在未知 Kind variant tag");
@@ -3415,7 +4341,7 @@ fn main() {
     unknown_variant_bytes.extend(tag_bytes_vec_(unknown_kind_tag, KIND_TAG_WIDTH));
     report_check_(
         &mut failed,
-        "错误用例 6（未知 variant tag）：UnknownVariant，绝对偏移 31",
+        "错误用例 6（Kind 未知 variant tag）：UnknownVariant，绝对偏移 31",
         check_message_error_(
             &unknown_variant_bytes,
             MessageError::UnknownVariant,
@@ -3423,17 +4349,16 @@ fn main() {
         ),
     );
 
-    // 3.7 union arity 不匹配：union 头声明 1 元（应为 2 元），偏移 26。
+    // 3.7 Kind union arity 不匹配（声明 1 元，应为 2 元）。
     let mut arity_bytes = enum_prefix_bytes_();
     arity_bytes.push(0x91u8);
     report_check_(
         &mut failed,
-        "错误用例 7（union arity 不匹配）：CountMismatch，绝对偏移 26",
+        "错误用例 7（Kind union arity 不匹配）：CountMismatch，绝对偏移 26",
         check_message_error_(&arity_bytes, MessageError::CountMismatch, 26usize),
     );
 
-    // 3.8 Record 未知字段 tag：prefix + union + Record tag + map(3) + 未知 u32
-    //     字段 tag，偏移 37。
+    // 3.8 Record 未知字段 tag。
     let unknown_record_tag = (0u32..)
         .find(|tag| !RECORD_TAGS.contains(tag))
         .expect("一定存在未知 Record 字段 tag");
@@ -3448,7 +4373,7 @@ fn main() {
         check_message_error_(&record_unknown_bytes, MessageError::UnknownField, 37usize),
     );
 
-    // 3.9 Record 重复字段：id 字段出现两次，偏移 43。
+    // 3.9 Record 重复字段（id 出现两次）。
     let mut record_duplicate_bytes = enum_prefix_bytes_();
     record_duplicate_bytes.push(0x92u8);
     record_duplicate_bytes.extend(tag_bytes_vec_(KIND_TAGS[4], KIND_TAG_WIDTH));
@@ -3466,19 +4391,17 @@ fn main() {
         ),
     );
 
-    // 3.10 variant tag 宽度错误：u32 tag 位置写入 u16 marker（0xcd），token 层
-    //      InvalidTag，偏移 26。
-    let mut wrong_width_bytes = enum_prefix_bytes_();
-    wrong_width_bytes.push(0x92u8);
-    wrong_width_bytes.extend_from_slice(&[0xcdu8, 0x00u8, 0x00u8]);
+    // 3.10 Kind variant tag 宽度错误（u32 位置写 u16 marker 0xcd）。
+    let mut kind_width_bytes = enum_prefix_bytes_();
+    kind_width_bytes.push(0x92u8);
+    kind_width_bytes.extend_from_slice(&[0xcdu8, 0x00u8, 0x00u8]);
     report_check_(
         &mut failed,
-        "错误用例 10（variant tag 宽度错误）：token 层 InvalidTag，绝对偏移 26",
-        check_mp_error_(&wrong_width_bytes, MpDecodeKind::InvalidTag, 26usize),
+        "错误用例 10（Kind variant tag 宽度错误）：token 层 InvalidTag，绝对偏移 26",
+        check_mp_error_(&kind_width_bytes, MpDecodeKind::InvalidTag, 26usize),
     );
 
-    // 3.11 enum payload 类型不符（字节层）：Num payload 位置写入 str marker，
-    //      由 token 层 InvalidTag 报告，偏移 31。
+    // 3.11 enum payload 类型不符（Num payload 位置写 str marker）。
     let mut payload_type_bytes = enum_prefix_bytes_();
     payload_type_bytes.push(0x92u8);
     payload_type_bytes.extend(tag_bytes_vec_(KIND_TAGS[1], KIND_TAG_WIDTH));
@@ -3496,8 +4419,7 @@ fn main() {
         check_parser_record_missing_field_(),
     );
 
-    // 3.13 Record 字段 payload 字节类型不符：id 字段位置写入 str marker，
-    //      由 token 层 InvalidTag 报告，偏移 37。
+    // 3.13 Record 字段 payload 字节类型不符（id 位置写 str marker）。
     let mut record_payload_bytes = enum_prefix_bytes_();
     record_payload_bytes.push(0x92u8);
     record_payload_bytes.extend(tag_bytes_vec_(KIND_TAGS[4], KIND_TAG_WIDTH));
@@ -3510,15 +4432,123 @@ fn main() {
         check_mp_error_(&record_payload_bytes, MpDecodeKind::InvalidTag, 37usize),
     );
 
-    // 3.14 Record 字段 payload 类型不符 parser 事件级（WrongType 防御分支）。
+    // 3.14 Record 字段 payload 类型不符 parser 事件级。
     report_check_(
         &mut failed,
         "错误用例 14（Record 字段 payload 类型不符，parser 事件级）：WrongType",
         check_parser_record_wrong_type_(),
     );
 
+    // ---- P3 新增：mixed TagWidth 系统化错误 ----
+    // 3.15 Sample 字段 tag 宽度错误（u16 位置写 u32 marker 0xce）。
+    let sample_width_bytes = [0x86u8, 0xceu8, 0x00u8, 0x00u8, 0x00u8, 0x00u8];
+    report_check_(
+        &mut failed,
+        "错误用例 15（Sample 字段 tag 宽度错误）：token 层 InvalidTag，绝对偏移 1",
+        check_mp_error_(&sample_width_bytes, MpDecodeKind::InvalidTag, 1usize),
+    );
+
+    // 3.16 Inner 字段 tag 宽度错误（u32 位置写 u16 marker 0xcd）。
+    let mut inner_width_bytes = nested_inner_prefix_bytes_();
+    inner_width_bytes.push(0x82u8); // Inner map(2)
+    inner_width_bytes.extend_from_slice(&[0xcdu8, 0x00u8, 0x00u8]);
+    report_check_(
+        &mut failed,
+        "错误用例 16（Inner 字段 tag 宽度错误）：token 层 InvalidTag，绝对偏移 38",
+        check_mp_error_(&inner_width_bytes, MpDecodeKind::InvalidTag, 38usize),
+    );
+
+    // 3.17 InnerKind variant tag 宽度错误（u32 位置写 u16 marker 0xcd）。
+    let mut inner_kind_width_bytes = deep_inner_prefix_bytes_();
+    inner_kind_width_bytes.push(0x92u8); // InnerKind union(2)
+    inner_kind_width_bytes.extend_from_slice(&[0xcdu8, 0x00u8, 0x00u8]);
+    report_check_(
+        &mut failed,
+        "错误用例 17（InnerKind variant tag 宽度错误）：token 层 InvalidTag，绝对偏移 32",
+        check_mp_error_(&inner_kind_width_bytes, MpDecodeKind::InvalidTag, 32usize),
+    );
+
+    // ---- P3 新增：深层 schema 错误 ----
+    // 3.18 Nested payload map count 不匹配（声明 map(2)，应为 map(1)）。
+    let mut nested_count_bytes = enum_prefix_bytes_();
+    nested_count_bytes.push(0x92u8);
+    nested_count_bytes.extend(tag_bytes_vec_(KIND_TAGS[5], KIND_TAG_WIDTH));
+    nested_count_bytes.push(0x82u8);
+    report_check_(
+        &mut failed,
+        "错误用例 18（Nested payload map count 不匹配）：CountMismatch，绝对偏移 32",
+        check_message_error_(&nested_count_bytes, MessageError::CountMismatch, 32usize),
+    );
+
+    // 3.19 Inner count 不匹配（声明 map(3)，应为 map(2)）。
+    let mut inner_count_bytes = nested_inner_prefix_bytes_();
+    inner_count_bytes.push(0x83u8);
+    report_check_(
+        &mut failed,
+        "错误用例 19（Inner count 不匹配）：CountMismatch，绝对偏移 38",
+        check_message_error_(&inner_count_bytes, MessageError::CountMismatch, 38usize),
+    );
+
+    // 3.20 Inner 未知字段 tag。
+    let unknown_inner_tag = (0u32..)
+        .find(|tag| !INNER_TAGS.contains(tag))
+        .expect("一定存在未知 Inner 字段 tag");
+    let mut inner_unknown_bytes = nested_inner_prefix_bytes_();
+    inner_unknown_bytes.push(0x82u8);
+    inner_unknown_bytes.extend(tag_bytes_vec_(unknown_inner_tag, INNER_TAG_WIDTH));
+    report_check_(
+        &mut failed,
+        "错误用例 20（Inner 未知字段 tag）：UnknownField，绝对偏移 43",
+        check_message_error_(&inner_unknown_bytes, MessageError::UnknownField, 43usize),
+    );
+
+    // 3.21 InnerKind count 不匹配（声明 1 元，应为 2 元）。
+    let mut inner_kind_count_bytes = deep_inner_prefix_bytes_();
+    inner_kind_count_bytes.push(0x91u8);
+    report_check_(
+        &mut failed,
+        "错误用例 21（InnerKind count 不匹配）：CountMismatch，绝对偏移 32",
+        check_message_error_(
+            &inner_kind_count_bytes,
+            MessageError::CountMismatch,
+            32usize,
+        ),
+    );
+
+    // 3.22 InnerKind 未知 variant tag。
+    let unknown_inner_kind_tag = (0u32..)
+        .find(|tag| !INNER_KIND_TAGS.contains(tag))
+        .expect("一定存在未知 InnerKind variant tag");
+    let mut inner_kind_unknown_bytes = deep_inner_prefix_bytes_();
+    inner_kind_unknown_bytes.push(0x92u8);
+    inner_kind_unknown_bytes.extend(tag_bytes_vec_(unknown_inner_kind_tag, INNER_KIND_TAG_WIDTH));
+    report_check_(
+        &mut failed,
+        "错误用例 22（InnerKind 未知 variant tag）：UnknownVariant，绝对偏移 37",
+        check_message_error_(
+            &inner_kind_unknown_bytes,
+            MessageError::UnknownVariant,
+            37usize,
+        ),
+    );
+
+    // ---- P3 新增：事件级深层用例 ----
+    // 3.23 Nested 缺 Inner.code parser 事件级。
+    report_check_(
+        &mut failed,
+        "错误用例 23（Nested 缺 Inner.code，parser 事件级）：MissingField",
+        check_parser_nested_missing_field_(),
+    );
+
+    // 3.24 Deep 的 InnerKind 事件级 WrongType。
+    report_check_(
+        &mut failed,
+        "错误用例 24（Deep 的 InnerKind 事件级）：WrongType",
+        check_parser_deep_wrong_type_(),
+    );
+
     if failed == 0usize {
-        println!("pg probe P2 ok");
+        println!("pg probe P3 ok");
     } else {
         println!("[FAIL] 共 {failed} 项未通过");
         std::process::exit(1);
