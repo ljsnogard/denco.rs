@@ -55,17 +55,48 @@ impl TagWidth {
 
 /// 叶子值的语义种类。
 ///
+/// P1 为每个 Rust 标量类型提供一个独立变体（`u8`..=`u128`、`i8`..=`i128`、
+/// `f32`/`f64`、`bool`、`char`、`()`），parser 按 schema 的 kind 精确匹配，
+/// token 层直接产出目标类型并做范围检查，因此 parser 不需要做数值转换。
+/// `String` 与 `Bytes` 保持既有语义（JSON 字符串 / 数字数组、MP str / bin）。
+///
 /// 新增变体视为 breaking（公共枚举封闭）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenKind {
+    /// 无符号 8 位整数。
+    U8,
+    /// 无符号 16 位整数。
+    U16,
+    /// 无符号 32 位整数。
+    U32,
     /// 无符号 64 位整数。
     U64,
+    /// 无符号 128 位整数（MP `bin(16)` 大端 / JSON 十进制）。
+    U128,
+    /// 有符号 8 位整数。
+    I8,
+    /// 有符号 16 位整数。
+    I16,
+    /// 有符号 32 位整数。
+    I32,
+    /// 有符号 64 位整数。
+    I64,
+    /// 有符号 128 位整数（MP `bin(16)` 补码大端 / JSON 十进制）。
+    I128,
+    /// 32 位浮点数。
+    F32,
+    /// 64 位浮点数。
+    F64,
+    /// 布尔值。
+    Bool,
+    /// 单个 Unicode 标量（wire 上是恰好一个标量的字符串）。
+    Char,
+    /// 空值（`()` 与 unit variant 的 nil payload）。
+    Unit,
     /// UTF-8 字符串。
     String,
     /// 字节串。
     Bytes,
-    /// 空值（unit variant 的 nil payload）。
-    Unit,
 }
 
 /// 解码侧的容器 / 字段 key。
@@ -98,19 +129,52 @@ pub struct FieldRef {
 
 /// 事件里借出的叶子值。
 ///
+/// 每个 [`TokenKind`] 标量变体对应一个同值载荷变体；`String`/`Bytes` 借用
+/// token 层本次解析出的临时值，`Null` 表示显式 null（leaf `Option<T>` 的
+/// `None` 或 unit payload）。
+///
 /// # 生命周期契约
 ///
 /// `'k` 只在本次 `TrMessageDecoder::on_event` 调用内有效；parser 不得把借用
 /// 保存进状态或槽。需要保留时必须在 `on_event` 内拷贝。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// 因含 `f32`/`f64`，本类型只实现 `PartialEq`，不再实现 `Eq`（0.x 的 breaking
+/// trait impl 变化）。
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ValueRef<'k> {
+    /// 无符号 8 位整数。
+    U8(u8),
+    /// 无符号 16 位整数。
+    U16(u16),
+    /// 无符号 32 位整数。
+    U32(u32),
     /// 无符号 64 位整数。
     U64(u64),
+    /// 无符号 128 位整数。
+    U128(u128),
+    /// 有符号 8 位整数。
+    I8(i8),
+    /// 有符号 16 位整数。
+    I16(i16),
+    /// 有符号 32 位整数。
+    I32(i32),
+    /// 有符号 64 位整数。
+    I64(i64),
+    /// 有符号 128 位整数。
+    I128(i128),
+    /// 32 位浮点数。
+    F32(f32),
+    /// 64 位浮点数。
+    F64(f64),
+    /// 布尔值。
+    Bool(bool),
+    /// 单个 Unicode 标量。
+    Char(char),
     /// 借用的 UTF-8 字符串。
     String(&'k str),
     /// 借用的字节串。
     Bytes(&'k [u8]),
-    /// 空值（unit variant 的 nil payload）。
+    /// 空值（`()` 或 leaf `Option<T>` 的显式 null）。
     Null,
 }
 
@@ -123,7 +187,7 @@ pub enum ValueRef<'k> {
 ///
 /// `StructBegin` / `SeqBegin` 的 `count` 表达格式是否提供长度头：JSON 为
 /// `None`，MP 为 `Some(len)`。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TokenEvent<'k> {
     /// 进入 struct / map；`count` 为声明的字段数（未知时为 `None`）。
     StructBegin {
@@ -238,7 +302,7 @@ pub enum DecodeAction {
 ///
 /// `count` 用 `usize`：写出方永远知道实际数量；解码事件才用
 /// `Option<usize>`（格式可能没有长度头）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum EncodeAction<'v> {
     /// 写一个 struct / map 头。
     WriteStructBegin {

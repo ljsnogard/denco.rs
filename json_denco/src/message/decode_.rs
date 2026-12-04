@@ -76,6 +76,9 @@ impl LeafDecoder {
             TokenKind::String => Some(LeafDecoder::Str(StrDecoder::new())),
             TokenKind::Bytes => Some(LeafDecoder::Bytes(BytesDecoder::new())),
             TokenKind::Unit => None,
+            // P1 标量集合已加入原语，但各类型 leaf codec 尚未接入；先返回
+            // `None` 由调用方报 `UnexpectedToken`，不 panic、不静默解错。
+            _ => None,
         }
     }
 

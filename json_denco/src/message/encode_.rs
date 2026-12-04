@@ -65,7 +65,12 @@ enum LeafEncoder<'v> {
     U64(U64Encoder),
     Str(StrEncoder<'v>),
     Bytes(BytesEncoder<'v>),
-    Null { pos_: usize },
+    Null {
+        pos_: usize,
+    },
+    /// P1 标量编码接入前的临时占位：遇到尚未实现的 `ValueRef` 变体时返回
+    /// 明确错误，不静默写错字节。标量编码接入后删除该变体。
+    Unsupported,
 }
 
 impl<'v> LeafEncoder<'v> {
@@ -75,6 +80,7 @@ impl<'v> LeafEncoder<'v> {
             ValueRef::String(value) => LeafEncoder::Str(StrEncoder::new(value)),
             ValueRef::Bytes(value) => LeafEncoder::Bytes(BytesEncoder::new(value)),
             ValueRef::Null => LeafEncoder::Null { pos_: 0usize },
+            _ => LeafEncoder::Unsupported,
         }
     }
 
@@ -112,6 +118,11 @@ impl<'v> LeafEncoder<'v> {
                     })
                 }
             }
+            LeafEncoder::Unsupported => Err(JsonEncodeError::new_(
+                crate::JsonEncodeKind::InvalidString,
+                0usize,
+                0usize,
+            )),
         }
     }
 }
