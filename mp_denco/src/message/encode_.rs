@@ -5,8 +5,10 @@
 //! 产品机把动作翻译成 MP 字节写入调用方窗口，并在动作完成后用 [`EncodeAck`]
 //! 回报，驱动 generator 推进。
 //!
-//! MP token 层按 [`ValueRef`] 变体选择叶子编码（`U64`/`String`/`Bytes`/`Null`），
-//! 因此 `EncodeAction` 里的 `kind` 仅作为协议声明，不影响 MP wire。
+//! MP token 层按 [`ValueRef`] 变体选择叶子编码（P1 全标量集合：`u8`..`u128`、
+//! `i8`..`i128`、`f32`/`f64`、`bool`、`char`、`()`，以及 `String`/`Bytes`），
+//! 因此 `EncodeAction` 里的 `kind` 仅作为协议声明，不影响 MP wire。标量编码统一
+//! 采用最小表示，具体 codec 在私有模块 `leaf_.rs`。
 //!
 //! struct 布局由 [`MpFormatConfig`] 选择：`MapTag`/`MapName` 写 map 头并分别写
 //! 固定宽度 tag / MP str 字段名 key，`Array` 写 array 头且不写 key 字节。
@@ -16,12 +18,12 @@ use abs_denco::{
     message::{EncodeAck, EncodeAction, FieldRef, TagWidth, TrMessageEncoder, ValueRef},
 };
 
-use crate::{
-    MpEncodeError,
-    en::{BytesEncoder, StrEncoder, U64Encoder},
-};
+use crate::{MpEncodeError, en::StrEncoder};
 
-use super::config_::{MpFormatConfig, MpStructLayout};
+use super::{
+    config_::{MpFormatConfig, MpStructLayout},
+    leaf_::LeafEncoder,
+};
 
 /// 单个 token writer 的推进结果（`written_` 相对本次写入切片）。
 enum EncodeTokenStatus {
@@ -102,64 +104,6 @@ impl BytesWriter {
                 written_: take,
                 needed_: self.len_ - self.pos_,
             }
-        }
-    }
-}
-
-/// 叶子编码器：按 `ValueRef` 变体选择 MP 编码。
-enum LeafEncoder<'v> {
-    U64(U64Encoder),
-    Str(StrEncoder<'v>),
-    Bytes(BytesEncoder<'v>),
-    Nil {
-        pos_: usize,
-    },
-    /// P1 标量编码接入前的临时占位：遇到尚未实现的 `ValueRef` 变体时返回
-    /// 明确错误，不静默写错字节。标量编码接入后删除该变体。
-    Unsupported,
-}
-
-impl<'v> LeafEncoder<'v> {
-    fn new_(value: ValueRef<'v>) -> Self {
-        match value {
-            ValueRef::U64(value) => LeafEncoder::U64(U64Encoder::new(value)),
-            ValueRef::String(value) => LeafEncoder::Str(StrEncoder::new(value)),
-            ValueRef::Bytes(value) => LeafEncoder::Bytes(BytesEncoder::new(value)),
-            ValueRef::Null => LeafEncoder::Nil { pos_: 0usize },
-            _ => LeafEncoder::Unsupported,
-        }
-    }
-
-    fn feed_(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, MpEncodeError> {
-        match self {
-            LeafEncoder::U64(encoder) => encoder.machine().feed(tx),
-            LeafEncoder::Str(encoder) => encoder.machine().feed(tx),
-            LeafEncoder::Bytes(encoder) => encoder.machine().feed(tx),
-            LeafEncoder::Nil { pos_ } => {
-                if *pos_ == 0usize {
-                    if tx.is_empty() {
-                        return Ok(EncodeMachineStatus::Progress {
-                            written: 0usize,
-                            needed: 1usize,
-                        });
-                    }
-                    tx[0] = 0xc0u8;
-                    *pos_ = 1usize;
-                    return Ok(EncodeMachineStatus::Success {
-                        written: 1usize,
-                        sum: 1usize,
-                    });
-                }
-                Ok(EncodeMachineStatus::Success {
-                    written: 0usize,
-                    sum: 1usize,
-                })
-            }
-            LeafEncoder::Unsupported => Err(MpEncodeError::new_(
-                crate::MpEncodeKind::LengthOverflow,
-                0usize,
-                0usize,
-            )),
         }
     }
 }

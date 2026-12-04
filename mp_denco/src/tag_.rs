@@ -10,6 +10,23 @@ pub(crate) const TAG_UINT16: u8 = 0xcd;
 pub(crate) const TAG_UINT32: u8 = 0xce;
 pub(crate) const TAG_UINT64: u8 = 0xcf;
 
+// -- 有符号整数 --
+/// negative fixint 的最小 tag（值域 `-32..=-1` 的最低位）。
+pub(crate) const TAG_NEG_FIXINT_MIN: u8 = 0xe0;
+/// negative fixint 的最小值（`0xe0` 对应的 `-32`）。
+pub(crate) const NEG_FIXINT_MIN: i8 = -32;
+pub(crate) const TAG_INT8: u8 = 0xd0;
+pub(crate) const TAG_INT16: u8 = 0xd1;
+pub(crate) const TAG_INT32: u8 = 0xd2;
+pub(crate) const TAG_INT64: u8 = 0xd3;
+
+// -- nil / bool / 浮点 --
+pub(crate) const TAG_NIL: u8 = 0xc0;
+pub(crate) const TAG_FALSE: u8 = 0xc2;
+pub(crate) const TAG_TRUE: u8 = 0xc3;
+pub(crate) const TAG_FLOAT32: u8 = 0xca;
+pub(crate) const TAG_FLOAT64: u8 = 0xcb;
+
 // -- str --
 pub(crate) const TAG_FIXSTR_MIN: u8 = 0xa0;
 pub(crate) const FIXSTR_LEN_MASK: u8 = 0x1f;

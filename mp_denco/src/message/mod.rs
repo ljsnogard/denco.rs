@@ -27,6 +27,7 @@ mod config_;
 mod decode_;
 mod encode_;
 mod error_;
+mod leaf_;
 mod wrapper_;
 
 pub use config_::{MpFormatConfig, MpStructLayout};

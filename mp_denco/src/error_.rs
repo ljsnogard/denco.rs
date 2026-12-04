@@ -78,6 +78,18 @@ pub enum MpDecodeKind {
     LengthOverflow,
     /// 字符串不是合法 UTF-8。
     InvalidUtf8,
+    /// 数值 token 形态合法，但值落在目标 Rust 类型范围之外。
+    ///
+    /// 例如 `u8` 目标收到 `uint16` 的 300、`i8` 目标收到 `uint8` 的 200、
+    /// `f32` 目标收到超出 `f32` 范围的有限 `f64`。错误的 `read` / `sum` 指向
+    /// 已完成解析的数字末尾（便于驱动定位）。
+    OutOfRange,
+    /// `char` 目标的字符串不是恰好一个 Unicode 标量。
+    ///
+    /// 空字符串或多标量字符串都报此错误；非法 UTF-8 仍报
+    /// [`MpDecodeKind::InvalidUtf8`]。错误的 `read` / `sum` 指向字符串 token
+    /// 结束处（校验发生在解码完成之后）。
+    InvalidChar,
     /// 借用型 decoder 的 span 路径要求完整 token 在一次 `feed` 中出现。
     NotContiguous,
 }

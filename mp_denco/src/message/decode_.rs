@@ -6,6 +6,9 @@
 //! 附加绝对偏移。parser 只看到 [`TokenEvent`]，事件里的 `ValueRef` 借用本模块
 //! 的 scratch 槽，只在本次 `on_event` 内有效。
 //!
+//! 叶子值由私有模块 `leaf_.rs` 的跨 feed codec 解码（P1 全标量集合 + 目标类型
+//! 范围检查），产品机只负责按 `TokenKind` 分派与发射 `Value` 事件。
+//!
 //! struct 布局由 [`MpFormatConfig`] 选择：`MapTag`/`MapName` 读 map 头并分别按
 //! 固定宽度 tag / MP str 读字段 key，`Array` 读 array 头并按位置发
 //! `FieldKey::Index`；`OptionRepr::Null` 时 `NeedValue` 位置的 `0xc0` 直接发
@@ -26,14 +29,12 @@ use abs_denco::{
 };
 use abs_str::String;
 
-use crate::{
-    MpDecodeError, MpDecodeKind,
-    de::{BytesDecoder, StrDecoder, U64Decoder},
-};
+use crate::{MpDecodeError, MpDecodeKind, de::StrDecoder};
 
 use super::{
     config_::{MpFormatConfig, MpStructLayout},
     error_::{MpMessageDecodeError, MpMessageDecodeKind},
+    leaf_::{LeafDecoder, LeafOutput},
 };
 
 /// 容器头解码结果。
@@ -204,52 +205,6 @@ impl TagDec {
             read_: read,
             tag_: tag,
         })
-    }
-}
-
-/// 跨 feed 的叶子解码器（复用 mp_denco 的 owned leaf codec）。
-enum LeafDecoder {
-    U64(U64Decoder),
-    Str(StrDecoder<Global>),
-    Bytes(BytesDecoder<Global>),
-}
-
-/// 叶子解码输出（owned；先落 scratch 再借出 `ValueRef`）。
-enum LeafOutput {
-    U64(u64),
-    Str(String<Global>),
-    Bytes(Vec<u8>),
-}
-
-impl LeafDecoder {
-    /// 按语义种类创建叶子解码器。`Unit` 不走这里（直接读 nil）。
-    fn new_for_(kind: TokenKind) -> Option<Self> {
-        match kind {
-            TokenKind::U64 => Some(LeafDecoder::U64(U64Decoder::new())),
-            TokenKind::String => Some(LeafDecoder::Str(StrDecoder::new())),
-            TokenKind::Bytes => Some(LeafDecoder::Bytes(BytesDecoder::new())),
-            TokenKind::Unit => None,
-            // P1 标量集合已加入原语，但各类型 leaf codec 尚未接入；先返回
-            // `None` 由调用方报 `UnexpectedToken`，不 panic、不静默解错。
-            _ => None,
-        }
-    }
-
-    fn feed_(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, MpDecodeError> {
-        match self {
-            LeafDecoder::U64(decoder) => decoder.machine().feed(rx),
-            LeafDecoder::Str(decoder) => decoder.machine().feed(rx),
-            LeafDecoder::Bytes(decoder) => decoder.machine().feed(rx),
-        }
-    }
-
-    /// 取出解码输出；状态未完成时返回 `None`（防御路径）。
-    fn take_output_(self) -> Option<LeafOutput> {
-        match self {
-            LeafDecoder::U64(decoder) => decoder.try_into_output().ok().map(LeafOutput::U64),
-            LeafDecoder::Str(decoder) => decoder.try_into_output().ok().map(LeafOutput::Str),
-            LeafDecoder::Bytes(decoder) => decoder.try_into_output().ok().map(LeafOutput::Bytes),
-        }
     }
 }
 
@@ -823,19 +778,68 @@ fn feed_impl_<P: TrMessageDecoder>(
                     let Some(decoder) = state_.active_value_.take() else {
                         continue;
                     };
-                    let Some(output) = decoder.take_output_() else {
-                        return Err(synthetic_token_error_(
-                            state_,
-                            MpDecodeKind::InvalidTag,
-                            read,
-                        ));
+                    let output = match decoder.take_output_() {
+                        Ok(output) => output,
+                        Err(kind) => return Err(synthetic_token_error_(state_, kind, read)),
                     };
                     consume_element_(state_);
                     let total_before = state_.total_;
                     let event = match output {
+                        LeafOutput::U8(value) => TokenEvent::Value {
+                            kind: TokenKind::U8,
+                            value: ValueRef::U8(value),
+                        },
+                        LeafOutput::U16(value) => TokenEvent::Value {
+                            kind: TokenKind::U16,
+                            value: ValueRef::U16(value),
+                        },
+                        LeafOutput::U32(value) => TokenEvent::Value {
+                            kind: TokenKind::U32,
+                            value: ValueRef::U32(value),
+                        },
                         LeafOutput::U64(value) => TokenEvent::Value {
                             kind: TokenKind::U64,
                             value: ValueRef::U64(value),
+                        },
+                        LeafOutput::U128(value) => TokenEvent::Value {
+                            kind: TokenKind::U128,
+                            value: ValueRef::U128(value),
+                        },
+                        LeafOutput::I8(value) => TokenEvent::Value {
+                            kind: TokenKind::I8,
+                            value: ValueRef::I8(value),
+                        },
+                        LeafOutput::I16(value) => TokenEvent::Value {
+                            kind: TokenKind::I16,
+                            value: ValueRef::I16(value),
+                        },
+                        LeafOutput::I32(value) => TokenEvent::Value {
+                            kind: TokenKind::I32,
+                            value: ValueRef::I32(value),
+                        },
+                        LeafOutput::I64(value) => TokenEvent::Value {
+                            kind: TokenKind::I64,
+                            value: ValueRef::I64(value),
+                        },
+                        LeafOutput::I128(value) => TokenEvent::Value {
+                            kind: TokenKind::I128,
+                            value: ValueRef::I128(value),
+                        },
+                        LeafOutput::F32(value) => TokenEvent::Value {
+                            kind: TokenKind::F32,
+                            value: ValueRef::F32(value),
+                        },
+                        LeafOutput::F64(value) => TokenEvent::Value {
+                            kind: TokenKind::F64,
+                            value: ValueRef::F64(value),
+                        },
+                        LeafOutput::Bool(value) => TokenEvent::Value {
+                            kind: TokenKind::Bool,
+                            value: ValueRef::Bool(value),
+                        },
+                        LeafOutput::Char(value) => TokenEvent::Value {
+                            kind: TokenKind::Char,
+                            value: ValueRef::Char(value),
                         },
                         LeafOutput::Str(value) => {
                             state_.scratch_ = ScratchValue::Str(value);
