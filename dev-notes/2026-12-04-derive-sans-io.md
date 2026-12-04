@@ -327,7 +327,7 @@ Fields + StructEnd ->
 - `SkipValue`：parser 对未知字段返回该动作；token 层解码/跳过一个值后回到
   `NeedFieldOrEnd`。第一版可先只实现 `Error`。
 - 字段级 `Vec<T>`（叶子元素）：parser **不记录 count**；进入元素状态后返回
-  `NeedElemOrEnd { kind }`，每次 `ValueRef` 事件后回到同一状态，`SeqEnd` 后收字段。
+  `NeedElemOrEnd { kind, allow_null }`，每次 `ValueRef` 事件后回到同一状态，`SeqEnd` 后收字段。
   MP 由 token 层 `entries == count` 合成 `SeqEnd`，JSON 由 peek `]`/`,` 派发。
   固定 arity 的 tuple/union 仍用 `NeedSeqEnd`。
 
@@ -667,6 +667,7 @@ parser 宽度不一致」的运行时状态。
    剩余是公开类型路径与命名。
 9. 公共枚举封闭（不加 `#[non_exhaustive]`），新增 `TokenKind`/动作/事件变体视为
    breaking，0.x 接受；derive 生成物穷尽 match。
-10. `NeedElemOrEnd { kind }` 只覆盖 leaf 元素；`Vec<用户类型>` 的元素形态扩展用
+10. `NeedElemOrEnd { kind, allow_null }` 只覆盖 leaf 元素（`allow_null` 支持
+    `Vec<Option<T>>` 的 null 元素）；`Vec<用户类型>` 的元素形态扩展用
    独立 `ElemKind`（`Value`/`Struct`/`Seq`/`Enum`），不往 `TokenKind` 加
    `Mixed`/`Obj`；固定 arity 仍用 `NeedSeqEnd`。

@@ -100,7 +100,8 @@ pub enum DecodeAction {
     NeedSeqEnd,
     NeedVariantTag { tag_width: TagWidth },
     NeedFieldOrEnd,
-    NeedElemOrEnd { kind: TokenKind },
+    // 元素 / 显式 null（allow_null）/ SeqEnd；null 仍是 Value{kind,Null}。
+    NeedElemOrEnd { kind: TokenKind, allow_null: bool },
     NeedValue { kind: TokenKind },
     Done,
     // token 层跳过一个完整值后回到 NeedFieldOrEnd；MP 产品机已实现。
@@ -140,10 +141,12 @@ pub enum EncodeAck {
 
 约定：
 
-- **显式 null 的两种表示**：leaf `Option<T>` 用
+- **显式 null 的两种表示**：leaf `Option<T>`（字段或 `Vec<Option<T>>` 元素）用
   `Value { kind, value: ValueRef::Null }`（`kind` 是 `T` 的类型信息）；容器型
   `Option<struct>`/`Option<seq>` 用 `TokenEvent::Null`（无 kind），由
   `NeedStructBeginOrNull`/`NeedSeqBeginOrNull` 在 token 层探测后发出。
+  元素位置用 `NeedElemOrEnd { kind, allow_null }`：`allow_null=true` 时元素位置
+  额外接受显式 null 并发 `Value{kind,Null}`；`allow_null=false` 即旧语义。
 - **封闭枚举**：不加 `#[non_exhaustive]`；新增变体是 breaking，derive 生成物
   可以穷尽 `match`。
 - **生命周期**：`TokenEvent<'k>` / `FieldKey<'k>` / `VariantName<'k>` /
@@ -343,11 +346,12 @@ token 事件只给 `ValueRef<'k>`，因此 token 层必须在「借输入」与�
    `null`、未知长度数组、SkipValue 与同样三项策略（SkipValue 为宽松扫描）；
    这些是 format 侧行为，不改变本模块原语契约。
 
-8. 容器型 `Option` 析取语义已定：新增 `TokenEvent::Null`、
-   `DecodeAction::NeedStructBeginOrNull` / `NeedSeqBeginOrNull`；MP/JSON 产品机
-   均已实现（leaf `Option<T>` 仍走 `Value { kind, value: Null }`）。MP
-   `Option<Option<T>>` 的 `None` vs `Some(None)` 三态仍待定（需要非 nil 的
-   present-null 表示）。
+8. 容器型/元素位置 `Option` 析取语义已定：新增 `TokenEvent::Null`、
+   `DecodeAction::NeedStructBeginOrNull` / `NeedSeqBeginOrNull`，以及
+   `NeedElemOrEnd { kind, allow_null }`（`allow_null=true` 支持
+   `Vec<Option<T>>` 元素位置的显式 null）；MP/JSON 产品机均已实现（leaf
+   `Option<T>` 仍走 `Value { kind, value: Null }`）。MP `Option<Option<T>>` 的
+   `None` vs `Some(None)` 三态仍待定（需要非 nil 的 present-null 表示）。
 
 仍待定（不属于 v0.2 公共 API 定型范围，但需在对应阶段前解决）：
 
