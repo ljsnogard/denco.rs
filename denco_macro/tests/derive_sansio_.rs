@@ -937,3 +937,126 @@ fn derive_cross_module_nested_() {
     let decoded = decode_1byte_::<_, CrossModule>(decoder, &bytes).expect("解码不应失败");
     assert_eq!(decoded, value);
 }
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// P1 标量集合的 derive 映射
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 覆盖 P1 全部标量字段类型的派生结构体。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct Scalars {
+    a: u8,
+    b: u16,
+    c: u32,
+    d: u64,
+    e: u128,
+    f: i8,
+    g: i16,
+    h: i32,
+    i: i64,
+    j: i128,
+    k: f32,
+    l: f64,
+    m: bool,
+    n: char,
+    o: (),
+}
+
+/// 构造覆盖各标量边界值的样例。
+fn scalars_() -> Scalars {
+    Scalars {
+        a: 200u8,
+        b: 300u16,
+        c: 70_000u32,
+        d: 42u64,
+        e: u128::MAX,
+        f: -33i8,
+        g: -300i16,
+        h: -70_000i32,
+        i: -42i64,
+        j: i128::MIN,
+        k: 1.5f32,
+        l: 0.1f64,
+        m: true,
+        n: 'x',
+        o: (),
+    }
+}
+
+/// 验证 derive 把 P1 标量类型映射到正确的 `TokenKind`/wire 形态。
+/// Verify derive maps P1 scalar types to the correct `TokenKind`/wire shape.
+///
+/// - 目标 / Goal：每个 Rust 标量字段的 JSON 文本与 MP 编码符合
+///   `2026-12-05-scalar-type-set.md` 的 wire 映射（十进制整数、浮点文本、
+///   bool 字面量、单标量字符串、null/nil、MP bin16 大端/补码）。
+///   / Each scalar field's JSON text and MP encoding follow the documented wire
+///   mapping.
+/// - 手段 / Method：编码 `Scalars` 后比较 JSON 文本的关键片段与 MP 局部字节，
+///   再用两种格式解码回原值。
+///   / Encode `Scalars`, compare JSON text and selected MP bytes, then decode
+///   back with both formats.
+/// - 判定 / Criteria：JSON 文本完全一致；MP 关键字节（u8/i8/bin16/float/char/
+///   nil）符合映射；两种格式解码结果都等于原值。
+///   / JSON text matches exactly; selected MP bytes follow the mapping; both
+///   decodes return the original value.
+#[test]
+fn derive_scalar_field_mapping_() {
+    let value = scalars_();
+    let json = json_config_();
+    let json_bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, Scalars>(&mut encoder)
+    };
+    let expected = concat!(
+        r#"{"a":200,"b":300,"c":70000,"d":42,"#,
+        r#""e":340282366920938463463374607431768211455,"#,
+        r#""f":-33,"g":-300,"h":-70000,"i":-42,"#,
+        r#""j":-170141183460469231731687303715884105728,"#,
+        r#""k":1.5,"l":0.1,"m":true,"n":"x","o":null}"#,
+    );
+    assert_eq!(json_bytes.as_slice(), expected.as_bytes());
+    let parser = Scalars::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, Scalars>(decoder, &json_bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+
+    let mp = mp_map_tag_config_();
+    let mp_bytes = {
+        let generator = value.denco_encoder(&mp.message);
+        let mut encoder = MpEncoder::new(generator, mp);
+        encode_1byte_::<_, Scalars>(&mut encoder)
+    };
+    // u8 200 → uint8；i8 -33 → int8；i128::MIN → bin8(16) 补码；f32 1.5 → 0xca；
+    // char 'x' → fixstr 1；() → nil。
+    assert!(
+        mp_bytes
+            .windows(2usize)
+            .any(|window| window == [0xcc, 0xc8])
+    );
+    assert!(
+        mp_bytes
+            .windows(2usize)
+            .any(|window| window == [0xd0, 0xdf])
+    );
+    assert!(
+        mp_bytes
+            .windows(2usize)
+            .any(|window| window == [0xc4, 0x10])
+    );
+    assert!(
+        mp_bytes
+            .windows(5usize)
+            .any(|window| window == [0xca, 0x3f, 0xc0, 0x00, 0x00])
+    );
+    assert!(
+        mp_bytes
+            .windows(2usize)
+            .any(|window| window == [0xa1, b'x'])
+    );
+    assert!(mp_bytes.contains(&0xc0u8));
+    let parser = Scalars::denco_decoder(&mp.message);
+    let decoder = MpDecoder::new(parser, mp);
+    let decoded = decode_1byte_::<_, Scalars>(decoder, &mp_bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+}
