@@ -131,12 +131,14 @@ pub(crate) enum SeqContainerKind {
     BinaryHeap,
     /// `BTreeSet<T, A>` / `BTreeSet<T>`。
     BTreeSet,
+    /// `HashSet<T, S>` / `HashSet<T>`（需要 std；`S` 用 `Default` 构造）。
+    HashSet,
 }
 
 impl SeqContainerKind {
     /// 是否是集合（元素位置不允许显式 null）。
     pub(crate) fn is_set_(self) -> bool {
-        matches!(self, SeqContainerKind::BTreeSet)
+        matches!(self, SeqContainerKind::BTreeSet | SeqContainerKind::HashSet)
     }
 
     /// 容器类型在生成物中的路径。
@@ -147,6 +149,7 @@ impl SeqContainerKind {
             SeqContainerKind::LinkedList => quote! { ::abs_denco::allocator::LinkedList },
             SeqContainerKind::BinaryHeap => quote! { ::abs_denco::allocator::BinaryHeap },
             SeqContainerKind::BTreeSet => quote! { ::abs_denco::allocator::BTreeSet },
+            SeqContainerKind::HashSet => quote! { ::std::collections::HashSet },
         }
     }
 
@@ -158,9 +161,10 @@ impl SeqContainerKind {
     /// allocator 参数，见 schema 校验）。
     pub(crate) fn new_expr_(self, allocator: Option<&Type>) -> TokenStream2 {
         let path = self.path_tokens_();
-        match allocator {
-            None => quote! { #path::new() },
-            Some(alloc_ty) => quote! {
+        match (self, allocator) {
+            (SeqContainerKind::HashSet, _) => quote! { #path::default() },
+            (_, None) => quote! { #path::new() },
+            (_, Some(alloc_ty)) => quote! {
                 #path::new_in(<#alloc_ty as ::core::default::Default>::default())
             },
         }
@@ -175,7 +179,9 @@ impl SeqContainerKind {
             SeqContainerKind::VecDeque | SeqContainerKind::LinkedList => {
                 quote! { #recv.push_back(#element); }
             }
-            SeqContainerKind::BTreeSet => quote! { #recv.insert(#element); },
+            SeqContainerKind::BTreeSet | SeqContainerKind::HashSet => {
+                quote! { #recv.insert(#element); }
+            }
         }
     }
 
@@ -194,7 +200,8 @@ impl SeqContainerKind {
             }
             SeqContainerKind::LinkedList
             | SeqContainerKind::BinaryHeap
-            | SeqContainerKind::BTreeSet => quote! {
+            | SeqContainerKind::BTreeSet
+            | SeqContainerKind::HashSet => quote! {
                 match #seq_expr.iter().nth(#offset) {
                     ::core::option::Option::Some(__elem) => __elem,
                     ::core::option::Option::None => {
@@ -206,12 +213,51 @@ impl SeqContainerKind {
     }
 }
 
+/// 单值包装容器种类（`Box<T, A>` / `Rc<T>` / `Arc<T>`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WrapperKind {
+    /// `Box<T>` / `Box<T, A>`（默认 allocator 为 `Global`）。
+    Box,
+    /// `Rc<T>`（自定义 allocator 需要 nightly `allocator_ext`，P2 拒绝）。
+    Rc,
+    /// `Arc<T>`（同上）。
+    Arc,
+}
+
+impl WrapperKind {
+    /// 包装容器的 `new` / `new_in` 路径。
+    pub(crate) fn path_tokens_(self) -> TokenStream2 {
+        match self {
+            WrapperKind::Box => quote! { ::abs_denco::allocator::Box },
+            WrapperKind::Rc => quote! { ::abs_denco::allocator::Rc },
+            WrapperKind::Arc => quote! { ::abs_denco::allocator::Arc },
+        }
+    }
+
+    /// 解码侧把解出的值包进容器的表达式。
+    pub(crate) fn wrap_expr_(self, value: TokenStream2, allocator: Option<&Type>) -> TokenStream2 {
+        let path = self.path_tokens_();
+        match (self, allocator) {
+            (WrapperKind::Box, None) => quote! { #path::new(#value) },
+            (WrapperKind::Box, Some(alloc_ty)) => quote! {
+                #path::new_in(
+                    #value,
+                    <#alloc_ty as ::core::default::Default>::default(),
+                )
+            },
+            (WrapperKind::Rc | WrapperKind::Arc, _) => quote! { #path::new(#value) },
+        }
+    }
+}
+
 /// 自由 map 容器种类（运行时任意 key 的 map）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MapContainerKind {
     /// `BTreeMap<K, V>`（默认 allocator；`BTreeMap<K, V, A>` 的自定义
     /// allocator 仍是 nightly `btreemap_alloc`，留 P3）。
     BTreeMap,
+    /// `HashMap<K, V, S>` / `HashMap<K, V>`（需要 std；`S` 用 `Default` 构造）。
+    HashMap,
 }
 
 impl MapContainerKind {
@@ -219,13 +265,17 @@ impl MapContainerKind {
     pub(crate) fn path_tokens_(self) -> TokenStream2 {
         match self {
             MapContainerKind::BTreeMap => quote! { ::abs_denco::allocator::BTreeMap },
+            MapContainerKind::HashMap => quote! { ::std::collections::HashMap },
         }
     }
 
     /// 解码侧「构造空 map」表达式。
     pub(crate) fn new_expr_(self) -> TokenStream2 {
         let path = self.path_tokens_();
-        quote! { #path::new() }
+        match self {
+            MapContainerKind::BTreeMap => quote! { #path::new() },
+            MapContainerKind::HashMap => quote! { #path::default() },
+        }
     }
 
     /// 解码侧插入 entry 的语句。
@@ -236,7 +286,9 @@ impl MapContainerKind {
         value: TokenStream2,
     ) -> TokenStream2 {
         match self {
-            MapContainerKind::BTreeMap => quote! { #recv.insert(#key, #value); },
+            MapContainerKind::BTreeMap | MapContainerKind::HashMap => {
+                quote! { #recv.insert(#key, #value); }
+            }
         }
     }
 }
@@ -329,6 +381,18 @@ pub(crate) enum WireShape {
     },
     /// 借入切片 `&[T]` / `&mut [T]`，元素是已派生用户类型（只支持编码）。
     SliceUser,
+    /// 单值包装容器，内部是 leaf（`Box<T>` / `Rc<T>` / `Arc<T>`）。
+    WrappedLeaf {
+        /// 包装容器种类。
+        container: WrapperKind,
+        /// 元素的叶子 kind。
+        kind: LeafKind,
+    },
+    /// 单值包装容器，内部是已派生用户类型。
+    WrappedUser {
+        /// 包装容器种类。
+        container: WrapperKind,
+    },
     /// 自由 map，key 与 value 都是 leaf（`BTreeMap<K, V>` 的 leaf 组合）。
     MapLeaf {
         /// 容器种类。
@@ -947,6 +1011,7 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
         "LinkedList" => Some(SeqContainerKind::LinkedList),
         "BinaryHeap" => Some(SeqContainerKind::BinaryHeap),
         "BTreeSet" => Some(SeqContainerKind::BTreeSet),
+        "HashSet" => Some(SeqContainerKind::HashSet),
         _ => None,
     };
     if let Some(container) = container {
@@ -959,8 +1024,9 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                 "denco derive 的序列容器最多支持一个元素类型与一个 allocator 实参",
             ));
         }
+        // 集合的第二个实参是 hasher（`HashSet<T, S>`），没有 allocator 投影。
         let allocator = args.get(1usize).map(|allocator| (*allocator).clone());
-        if container.is_set_() && allocator.is_some() {
+        if container.is_set_() && container != SeqContainerKind::HashSet && allocator.is_some() {
             return Err(Error::new_spanned(
                 ty,
                 "denco derive 暂不支持 allocator 泛型的 BTreeSet（P3；默认 allocator 集合可用）",
@@ -1009,15 +1075,27 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
             allocator,
         });
     }
-    // 自由 map 容器 `BTreeMap<K, V>`（P2 只支持默认 allocator；value 支持
-    // leaf 与已派生用户类型）。
-    if ident == "BTreeMap" {
-        let [key_ty, value_ty] = args.as_slice() else {
+    // 自由 map 容器 `BTreeMap<K, V>` / `HashMap<K, V, S>`（P2 只支持默认
+    // allocator；value 支持 leaf 与已派生用户类型）。
+    let map_container = match ident.to_string().as_str() {
+        "BTreeMap" => Some(MapContainerKind::BTreeMap),
+        "HashMap" => Some(MapContainerKind::HashMap),
+        _ => None,
+    };
+    if let Some(container) = map_container {
+        let max_args = if container == MapContainerKind::HashMap {
+            3usize
+        } else {
+            2usize
+        };
+        if args.len() < 2usize || args.len() > max_args {
             return Err(Error::new_spanned(
                 ty,
-                "denco derive 的 BTreeMap 需要恰好两个类型实参（K, V）；allocator 参数属 P3",
+                "denco derive 的 map 需要 K, V（HashMap 可选 hasher）；allocator 参数属 P3",
             ));
-        };
+        }
+        let key_ty = args[0usize];
+        let value_ty = args[1usize];
         let Some(key) = leaf_kind_(key_ty) else {
             return Err(Error::new_spanned(
                 key_ty,
@@ -1037,7 +1115,6 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                 "denco derive 暂不支持 Option<...> 作为 map value",
             ));
         }
-        let container = MapContainerKind::BTreeMap;
         let wire = match value.wire {
             WireShape::Leaf(value) => WireShape::MapLeaf {
                 container,
@@ -1064,13 +1141,45 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
         let Some(first) = args.first() else {
             return Err(Error::new_spanned(ty, "Box/Rc/Arc 必须至少有一个类型实参"));
         };
-        let Type::Slice(slice) = first else {
-            return Err(Error::new_spanned(
-                ty,
-                "denco derive 的 Box/Rc/Arc 只支持切片容器 Box<[T], A> / Rc<[T], A> / Arc<[T], A>",
-            ));
-        };
         let allocator = args.get(1usize).map(|allocator| (*allocator).clone());
+        let wrapper = match container {
+            OwnedSliceContainer::Box => WrapperKind::Box,
+            OwnedSliceContainer::Rc => WrapperKind::Rc,
+            OwnedSliceContainer::Arc => WrapperKind::Arc,
+        };
+        let Type::Slice(slice) = first else {
+            if wrapper != WrapperKind::Box && allocator.is_some() {
+                return Err(Error::new_spanned(
+                    ty,
+                    "denco derive 暂不支持 allocator 泛型的 Rc<T> / Arc<T>（nightly allocator_ext，P3）",
+                ));
+            }
+            let inner = analyze_type_(first, type_params)?;
+            if inner.optional {
+                return Err(Error::new_spanned(
+                    ty,
+                    "denco derive 暂不支持 Option<...> 作为包装容器元素",
+                ));
+            }
+            let wire = match inner.wire {
+                WireShape::Leaf(kind) => WireShape::WrappedLeaf {
+                    container: wrapper,
+                    kind,
+                },
+                WireShape::UserType => WireShape::WrappedUser { container: wrapper },
+                _ => {
+                    return Err(Error::new_spanned(
+                        ty,
+                        "denco derive 的 Box/Rc/Arc 元素只支持 leaf 或已派生用户类型（切片形式为 owned 切片容器）",
+                    ));
+                }
+            };
+            return Ok(AnalyzedType {
+                optional: false,
+                wire,
+                allocator,
+            });
+        };
         let wire = if is_u8_(&slice.elem) {
             WireShape::OwnedSlice {
                 container,
@@ -1405,6 +1514,25 @@ pub(crate) fn sequence_user_ty_(ty: &Type) -> Type {
         current = inner.clone();
     }
     current
+}
+
+/// 取单值包装容器（`Box<T>` / `Rc<T>` / `Arc<T>`）的元素类型 `T`。
+pub(crate) fn wrapper_inner_ty_(ty: &Type) -> Type {
+    let Type::Path(path) = ty else {
+        return ty.clone();
+    };
+    let Some(segment) = path.path.segments.last() else {
+        return ty.clone();
+    };
+    let PathArguments::AngleBracketed(args) = &segment.arguments else {
+        return ty.clone();
+    };
+    for arg in &args.args {
+        if let GenericArgument::Type(inner) = arg {
+            return inner.clone();
+        }
+    }
+    ty.clone()
 }
 
 /// 取 `BTreeMap<K, V>` 的 key 类型 `K`。

@@ -38,22 +38,36 @@ struct StructChildDec {
     user_ty: Type,
     /// 字段是否为 `Option<用户类型>`（解码时 begin 动作需改写为 `...OrNull`）。
     optional: bool,
+    /// 单值包装容器种类（`Box<T>` / `Rc<T>` / `Arc<T>`）；`None` 表示裸用户类型。
+    wrapper: Option<crate::schema_::WrapperKind>,
+    /// 包装容器的 allocator（`Box<T, A>` 的 `A`）。
+    allocator: Option<Type>,
 }
 
 /// 收集 struct 的嵌套用户类型字段（Required / Default / `Option<用户类型>`）。
 fn struct_children_decode_(fields: &[FieldSchema]) -> Result<Vec<StructChildDec>> {
     let mut children = Vec::new();
     for field in fields {
-        if field.wire != WireShape::UserType || field.presence == Presence::Skipped {
+        if field.presence == Presence::Skipped {
             continue;
         }
+        let (wrapper, user_ty) = match field.wire {
+            WireShape::UserType => (None, inner_user_ty_(&field.ty)),
+            WireShape::WrappedUser { container } => (
+                Some(container),
+                crate::schema_::wrapper_inner_ty_(&field.ty),
+            ),
+            _ => continue,
+        };
         let ordinal = children.len();
         children.push(StructChildDec {
             field_index: field.index,
             slot_ident: format_ident!("__child_{}_", ordinal),
             generic_ident: format_ident!("__C{}", ordinal),
-            user_ty: inner_user_ty_(&field.ty),
+            user_ty,
             optional: field.presence == Presence::Optional,
+            wrapper,
+            allocator: field.allocator.clone(),
         });
     }
     Ok(children)
@@ -216,6 +230,14 @@ fn expand_struct_decode_(
                 return Err(Error::new_spanned(
                     &field.ty,
                     "denco derive 暂不支持 Option<[T; N]> 字段（P2c 后续）",
+                ));
+            }
+            WireShape::WrappedLeaf { .. } | WireShape::WrappedUser { .. }
+                if field.presence == Presence::Optional =>
+            {
+                return Err(Error::new_spanned(
+                    &field.ty,
+                    "denco derive 暂不支持 Option<Box/Rc/Arc<T>> 字段（P2 后段）",
                 ));
             }
             _ => {}
@@ -617,7 +639,10 @@ fn expand_struct_decode_(
     let map_key_fields: Vec<(usize, Type)> = fields
         .iter()
         .filter_map(|field| match field.wire {
-            WireShape::MapLeaf { .. } | WireShape::MapUser { .. } => {
+            WireShape::MapLeaf { .. }
+            | WireShape::MapUser { .. }
+            | WireShape::WrappedLeaf { .. }
+            | WireShape::WrappedUser { .. } => {
                 Some((field.index, crate::schema_::map_key_ty_(&field.ty)))
             }
             _ => None,
@@ -907,6 +932,12 @@ fn expand_struct_decode_(
             let field_index = child.field_index;
             let child_slot = &child.slot_ident;
             let value_slot = format_ident!("__slot_{}_", field_index);
+            let wrap_output = match child.wrapper {
+                Some(container) => {
+                    container.wrap_expr_(quote! { __output }, child.allocator.as_ref())
+                }
+                None => quote! { __output },
+            };
             quote! {
                 #field_index => {
                     let __action = match self.#child_slot.as_mut() {
@@ -923,16 +954,17 @@ fn expand_struct_decode_(
                                 TrMessageError::UnexpectedToken,
                             );
                         };
-                        match __child.finish() {
+                        let __output = match __child.finish() {
                             ::core::result::Result::Ok(__output) => {
-                                self.#value_slot = ::core::option::Option::Some(__output);
+                                #wrap_output
                             }
                             ::core::result::Result::Err(_) => {
                                 return ::core::result::Result::Err(
                                     TrMessageError::UnexpectedToken,
                                 );
                             }
-                        }
+                        };
+                        self.#value_slot = ::core::option::Option::Some(__output);
                         self.state_ = #state_ident::Fields;
                         ::core::result::Result::Ok(DecodeAction::NeedFieldOrEnd)
                     } else {
@@ -1386,7 +1418,7 @@ fn build_field_dispatch_arms_(
         }
         let field_index = field.index;
         let arm = match field.wire {
-            WireShape::Leaf(kind) => {
+            WireShape::Leaf(kind) | WireShape::WrappedLeaf { kind, .. } => {
                 let kind_tokens = kind.token_kind();
                 quote! {
                     #field_index => {
@@ -1478,7 +1510,7 @@ fn build_field_dispatch_arms_(
                     ::core::result::Result::Ok(DecodeAction::NeedMapBegin)
                 }
             },
-            WireShape::UserType => {
+            WireShape::UserType | WireShape::WrappedUser { .. } => {
                 match child_field_slots
                     .iter()
                     .find(|(field_index_of_child, _, _)| *field_index_of_child == field_index)
@@ -1551,16 +1583,56 @@ fn build_value_arms_(
 ) -> Vec<TokenStream2> {
     let mut arms = Vec::new();
     for (field, slot) in fields.iter().zip(slot_idents) {
-        let WireShape::Leaf(kind) = field.wire else {
-            continue;
-        };
         if field.presence == Presence::Skipped {
             continue;
         }
+        let (kind, wrapper) = match field.wire {
+            WireShape::Leaf(kind) => (kind, None),
+            WireShape::WrappedLeaf { container, kind } => (kind, Some(container)),
+            _ => continue,
+        };
         let field_index = field.index;
         let kind_tokens = kind.token_kind();
         let optional = field.presence == Presence::Optional;
-        let store = build_leaf_store_(kind, slot, optional, field.allocator.as_ref());
+        let leaf_store = build_leaf_store_(kind, slot, optional, field.allocator.as_ref());
+        let store = match wrapper {
+            None => leaf_store,
+            Some(container) => {
+                // 包装容器的 allocator 是包装自身的（`Box<T, A>` 的 `A`）；
+                // 内层 leaf 的 wire 表示由 `convert` 先转成目标类型。
+                let wrap_expr = container.wrap_expr_(quote! { __value }, field.allocator.as_ref());
+                let convert = if kind == LeafKind::Unit {
+                    quote! {
+                        match value {
+                            ::abs_denco::message::ValueRef::Null => (),
+                            _ => {
+                                return ::core::result::Result::Err(
+                                    TrMessageError::WrongType,
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    let variant = kind.value_variant();
+                    quote! {
+                        match value {
+                            #variant(__payload) => {
+                                ::core::convert::Into::into(__payload)
+                            }
+                            _ => {
+                                return ::core::result::Result::Err(
+                                    TrMessageError::WrongType,
+                                );
+                            }
+                        }
+                    }
+                };
+                quote! {
+                    let __value = #convert;
+                    self.#slot = ::core::option::Option::Some(#wrap_expr);
+                }
+            }
+        };
         arms.push(quote! {
             #field_index => {
                 if kind != #kind_tokens {
@@ -1931,7 +2003,9 @@ fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> 
                 | WireShape::OwnedSlice { .. }
                 | WireShape::OwnedSliceUser { .. }
                 | WireShape::MapLeaf { .. }
-                | WireShape::MapUser { .. } => {
+                | WireShape::MapUser { .. }
+                | WireShape::WrappedLeaf { .. }
+                | WireShape::WrappedUser { .. } => {
                     return Err(Error::new_spanned(
                         &element.ty,
                         "denco derive 暂不支持 enum payload 为数组/切片（P2c 后续）",
@@ -1961,7 +2035,9 @@ fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> 
                         | WireShape::OwnedSlice { .. }
                         | WireShape::OwnedSliceUser { .. }
                         | WireShape::MapLeaf { .. }
-                        | WireShape::MapUser { .. } => {
+                        | WireShape::MapUser { .. }
+                        | WireShape::WrappedLeaf { .. }
+                        | WireShape::WrappedUser { .. } => {
                             return Err(Error::new_spanned(
                                 &element.ty,
                                 "denco derive 暂不支持 tuple variant 元素为容器类型",
@@ -2244,7 +2320,9 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     | WireShape::OwnedSlice { .. }
                     | WireShape::OwnedSliceUser { .. }
                     | WireShape::MapLeaf { .. }
-                    | WireShape::MapUser { .. } => {
+                    | WireShape::MapUser { .. }
+                    | WireShape::WrappedLeaf { .. }
+                    | WireShape::WrappedUser { .. } => {
                         return Err(Error::new_spanned(
                             element_ty,
                             "denco derive 暂不支持 enum payload 为数组/切片（P2c 后续）",
@@ -2360,7 +2438,9 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         | WireShape::OwnedSlice { .. }
                         | WireShape::OwnedSliceUser { .. }
                         | WireShape::MapLeaf { .. }
-                        | WireShape::MapUser { .. } => quote! {
+                        | WireShape::MapUser { .. }
+                        | WireShape::WrappedLeaf { .. }
+                        | WireShape::WrappedUser { .. } => quote! {
                             ::core::result::Result::Err(TrMessageError::UnexpectedToken)
                         },
                     }
@@ -2483,7 +2563,9 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         | WireShape::OwnedSlice { .. }
                         | WireShape::OwnedSliceUser { .. }
                         | WireShape::MapLeaf { .. }
-                        | WireShape::MapUser { .. } => {}
+                        | WireShape::MapUser { .. }
+                        | WireShape::WrappedLeaf { .. }
+                        | WireShape::WrappedUser { .. } => {}
                     }
                 }
                 tuple_value_arms.push(quote! {
@@ -2697,7 +2779,9 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         | WireShape::OwnedSlice { .. }
                         | WireShape::OwnedSliceUser { .. }
                         | WireShape::MapLeaf { .. }
-                        | WireShape::MapUser { .. } => {
+                        | WireShape::MapUser { .. }
+                        | WireShape::WrappedLeaf { .. }
+                        | WireShape::WrappedUser { .. } => {
                             return Err(Error::new_spanned(
                                 &field.ty,
                                 "denco derive 暂不支持 struct variant 字段为数组/切片（P2c 后续）",

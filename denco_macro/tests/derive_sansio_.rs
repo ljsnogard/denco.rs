@@ -2110,3 +2110,147 @@ fn derive_btree_map_() {
     let decoded = decode_1byte_::<_, MapHolder>(decoder, &mp_bytes).expect("解码不应失败");
     assert_eq!(decoded, value);
 }
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// P2：std 集合（HashSet / HashMap）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+use std::collections::{HashMap, HashSet};
+
+/// 含 std 集合容器的派生结构体（需要 std）。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct HashHolder {
+    set: HashSet<u64>,
+    map: HashMap<u64, NestedLeaf>,
+    str_map: HashMap<abs_str::String<Global>, u64>,
+}
+
+/// 验证 `HashSet` / `HashMap` 的 JSON/MP 往返（迭代顺序不确定）。
+/// Verify `HashSet` / `HashMap` JSON/MP round-trip (iteration order unspecified).
+///
+/// - 目标 / Goal：std 集合复用「未知长度序列 / 自由 map」协议；解码用
+///   `Default` 构造容器、`insert` 插入；编码顺序按容器迭代顺序。
+///   / std collections reuse the unknown-length sequence / free-map protocols;
+///   decoding constructs via `Default` and inserts; encoding follows iteration
+///   order.
+/// - 手段 / Method：单元素用例断言精确 JSON wire；多元素用例只断言
+///   JSON/MP 1 字节窗口解码结果等于原值。
+///   / Single-element cases assert exact JSON wire; multi-element cases only
+///   assert JSON/MP 1-byte decode round-trips.
+/// - 判定 / Criteria：单元素 JSON 文本一致；两种格式解码结果等于原值。
+///   / Single-element JSON text matches; both formats decode back to the value.
+#[test]
+fn derive_std_collections_() {
+    let single = HashHolder {
+        set: HashSet::from([7u64]),
+        map: HashMap::from([(3u64, nested_leaf_())]),
+        str_map: HashMap::from([(AbsString::from_str_in("k", Global), 9u64)]),
+    };
+    let json = json_config_();
+    let bytes = {
+        let generator = single.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, HashHolder>(&mut encoder)
+    };
+    assert_eq!(
+        bytes.as_slice(),
+        concat!(
+            r#"{"set":[7],"map":{"3":{"id":5,"name":"x"}},"#,
+            r#""str_map":{"k":9}}"#,
+        )
+        .as_bytes()
+    );
+    let parser = HashHolder::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, HashHolder>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, single);
+
+    let multi = HashHolder {
+        set: HashSet::from([1u64, 2u64, 3u64]),
+        map: HashMap::from([(1u64, nested_leaf_()), (2u64, nested_leaf_())]),
+        str_map: HashMap::from([
+            (AbsString::from_str_in("a", Global), 1u64),
+            (AbsString::from_str_in("b", Global), 2u64),
+        ]),
+    };
+    let bytes = {
+        let generator = multi.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, HashHolder>(&mut encoder)
+    };
+    let parser = HashHolder::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, HashHolder>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, multi);
+
+    let mp = mp_map_tag_config_();
+    let mp_bytes = {
+        let generator = multi.denco_encoder(&mp.message);
+        let mut encoder = MpEncoder::new(generator, mp);
+        encode_1byte_::<_, HashHolder>(&mut encoder)
+    };
+    let parser = HashHolder::denco_decoder(&mp.message);
+    let decoder = MpDecoder::new(parser, mp);
+    let decoded = decode_1byte_::<_, HashHolder>(decoder, &mp_bytes).expect("解码不应失败");
+    assert_eq!(decoded, multi);
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// P2：单值包装容器 Box/Rc/Arc<T>
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 含单值包装容器字段的派生结构体。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct WrappedHolder {
+    boxed: Box<NestedLeaf>,
+    num: std::rc::Rc<u64>,
+    text: std::sync::Arc<abs_str::String<Global>>,
+    boxed_num: Box<u64, TestAlloc>,
+}
+
+/// 验证 `Box<T>` / `Rc<T>` / `Arc<T>` 单值包装的编解码。
+/// Verify single-value `Box<T>` / `Rc<T>` / `Arc<T>` wrappers.
+///
+/// - 目标 / Goal：包裹用户类型走子机后再包装；包裹 leaf 直接解出再包装；
+///   `Box<T, A>` 解码用 `Box::new_in(A::default())`，编码解引用后借用。
+///   / User-type wrappers decode through the child machine then wrap; leaf
+///   wrappers decode the leaf then wrap; `Box<T, A>` uses
+///   `Box::new_in(A::default())`, encoding borrows through the deref.
+/// - 手段 / Method：JSON/MP 1 字节窗口编解码 `WrappedHolder`。
+///   / Encode/decode `WrappedHolder` with JSON/MP 1-byte windows.
+/// - 判定 / Criteria：JSON 文本一致；两种格式解码结果等于原值。
+///   / JSON text matches; both formats decode back to the value.
+#[test]
+fn derive_wrapped_containers_() {
+    let value = WrappedHolder {
+        boxed: Box::new(nested_leaf_()),
+        num: std::rc::Rc::new(7u64),
+        text: std::sync::Arc::new(AbsString::from_str_in("hi", Global)),
+        boxed_num: Box::new_in(9u64, TestAlloc),
+    };
+    let json = json_config_();
+    let bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, WrappedHolder>(&mut encoder)
+    };
+    assert_eq!(
+        bytes.as_slice(),
+        br#"{"boxed":{"id":5,"name":"x"},"num":7,"text":"hi","boxed_num":9}"#
+    );
+    let parser = WrappedHolder::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, WrappedHolder>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+
+    let mp = mp_map_tag_config_();
+    let mp_bytes = {
+        let generator = value.denco_encoder(&mp.message);
+        let mut encoder = MpEncoder::new(generator, mp);
+        encode_1byte_::<_, WrappedHolder>(&mut encoder)
+    };
+    let parser = WrappedHolder::denco_decoder(&mp.message);
+    let decoder = MpDecoder::new(parser, mp);
+    let decoded = decode_1byte_::<_, WrappedHolder>(decoder, &mp_bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+}

@@ -55,15 +55,22 @@ struct StructChild {
     generic_ident: Ident,
     /// 字段是否为 `Option<用户类型>`（`None` 在 `OptionRepr::Null` 下写 null）。
     optional: bool,
+    /// 单值包装容器种类（`Box<T>` / `Rc<T>` / `Arc<T>`）。
+    wrapper: Option<crate::schema_::WrapperKind>,
 }
 
 /// 收集 struct 的嵌套用户类型字段（Required / Default / `Option<用户类型>`）。
 fn struct_children_(fields: &[FieldSchema]) -> Result<Vec<StructChild>> {
     let mut children = Vec::new();
     for field in fields {
-        if field.wire != WireShape::UserType || field.presence == Presence::Skipped {
+        if field.presence == Presence::Skipped {
             continue;
         }
+        let wrapper = match field.wire {
+            WireShape::UserType => None,
+            WireShape::WrappedUser { container } => Some(container),
+            _ => continue,
+        };
         let ordinal = children.len();
         children.push(StructChild {
             field_index: field.index,
@@ -71,6 +78,7 @@ fn struct_children_(fields: &[FieldSchema]) -> Result<Vec<StructChild>> {
             slot_ident: format_ident!("__child_{}_", ordinal),
             generic_ident: format_ident!("__G{}", ordinal),
             optional: field.presence == Presence::Optional,
+            wrapper,
         });
     }
     Ok(children)
@@ -270,6 +278,8 @@ fn expand_struct_encode_(
                         .as_ref()
                         .map(|__inner| __inner.denco_encoder(config))
                 }
+            } else if child.wrapper.is_some() {
+                quote! { (&*self.#field_ident).denco_encoder(config) }
             } else {
                 quote! { self.#field_ident.denco_encoder(config) }
             }
@@ -960,6 +970,34 @@ fn build_encode_field_arm_(field: &FieldSchema, state_ident: Ident) -> TokenStre
                 }
             }
         },
+        WireShape::WrappedLeaf { kind, .. } => {
+            let field_ident = &field.ident;
+            let value_expr = if kind == LeafKind::Unit {
+                quote! { ::abs_denco::message::ValueRef::Null }
+            } else {
+                leaf_payload_from_ref_(kind, quote! { (&*__value.#field_ident) })
+            };
+            quote! {
+                #index => {
+                    self.state_ = #state_ident::Fields(#index + 1usize);
+                    EncodeAction::WriteField {
+                        field: #field_ref,
+                        key_width: __tag_width,
+                        kind: #kind_tokens,
+                        value: #value_expr,
+                    }
+                }
+            }
+        }
+        WireShape::WrappedUser { .. } => quote! {
+            #index => {
+                self.state_ = #state_ident::ChildBegin(#index);
+                EncodeAction::WriteFieldBegin {
+                    field: #field_ref,
+                    key_width: __tag_width,
+                }
+            }
+        },
         WireShape::UserType => {
             if field.presence == Presence::Optional {
                 let field_ident = &field.ident;
@@ -1009,6 +1047,7 @@ fn field_kind_tokens_(field: &FieldSchema) -> TokenStream2 {
         WireShape::OwnedSlice { kind, .. } => kind.token_kind(),
         WireShape::ArrayLeaf { kind, .. } => kind.token_kind(),
         WireShape::UserType
+        | WireShape::WrappedUser { .. }
         | WireShape::VecUser { .. }
         | WireShape::ArrayUser { .. }
         | WireShape::OwnedSliceUser { .. }
@@ -1017,6 +1056,7 @@ fn field_kind_tokens_(field: &FieldSchema) -> TokenStream2 {
         | WireShape::MapUser { .. } => {
             quote!(::abs_denco::message::TokenKind::Unit)
         }
+        WireShape::WrappedLeaf { kind, .. } => kind.token_kind(),
     }
 }
 
@@ -1325,7 +1365,9 @@ fn enum_children_(enum_schema: &EnumSchema) -> Result<Vec<EnumChild>> {
                 | WireShape::OwnedSliceUser { .. }
                 | WireShape::SliceUser
                 | WireShape::MapLeaf { .. }
-                | WireShape::MapUser { .. } => {
+                | WireShape::MapUser { .. }
+                | WireShape::WrappedLeaf { .. }
+                | WireShape::WrappedUser { .. } => {
                     return Err(Error::new_spanned(
                         &element.ty,
                         "denco derive 暂不支持 enum newtype payload 为容器类型（P2c 后续）",
@@ -1353,7 +1395,9 @@ fn enum_children_(enum_schema: &EnumSchema) -> Result<Vec<EnumChild>> {
                         | WireShape::OwnedSliceUser { .. }
                         | WireShape::SliceUser
                         | WireShape::MapLeaf { .. }
-                        | WireShape::MapUser { .. } => {
+                        | WireShape::MapUser { .. }
+                        | WireShape::WrappedLeaf { .. }
+                        | WireShape::WrappedUser { .. } => {
                             return Err(Error::new_spanned(
                                 &element.ty,
                                 "denco derive 暂不支持 tuple variant 元素为容器类型",
@@ -1569,7 +1613,9 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                 | WireShape::OwnedSliceUser { .. }
                 | WireShape::SliceUser
                 | WireShape::MapLeaf { .. }
-                | WireShape::MapUser { .. } => {
+                | WireShape::MapUser { .. }
+                | WireShape::WrappedLeaf { .. }
+                | WireShape::WrappedUser { .. } => {
                     return Err(Error::new_spanned(
                         &element.ty,
                         "denco derive 暂不支持 enum newtype payload 为容器类型（P2c 后续）",
@@ -1660,7 +1706,9 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         | WireShape::OwnedSlice { .. }
                         | WireShape::OwnedSliceUser { .. }
                         | WireShape::MapLeaf { .. }
-                        | WireShape::MapUser { .. } => {
+                        | WireShape::MapUser { .. }
+                        | WireShape::WrappedLeaf { .. }
+                        | WireShape::WrappedUser { .. } => {
                             return Err(Error::new_spanned(
                                 &element.ty,
                                 "denco derive 暂不支持 tuple variant 元素为容器类型",
@@ -1781,7 +1829,9 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         | WireShape::OwnedSliceUser { .. }
                         | WireShape::SliceUser
                         | WireShape::MapLeaf { .. }
-                        | WireShape::MapUser { .. } => {
+                        | WireShape::MapUser { .. }
+                        | WireShape::WrappedLeaf { .. }
+                        | WireShape::WrappedUser { .. } => {
                             return Err(Error::new_spanned(
                                 &field.ty,
                                 "denco derive 暂不支持 struct variant 字段为容器类型（P2c 后续）",
