@@ -137,7 +137,7 @@ pub(crate) enum EncodeAck {
 
 /// 复合层语义错误；偏移由产品机（或本探针的驱动）附加。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MessageError {
+pub(crate) enum TrMessageError {
     UnexpectedToken,
     WrongType,
     UnknownField,
@@ -155,7 +155,7 @@ pub(crate) trait TrMessageDecoder {
 
     fn start(&self) -> DecodeAction;
 
-    fn on_event(&mut self, event: TokenEvent) -> Result<DecodeAction, MessageError>;
+    fn on_event(&mut self, event: TokenEvent) -> Result<DecodeAction, TrMessageError>;
 
     fn finish(self) -> Result<Self::Output, Self>
     where

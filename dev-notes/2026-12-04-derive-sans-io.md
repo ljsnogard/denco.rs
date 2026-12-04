@@ -121,7 +121,7 @@ pub enum ValueRef<'v> {
     Null,
 }
 
-pub enum MessageError {
+pub enum TrMessageError {
     UnexpectedToken,
     MissingField,
     WrongType,
@@ -161,7 +161,7 @@ feed(rx):
     action 决定 token 层下一步读什么；
     窗口耗尽 -> Progress { read, needed }；
     parser Done -> Success { read, sum }。
-    错误：token 错误按 read rebase；parser 的 MessageError 由产品机带上绝对偏移。
+    错误：token 错误按 read rebase；parser 的 TrMessageError 由产品机带上绝对偏移。
   }
 ```
 

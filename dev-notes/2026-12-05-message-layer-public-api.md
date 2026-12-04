@@ -1,9 +1,10 @@
 # 复合层公共 API 形状（abs_denco::message）
 
 > **当前结论**：复合层原语、parser/generator trait、错误与配置全部提升到
-> `abs_denco::message`；事件只借出 `ValueRef`（不携带 owned 值），用户类型层
-> 通过 `TrMessageDecodable` / `TrMessageEncodable` 工厂 trait 提供生成物；公共
-> 枚举封闭（新增变体视为 breaking）。本文档记录形状与仍需拍板的点。
+> `abs_denco::message`；事件只借出 `ValueRef`（不携带 owned 值），v0.2 只定义
+> `TrMessageDecoder` / `TrMessageEncoder` 两个机器 trait（不引入用户类型层工厂
+> trait，用户入口留 derive 阶段）；流式/转义走 span + scratch；错误名
+> `TrMessageError`；公共枚举封闭（新增变体视为 breaking）。
 
 ## 1. 背景与约束
 
@@ -29,17 +30,14 @@ abs_denco/src/message/
 │                   // TokenEvent / DecodeAction / EncodeAction / EncodeAck
 ├── config_.rs      // MessageConfig / OrderPolicy / UnknownPolicy /
 │                   // DuplicatePolicy / OptionRepr
-├── error_.rs       // MessageError
+├── error_.rs       // TrMessageError
 ├── decoder_.rs     // TrMessageDecoder
-├── encoder_.rs     // TrMessageEncoder
-├── decodable_.rs   // TrMessageDecodable（用户类型层入口）
-└── encodable_.rs   // TrMessageEncodable（用户类型层入口）
+└── encoder_.rs     // TrMessageEncoder
 ```
 
 - 用户以 `abs_denco::message::{...}` 使用；不在 crate 根做二次全量 re-export，
   避免与 `de`/`en` 名字空间混淆。
-- 本模块核心代码不依赖 `alloc`（`ValueRef` 借用；`MessageError` 无分配）。
-  用户类型层工厂 trait 也不需要 `alloc`。
+- 本模块核心代码不依赖 `alloc`（`ValueRef` 借用；`TrMessageError` 无分配）。
 
 ## 3. 原语
 
@@ -142,36 +140,30 @@ pub enum EncodeAck {
 - `NeedStructEnd` / `SkipValue` 保留但 v1 不使用：前者若启用会把重复/逆序 key
   降级成 token 层错误；后者需要 token 层通用跳过能力。
 
-## 4. 用户类型层入口（工厂 trait）
+## 4. 用户类型层入口（v0.2 暂不引入工厂 trait）
 
-format 产品机是泛型于 message 机器的（`MpMessageDecoder<P>`），用户不应该
-手写 `__DencoDecode{T}`。因此 derive 在**用户类型**上实现工厂 trait：
+v0.2 只定义两个机器 trait：`TrMessageDecoder` / `TrMessageEncoder`。format 产品机
+只泛型于这两个机器：
 
 ```rust
-pub trait TrMessageDecodable {
-    /// 解码产物；v1 是 `Self`，P3 的借用/arena 形态由它投影。
-    type Output;
-    /// 生成的解码 parser 状态机。
-    type Decoder: TrMessageDecoder<Output = Self::Output>;
-    /// 构造语法/配置；format 产品机把同一份 MessageConfig 交给 token 层与它。
-    fn new_decoder(config: &MessageConfig) -> Self::Decoder;
-}
-
-pub trait TrMessageEncodable {
-    /// 生成的编码 generator 状态机；生命周期绑定到被编码值。
-    type Encoder<'v>: TrMessageEncoder<'v>
-    where
-        Self: 'v;
-    fn new_encoder<'v>(&'v self, config: &MessageConfig) -> Self::Encoder<'v>;
-}
+pub struct MpMessageDecoder<P: TrMessageDecoder> { /* token 状态 + parser + total */ }
+pub struct MpMessageEncoder<'a, 'v, G: TrMessageEncoder<'v>> { /* token 状态 + generator */ }
 ```
 
-- format crate 的产品机只泛型于 `T: TrMessageDecodable` / `T: TrMessageEncodable`；
-  构造/使用入口由 format crate 定义（例如 `MpDecoder::<T>::new(config)`）。
-- `TAG_WIDTH` 只放在 `TrMessageDecoder` / `TrMessageEncoder` 上；format 侧通过
-  `<T::Decoder as TrMessageDecoder>::TAG_WIDTH` 取得，避免用户类型层重复声明。
-- **待确认**：这两个 trait 是否引入、名字是否用 `TrMessageDecodable` /
-  `TrMessageEncodable`（备选：`TrMessageDecode` / `TrMessageEncode`）。
+用户如何从用户类型 `T` 得到生成物并构造产品机，**留到 derive 阶段定**，候选：
+
+1. derive 为 `T` 生成 inherent 构造方法（返回 `#[doc(hidden)]` 生成物）；
+2. 引入用户类型层工厂 trait（`TrMessageDecodable` / `TrMessageEncodable`）；
+3. format crate 提供泛型构造/宏入口。
+
+影响与约束：
+
+- v0.2 的探针与 format crate 测试可以手动 `包装` 生成物（如测试里的
+  `SampleDecoder { parser, state }`），但**用户 API 尚未闭环**，derive 前必须定；
+- 无论选哪种，生成物都是 `pub` + `#[doc(hidden)]`，且 `TAG_WIDTH` 只放在
+  `TrMessageDecoder` / `TrMessageEncoder` 上（format 侧通过
+  `<P as TrMessageDecoder>::TAG_WIDTH` 取得）；
+- 用户类型层的 allocator/借用投影（§4 之后）也不在 v0.2 决定，等 P2/P3。
 
 ## 5. 机器 trait
 
@@ -181,7 +173,7 @@ pub trait TrMessageDecoder {
     const TAG_WIDTH: TagWidth;
 
     fn start(&self) -> DecodeAction;
-    fn on_event(&mut self, event: TokenEvent<'_>) -> Result<DecodeAction, MessageError>;
+    fn on_event(&mut self, event: TokenEvent<'_>) -> Result<DecodeAction, TrMessageError>;
     /// 取走输出；Err(Self) 表示协议未完成，调用方可丢弃。
     fn finish(self) -> Result<Self::Output, Self>
     where
@@ -200,14 +192,14 @@ pub trait TrMessageEncoder<'v> {
   `TrDecoder::try_into_output` 一致）；缺字段等语义错误在 `on_event` 的
   `StructEnd` 处已报，`finish` 的 Err 只表示协议未完成。
 - 产品机是唯一知道窗口/累计偏移的层：token 错误与格式错误由它 rebase，
-  `MessageError` 自身不带偏移（格式错误类型携带 offset）。
-- 生成物错误：`MessageError` 是复合层语义错误；format 产品机的错误类型把它
+  `TrMessageError` 自身不带偏移（格式错误类型携带 offset）。
+- 生成物错误：`TrMessageError` 是复合层语义错误；format 产品机的错误类型把它
   包装进自己的 `TrDecodeError` 实现。
 
 ## 6. 错误类型
 
 ```rust
-pub enum MessageError {
+pub enum TrMessageError {
     UnexpectedToken,
     WrongType,
     UnknownField,
@@ -216,8 +208,8 @@ pub enum MessageError {
     MissingField,
     CountMismatch,
 }
-impl core::error::Error for MessageError {}
-impl core::fmt::Display for MessageError { ... }
+impl core::error::Error for TrMessageError {}
+impl core::fmt::Display for TrMessageError { ... }
 ```
 
 - 封闭枚举；新增错误变体视为 breaking（0.x 接受）。
@@ -269,7 +261,8 @@ token 事件只给 `ValueRef<'k>`，因此 token 层必须在「借输入」与�
 - 1 字节窗口下任何路径都不能要求“连续性”，跨窗口必须走 scratch；
   `NotContiguous` 不应作为事件值出现（是否保留为内部诊断可再议）。
 
-**待确认**：v0.2 是否接受 scratch 方案（备选：直接上消息层 sink，API 更重）。
+**已定**：v0.2 采用 span + scratch；消息层 sink（免二次拷贝）留 P3 与借用/arena
+投影一起做。
 
 ## 9. 生成物与迁移
 
@@ -286,9 +279,18 @@ token 事件只给 `ValueRef<'k>`，因此 token 层必须在「借输入」与�
 
 ## 10. 待拍板清单
 
-1. 是否引入用户类型层工厂 trait `TrMessageDecodable` / `TrMessageEncodable`
-   及其名字。
-2. v0.2 的流式/转义落地：token 层 scratch（推荐）还是消息层 sink。
-3. `MessageConfig` 是否放 `abs_denco::message`、字段集合是否就是四个策略。
-4. 错误类型命名 `MessageError` 是否保留（候选：`TrMessageError`）。
-5. 模块名 `message` 是否合适（候选：`msg` / `composite`）。
+已定：
+
+1. **不引入**用户类型层工厂 trait；v0.2 只保留 `TrMessageDecoder` /
+   `TrMessageEncoder`，用户入口留 derive 阶段。
+2. v0.2 流式/转义采用 **span + scratch**；sink 留 P3。
+3. 模块名 `abs_denco::message`；配置 `MessageConfig` 放该模块，字段为四个策略。
+4. 错误类型名 `TrMessageError`（与 `TrDecodeError`/`TrEncodeError` 风格一致）。
+5. 原语名按本文档。
+
+仍待定（不属于 v0.2 公共 API 定型范围，但需在对应阶段前解决）：
+
+- 用户类型 → 生成物的构造入口（derive 阶段三选一）；
+- `MessageConfig` 未实现组合（`Skip`/`First`/`Last`/`Fixed` 之外的 v1 行为）的
+  错误表达；
+- 生成物命名 `__DencoDecode{Type}` / `__DencoEncode{Type}` 的最终约定。

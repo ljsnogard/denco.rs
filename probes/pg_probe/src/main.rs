@@ -240,7 +240,7 @@ enum EncodeAck {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MessageError {
+enum TrMessageError {
     UnexpectedToken,
     WrongType,
     UnknownField,
@@ -273,8 +273,8 @@ trait TrMessageDecoder {
     /// # Errors
     ///
     /// schema 语义错误（未知/重复/缺失字段、类型不符、容器计数不符）返回
-    /// [`MessageError`]。
-    fn on_event(&mut self, event: TokenEvent) -> Result<DecodeAction, MessageError>;
+    /// [`TrMessageError`]。
+    fn on_event(&mut self, event: TokenEvent) -> Result<DecodeAction, TrMessageError>;
 
     /// 取出解码结果；尚未完成时把 parser 原样返回。
     ///
@@ -625,12 +625,12 @@ impl SampleParser {
     }
 
     /// 记录一个已接受的字段 key（重复/超量检查）。
-    fn take_field_(&mut self, index: usize) -> Result<(), MessageError> {
+    fn take_field_(&mut self, index: usize) -> Result<(), TrMessageError> {
         if self.seen_[index] {
-            return Err(MessageError::DuplicateField);
+            return Err(TrMessageError::DuplicateField);
         }
         if self.fields_left_ == 0usize {
-            return Err(MessageError::UnexpectedToken);
+            return Err(TrMessageError::UnexpectedToken);
         }
         self.seen_[index] = true;
         self.fields_left_ -= 1usize;
@@ -649,14 +649,14 @@ impl TrMessageDecoder for SampleParser {
         }
     }
 
-    fn on_event(&mut self, event: TokenEvent) -> Result<DecodeAction, MessageError> {
+    fn on_event(&mut self, event: TokenEvent) -> Result<DecodeAction, TrMessageError> {
         match (self.state_, event) {
             (SampleDecodeState::Start, TokenEvent::StructBegin { count }) => {
                 let Some(count) = count else {
-                    return Err(MessageError::CountMismatch);
+                    return Err(TrMessageError::CountMismatch);
                 };
                 if count != SAMPLE_FIELD_COUNT {
-                    return Err(MessageError::CountMismatch);
+                    return Err(TrMessageError::CountMismatch);
                 }
                 self.fields_left_ = count;
                 self.state_ = SampleDecodeState::Fields;
@@ -664,7 +664,7 @@ impl TrMessageDecoder for SampleParser {
             }
             (SampleDecodeState::Fields, TokenEvent::FieldKey(FieldKey::Tag(tag))) => {
                 let Some(index) = sample_field_index_(tag) else {
-                    return Err(MessageError::UnknownField);
+                    return Err(TrMessageError::UnknownField);
                 };
                 self.take_field_(index)?;
                 if index == SAMPLE_FIELD_KIND {
@@ -705,7 +705,9 @@ impl TrMessageDecoder for SampleParser {
                 self.id_ = Some(value);
                 Ok(self.after_value_())
             }
-            (SampleDecodeState::IdValue, TokenEvent::Value { .. }) => Err(MessageError::WrongType),
+            (SampleDecodeState::IdValue, TokenEvent::Value { .. }) => {
+                Err(TrMessageError::WrongType)
+            }
             (
                 SampleDecodeState::TitleValue,
                 TokenEvent::Value {
@@ -717,7 +719,7 @@ impl TrMessageDecoder for SampleParser {
                 Ok(self.after_value_())
             }
             (SampleDecodeState::TitleValue, TokenEvent::Value { .. }) => {
-                Err(MessageError::WrongType)
+                Err(TrMessageError::WrongType)
             }
             (
                 SampleDecodeState::PayloadValue,
@@ -730,7 +732,7 @@ impl TrMessageDecoder for SampleParser {
                 Ok(self.after_value_())
             }
             (SampleDecodeState::PayloadValue, TokenEvent::Value { .. }) => {
-                Err(MessageError::WrongType)
+                Err(TrMessageError::WrongType)
             }
             (SampleDecodeState::TagsBegin, TokenEvent::SeqBegin { count: Some(_) }) => {
                 // 未知长度语义：parser 不记录 count/left，只表达「元素 or 结束」。
@@ -751,7 +753,9 @@ impl TrMessageDecoder for SampleParser {
                     kind: TokenKind::String,
                 })
             }
-            (SampleDecodeState::TagsElem, TokenEvent::Value { .. }) => Err(MessageError::WrongType),
+            (SampleDecodeState::TagsElem, TokenEvent::Value { .. }) => {
+                Err(TrMessageError::WrongType)
+            }
             (SampleDecodeState::TagsElem, TokenEvent::SeqEnd) => Ok(self.after_value_()),
             (SampleDecodeState::BlobsBegin, TokenEvent::SeqBegin { count: Some(_) }) => {
                 self.state_ = SampleDecodeState::BlobsElem;
@@ -772,7 +776,7 @@ impl TrMessageDecoder for SampleParser {
                 })
             }
             (SampleDecodeState::BlobsElem, TokenEvent::Value { .. }) => {
-                Err(MessageError::WrongType)
+                Err(TrMessageError::WrongType)
             }
             (SampleDecodeState::BlobsElem, TokenEvent::SeqEnd) => Ok(self.after_value_()),
             // A 风格组合：把 token 事件转发给 enum 子机；子机 Done 是内部信号，
@@ -781,7 +785,7 @@ impl TrMessageDecoder for SampleParser {
                 let child = self
                     .kind_parser_
                     .as_mut()
-                    .ok_or(MessageError::UnexpectedToken)?;
+                    .ok_or(TrMessageError::UnexpectedToken)?;
                 let action = child.on_event(event)?;
                 if action != DecodeAction::Done {
                     return Ok(action);
@@ -789,24 +793,27 @@ impl TrMessageDecoder for SampleParser {
                 let child = self
                     .kind_parser_
                     .take()
-                    .ok_or(MessageError::UnexpectedToken)?;
-                let value = child.finish().map_err(|_| MessageError::MissingField)?;
+                    .ok_or(TrMessageError::UnexpectedToken)?;
+                let value = child.finish().map_err(|_| TrMessageError::MissingField)?;
                 self.kind_value_ = Some(value);
                 Ok(self.after_value_())
             }
             (SampleDecodeState::Fields, TokenEvent::StructEnd) => {
                 if !self.seen_.iter().all(|seen| *seen) {
-                    return Err(MessageError::MissingField);
+                    return Err(TrMessageError::MissingField);
                 }
                 if self.fields_left_ != 0usize {
-                    return Err(MessageError::MissingField);
+                    return Err(TrMessageError::MissingField);
                 }
-                let id = self.id_.take().ok_or(MessageError::MissingField)?;
-                let title = self.title_.take().ok_or(MessageError::MissingField)?;
-                let payload = self.payload_.take().ok_or(MessageError::MissingField)?;
+                let id = self.id_.take().ok_or(TrMessageError::MissingField)?;
+                let title = self.title_.take().ok_or(TrMessageError::MissingField)?;
+                let payload = self.payload_.take().ok_or(TrMessageError::MissingField)?;
                 let tags = core::mem::take(&mut self.tags_);
                 let blobs = core::mem::take(&mut self.blobs_);
-                let kind = self.kind_value_.take().ok_or(MessageError::MissingField)?;
+                let kind = self
+                    .kind_value_
+                    .take()
+                    .ok_or(TrMessageError::MissingField)?;
                 self.output_ = Some(Sample {
                     id_: id,
                     title_: title,
@@ -818,7 +825,7 @@ impl TrMessageDecoder for SampleParser {
                 self.state_ = SampleDecodeState::Done;
                 Ok(DecodeAction::Done)
             }
-            _ => Err(MessageError::UnexpectedToken),
+            _ => Err(TrMessageError::UnexpectedToken),
         }
     }
 
@@ -1121,14 +1128,14 @@ impl TrMessageDecoder for KindParser {
         DecodeAction::NeedSeqBegin
     }
 
-    fn on_event(&mut self, event: TokenEvent) -> Result<DecodeAction, MessageError> {
+    fn on_event(&mut self, event: TokenEvent) -> Result<DecodeAction, TrMessageError> {
         match (self.state_, event) {
             (KindDecodeState::Start, TokenEvent::SeqBegin { count }) => {
                 let Some(count) = count else {
-                    return Err(MessageError::CountMismatch);
+                    return Err(TrMessageError::CountMismatch);
                 };
                 if count != KIND_UNION_ARITY {
-                    return Err(MessageError::CountMismatch);
+                    return Err(TrMessageError::CountMismatch);
                 }
                 self.state_ = KindDecodeState::Tag;
                 Ok(DecodeAction::NeedVariantTag {
@@ -1137,7 +1144,7 @@ impl TrMessageDecoder for KindParser {
             }
             (KindDecodeState::Tag, TokenEvent::VariantTag(tag)) => {
                 let Some(index) = kind_variant_index_(tag) else {
-                    return Err(MessageError::UnknownVariant);
+                    return Err(TrMessageError::UnknownVariant);
                 };
                 let (state, action) = match index {
                     0usize => (
@@ -1193,7 +1200,9 @@ impl TrMessageDecoder for KindParser {
                 self.state_ = KindDecodeState::UnionEnd;
                 Ok(DecodeAction::NeedSeqEnd)
             }
-            (KindDecodeState::UnitValue, TokenEvent::Value { .. }) => Err(MessageError::WrongType),
+            (KindDecodeState::UnitValue, TokenEvent::Value { .. }) => {
+                Err(TrMessageError::WrongType)
+            }
             (
                 KindDecodeState::NumValue,
                 TokenEvent::Value {
@@ -1205,7 +1214,7 @@ impl TrMessageDecoder for KindParser {
                 self.state_ = KindDecodeState::UnionEnd;
                 Ok(DecodeAction::NeedSeqEnd)
             }
-            (KindDecodeState::NumValue, TokenEvent::Value { .. }) => Err(MessageError::WrongType),
+            (KindDecodeState::NumValue, TokenEvent::Value { .. }) => Err(TrMessageError::WrongType),
             (
                 KindDecodeState::TextValue,
                 TokenEvent::Value {
@@ -1217,13 +1226,15 @@ impl TrMessageDecoder for KindParser {
                 self.state_ = KindDecodeState::UnionEnd;
                 Ok(DecodeAction::NeedSeqEnd)
             }
-            (KindDecodeState::TextValue, TokenEvent::Value { .. }) => Err(MessageError::WrongType),
+            (KindDecodeState::TextValue, TokenEvent::Value { .. }) => {
+                Err(TrMessageError::WrongType)
+            }
             (KindDecodeState::PairBegin, TokenEvent::SeqBegin { count }) => {
                 let Some(count) = count else {
-                    return Err(MessageError::CountMismatch);
+                    return Err(TrMessageError::CountMismatch);
                 };
                 if count != PAIR_ARITY {
-                    return Err(MessageError::CountMismatch);
+                    return Err(TrMessageError::CountMismatch);
                 }
                 self.state_ = KindDecodeState::PairId;
                 Ok(DecodeAction::NeedValue {
@@ -1243,7 +1254,7 @@ impl TrMessageDecoder for KindParser {
                     kind: TokenKind::String,
                 })
             }
-            (KindDecodeState::PairId, TokenEvent::Value { .. }) => Err(MessageError::WrongType),
+            (KindDecodeState::PairId, TokenEvent::Value { .. }) => Err(TrMessageError::WrongType),
             (
                 KindDecodeState::PairText,
                 TokenEvent::Value {
@@ -1255,20 +1266,20 @@ impl TrMessageDecoder for KindParser {
                 self.state_ = KindDecodeState::PairEnd;
                 Ok(DecodeAction::NeedSeqEnd)
             }
-            (KindDecodeState::PairText, TokenEvent::Value { .. }) => Err(MessageError::WrongType),
+            (KindDecodeState::PairText, TokenEvent::Value { .. }) => Err(TrMessageError::WrongType),
             (KindDecodeState::PairEnd, TokenEvent::SeqEnd) => {
-                let id = self.pair_id_.take().ok_or(MessageError::MissingField)?;
-                let text = self.pair_text_.take().ok_or(MessageError::MissingField)?;
+                let id = self.pair_id_.take().ok_or(TrMessageError::MissingField)?;
+                let text = self.pair_text_.take().ok_or(TrMessageError::MissingField)?;
                 self.output_ = Some(Kind::Pair(id, text));
                 self.state_ = KindDecodeState::UnionEnd;
                 Ok(DecodeAction::NeedSeqEnd)
             }
             (KindDecodeState::RecordBegin, TokenEvent::StructBegin { count }) => {
                 let Some(count) = count else {
-                    return Err(MessageError::CountMismatch);
+                    return Err(TrMessageError::CountMismatch);
                 };
                 if count != RECORD_FIELD_COUNT {
-                    return Err(MessageError::CountMismatch);
+                    return Err(TrMessageError::CountMismatch);
                 }
                 self.record_fields_left_ = count;
                 self.state_ = KindDecodeState::RecordField;
@@ -1276,13 +1287,13 @@ impl TrMessageDecoder for KindParser {
             }
             (KindDecodeState::RecordField, TokenEvent::FieldKey(FieldKey::Tag(tag))) => {
                 let Some(index) = record_field_index_(tag) else {
-                    return Err(MessageError::UnknownField);
+                    return Err(TrMessageError::UnknownField);
                 };
                 if self.record_seen_[index] {
-                    return Err(MessageError::DuplicateField);
+                    return Err(TrMessageError::DuplicateField);
                 }
                 if self.record_fields_left_ == 0usize {
-                    return Err(MessageError::UnexpectedToken);
+                    return Err(TrMessageError::UnexpectedToken);
                 }
                 self.record_seen_[index] = true;
                 self.record_fields_left_ -= 1usize;
@@ -1313,7 +1324,7 @@ impl TrMessageDecoder for KindParser {
                 self.record_id_ = Some(value);
                 Ok(self.after_record_value_())
             }
-            (KindDecodeState::RecordId, TokenEvent::Value { .. }) => Err(MessageError::WrongType),
+            (KindDecodeState::RecordId, TokenEvent::Value { .. }) => Err(TrMessageError::WrongType),
             (
                 KindDecodeState::RecordName,
                 TokenEvent::Value {
@@ -1324,7 +1335,9 @@ impl TrMessageDecoder for KindParser {
                 self.record_name_ = Some(value);
                 Ok(self.after_record_value_())
             }
-            (KindDecodeState::RecordName, TokenEvent::Value { .. }) => Err(MessageError::WrongType),
+            (KindDecodeState::RecordName, TokenEvent::Value { .. }) => {
+                Err(TrMessageError::WrongType)
+            }
             (
                 KindDecodeState::RecordFlags,
                 TokenEvent::Value {
@@ -1336,19 +1349,22 @@ impl TrMessageDecoder for KindParser {
                 Ok(self.after_record_value_())
             }
             (KindDecodeState::RecordFlags, TokenEvent::Value { .. }) => {
-                Err(MessageError::WrongType)
+                Err(TrMessageError::WrongType)
             }
             (KindDecodeState::RecordField, TokenEvent::StructEnd) => {
                 if !self.record_seen_.iter().all(|seen| *seen) || self.record_fields_left_ != 0usize
                 {
-                    return Err(MessageError::MissingField);
+                    return Err(TrMessageError::MissingField);
                 }
-                let id = self.record_id_.take().ok_or(MessageError::MissingField)?;
-                let name = self.record_name_.take().ok_or(MessageError::MissingField)?;
+                let id = self.record_id_.take().ok_or(TrMessageError::MissingField)?;
+                let name = self
+                    .record_name_
+                    .take()
+                    .ok_or(TrMessageError::MissingField)?;
                 let flags = self
                     .record_flags_
                     .take()
-                    .ok_or(MessageError::MissingField)?;
+                    .ok_or(TrMessageError::MissingField)?;
                 self.output_ = Some(Kind::Record { id, name, flags });
                 self.state_ = KindDecodeState::UnionEnd;
                 Ok(DecodeAction::NeedSeqEnd)
@@ -1356,10 +1372,10 @@ impl TrMessageDecoder for KindParser {
             (KindDecodeState::NestedBegin, TokenEvent::StructBegin { count }) => {
                 // Nested 的 payload 是 map(1)：字段 `inner` 的值是嵌套 struct。
                 let Some(count) = count else {
-                    return Err(MessageError::CountMismatch);
+                    return Err(TrMessageError::CountMismatch);
                 };
                 if count != NESTED_PAYLOAD_FIELD_COUNT {
-                    return Err(MessageError::CountMismatch);
+                    return Err(TrMessageError::CountMismatch);
                 }
                 self.nested_seen_ = false;
                 self.state_ = KindDecodeState::NestedField;
@@ -1367,10 +1383,10 @@ impl TrMessageDecoder for KindParser {
             }
             (KindDecodeState::NestedField, TokenEvent::FieldKey(FieldKey::Tag(tag))) => {
                 if nested_payload_field_index_(tag).is_none() {
-                    return Err(MessageError::UnknownField);
+                    return Err(TrMessageError::UnknownField);
                 }
                 if self.nested_seen_ {
-                    return Err(MessageError::DuplicateField);
+                    return Err(TrMessageError::DuplicateField);
                 }
                 self.nested_seen_ = true;
                 // 创建嵌套 struct 子机并取它的首个动作。
@@ -1382,14 +1398,14 @@ impl TrMessageDecoder for KindParser {
             }
             (KindDecodeState::NestedField, TokenEvent::StructEnd) => {
                 // map(1) 结束但 `inner` 字段未出现。
-                Err(MessageError::MissingField)
+                Err(TrMessageError::MissingField)
             }
             (KindDecodeState::NestedActive, event) => {
                 // 子机 Done 是内部信号：父机拦截、finish() 取 Inner。
                 let child = self
                     .inner_parser_
                     .as_mut()
-                    .ok_or(MessageError::UnexpectedToken)?;
+                    .ok_or(TrMessageError::UnexpectedToken)?;
                 let action = child.on_event(event)?;
                 if action != DecodeAction::Done {
                     return Ok(action);
@@ -1397,8 +1413,8 @@ impl TrMessageDecoder for KindParser {
                 let child = self
                     .inner_parser_
                     .take()
-                    .ok_or(MessageError::UnexpectedToken)?;
-                let inner = child.finish().map_err(|_| MessageError::MissingField)?;
+                    .ok_or(TrMessageError::UnexpectedToken)?;
+                let inner = child.finish().map_err(|_| TrMessageError::MissingField)?;
                 self.inner_value_ = Some(inner);
                 // 先让 token 层用 NeedFieldOrEnd 合成 payload map(1) 的 StructEnd，
                 // 再进 union 收尾（Nested 比 Deep 多一层容器）。
@@ -1406,7 +1422,10 @@ impl TrMessageDecoder for KindParser {
                 Ok(DecodeAction::NeedFieldOrEnd)
             }
             (KindDecodeState::NestedPayloadEnd, TokenEvent::StructEnd) => {
-                let inner = self.inner_value_.take().ok_or(MessageError::MissingField)?;
+                let inner = self
+                    .inner_value_
+                    .take()
+                    .ok_or(TrMessageError::MissingField)?;
                 self.output_ = Some(Kind::Nested { inner });
                 self.state_ = KindDecodeState::UnionEnd;
                 Ok(DecodeAction::NeedSeqEnd)
@@ -1416,7 +1435,7 @@ impl TrMessageDecoder for KindParser {
                 let child = self
                     .inner_kind_parser_
                     .as_mut()
-                    .ok_or(MessageError::UnexpectedToken)?;
+                    .ok_or(TrMessageError::UnexpectedToken)?;
                 let action = child.on_event(event)?;
                 if action != DecodeAction::Done {
                     return Ok(action);
@@ -1424,8 +1443,8 @@ impl TrMessageDecoder for KindParser {
                 let child = self
                     .inner_kind_parser_
                     .take()
-                    .ok_or(MessageError::UnexpectedToken)?;
-                let inner_kind = child.finish().map_err(|_| MessageError::MissingField)?;
+                    .ok_or(TrMessageError::UnexpectedToken)?;
+                let inner_kind = child.finish().map_err(|_| TrMessageError::MissingField)?;
                 self.output_ = Some(Kind::Deep(inner_kind));
                 self.state_ = KindDecodeState::UnionEnd;
                 Ok(DecodeAction::NeedSeqEnd)
@@ -1434,7 +1453,7 @@ impl TrMessageDecoder for KindParser {
                 self.state_ = KindDecodeState::Done;
                 Ok(DecodeAction::Done)
             }
-            _ => Err(MessageError::UnexpectedToken),
+            _ => Err(TrMessageError::UnexpectedToken),
         }
     }
 
@@ -1767,14 +1786,14 @@ impl TrMessageDecoder for InnerParser {
         }
     }
 
-    fn on_event(&mut self, event: TokenEvent) -> Result<DecodeAction, MessageError> {
+    fn on_event(&mut self, event: TokenEvent) -> Result<DecodeAction, TrMessageError> {
         match (self.state_, event) {
             (InnerDecodeState::Start, TokenEvent::StructBegin { count }) => {
                 let Some(count) = count else {
-                    return Err(MessageError::CountMismatch);
+                    return Err(TrMessageError::CountMismatch);
                 };
                 if count != INNER_FIELD_COUNT {
-                    return Err(MessageError::CountMismatch);
+                    return Err(TrMessageError::CountMismatch);
                 }
                 self.fields_left_ = count;
                 self.state_ = InnerDecodeState::Fields;
@@ -1782,13 +1801,13 @@ impl TrMessageDecoder for InnerParser {
             }
             (InnerDecodeState::Fields, TokenEvent::FieldKey(FieldKey::Tag(tag))) => {
                 let Some(index) = inner_field_index_(tag) else {
-                    return Err(MessageError::UnknownField);
+                    return Err(TrMessageError::UnknownField);
                 };
                 if self.seen_[index] {
-                    return Err(MessageError::DuplicateField);
+                    return Err(TrMessageError::DuplicateField);
                 }
                 if self.fields_left_ == 0usize {
-                    return Err(MessageError::UnexpectedToken);
+                    return Err(TrMessageError::UnexpectedToken);
                 }
                 self.seen_[index] = true;
                 self.fields_left_ -= 1usize;
@@ -1814,7 +1833,9 @@ impl TrMessageDecoder for InnerParser {
                 self.code_ = Some(value);
                 Ok(self.after_value_())
             }
-            (InnerDecodeState::CodeValue, TokenEvent::Value { .. }) => Err(MessageError::WrongType),
+            (InnerDecodeState::CodeValue, TokenEvent::Value { .. }) => {
+                Err(TrMessageError::WrongType)
+            }
             (
                 InnerDecodeState::LabelValue,
                 TokenEvent::Value {
@@ -1826,14 +1847,14 @@ impl TrMessageDecoder for InnerParser {
                 Ok(self.after_value_())
             }
             (InnerDecodeState::LabelValue, TokenEvent::Value { .. }) => {
-                Err(MessageError::WrongType)
+                Err(TrMessageError::WrongType)
             }
             (InnerDecodeState::Fields, TokenEvent::StructEnd) => {
                 if !self.seen_.iter().all(|seen| *seen) || self.fields_left_ != 0usize {
-                    return Err(MessageError::MissingField);
+                    return Err(TrMessageError::MissingField);
                 }
-                let code = self.code_.take().ok_or(MessageError::MissingField)?;
-                let label = self.label_.take().ok_or(MessageError::MissingField)?;
+                let code = self.code_.take().ok_or(TrMessageError::MissingField)?;
+                let label = self.label_.take().ok_or(TrMessageError::MissingField)?;
                 self.output_ = Some(Inner {
                     code_: code,
                     label_: label,
@@ -1841,7 +1862,7 @@ impl TrMessageDecoder for InnerParser {
                 self.state_ = InnerDecodeState::Done;
                 Ok(DecodeAction::Done)
             }
-            _ => Err(MessageError::UnexpectedToken),
+            _ => Err(TrMessageError::UnexpectedToken),
         }
     }
 
@@ -1968,14 +1989,14 @@ impl TrMessageDecoder for InnerKindParser {
         DecodeAction::NeedSeqBegin
     }
 
-    fn on_event(&mut self, event: TokenEvent) -> Result<DecodeAction, MessageError> {
+    fn on_event(&mut self, event: TokenEvent) -> Result<DecodeAction, TrMessageError> {
         match (self.state_, event) {
             (InnerKindDecodeState::Start, TokenEvent::SeqBegin { count }) => {
                 let Some(count) = count else {
-                    return Err(MessageError::CountMismatch);
+                    return Err(TrMessageError::CountMismatch);
                 };
                 if count != INNER_KIND_UNION_ARITY {
-                    return Err(MessageError::CountMismatch);
+                    return Err(TrMessageError::CountMismatch);
                 }
                 self.state_ = InnerKindDecodeState::Tag;
                 Ok(DecodeAction::NeedVariantTag {
@@ -1984,7 +2005,7 @@ impl TrMessageDecoder for InnerKindParser {
             }
             (InnerKindDecodeState::Tag, TokenEvent::VariantTag(tag)) => {
                 let Some(index) = inner_kind_variant_index_(tag) else {
-                    return Err(MessageError::UnknownVariant);
+                    return Err(TrMessageError::UnknownVariant);
                 };
                 if index == 0usize {
                     self.state_ = InnerKindDecodeState::AValue;
@@ -2010,7 +2031,7 @@ impl TrMessageDecoder for InnerKindParser {
                 Ok(DecodeAction::NeedSeqEnd)
             }
             (InnerKindDecodeState::AValue, TokenEvent::Value { .. }) => {
-                Err(MessageError::WrongType)
+                Err(TrMessageError::WrongType)
             }
             (
                 InnerKindDecodeState::BValue,
@@ -2024,13 +2045,13 @@ impl TrMessageDecoder for InnerKindParser {
                 Ok(DecodeAction::NeedSeqEnd)
             }
             (InnerKindDecodeState::BValue, TokenEvent::Value { .. }) => {
-                Err(MessageError::WrongType)
+                Err(TrMessageError::WrongType)
             }
             (InnerKindDecodeState::UnionEnd, TokenEvent::SeqEnd) => {
                 self.state_ = InnerKindDecodeState::Done;
                 Ok(DecodeAction::Done)
             }
-            _ => Err(MessageError::UnexpectedToken),
+            _ => Err(TrMessageError::UnexpectedToken),
         }
     }
 
@@ -2131,7 +2152,7 @@ impl<'v> TrMessageEncoder<'v> for InnerKindGen<'v> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ErrorKind {
     Mp(MpDecodeKind),
-    Message(MessageError),
+    Message(TrMessageError),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2680,14 +2701,14 @@ impl<P: TrMessageDecoder> TrDecodeMachine for MpMessageDecoder<'_, P> {
                         if exhausted {
                             let frame = self.state_.stack_.pop().ok_or_else(|| {
                                 ProbeError::new_(
-                                    ErrorKind::Message(MessageError::UnexpectedToken),
+                                    ErrorKind::Message(TrMessageError::UnexpectedToken),
                                     read,
                                     self.state_.total_ + read,
                                 )
                             })?;
                             let ContainerFrame::Struct { .. } = frame else {
                                 return Err(ProbeError::new_(
-                                    ErrorKind::Message(MessageError::UnexpectedToken),
+                                    ErrorKind::Message(TrMessageError::UnexpectedToken),
                                     read,
                                     self.state_.total_ + read,
                                 ));
@@ -2699,7 +2720,7 @@ impl<P: TrMessageDecoder> TrDecodeMachine for MpMessageDecoder<'_, P> {
                             Some(ContainerFrame::Struct { key_width, .. }) => *key_width,
                             _ => {
                                 return Err(ProbeError::new_(
-                                    ErrorKind::Message(MessageError::UnexpectedToken),
+                                    ErrorKind::Message(TrMessageError::UnexpectedToken),
                                     read,
                                     self.state_.total_ + read,
                                 ));
@@ -2716,7 +2737,7 @@ impl<P: TrMessageDecoder> TrDecodeMachine for MpMessageDecoder<'_, P> {
                         Some(ContainerFrame::Seq { count, entries }) => (*count, *entries),
                         _ => {
                             return Err(ProbeError::new_(
-                                ErrorKind::Message(MessageError::UnexpectedToken),
+                                ErrorKind::Message(TrMessageError::UnexpectedToken),
                                 read,
                                 self.state_.total_ + read,
                             ));
@@ -2725,21 +2746,21 @@ impl<P: TrMessageDecoder> TrDecodeMachine for MpMessageDecoder<'_, P> {
                     if entries >= count {
                         let frame = self.state_.stack_.pop().ok_or_else(|| {
                             ProbeError::new_(
-                                ErrorKind::Message(MessageError::UnexpectedToken),
+                                ErrorKind::Message(TrMessageError::UnexpectedToken),
                                 read,
                                 self.state_.total_ + read,
                             )
                         })?;
                         let ContainerFrame::Seq { count, entries } = frame else {
                             return Err(ProbeError::new_(
-                                ErrorKind::Message(MessageError::UnexpectedToken),
+                                ErrorKind::Message(TrMessageError::UnexpectedToken),
                                 read,
                                 self.state_.total_ + read,
                             ));
                         };
                         if count != entries {
                             return Err(ProbeError::new_(
-                                ErrorKind::Message(MessageError::CountMismatch),
+                                ErrorKind::Message(TrMessageError::CountMismatch),
                                 read,
                                 self.state_.total_ + read,
                             ));
@@ -2798,21 +2819,21 @@ impl<P: TrMessageDecoder> TrDecodeMachine for MpMessageDecoder<'_, P> {
                 DecodeAction::NeedStructEnd => {
                     let frame = self.state_.stack_.pop().ok_or_else(|| {
                         ProbeError::new_(
-                            ErrorKind::Message(MessageError::UnexpectedToken),
+                            ErrorKind::Message(TrMessageError::UnexpectedToken),
                             read,
                             self.state_.total_ + read,
                         )
                     })?;
                     let ContainerFrame::Struct { count, entries, .. } = frame else {
                         return Err(ProbeError::new_(
-                            ErrorKind::Message(MessageError::UnexpectedToken),
+                            ErrorKind::Message(TrMessageError::UnexpectedToken),
                             read,
                             self.state_.total_ + read,
                         ));
                     };
                     if count != entries {
                         return Err(ProbeError::new_(
-                            ErrorKind::Message(MessageError::CountMismatch),
+                            ErrorKind::Message(TrMessageError::CountMismatch),
                             read,
                             self.state_.total_ + read,
                         ));
@@ -2822,21 +2843,21 @@ impl<P: TrMessageDecoder> TrDecodeMachine for MpMessageDecoder<'_, P> {
                 DecodeAction::NeedSeqEnd => {
                     let frame = self.state_.stack_.pop().ok_or_else(|| {
                         ProbeError::new_(
-                            ErrorKind::Message(MessageError::UnexpectedToken),
+                            ErrorKind::Message(TrMessageError::UnexpectedToken),
                             read,
                             self.state_.total_ + read,
                         )
                     })?;
                     let ContainerFrame::Seq { count, entries } = frame else {
                         return Err(ProbeError::new_(
-                            ErrorKind::Message(MessageError::UnexpectedToken),
+                            ErrorKind::Message(TrMessageError::UnexpectedToken),
                             read,
                             self.state_.total_ + read,
                         ));
                     };
                     if count != entries {
                         return Err(ProbeError::new_(
-                            ErrorKind::Message(MessageError::CountMismatch),
+                            ErrorKind::Message(TrMessageError::CountMismatch),
                             read,
                             self.state_.total_ + read,
                         ));
@@ -3899,7 +3920,7 @@ fn check_wire_shape_() -> Result<(), String> {
     Ok(())
 }
 
-/// 校验一个字节级错误用例：`MessageError` 类别与绝对偏移。
+/// 校验一个字节级错误用例：`TrMessageError` 类别与绝对偏移。
 ///
 /// Verify a byte-level error case: message error category and absolute offset.
 ///
@@ -3908,7 +3929,7 @@ fn check_wire_shape_() -> Result<(), String> {
 ///   绝对偏移（累计已消费字节数）。
 fn check_message_error_(
     bytes: &[u8],
-    expected: MessageError,
+    expected: TrMessageError,
     expected_sum: usize,
 ) -> Result<(), String> {
     match decode_sync_bytes_(bytes) {
@@ -3980,7 +4001,7 @@ fn check_truncated_(bytes: &[u8]) -> Result<(), String> {
 ///
 /// - 手段：直接向 `SampleParser` 投递 `StructBegin{6}`、前四个字段的
 ///   key/value（tags 为空 seq），然后投递 `StructEnd`，跳过 blobs 与 kind。
-/// - 判断：`on_event(StructEnd)` 返回 `MessageError::MissingField`。
+/// - 判断：`on_event(StructEnd)` 返回 `TrMessageError::MissingField`。
 ///
 /// 说明：MP 的 struct 结束由 header count 决定（无 end tag），字节层的缺字段
 /// 会先被 token 层合成/截断逻辑拦截，因此该防御分支无法从字节层直接触发。
@@ -4017,7 +4038,7 @@ fn check_parser_missing_field_() -> Result<(), String> {
             .map_err(|err| format!("准备事件流时失败：{err:?}"))?;
     }
     match parser.on_event(TokenEvent::StructEnd) {
-        Err(MessageError::MissingField) => Ok(()),
+        Err(TrMessageError::MissingField) => Ok(()),
         Err(other) => Err(format!("期望 MissingField，实际 {other:?}")),
         Ok(action) => Err(format!("期望 MissingField，实际成功：{action:?}")),
     }
@@ -4029,7 +4050,7 @@ fn check_parser_missing_field_() -> Result<(), String> {
 ///
 /// - 手段：直接向 `KindParser` 投递 union(2) + `Record` variant tag +
 ///   `StructBegin{3}` + id/name 两个字段，然后投递 `StructEnd`（缺 flags）。
-/// - 判断：`on_event(StructEnd)` 返回 `MessageError::MissingField`。
+/// - 判断：`on_event(StructEnd)` 返回 `TrMessageError::MissingField`。
 fn check_parser_record_missing_field_() -> Result<(), String> {
     let mut parser = KindParser::new_();
     let events = [
@@ -4057,7 +4078,7 @@ fn check_parser_record_missing_field_() -> Result<(), String> {
             .map_err(|err| format!("准备事件流时失败：{err:?}"))?;
     }
     match parser.on_event(TokenEvent::StructEnd) {
-        Err(MessageError::MissingField) => Ok(()),
+        Err(TrMessageError::MissingField) => Ok(()),
         Err(other) => Err(format!("期望 MissingField，实际 {other:?}")),
         Ok(action) => Err(format!("期望 MissingField，实际成功：{action:?}")),
     }
@@ -4070,7 +4091,7 @@ fn check_parser_record_missing_field_() -> Result<(), String> {
 ///
 /// - 手段：直接向 `KindParser` 投递 union(2) + `Record` tag + `StructBegin{3}`
 ///   + id 字段 key，然后投递 kind=String 的 `Value`（id 应为 u64）。
-/// - 判断：`on_event(Value)` 返回 `MessageError::WrongType`。
+/// - 判断：`on_event(Value)` 返回 `TrMessageError::WrongType`。
 ///
 /// 说明：字节层 token 的解码 kind 由 parser 动作决定（`NeedValue{U64}` 只会
 /// 解出 u64 或 token 层 `InvalidTag`），因此 `WrongType` 是 parser 防御分支，
@@ -4096,7 +4117,7 @@ fn check_parser_record_wrong_type_() -> Result<(), String> {
         kind: TokenKind::String,
         value: Value::String(AbsString::from("x")),
     }) {
-        Err(MessageError::WrongType) => Ok(()),
+        Err(TrMessageError::WrongType) => Ok(()),
         Err(other) => Err(format!("期望 WrongType，实际 {other:?}")),
         Ok(action) => Err(format!("期望 WrongType，实际成功：{action:?}")),
     }
@@ -4108,7 +4129,7 @@ fn check_parser_record_wrong_type_() -> Result<(), String> {
 ///
 /// - 手段：向 `KindParser` 投递 union(2) + `Nested` tag + payload map(1) +
 ///   `inner` 字段 + `Inner` map(2) + 仅 label 字段，然后投递 `StructEnd`。
-/// - 判断：子机 `InnerParser` 在 `StructEnd` 时返回 `MessageError::MissingField`，
+/// - 判断：子机 `InnerParser` 在 `StructEnd` 时返回 `TrMessageError::MissingField`，
 ///   经父机 `KindParser` 原样上报。
 fn check_parser_nested_missing_field_() -> Result<(), String> {
     let mut parser = KindParser::new_();
@@ -4137,7 +4158,7 @@ fn check_parser_nested_missing_field_() -> Result<(), String> {
             .map_err(|err| format!("准备事件流时失败：{err:?}"))?;
     }
     match parser.on_event(TokenEvent::StructEnd) {
-        Err(MessageError::MissingField) => Ok(()),
+        Err(TrMessageError::MissingField) => Ok(()),
         Err(other) => Err(format!("期望 MissingField，实际 {other:?}")),
         Ok(action) => Err(format!("期望 MissingField，实际成功：{action:?}")),
     }
@@ -4149,7 +4170,7 @@ fn check_parser_nested_missing_field_() -> Result<(), String> {
 ///
 /// - 手段：向 `KindParser` 投递外层 union(2) + `Deep` tag（创建子机）+
 ///   `InnerKind` union(2) + `A` tag（应为 unit payload），然后投递 u64 `Value`。
-/// - 判断：子机 `InnerKindParser` 返回 `MessageError::WrongType`，经父机上报。
+/// - 判断：子机 `InnerKindParser` 返回 `TrMessageError::WrongType`，经父机上报。
 ///
 /// 说明：字节层 token 的解码 kind 由 parser 动作决定（`NeedValue{Unit}` 只会
 /// 解出 nil 或 token 层 `InvalidTag`），因此 `WrongType` 只能事件级触发。
@@ -4174,7 +4195,7 @@ fn check_parser_deep_wrong_type_() -> Result<(), String> {
         kind: TokenKind::U64,
         value: Value::U64(1u64),
     }) {
-        Err(MessageError::WrongType) => Ok(()),
+        Err(TrMessageError::WrongType) => Ok(()),
         Err(other) => Err(format!("期望 WrongType，实际 {other:?}")),
         Ok(action) => Err(format!("期望 WrongType，实际成功：{action:?}")),
     }
@@ -4459,7 +4480,7 @@ fn main() {
     report_check_(
         &mut failed,
         "错误用例 1（Sample 未知字段 tag）：UnknownField，绝对偏移 4",
-        check_message_error_(&unknown_field_bytes, MessageError::UnknownField, 4usize),
+        check_message_error_(&unknown_field_bytes, TrMessageError::UnknownField, 4usize),
     );
 
     // 3.2 Sample struct count 不匹配（声明 5 个，schema 为 6 个）。
@@ -4467,7 +4488,7 @@ fn main() {
     report_check_(
         &mut failed,
         "错误用例 2（Sample struct count 不匹配）：CountMismatch，绝对偏移 1",
-        check_message_error_(&count_bytes, MessageError::CountMismatch, 1usize),
+        check_message_error_(&count_bytes, TrMessageError::CountMismatch, 1usize),
     );
 
     // 3.3 Sample 重复字段（id 出现两次）。
@@ -4478,7 +4499,11 @@ fn main() {
     report_check_(
         &mut failed,
         "错误用例 3（Sample 重复字段 tag）：DuplicateField，绝对偏移 8",
-        check_message_error_(&duplicate_field_bytes, MessageError::DuplicateField, 8usize),
+        check_message_error_(
+            &duplicate_field_bytes,
+            TrMessageError::DuplicateField,
+            8usize,
+        ),
     );
 
     // 3.4 截断（MP 无 end tag，走设备层 Contract）。
@@ -4508,7 +4533,7 @@ fn main() {
         "错误用例 6（Kind 未知 variant tag）：UnknownVariant，绝对偏移 31",
         check_message_error_(
             &unknown_variant_bytes,
-            MessageError::UnknownVariant,
+            TrMessageError::UnknownVariant,
             31usize,
         ),
     );
@@ -4519,7 +4544,7 @@ fn main() {
     report_check_(
         &mut failed,
         "错误用例 7（Kind union arity 不匹配）：CountMismatch，绝对偏移 26",
-        check_message_error_(&arity_bytes, MessageError::CountMismatch, 26usize),
+        check_message_error_(&arity_bytes, TrMessageError::CountMismatch, 26usize),
     );
 
     // 3.8 Record 未知字段 tag。
@@ -4534,7 +4559,7 @@ fn main() {
     report_check_(
         &mut failed,
         "错误用例 8（Record 未知字段 tag）：UnknownField，绝对偏移 37",
-        check_message_error_(&record_unknown_bytes, MessageError::UnknownField, 37usize),
+        check_message_error_(&record_unknown_bytes, TrMessageError::UnknownField, 37usize),
     );
 
     // 3.9 Record 重复字段（id 出现两次）。
@@ -4550,7 +4575,7 @@ fn main() {
         "错误用例 9（Record 重复字段 tag）：DuplicateField，绝对偏移 43",
         check_message_error_(
             &record_duplicate_bytes,
-            MessageError::DuplicateField,
+            TrMessageError::DuplicateField,
             43usize,
         ),
     );
@@ -4641,7 +4666,7 @@ fn main() {
     report_check_(
         &mut failed,
         "错误用例 18（Nested payload map count 不匹配）：CountMismatch，绝对偏移 32",
-        check_message_error_(&nested_count_bytes, MessageError::CountMismatch, 32usize),
+        check_message_error_(&nested_count_bytes, TrMessageError::CountMismatch, 32usize),
     );
 
     // 3.19 Inner count 不匹配（声明 map(3)，应为 map(2)）。
@@ -4650,7 +4675,7 @@ fn main() {
     report_check_(
         &mut failed,
         "错误用例 19（Inner count 不匹配）：CountMismatch，绝对偏移 38",
-        check_message_error_(&inner_count_bytes, MessageError::CountMismatch, 38usize),
+        check_message_error_(&inner_count_bytes, TrMessageError::CountMismatch, 38usize),
     );
 
     // 3.20 Inner 未知字段 tag。
@@ -4663,7 +4688,7 @@ fn main() {
     report_check_(
         &mut failed,
         "错误用例 20（Inner 未知字段 tag）：UnknownField，绝对偏移 43",
-        check_message_error_(&inner_unknown_bytes, MessageError::UnknownField, 43usize),
+        check_message_error_(&inner_unknown_bytes, TrMessageError::UnknownField, 43usize),
     );
 
     // 3.21 InnerKind count 不匹配（声明 1 元，应为 2 元）。
@@ -4674,7 +4699,7 @@ fn main() {
         "错误用例 21（InnerKind count 不匹配）：CountMismatch，绝对偏移 32",
         check_message_error_(
             &inner_kind_count_bytes,
-            MessageError::CountMismatch,
+            TrMessageError::CountMismatch,
             32usize,
         ),
     );
@@ -4691,7 +4716,7 @@ fn main() {
         "错误用例 22（InnerKind 未知 variant tag）：UnknownVariant，绝对偏移 37",
         check_message_error_(
             &inner_kind_unknown_bytes,
-            MessageError::UnknownVariant,
+            TrMessageError::UnknownVariant,
             37usize,
         ),
     );

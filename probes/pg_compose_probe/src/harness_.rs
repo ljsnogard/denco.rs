@@ -5,8 +5,8 @@
 //! 只反映复合层产生错误的时机，不涉及 token 层。
 
 use crate::primitives_::{
-    DecodeAction, EncodeAck, EncodeAction, FieldKey, MessageError, TokenEvent, TokenKind,
-    TrMessageDecoder, TrMessageEncoder, Value,
+    DecodeAction, EncodeAck, EncodeAction, FieldKey, TokenEvent, TokenKind, TrMessageDecoder,
+    TrMessageEncoder, TrMessageError, Value,
 };
 use crate::schema_::{
     INNER_FIELD_CODE, INNER_FIELD_COUNT, INNER_KIND_TAG_A, INNER_KIND_TAG_B, INNER_TAG_CODE,
@@ -27,7 +27,7 @@ struct DecodedRun<O> {
 fn drive_decoder_<D: TrMessageDecoder>(
     mut machine: D,
     events: &[TokenEvent],
-) -> Result<DecodedRun<D::Output>, (MessageError, usize)> {
+) -> Result<DecodedRun<D::Output>, (TrMessageError, usize)> {
     let mut actions_ = vec![machine.start()];
     for (index, event) in events.iter().enumerate() {
         match machine.on_event(*event) {
@@ -37,7 +37,7 @@ fn drive_decoder_<D: TrMessageDecoder>(
     }
     match machine.finish() {
         Ok(output_) => Ok(DecodedRun { actions_, output_ }),
-        Err(_) => Err((MessageError::UnexpectedToken, events.len())),
+        Err(_) => Err((TrMessageError::UnexpectedToken, events.len())),
     }
 }
 
