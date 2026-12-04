@@ -259,7 +259,7 @@ EncodeAction::WriteEntry { key: ValueRef<'v>, value: ValueRef<'v> } // 或 Begin
 也可以在运行时从子机取得形状，不需要 dyn、不需要 `Option<&dyn T>`、也不需要
 额外 shape trait。
 
-### 3.2 解码方案：从子机 `start()` 改写动作
+### 3.2 解码方案：从子机 `start()` 改写动作（已实现）
 
 字段位置遇到 `Option<Inner>` 时，父机（生成代码）：
 

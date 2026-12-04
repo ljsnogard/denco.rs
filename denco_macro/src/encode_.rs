@@ -53,21 +53,16 @@ struct StructChild {
     field_ident: Ident,
     slot_ident: Ident,
     generic_ident: Ident,
+    /// 字段是否为 `Option<用户类型>`（`None` 在 `OptionRepr::Null` 下写 null）。
+    optional: bool,
 }
 
-/// 收集 struct 的嵌套用户类型字段（要求 Required/Default，暂不支持
-/// `Option<用户类型>`）。
+/// 收集 struct 的嵌套用户类型字段（Required / Default / `Option<用户类型>`）。
 fn struct_children_(fields: &[FieldSchema]) -> Result<Vec<StructChild>> {
     let mut children = Vec::new();
     for field in fields {
         if field.wire != WireShape::UserType || field.presence == Presence::Skipped {
             continue;
-        }
-        if field.presence == Presence::Optional {
-            return Err(Error::new_spanned(
-                &field.ty,
-                "denco derive 暂不支持 Option<用户类型> 字段（容器型 Option 需要额外形状信息）",
-            ));
         }
         let ordinal = children.len();
         children.push(StructChild {
@@ -75,6 +70,7 @@ fn struct_children_(fields: &[FieldSchema]) -> Result<Vec<StructChild>> {
             field_ident: field.ident.clone(),
             slot_ident: format_ident!("__child_{}_", ordinal),
             generic_ident: format_ident!("__G{}", ordinal),
+            optional: field.presence == Presence::Optional,
         });
     }
     Ok(children)
@@ -115,21 +111,37 @@ fn expand_struct_encode_(
         .map(|child| {
             let slot = &child.slot_ident;
             let generic = &child.generic_ident;
-            quote! { #slot: #generic }
+            if child.optional {
+                quote! { #slot: ::core::option::Option<#generic> }
+            } else {
+                quote! { #slot: #generic }
+            }
         })
         .collect();
     let child_inits: Vec<TokenStream2> = children
         .iter()
         .map(|child| {
             let slot = &child.slot_ident;
-            quote! { #slot: ::core::option::Option::Some(#slot), }
+            if child.optional {
+                quote! { #slot, }
+            } else {
+                quote! { #slot: ::core::option::Option::Some(#slot), }
+            }
         })
         .collect();
     let child_ctor_args: Vec<TokenStream2> = children
         .iter()
         .map(|child| {
             let field_ident = &child.field_ident;
-            quote! { self.#field_ident.denco_encoder(config) }
+            if child.optional {
+                quote! {
+                    self.#field_ident
+                        .as_ref()
+                        .map(|__inner| __inner.denco_encoder(config))
+                }
+            } else {
+                quote! { self.#field_ident.denco_encoder(config) }
+            }
         })
         .collect();
     let count_exprs: Vec<TokenStream2> = fields
@@ -409,15 +421,43 @@ fn build_encode_field_arm_(field: &FieldSchema, state_ident: Ident) -> TokenStre
                 }
             }
         }
-        WireShape::UserType => quote! {
-            #index => {
-                self.state_ = #state_ident::ChildBegin(#index);
-                EncodeAction::WriteFieldBegin {
-                    field: #field_ref,
-                    key_width: __tag_width,
+        WireShape::UserType => {
+            if field.presence == Presence::Optional {
+                let field_ident = &field.ident;
+                quote! {
+                    #index => {
+                        match __value.#field_ident.as_ref() {
+                            ::core::option::Option::Some(_) => {
+                                self.state_ = #state_ident::ChildBegin(#index);
+                                EncodeAction::WriteFieldBegin {
+                                    field: #field_ref,
+                                    key_width: __tag_width,
+                                }
+                            }
+                            ::core::option::Option::None => {
+                                self.state_ = #state_ident::Fields(#index + 1usize);
+                                EncodeAction::WriteField {
+                                    field: #field_ref,
+                                    key_width: __tag_width,
+                                    kind: ::abs_denco::message::TokenKind::Unit,
+                                    value: ::abs_denco::message::ValueRef::Null,
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                quote! {
+                    #index => {
+                        self.state_ = #state_ident::ChildBegin(#index);
+                        EncodeAction::WriteFieldBegin {
+                            field: #field_ref,
+                            key_width: __tag_width,
+                        }
+                    }
                 }
             }
-        },
+        }
     }
 }
 
@@ -653,6 +693,8 @@ struct EnumChild {
     context: EnumChildContext,
     slot_ident: Ident,
     generic_ident: Ident,
+    /// struct variant 字段是否为 `Option<用户类型>`。
+    optional: bool,
 }
 
 /// enum 嵌套子机的所属位置。
@@ -669,12 +711,13 @@ enum EnumChildContext {
 /// 收集 enum 各 variant 里的嵌套用户类型 payload。
 fn enum_children_(enum_schema: &EnumSchema) -> Result<Vec<EnumChild>> {
     let mut children = Vec::new();
-    let mut push = |context: EnumChildContext| {
+    let mut push = |context: EnumChildContext, optional: bool| {
         let ordinal = children.len();
         children.push(EnumChild {
             context,
             slot_ident: format_ident!("__child_{}_", ordinal),
             generic_ident: format_ident!("__G{}", ordinal),
+            optional,
         });
     };
     for (variant_index, variant) in enum_schema.variants.iter().enumerate() {
@@ -682,26 +725,23 @@ fn enum_children_(enum_schema: &EnumSchema) -> Result<Vec<EnumChild>> {
             VariantShape::Unit => {}
             VariantShape::Newtype(element) => {
                 if element.wire == WireShape::UserType {
-                    push(EnumChildContext::Newtype(variant_index));
+                    push(EnumChildContext::Newtype(variant_index), false);
                 }
             }
             VariantShape::Tuple(elements) => {
                 for (element_index, element) in elements.iter().enumerate() {
                     if element.wire == WireShape::UserType {
-                        push(EnumChildContext::Tuple(variant_index, element_index));
+                        push(EnumChildContext::Tuple(variant_index, element_index), false);
                     }
                 }
             }
             VariantShape::Struct(struct_schema) => {
                 for field in &struct_schema.fields {
                     if field.wire == WireShape::UserType && field.presence != Presence::Skipped {
-                        if field.presence == Presence::Optional {
-                            return Err(Error::new_spanned(
-                                &field.ty,
-                                "denco derive 暂不支持 Option<用户类型> 字段（容器型 Option 需要额外形状信息）",
-                            ));
-                        }
-                        push(EnumChildContext::StructField(variant_index, field.index));
+                        push(
+                            EnumChildContext::StructField(variant_index, field.index),
+                            field.presence == Presence::Optional,
+                        );
                     }
                 }
             }
@@ -1469,12 +1509,25 @@ fn enum_child_ctor_arg_(
                 return quote! { ::core::option::Option::None };
             };
             let field_ident = &field.ident;
-            quote! {
-                match self {
-                    #ident::#variant_ident { #field_ident: __inner, .. } => {
-                        ::core::option::Option::Some(__inner.denco_encoder(config))
+            if child.optional {
+                quote! {
+                    match self {
+                        #ident::#variant_ident { #field_ident: __inner, .. } => {
+                            __inner
+                                .as_ref()
+                                .map(|__value| __value.denco_encoder(config))
+                        }
+                        _ => ::core::option::Option::None,
                     }
-                    _ => ::core::option::Option::None,
+                }
+            } else {
+                quote! {
+                    match self {
+                        #ident::#variant_ident { #field_ident: __inner, .. } => {
+                            ::core::option::Option::Some(__inner.denco_encoder(config))
+                        }
+                        _ => ::core::option::Option::None,
+                    }
                 }
             }
         }

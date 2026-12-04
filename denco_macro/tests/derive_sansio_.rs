@@ -1060,3 +1060,151 @@ fn derive_scalar_field_mapping_() {
     let decoded = decode_1byte_::<_, Scalars>(decoder, &mp_bytes).expect("解码不应失败");
     assert_eq!(decoded, value);
 }
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// P2：Option<用户类型>
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// struct 字段为 `Option<用户类型>` 的派生类型。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct OptHolder {
+    head: u64,
+    inner: Option<NestedLeaf>,
+    tail: bool,
+}
+
+/// struct variant 字段为 `Option<用户类型>` 的派生 enum。
+#[derive(Debug, PartialEq, Encode, Decode)]
+enum OptKind {
+    Empty,
+    Holder { inner: Option<NestedLeaf>, n: u64 },
+}
+
+/// JSON null 表示（`OptionRepr::Null`）配置。
+fn json_null_config_() -> JsonFormatConfig {
+    use abs_denco::message::{DuplicatePolicy, MessageConfig, OrderPolicy, UnknownPolicy};
+    JsonFormatConfig::new(MessageConfig {
+        order: OrderPolicy::Any,
+        unknown: UnknownPolicy::Error,
+        duplicate: DuplicatePolicy::Error,
+        option_repr: OptionRepr::Null,
+    })
+}
+
+/// 验证 struct 字段 `Option<用户类型>` 在 Absent/Null 两种表示下的往返。
+/// Verify `Option<user type>` struct fields under both Absent and Null reprs.
+///
+/// - 目标 / Goal：父机用子机 `start()` 的 begin 动作改写为 `...OrNull`，显式
+///   null 解为 `None`，容器解为 `Some`；编码方向 None 省略或写 null。
+///   / The parent rewrites the child's begin action into `...OrNull`; explicit
+///   null decodes to `None`, a container to `Some`; encoding omits or writes null.
+/// - 手段 / Method：对 `Some`/`None` 两种取值，分别用 JSON/MP 的 Absent 与
+///   Null 配置编码并 1 字节窗口解码。
+///   / For `Some`/`None`, encode with JSON/MP in Absent and Null configs and
+///   decode with 1-byte windows.
+/// - 判定 / Criteria：Absent 时 None 字段不出现；Null 时出现 null/nil；解码结果
+///   等于原值。
+///   / Under Absent the `None` field is omitted; under Null it is null/nil;
+///   decoding returns the original value.
+#[test]
+fn derive_option_user_type_() {
+    let some = OptHolder {
+        head: 1u64,
+        inner: Some(nested_leaf_()),
+        tail: true,
+    };
+    let none = OptHolder {
+        head: 2u64,
+        inner: None,
+        tail: false,
+    };
+    // Absent：None 字段省略。
+    let json = json_config_();
+    for (value, expected) in [
+        (
+            &some,
+            br#"{"head":1,"inner":{"id":5,"name":"x"},"tail":true}"#.as_slice(),
+        ),
+        (&none, br#"{"head":2,"tail":false}"#.as_slice()),
+    ] {
+        let bytes = {
+            let generator = value.denco_encoder(&json.message);
+            let mut encoder = JsonEncoder::new(generator, json);
+            encode_1byte_::<_, OptHolder>(&mut encoder)
+        };
+        assert_eq!(bytes.as_slice(), expected);
+        let parser = OptHolder::denco_decoder(&json.message);
+        let decoder = JsonDecoder::new(parser, json);
+        let decoded = decode_1byte_::<_, OptHolder>(decoder, &bytes).expect("解码不应失败");
+        assert_eq!(&decoded, value);
+    }
+    // Null：None 字段写 null / nil。
+    let json = json_null_config_();
+    let bytes = {
+        let generator = none.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, OptHolder>(&mut encoder)
+    };
+    assert_eq!(bytes.as_slice(), br#"{"head":2,"inner":null,"tail":false}"#);
+    let parser = OptHolder::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, OptHolder>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, none);
+    // MP Null 表示。
+    let mp = mp_map_tag_config_().with_option_repr(OptionRepr::Null);
+    for value in [&some, &none] {
+        let bytes = {
+            let generator = value.denco_encoder(&mp.message);
+            let mut encoder = MpEncoder::new(generator, mp);
+            encode_1byte_::<_, OptHolder>(&mut encoder)
+        };
+        let parser = OptHolder::denco_decoder(&mp.message);
+        let decoder = MpDecoder::new(parser, mp);
+        let decoded = decode_1byte_::<_, OptHolder>(decoder, &bytes).expect("解码不应失败");
+        assert_eq!(&decoded, value);
+    }
+}
+
+/// 验证 enum struct variant 字段 `Option<用户类型>` 的往返。
+/// Verify `Option<user type>` fields inside struct variant payloads.
+///
+/// - 目标 / Goal：struct variant 的字段分派与槽类型对 Option 用户类型同样生效。
+///   / Struct-variant field dispatch and slots work for optional user types.
+/// - 手段 / Method：对 `Holder { inner: Some/None }` 用 JSON Absent 配置编码/解码。
+///   / Encode/decode `Holder { inner: Some/None }` with JSON Absent config.
+/// - 判定 / Criteria：None 时 payload 对象省略 `inner`；解码结果等于原值。
+///   / The payload object omits `inner` when None; decoding returns the value.
+#[test]
+fn derive_option_user_type_in_variant_() {
+    let some = OptKind::Holder {
+        inner: Some(nested_leaf_()),
+        n: 3u64,
+    };
+    let none = OptKind::Holder {
+        inner: None,
+        n: 4u64,
+    };
+    let json = json_config_();
+    for (case, (value, expected)) in [
+        (
+            &some,
+            br#"["Holder",{"inner":{"id":5,"name":"x"},"n":3}]"#.as_slice(),
+        ),
+        (&none, br#"["Holder",{"n":4}]"#.as_slice()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bytes = {
+            let generator = value.denco_encoder(&json.message);
+            let mut encoder = JsonEncoder::new(generator, json);
+            encode_1byte_::<_, OptKind>(&mut encoder)
+        };
+        assert_eq!(bytes.as_slice(), expected, "case {case} wire");
+        let parser = OptKind::denco_decoder(&json.message);
+        let decoder = JsonDecoder::new(parser, json);
+        let decoded = decode_1byte_::<_, OptKind>(decoder, &bytes)
+            .unwrap_or_else(|error| panic!("case {case} 解码失败: {error:?}"));
+        assert_eq!(&decoded, value);
+    }
+}

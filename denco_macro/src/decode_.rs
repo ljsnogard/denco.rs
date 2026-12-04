@@ -19,7 +19,7 @@ use zyn::{
 
 use crate::schema_::{
     EnumSchema, FieldSchema, LeafKind, Presence, StructSchema, TypeSchema, TypeShape, VariantShape,
-    WireShape,
+    WireShape, inner_user_ty_,
 };
 
 /// 生成解码侧代码（trait impl + inherent 入口）。
@@ -36,28 +36,24 @@ struct StructChildDec {
     slot_ident: Ident,
     generic_ident: Ident,
     user_ty: Type,
+    /// 字段是否为 `Option<用户类型>`（解码时 begin 动作需改写为 `...OrNull`）。
+    optional: bool,
 }
 
-/// 收集 struct 的嵌套用户类型字段（要求 Required/Default，暂不支持
-/// `Option<用户类型>`）。
+/// 收集 struct 的嵌套用户类型字段（Required / Default / `Option<用户类型>`）。
 fn struct_children_decode_(fields: &[FieldSchema]) -> Result<Vec<StructChildDec>> {
     let mut children = Vec::new();
     for field in fields {
         if field.wire != WireShape::UserType || field.presence == Presence::Skipped {
             continue;
         }
-        if field.presence == Presence::Optional {
-            return Err(Error::new_spanned(
-                &field.ty,
-                "denco derive 暂不支持 Option<用户类型> 字段（容器型 Option 需要额外形状信息）",
-            ));
-        }
         let ordinal = children.len();
         children.push(StructChildDec {
             field_index: field.index,
             slot_ident: format_ident!("__child_{}_", ordinal),
             generic_ident: format_ident!("__C{}", ordinal),
-            user_ty: field.ty.clone(),
+            user_ty: inner_user_ty_(&field.ty),
+            optional: field.presence == Presence::Optional,
         });
     }
     Ok(children)
@@ -124,9 +120,9 @@ fn expand_struct_decode_(
             quote! { <#user_ty>::denco_decoder(config) }
         })
         .collect();
-    let child_field_slots: Vec<(usize, Ident)> = children
+    let child_field_slots: Vec<(usize, Ident, bool)> = children
         .iter()
-        .map(|child| (child.field_index, child.slot_ident.clone()))
+        .map(|child| (child.field_index, child.slot_ident.clone(), child.optional))
         .collect();
 
     let slot_idents: Vec<_> = (0usize..field_count)
@@ -169,6 +165,7 @@ fn expand_struct_decode_(
     let seq_end_arms = build_seq_end_arms_(fields, &state_ident);
     let child_event_arms: Vec<TokenStream2> = children
         .iter()
+        .filter(|child| !child.optional)
         .map(|child| {
             let field_index = child.field_index;
             let child_slot = &child.slot_ident;
@@ -192,6 +189,58 @@ fn expand_struct_decode_(
                         match __child.finish() {
                             ::core::result::Result::Ok(__output) => {
                                 self.#value_slot = ::core::option::Option::Some(__output);
+                            }
+                            ::core::result::Result::Err(_) => {
+                                return ::core::result::Result::Err(
+                                    TrMessageError::UnexpectedToken,
+                                );
+                            }
+                        }
+                        self.state_ = #state_ident::Fields;
+                        ::core::result::Result::Ok(DecodeAction::NeedFieldOrEnd)
+                    } else {
+                        ::core::result::Result::Ok(__action)
+                    }
+                }
+            }
+        })
+        .collect();
+    let child_opt_event_arms: Vec<TokenStream2> = children
+        .iter()
+        .filter(|child| child.optional)
+        .map(|child| {
+            let field_index = child.field_index;
+            let child_slot = &child.slot_ident;
+            let value_slot = format_ident!("__slot_{}_", field_index);
+            quote! {
+                #field_index => {
+                    if matches!(__event, TokenEvent::Null) {
+                        let _ = self.#child_slot.take();
+                        self.#value_slot = ::core::option::Option::Some(
+                            ::core::option::Option::None,
+                        );
+                        self.state_ = #state_ident::Fields;
+                        return ::core::result::Result::Ok(DecodeAction::NeedFieldOrEnd);
+                    }
+                    let __action = match self.#child_slot.as_mut() {
+                        ::core::option::Option::Some(__child) => __child.on_event(__event)?,
+                        ::core::option::Option::None => {
+                            return ::core::result::Result::Err(
+                                TrMessageError::UnexpectedToken,
+                            );
+                        }
+                    };
+                    if matches!(__action, DecodeAction::Done) {
+                        let Some(__child) = self.#child_slot.take() else {
+                            return ::core::result::Result::Err(
+                                TrMessageError::UnexpectedToken,
+                            );
+                        };
+                        match __child.finish() {
+                            ::core::result::Result::Ok(__output) => {
+                                self.#value_slot = ::core::option::Option::Some(
+                                    ::core::option::Option::Some(__output),
+                                );
                             }
                             ::core::result::Result::Err(_) => {
                                 return ::core::result::Result::Err(
@@ -245,6 +294,7 @@ fn expand_struct_decode_(
             SeqBeginOrNull(usize),
             SeqElem(usize),
             Child(usize),
+            ChildOpt(usize),
             Done,
         }
 
@@ -396,6 +446,10 @@ fn expand_struct_decode_(
                         #(#child_event_arms)*
                         _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
                     },
+                    (#state_ident::ChildOpt(__field), __event) => match __field {
+                        #(#child_opt_event_arms)*
+                        _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
+                    },
                     (#state_ident::Fields, TokenEvent::StructEnd) => {
                         self.output_ = ::core::option::Option::Some(#ident {
                             #(#output_fields)*
@@ -476,7 +530,7 @@ fn build_match_arms_(fields: &[FieldSchema]) -> MatchArms {
 fn build_field_dispatch_arms_(
     fields: &[FieldSchema],
     state_ident: &Ident,
-    child_field_slots: &[(usize, Ident)],
+    child_field_slots: &[(usize, Ident, bool)],
 ) -> Vec<TokenStream2> {
     let mut arms = Vec::new();
     for field in fields {
@@ -520,23 +574,55 @@ fn build_field_dispatch_arms_(
             WireShape::UserType => {
                 match child_field_slots
                     .iter()
-                    .find(|(field_index_of_child, _)| *field_index_of_child == field_index)
+                    .find(|(field_index_of_child, _, _)| *field_index_of_child == field_index)
                 {
-                    Some((_, child_slot)) => quote! {
-                        #field_index => {
-                            self.state_ = #state_ident::Child(#field_index);
-                            match self.#child_slot.as_ref() {
-                                ::core::option::Option::Some(__child) => {
-                                    ::core::result::Result::Ok(__child.start())
+                    Some((_, child_slot, optional)) => {
+                        if *optional {
+                            quote! {
+                                #field_index => {
+                                    self.state_ = #state_ident::ChildOpt(#field_index);
+                                    match self.#child_slot.as_ref() {
+                                        ::core::option::Option::Some(__child) => {
+                                            ::core::result::Result::Ok(
+                                                match __child.start() {
+                                                    DecodeAction::NeedStructBegin { key_width } => {
+                                                        DecodeAction::NeedStructBeginOrNull {
+                                                            key_width,
+                                                        }
+                                                    }
+                                                    DecodeAction::NeedSeqBegin => {
+                                                        DecodeAction::NeedSeqBeginOrNull
+                                                    }
+                                                    __other => __other,
+                                                },
+                                            )
+                                        }
+                                        ::core::option::Option::None => {
+                                            ::core::result::Result::Err(
+                                                TrMessageError::UnexpectedToken,
+                                            )
+                                        }
+                                    }
                                 }
-                                ::core::option::Option::None => {
-                                    ::core::result::Result::Err(
-                                        TrMessageError::UnexpectedToken,
-                                    )
+                            }
+                        } else {
+                            quote! {
+                                #field_index => {
+                                    self.state_ = #state_ident::Child(#field_index);
+                                    match self.#child_slot.as_ref() {
+                                        ::core::option::Option::Some(__child) => {
+                                            ::core::result::Result::Ok(__child.start())
+                                        }
+                                        ::core::option::Option::None => {
+                                            ::core::result::Result::Err(
+                                                TrMessageError::UnexpectedToken,
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
-                    },
+                    }
                     None => quote! {
                         #field_index => {
                             ::core::result::Result::Err(TrMessageError::UnexpectedToken)
@@ -863,7 +949,7 @@ fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> 
                         context: EnumChildContext::Newtype(variant_index),
                         slot_ident: format_ident!("__child_{}_", ordinal),
                         generic_ident: format_ident!("__C{}", ordinal),
-                        user_ty: element.ty.clone(),
+                        user_ty: inner_user_ty_(&element.ty),
                     });
                 }
             }
@@ -876,7 +962,7 @@ fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> 
                                 context: EnumChildContext::Tuple(variant_index, element_index),
                                 slot_ident: format_ident!("__child_{}_", ordinal),
                                 generic_ident: format_ident!("__C{}", ordinal),
-                                user_ty: element.ty.clone(),
+                                user_ty: inner_user_ty_(&element.ty),
                             });
                         }
                         WireShape::VecLeaf { .. } => {
@@ -894,18 +980,12 @@ fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> 
                     if field.wire != WireShape::UserType || field.presence == Presence::Skipped {
                         continue;
                     }
-                    if field.presence == Presence::Optional {
-                        return Err(Error::new_spanned(
-                            &field.ty,
-                            "denco derive 暂不支持 Option<用户类型> 字段（容器型 Option 需要额外形状信息）",
-                        ));
-                    }
                     let ordinal = children.len();
                     children.push(EnumChildDec {
                         context: EnumChildContext::StructField(variant_index, field.index),
                         slot_ident: format_ident!("__child_{}_", ordinal),
                         generic_ident: format_ident!("__C{}", ordinal),
-                        user_ty: field.ty.clone(),
+                        user_ty: inner_user_ty_(&field.ty),
                     });
                 }
             }
@@ -997,6 +1077,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
     let mut child_newtype_arms: Vec<TokenStream2> = Vec::new();
     let mut child_tuple_arms: Vec<TokenStream2> = Vec::new();
     let mut child_struct_arms: Vec<TokenStream2> = Vec::new();
+    let mut child_struct_opt_arms: Vec<TokenStream2> = Vec::new();
 
     for (variant_index, variant) in variants.iter().enumerate() {
         let variant_ident = &variant.ident;
@@ -1559,61 +1640,152 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 variant_index,
                                 field_index,
                             ));
-                            field_dispatch.push(quote! {
-                                #field_index => {
-                                    self.state_ = #state_ident::ChildStruct(
-                                        #variant_index,
-                                        #field_index,
-                                    );
-                                    match self.#child_slot.as_ref() {
-                                        ::core::option::Option::Some(__child) => {
-                                            ::core::result::Result::Ok(__child.start())
-                                        }
-                                        ::core::option::Option::None => {
-                                            ::core::result::Result::Err(
-                                                TrMessageError::UnexpectedToken,
-                                            )
+                            if field.presence == Presence::Optional {
+                                field_dispatch.push(quote! {
+                                    #field_index => {
+                                        self.state_ = #state_ident::ChildStructOpt(
+                                            #variant_index,
+                                            #field_index,
+                                        );
+                                        match self.#child_slot.as_ref() {
+                                            ::core::option::Option::Some(__child) => {
+                                                ::core::result::Result::Ok(
+                                                    match __child.start() {
+                                                        DecodeAction::NeedStructBegin { key_width } => {
+                                                            DecodeAction::NeedStructBeginOrNull {
+                                                                key_width,
+                                                            }
+                                                        }
+                                                        DecodeAction::NeedSeqBegin => {
+                                                            DecodeAction::NeedSeqBeginOrNull
+                                                        }
+                                                        __other => __other,
+                                                    },
+                                                )
+                                            }
+                                            ::core::option::Option::None => {
+                                                ::core::result::Result::Err(
+                                                    TrMessageError::UnexpectedToken,
+                                                )
+                                            }
                                         }
                                     }
-                                }
-                            });
-                            child_struct_arms.push(quote! {
-                                (#variant_index, #field_index) => {
-                                    let __action = match self.#child_slot.as_mut() {
-                                        ::core::option::Option::Some(__child) => {
-                                            __child.on_event(__event)?
+                                });
+                            } else {
+                                field_dispatch.push(quote! {
+                                    #field_index => {
+                                        self.state_ = #state_ident::ChildStruct(
+                                            #variant_index,
+                                            #field_index,
+                                        );
+                                        match self.#child_slot.as_ref() {
+                                            ::core::option::Option::Some(__child) => {
+                                                ::core::result::Result::Ok(__child.start())
+                                            }
+                                            ::core::option::Option::None => {
+                                                ::core::result::Result::Err(
+                                                    TrMessageError::UnexpectedToken,
+                                                )
+                                            }
                                         }
-                                        ::core::option::Option::None => {
-                                            return ::core::result::Result::Err(
-                                                TrMessageError::UnexpectedToken,
+                                    }
+                                });
+                            }
+                            if field.presence == Presence::Optional {
+                                child_struct_opt_arms.push(quote! {
+                                    (#variant_index, #field_index) => {
+                                        if matches!(__event, TokenEvent::Null) {
+                                            let _ = self.#child_slot.take();
+                                            self.#slot = ::core::option::Option::Some(
+                                                ::core::option::Option::None,
+                                            );
+                                            self.state_ = #state_ident::StructFields(
+                                                #variant_index,
+                                            );
+                                            return ::core::result::Result::Ok(
+                                                DecodeAction::NeedFieldOrEnd,
                                             );
                                         }
-                                    };
-                                    if matches!(__action, DecodeAction::Done) {
-                                        let Some(__child) = self.#child_slot.take() else {
-                                            return ::core::result::Result::Err(
-                                                TrMessageError::UnexpectedToken,
-                                            );
-                                        };
-                                        let __output = match __child.finish() {
-                                            ::core::result::Result::Ok(__output) => __output,
-                                            ::core::result::Result::Err(_) => {
+                                        let __action = match self.#child_slot.as_mut() {
+                                            ::core::option::Option::Some(__child) => {
+                                                __child.on_event(__event)?
+                                            }
+                                            ::core::option::Option::None => {
                                                 return ::core::result::Result::Err(
                                                     TrMessageError::UnexpectedToken,
                                                 );
                                             }
                                         };
-                                        self.#slot = ::core::option::Option::Some(__output);
-                                        self.state_ =
-                                            #state_ident::StructFields(#variant_index);
-                                        ::core::result::Result::Ok(
-                                            DecodeAction::NeedFieldOrEnd,
-                                        )
-                                    } else {
-                                        ::core::result::Result::Ok(__action)
+                                        if matches!(__action, DecodeAction::Done) {
+                                            let Some(__child) = self.#child_slot.take() else {
+                                                return ::core::result::Result::Err(
+                                                    TrMessageError::UnexpectedToken,
+                                                );
+                                            };
+                                            let __output = match __child.finish() {
+                                                ::core::result::Result::Ok(__output) => {
+                                                    __output
+                                                }
+                                                ::core::result::Result::Err(_) => {
+                                                    return ::core::result::Result::Err(
+                                                        TrMessageError::UnexpectedToken,
+                                                    );
+                                                }
+                                            };
+                                            self.#slot = ::core::option::Option::Some(
+                                                ::core::option::Option::Some(__output),
+                                            );
+                                            self.state_ = #state_ident::StructFields(
+                                                #variant_index,
+                                            );
+                                            ::core::result::Result::Ok(
+                                                DecodeAction::NeedFieldOrEnd,
+                                            )
+                                        } else {
+                                            ::core::result::Result::Ok(__action)
+                                        }
                                     }
-                                }
-                            });
+                                });
+                            } else {
+                                child_struct_arms.push(quote! {
+                                    (#variant_index, #field_index) => {
+                                        let __action = match self.#child_slot.as_mut() {
+                                            ::core::option::Option::Some(__child) => {
+                                                __child.on_event(__event)?
+                                            }
+                                            ::core::option::Option::None => {
+                                                return ::core::result::Result::Err(
+                                                    TrMessageError::UnexpectedToken,
+                                                );
+                                            }
+                                        };
+                                        if matches!(__action, DecodeAction::Done) {
+                                            let Some(__child) = self.#child_slot.take() else {
+                                                return ::core::result::Result::Err(
+                                                    TrMessageError::UnexpectedToken,
+                                                );
+                                            };
+                                            let __output = match __child.finish() {
+                                                ::core::result::Result::Ok(__output) => __output,
+                                                ::core::result::Result::Err(_) => {
+                                                    return ::core::result::Result::Err(
+                                                        TrMessageError::UnexpectedToken,
+                                                    );
+                                                }
+                                            };
+                                            self.#slot = ::core::option::Option::Some(__output);
+                                            self.state_ = #state_ident::StructFields(
+                                                #variant_index,
+                                            );
+                                            ::core::result::Result::Ok(
+                                                DecodeAction::NeedFieldOrEnd,
+                                            )
+                                        } else {
+                                            ::core::result::Result::Ok(__action)
+                                        }
+                                    }
+                                });
+                            }
                         }
                     }
                 }
@@ -1725,6 +1897,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
             ChildNewtype(usize),
             ChildTuple(usize, usize),
             ChildStruct(usize, usize),
+            ChildStructOpt(usize, usize),
             UnionEnd,
             Done,
         }
@@ -1939,6 +2112,13 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         __event,
                     ) => match (__variant, __field) {
                         #(#child_struct_arms)*
+                        _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
+                    },
+                    (
+                        #state_ident::ChildStructOpt(__variant, __field),
+                        __event,
+                    ) => match (__variant, __field) {
+                        #(#child_struct_opt_arms)*
                         _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
                     },
                     (#state_ident::UnionEnd, TokenEvent::SeqEnd) => {

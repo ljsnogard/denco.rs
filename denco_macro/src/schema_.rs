@@ -793,3 +793,28 @@ pub(crate) fn parse_schema_(input: &DeriveInput) -> Result<TypeSchema> {
         shape,
     })
 }
+
+/// 取嵌套用户类型本身（剥掉外层 `Option<...>`）。
+///
+/// 字段类型是 `Option<Inner>` 时，子机的 `Output` 与构造入口都属于 `Inner`，
+/// 而不是 `Option<Inner>`。
+pub(crate) fn inner_user_ty_(ty: &Type) -> Type {
+    let Type::Path(path) = ty else {
+        return ty.clone();
+    };
+    let Some(segment) = path.path.segments.last() else {
+        return ty.clone();
+    };
+    if segment.ident != "Option" {
+        return ty.clone();
+    }
+    let PathArguments::AngleBracketed(args) = &segment.arguments else {
+        return ty.clone();
+    };
+    for arg in &args.args {
+        if let GenericArgument::Type(inner) = arg {
+            return inner.clone();
+        }
+    }
+    ty.clone()
+}

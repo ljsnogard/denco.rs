@@ -371,11 +371,14 @@ opaque 类型，父机无法命名，因此改为：
 - 支持：具名 struct；enum 的 unit/newtype/tuple/struct variant；
   struct 字段、enum newtype payload、tuple 元素、struct variant 字段为另一个
   已派生用户类型（嵌套深度不限，已测两层与跨模块）。
-- 不支持（编译期明确报错或文档化）：
-  - `Option<用户类型>`：**P2 可实现**——父机在字段位置调用子机 `start()`，把
-    返回的 begin 动作改写为 `NeedStructBeginOrNull`/`NeedSeqBeginOrNull` 即可
-    （见 `2026-12-05-p2-containers-and-allocator.md` §3）；当前版本尚未实现，
-    因此报错。`Vec<Option<Inner>>` 还需要 `ElemKind` 容器 null 扩展；
+- 支持（P2 起）：
+  - `Option<用户类型>` 字段：父机在字段位置调用子机 `start()`，把返回的 begin
+    动作改写为 `NeedStructBeginOrNull`/`NeedSeqBeginOrNull`；显式 null 解为
+    `None`（容器位置 null 走 `TokenEvent::Null`），容器解为 `Some`；编码侧
+    `None` 按 Absent 省略或按 Null 写 null。struct 字段与 struct variant 字段
+    均支持（实现见 `2026-12-05-p2-containers-and-allocator.md` §3）。
+  - `Vec<用户类型>` / `Vec<Option<用户类型>>`：见 P2c（ElemKind + 每元素子机）。
+- 暂不支持（编译期明确报错或文档化）：
   - `Vec<用户类型>`（P2 `ElemKind`）；
   - tuple variant 元素为 `Vec`；
   - 泛型用户类型、tuple struct、union、字段数 > 64（seen 位图）。
