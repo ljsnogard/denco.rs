@@ -5,14 +5,19 @@
 //! parser，把 parser 返回的 [`DecodeAction`] 翻译成下一次 token 读取，并在错误处
 //! 附加绝对偏移。parser 只看到 [`TokenEvent`]，事件里的 `ValueRef` 借用本模块
 //! 的 scratch 槽，只在本次 `on_event` 内有效。
+//!
+//! struct 布局由 [`MpFormatConfig`] 选择：`MapTag`/`MapName` 读 map 头并分别按
+//! 固定宽度 tag / MP str 读字段 key，`Array` 读 array 头并按位置发
+//! `FieldKey::Index`；`OptionRepr::Null` 时 `NeedValue` 位置的 `0xc0` 直接发
+//! `ValueRef::Null`。
 
 use alloc::{alloc::Global, vec::Vec};
 
 use abs_denco::{
     de::{DecodeMachineStatus, TrDecodeError, TrDecodeMachine, TrDecoder},
     message::{
-        DecodeAction, FieldKey, TagWidth, TokenEvent, TokenKind, TrMessageDecoder, TrMessageError,
-        ValueRef,
+        DecodeAction, FieldKey, OptionRepr, TagWidth, TokenEvent, TokenKind, TrMessageDecoder,
+        TrMessageError, ValueRef,
     },
 };
 use abs_str::String;
@@ -22,7 +27,10 @@ use crate::{
     de::{BytesDecoder, StrDecoder, U64Decoder},
 };
 
-use super::error_::{MpMessageDecodeError, MpMessageDecodeKind};
+use super::{
+    config_::{MpFormatConfig, MpStructLayout},
+    error_::{MpMessageDecodeError, MpMessageDecodeKind},
+};
 
 /// 容器头解码结果。
 enum HeaderStatus {
@@ -247,6 +255,7 @@ enum ContainerFrame {
     Struct {
         count_: usize,
         entries_: usize,
+        layout_: MpStructLayout,
         key_width_: TagWidth,
     },
 }
@@ -283,6 +292,8 @@ pub struct MpDecodeState {
     tag_is_field_: bool,
     /// 活跃叶子解码器。
     active_value_: Option<LeafDecoder>,
+    /// 活跃 MapName 字段名解码器（MP str，跨 feed）。
+    active_key_: Option<StrDecoder<Global>>,
     /// `ValueRef` 借用的临时槽（owned 输出；只在本次 `on_event` 内借出）。
     scratch_: ScratchValue,
     /// 自解码开始累计消费的字节数。
@@ -300,6 +311,7 @@ impl MpDecodeState {
             active_tag_: None,
             tag_is_field_: false,
             active_value_: None,
+            active_key_: None,
             scratch_: ScratchValue::Empty,
             total_: 0usize,
             action_: None,
@@ -313,7 +325,7 @@ impl Default for MpDecodeState {
     }
 }
 
-/// 泛型化的 MP 解码产品机：token 层状态 + parser 引用。
+/// 泛型化的 MP 解码产品机：token 层状态 + parser 引用 + 格式配置引用。
 ///
 /// 产品机是唯一知道窗口与累计偏移的层；`P` 只看到语义 token 与动作。成功时
 /// 产品机不直接产出用户类型：调用方需在机器释放后调用 `parser.finish()` 取回
@@ -321,19 +333,27 @@ impl Default for MpDecodeState {
 pub struct MpMessageDecoder<'a, P: TrMessageDecoder> {
     parser_: &'a mut P,
     state_: &'a mut MpDecodeState,
+    config_: &'a MpFormatConfig,
 }
 
 impl<'a, P: TrMessageDecoder> MpMessageDecoder<'a, P> {
-    /// 用 parser 与解码状态构造产品机。
+    /// 用 parser、解码状态与 MP 格式配置构造产品机。
     ///
-    /// 构造时会把 `parser.start()` 记入状态作为首个动作。
-    pub fn new(parser: &'a mut P, state: &'a mut MpDecodeState) -> Self {
+    /// 构造时会把 `parser.start()` 记入状态作为首个动作；`config.layout` 决定
+    /// struct 的 wire 布局，`config.message.option_repr` 决定 `Option` 的 nil
+    /// 表示。
+    pub fn new(
+        parser: &'a mut P,
+        state: &'a mut MpDecodeState,
+        config: &'a MpFormatConfig,
+    ) -> Self {
         if state.action_.is_none() {
             state.action_ = Some(parser.start());
         }
         MpMessageDecoder {
             parser_: parser,
             state_: state,
+            config_: config,
         }
     }
 }
@@ -344,7 +364,7 @@ impl<P: TrMessageDecoder> TrDecodeMachine for MpMessageDecoder<'_, P> {
     fn feed(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
         let parser_ = &mut *self.parser_;
         let state_ = &mut *self.state_;
-        feed_impl_(parser_, state_, rx)
+        feed_impl_(parser_, state_, self.config_, rx)
     }
 }
 
@@ -401,6 +421,23 @@ fn consume_key_(state_: &mut MpDecodeState) {
     }
 }
 
+/// 按语义种类启动叶子解码；`Unit` 由调用方直接读 nil。
+fn start_leaf_(
+    state_: &mut MpDecodeState,
+    kind: TokenKind,
+    read: usize,
+) -> Result<(), MpMessageDecodeError> {
+    let Some(decoder) = LeafDecoder::new_for_(kind) else {
+        return Err(message_error_(
+            state_,
+            TrMessageError::UnexpectedToken,
+            read,
+        ));
+    };
+    state_.active_value_ = Some(decoder);
+    Ok(())
+}
+
 /// 把 scratch 借出为 `ValueRef`；`Empty` 只作为防御回退（正常路径不会命中）。
 fn scratch_ref_(state_: &MpDecodeState) -> ValueRef<'_> {
     match &state_.scratch_ {
@@ -436,6 +473,7 @@ fn emit_<P: TrMessageDecoder>(
 fn feed_impl_<P: TrMessageDecoder>(
     parser_: &mut P,
     state_: &mut MpDecodeState,
+    config_: &MpFormatConfig,
     rx: &[u8],
 ) -> Result<DecodeMachineStatus, MpMessageDecodeError> {
     let mut read = 0usize;
@@ -517,7 +555,66 @@ fn feed_impl_<P: TrMessageDecoder>(
                 }
             }
         }
-        // 2) 活跃固定宽度 tag：完成时发 FieldKey 或 VariantTag。
+        // 2) 活跃 MapName 字段名：MP str 跨 feed 解码，完成时发 FieldKey::Name。
+        if state_.active_key_.is_some() {
+            let status = match state_.active_key_.as_mut() {
+                Some(decoder) => decoder.machine().feed(&rx[read..]),
+                None => continue,
+            };
+            match status {
+                Ok(DecodeMachineStatus::Progress {
+                    read: key_read,
+                    needed,
+                }) => {
+                    read += key_read;
+                    return Ok(progress_(state_, read, needed));
+                }
+                Ok(DecodeMachineStatus::Success { read: key_read, .. }) => {
+                    read += key_read;
+                    let Some(decoder) = state_.active_key_.take() else {
+                        continue;
+                    };
+                    let Some(text) = decoder.try_into_output().ok() else {
+                        return Err(synthetic_token_error_(
+                            state_,
+                            MpDecodeKind::InvalidUtf8,
+                            read,
+                        ));
+                    };
+                    consume_key_(state_);
+                    state_.scratch_ = ScratchValue::Str(text);
+                    let total_before = state_.total_;
+                    let outcome = match &state_.scratch_ {
+                        ScratchValue::Str(text) => {
+                            parser_.on_event(TokenEvent::FieldKey(FieldKey::Name(text)))
+                        }
+                        ScratchValue::Bytes(_) | ScratchValue::Empty => {
+                            return Err(synthetic_token_error_(
+                                state_,
+                                MpDecodeKind::InvalidTag,
+                                read,
+                            ));
+                        }
+                    };
+                    let action = match outcome {
+                        Ok(action) => action,
+                        Err(error) => {
+                            return Err(MpMessageDecodeError::new(
+                                MpMessageDecodeKind::Message(error),
+                                read,
+                                total_before + read,
+                            ));
+                        }
+                    };
+                    state_.action_ = Some(action);
+                    continue;
+                }
+                Err(error) => {
+                    return Err(token_error_(state_, error, read));
+                }
+            }
+        }
+        // 3) 活跃固定宽度 tag：完成时发 FieldKey 或 VariantTag。
         if state_.active_tag_.is_some() {
             let status = match state_.active_tag_.as_mut() {
                 Some(decoder) => decoder.feed_(&rx[read..]),
@@ -556,12 +653,17 @@ fn feed_impl_<P: TrMessageDecoder>(
                 }
             }
         }
-        // 3) 动作派发。
+        // 4) 动作派发。
         match action {
             DecodeAction::NeedStructBegin { key_width } => {
+                let layout = config_.layout;
+                let kind = match layout {
+                    MpStructLayout::MapTag | MpStructLayout::MapName => ContainerKind::Map,
+                    MpStructLayout::Array => ContainerKind::Array,
+                };
                 let mut decoder = match state_.active_header_.take() {
                     Some(decoder) => decoder,
-                    None => ContainerHeaderDec::new_(ContainerKind::Map),
+                    None => ContainerHeaderDec::new_(kind),
                 };
                 match decoder.feed_(&rx[read..]) {
                     Ok(HeaderStatus::Progress {
@@ -583,6 +685,7 @@ fn feed_impl_<P: TrMessageDecoder>(
                         state_.stack_.push(ContainerFrame::Struct {
                             count_: count,
                             entries_: 0usize,
+                            layout_: layout,
                             key_width_: key_width,
                         });
                         emit_(
@@ -642,7 +745,7 @@ fn feed_impl_<P: TrMessageDecoder>(
                 }
             }
             DecodeAction::NeedFieldOrEnd => {
-                if state_.active_tag_.is_none() {
+                if state_.active_tag_.is_none() && state_.active_key_.is_none() {
                     // MP 无 end tag：当前 struct 的 count 已用尽时合成 StructEnd。
                     let exhausted = matches!(
                         state_.stack_.last(),
@@ -666,8 +769,12 @@ fn feed_impl_<P: TrMessageDecoder>(
                         emit_(parser_, state_, TokenEvent::StructEnd, read)?;
                         continue;
                     }
-                    let key_width = match state_.stack_.last() {
-                        Some(ContainerFrame::Struct { key_width_, .. }) => *key_width_,
+                    let (layout, key_width) = match state_.stack_.last() {
+                        Some(ContainerFrame::Struct {
+                            layout_,
+                            key_width_,
+                            ..
+                        }) => (*layout_, *key_width_),
                         _ => {
                             return Err(message_error_(
                                 state_,
@@ -676,8 +783,35 @@ fn feed_impl_<P: TrMessageDecoder>(
                             ));
                         }
                     };
-                    state_.tag_is_field_ = true;
-                    state_.active_tag_ = Some(TagDec::new_(key_width));
+                    match layout {
+                        MpStructLayout::MapTag => {
+                            state_.tag_is_field_ = true;
+                            state_.active_tag_ = Some(TagDec::new_(key_width));
+                        }
+                        MpStructLayout::MapName => {
+                            state_.active_key_ = Some(StrDecoder::new());
+                        }
+                        MpStructLayout::Array => {
+                            // 位置布局：wire 上没有 key 字节，直接发 Index。
+                            let index = match state_.stack_.last() {
+                                Some(ContainerFrame::Struct { entries_, .. }) => *entries_,
+                                _ => {
+                                    return Err(message_error_(
+                                        state_,
+                                        TrMessageError::UnexpectedToken,
+                                        read,
+                                    ));
+                                }
+                            };
+                            consume_key_(state_);
+                            emit_(
+                                parser_,
+                                state_,
+                                TokenEvent::FieldKey(FieldKey::Index(index)),
+                                read,
+                            )?;
+                        }
+                    }
                 }
             }
             DecodeAction::NeedElemOrEnd { kind } => {
@@ -735,14 +869,7 @@ fn feed_impl_<P: TrMessageDecoder>(
                         read,
                     )?;
                 } else {
-                    let Some(decoder) = LeafDecoder::new_for_(kind) else {
-                        return Err(message_error_(
-                            state_,
-                            TrMessageError::UnexpectedToken,
-                            read,
-                        ));
-                    };
-                    state_.active_value_ = Some(decoder);
+                    start_leaf_(state_, kind, read)?;
                 }
             }
             DecodeAction::NeedValue { kind } => {
@@ -768,15 +895,28 @@ fn feed_impl_<P: TrMessageDecoder>(
                         },
                         read,
                     )?;
-                } else {
-                    let Some(decoder) = LeafDecoder::new_for_(kind) else {
-                        return Err(message_error_(
-                            state_,
-                            TrMessageError::UnexpectedToken,
-                            read,
-                        ));
+                } else if config_.message.option_repr == OptionRepr::Null {
+                    // `Option<T>` 的 nil 表示：0xc0 直接发 Null，否则按 kind 解叶子。
+                    let Some(&tag) = rx.get(read) else {
+                        return Ok(progress_(state_, read, 1usize));
                     };
-                    state_.active_value_ = Some(decoder);
+                    if tag == 0xc0u8 {
+                        read += 1usize;
+                        consume_element_(state_);
+                        emit_(
+                            parser_,
+                            state_,
+                            TokenEvent::Value {
+                                kind,
+                                value: ValueRef::Null,
+                            },
+                            read,
+                        )?;
+                    } else {
+                        start_leaf_(state_, kind, read)?;
+                    }
+                } else {
+                    start_leaf_(state_, kind, read)?;
                 }
             }
             DecodeAction::NeedStructEnd => {

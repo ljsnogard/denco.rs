@@ -7,6 +7,9 @@
 //!
 //! MP token 层按 [`ValueRef`] 变体选择叶子编码（`U64`/`String`/`Bytes`/`Null`），
 //! 因此 `EncodeAction` 里的 `kind` 仅作为协议声明，不影响 MP wire。
+//!
+//! struct 布局由 [`MpFormatConfig`] 选择：`MapTag`/`MapName` 写 map 头并分别写
+//! 固定宽度 tag / MP str 字段名 key，`Array` 写 array 头且不写 key 字节。
 
 use abs_denco::{
     en::{EncodeMachineStatus, TrEncodeError, TrEncodeMachine, TrEncoder},
@@ -17,6 +20,8 @@ use crate::{
     MpEncodeError,
     en::{BytesEncoder, StrEncoder, U64Encoder},
 };
+
+use super::config_::{MpFormatConfig, MpStructLayout};
 
 /// 单个 token writer 的推进结果（`written_` 相对本次写入切片）。
 enum EncodeTokenStatus {
@@ -148,18 +153,61 @@ impl<'v> LeafEncoder<'v> {
     }
 }
 
+/// 字段 key 的 writer：MapTag=固定宽度 tag，MapName=MP str 字段名，Array=无字节。
+enum FieldHead<'v> {
+    Tag(BytesWriter),
+    Name(StrEncoder<'v>),
+    None,
+}
+
+impl<'v> FieldHead<'v> {
+    fn feed_(&mut self, tx: &mut [u8]) -> Result<EncodeTokenStatus, MpEncodeError> {
+        match self {
+            FieldHead::Tag(writer) => Ok(writer.feed_(tx)),
+            FieldHead::Name(encoder) => match encoder.machine().feed(tx) {
+                Ok(EncodeMachineStatus::Progress { written, needed }) => {
+                    Ok(EncodeTokenStatus::Progress {
+                        written_: written,
+                        needed_: needed,
+                    })
+                }
+                Ok(EncodeMachineStatus::Success { written, .. }) => {
+                    Ok(EncodeTokenStatus::Done { written_: written })
+                }
+                Err(error) => Err(error),
+            },
+            FieldHead::None => Ok(EncodeTokenStatus::Done { written_: 0usize }),
+        }
+    }
+}
+
+/// 按布局构造字段 key writer。
+fn make_field_head_<'v>(
+    layout: MpStructLayout,
+    field: FieldRef,
+    key_width: TagWidth,
+) -> FieldHead<'v> {
+    match layout {
+        MpStructLayout::MapTag => {
+            let (bytes, len) = tag_bytes_(field.tag, key_width);
+            FieldHead::Tag(BytesWriter::new_(bytes, len))
+        }
+        MpStructLayout::MapName => FieldHead::Name(StrEncoder::new(field.name)),
+        MpStructLayout::Array => FieldHead::None,
+    }
+}
+
 /// `WriteField` 的 writer：先写字段 key，再写叶子值。
 struct FieldWriter<'v> {
-    head_: BytesWriter,
+    head_: FieldHead<'v>,
     tail_: LeafEncoder<'v>,
     head_done_: bool,
 }
 
 impl<'v> FieldWriter<'v> {
-    fn new_(field: FieldRef, key_width: TagWidth, value: ValueRef<'v>) -> Self {
-        let (bytes, len) = tag_bytes_(field.tag, key_width);
+    fn new_(head: FieldHead<'v>, value: ValueRef<'v>) -> Self {
         FieldWriter {
-            head_: BytesWriter::new_(bytes, len),
+            head_: head,
             tail_: LeafEncoder::new_(value),
             head_done_: false,
         }
@@ -169,20 +217,24 @@ impl<'v> FieldWriter<'v> {
         let mut written = 0usize;
         if !self.head_done_ {
             match self.head_.feed_(&mut tx[written..]) {
-                EncodeTokenStatus::Progress {
+                Ok(EncodeTokenStatus::Progress {
                     written_: head_written,
                     needed_: needed,
-                } => {
+                }) => {
                     return Ok(EncodeTokenStatus::Progress {
                         written_: head_written,
                         needed_: needed,
                     });
                 }
-                EncodeTokenStatus::Done {
+                Ok(EncodeTokenStatus::Done {
                     written_: head_written,
-                } => {
+                }) => {
                     written += head_written;
                     self.head_done_ = true;
+                }
+                Err(error) => {
+                    let err_written = written + error.written();
+                    return Err(MpEncodeError::new_(error.kind(), err_written, err_written));
                 }
             }
         }
@@ -212,6 +264,7 @@ impl<'v> FieldWriter<'v> {
 enum ActionWriter<'v> {
     Bytes(BytesWriter),
     Leaf(LeafEncoder<'v>),
+    Head(FieldHead<'v>),
     Field(FieldWriter<'v>),
     Noop,
 }
@@ -232,6 +285,7 @@ impl<'v> ActionWriter<'v> {
                 }
                 Err(error) => Err(error),
             },
+            ActionWriter::Head(head) => head.feed_(tx),
             ActionWriter::Field(writer) => writer.feed_(tx),
             ActionWriter::Noop => Ok(EncodeTokenStatus::Done { written_: 0usize }),
         }
@@ -239,10 +293,16 @@ impl<'v> ActionWriter<'v> {
 }
 
 /// 把一个动作映射为 writer 与完成后应回报的 ack；`Done` 没有 writer，返回 `None`。
-fn make_writer_<'v>(action: EncodeAction<'v>) -> Option<(ActionWriter<'v>, EncodeAck)> {
+fn make_writer_<'v>(
+    config_: &MpFormatConfig,
+    action: EncodeAction<'v>,
+) -> Option<(ActionWriter<'v>, EncodeAck)> {
     match action {
         EncodeAction::WriteStructBegin { count, .. } => {
-            let (bytes, len) = map_header_(count);
+            let (bytes, len) = match config_.layout {
+                MpStructLayout::MapTag | MpStructLayout::MapName => map_header_(count),
+                MpStructLayout::Array => array_header_(count),
+            };
             Some((
                 ActionWriter::Bytes(BytesWriter::new_(bytes, len)),
                 EncodeAck::StructBegin,
@@ -266,11 +326,8 @@ fn make_writer_<'v>(action: EncodeAction<'v>) -> Option<(ActionWriter<'v>, Encod
             ))
         }
         EncodeAction::WriteFieldBegin { field, key_width } => {
-            let (bytes, len) = tag_bytes_(field.tag, key_width);
-            Some((
-                ActionWriter::Bytes(BytesWriter::new_(bytes, len)),
-                EncodeAck::FieldBegin,
-            ))
+            let head = make_field_head_(config_.layout, field, key_width);
+            Some((ActionWriter::Head(head), EncodeAck::FieldBegin))
         }
         EncodeAction::WriteFieldEnd => Some((ActionWriter::Noop, EncodeAck::FieldEnd)),
         EncodeAction::WriteField {
@@ -278,10 +335,13 @@ fn make_writer_<'v>(action: EncodeAction<'v>) -> Option<(ActionWriter<'v>, Encod
             key_width,
             value,
             ..
-        } => Some((
-            ActionWriter::Field(FieldWriter::new_(field, key_width, value)),
-            EncodeAck::Field,
-        )),
+        } => {
+            let head = make_field_head_(config_.layout, field, key_width);
+            Some((
+                ActionWriter::Field(FieldWriter::new_(head, value)),
+                EncodeAck::Field,
+            ))
+        }
         EncodeAction::WriteValue { value, .. } => Some((
             ActionWriter::Leaf(LeafEncoder::new_(value)),
             EncodeAck::Value,
@@ -323,20 +383,28 @@ impl Default for MpEncodeState<'_> {
     }
 }
 
-/// 泛型化的 MP 编码产品机：generator 引用 + token 层状态。
+/// 泛型化的 MP 编码产品机：generator 引用 + token 层状态 + 格式配置引用。
 ///
 /// 产品机是唯一知道窗口与累计写出量的层；`G` 只产生语义动作并接收 ack。
 pub struct MpMessageEncoder<'a, 'v, G: TrMessageEncoder<'v>> {
     generator_: &'a mut G,
     state_: &'a mut MpEncodeState<'v>,
+    config_: &'a MpFormatConfig,
 }
 
 impl<'a, 'v, G: TrMessageEncoder<'v>> MpMessageEncoder<'a, 'v, G> {
-    /// 用 generator 与编码状态构造产品机。
-    pub fn new(generator: &'a mut G, state: &'a mut MpEncodeState<'v>) -> Self {
+    /// 用 generator、编码状态与 MP 格式配置构造产品机。
+    ///
+    /// `config.layout` 决定 struct 头与字段 key 的写法。
+    pub fn new(
+        generator: &'a mut G,
+        state: &'a mut MpEncodeState<'v>,
+        config: &'a MpFormatConfig,
+    ) -> Self {
         MpMessageEncoder {
             generator_: generator,
             state_: state,
+            config_: config,
         }
     }
 }
@@ -347,6 +415,7 @@ impl<'v, G: TrMessageEncoder<'v>> TrEncodeMachine for MpMessageEncoder<'_, 'v, G
     fn feed(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, Self::Error> {
         let generator_ = &mut *self.generator_;
         let state_ = &mut *self.state_;
+        let config_ = self.config_;
         let mut written = 0usize;
         loop {
             if state_.active_.is_some() {
@@ -383,7 +452,7 @@ impl<'v, G: TrMessageEncoder<'v>> TrEncodeMachine for MpMessageEncoder<'_, 'v, G
                     }
                 }
             }
-            let Some((writer, ack)) = make_writer_(generator_.next()) else {
+            let Some((writer, ack)) = make_writer_(config_, generator_.next()) else {
                 state_.total_ += written;
                 return Ok(EncodeMachineStatus::Success {
                     written,

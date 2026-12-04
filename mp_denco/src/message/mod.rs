@@ -14,13 +14,19 @@
 //! 1 字节窗口与 sync/async 驱动共用同一个产品机类型；多字节容器头与固定宽度
 //! tag 的部分读入状态保存在 [`MpDecodeState`] 里，跨 `feed` 保留。
 //!
+//! struct 的 wire 布局由 [`MpFormatConfig`] 选择：`MapTag`（map 头 + 固定宽度
+//! tag key）、`MapName`（map 头 + MP str 字段名 key）、`Array`（array 头 + 位置
+//! key）；`OptionRepr` 等消息语义策略同属该配置。
+//!
 //! 用户类型 → 生成物的构造入口（derive 阶段）尚未定型，因此本模块只暴露
 //! 「parser/generator + 状态 → 产品机」的机器层入口。
 
+mod config_;
 mod decode_;
 mod encode_;
 mod error_;
 
+pub use config_::{MpFormatConfig, MpStructLayout};
 pub use decode_::{MpDecodeState, MpMessageDecoder};
 pub use encode_::{MpEncodeState, MpMessageEncoder};
 pub use error_::{MpMessageDecodeError, MpMessageDecodeKind};
