@@ -1,0 +1,6 @@
+[package]
+name = "pg_compose_probe"
+version = "0.0.0"
+edition = "2024"
+
+[workspace]

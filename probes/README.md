@@ -11,6 +11,7 @@
 | `json_probe/` | 阶段 B 预验证：JSON 叶子 codec 复用、对象框架、1 字节 sync/async |
 | `enum_probe/` | enum `[variant_tag, payload]`、Field Tag 复用、variant tag 碰撞 rehash、Vec<T> |
 | `nested_probe/` | mixed TagWidth、struct 字段是 enum、struct variant 嵌套、字段级 Vec<T> |
+| `pg_compose_probe/` | parser/generator 组合方式对比：每类型状态机 vs 扁平 state enum；协议级 action/ack 与错误偏移对比 |
 | `findings/` | 上述探针的结论记录 |
 | `one_off/` | 早期单文件探针（事件级/配置级/tag 碰撞/GAT 失败等），历史参考 |
 
