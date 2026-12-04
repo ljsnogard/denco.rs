@@ -49,7 +49,8 @@
 derive 允许生命周期泛型）。
 
 **仍待做**：Map 协议与 Map/Set 容器、`Box/Rc/Arc`/owned 切片容器、数组/切片
-的用户类型元素、`VecQueue` 等其余标准容器、allocator 泛型用户类型与 P3 arena。
+的用户类型元素、`VecDeque/LinkedList/BinaryHeap` 等其余标准容器、allocator
+泛型用户类型（`A: Allocator + Default` 投影）与 P3 arena。
 
 设计前置（需要先定，再动手）：
 
@@ -135,6 +136,16 @@ gen_mcf2`）非本次引入；单元/集成测试按仓库约定设置超时（�
 300 秒足够）。
 
 ## 7. 本次会话提交（新→旧）
+
+### P2（2026-12-05 续）
+
+- `203aec6` P2-⑤：切片编码、生命周期泛型转发与数组修复
+- `8e10005` P2-④：derive 支持定长数组 [T; N]（leaf 元素）与切片编码路径
+- `be9318a` P2-③：derive 支持 Vec<用户类型> 与 Vec<Option<用户类型>>
+- `dbc3210` P2-②：derive 支持 Option<用户类型> 字段
+- `2bcff12` P2-①：ElemKind 扩展 NeedElemOrEnd（原语 + MP/JSON 产品机）
+- `7a77fc7` 设计：P2 前置（ElemKind/容器范围/Option<用户类型>/allocator）
+- `b3875dd` 设计：ElemKind 拍板；数组/切片纳入 P2 范围
 
 - `9cd0ccf` derive：P1 标量字段映射的端到端测试
 - `04a8a28` derive D-③：嵌套用户类型的静态子机组合
