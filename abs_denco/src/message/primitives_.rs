@@ -206,13 +206,19 @@ pub enum DecodeAction {
     /// 未知长度 struct 的字段位置：下一 token 可能是字段 key，也可能是
     /// struct 结束（MP 无 end tag 时由 token 层按 count 合成，JSON 按 `}` 合成）。
     NeedFieldOrEnd,
-    /// 未知长度序列的元素位置：下一 token 可能是元素，也可能是序列结束。
+    /// 未知长度序列的元素位置：下一 token 可能是元素、显式 null（当
+    /// `allow_null == true` 时），也可能是序列结束。
     ///
     /// `kind` 是元素 leaf 的语义种类（当前子集 `Vec<T>` 的 `T` 限定为
-    /// u64 / str / [u8]）。
+    /// u64 / str / [u8]）。`allow_null` 用于 `Vec<Option<T>>`：为 `true` 时
+    /// 元素位置额外接受格式显式 null，并发出
+    /// `Value { kind, value: ValueRef::Null }`（与字段位置 leaf `Option<T>`
+    /// 的 null 表示一致）；为 `false` 时保持旧语义（只接受正常元素或 SeqEnd）。
     NeedElemOrEnd {
         /// 元素 leaf 的语义种类。
         kind: TokenKind,
+        /// 元素位置是否接受显式 null（`Vec<Option<T>>`）。
+        allow_null: bool,
     },
     /// 读一个已知种类的叶子值。
     NeedValue {

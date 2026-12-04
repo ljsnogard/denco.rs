@@ -1066,7 +1066,7 @@ fn feed_impl_<P: TrMessageDecoder>(
                     start_leaf_(state_, kind, read)?;
                 }
             }
-            DecodeAction::NeedElemOrEnd { kind } => {
+            DecodeAction::NeedElemOrEnd { kind, allow_null } => {
                 if skip_ws_(rx, &mut read) {
                     return Ok(progress_(state_, read, 1usize));
                 }
@@ -1077,7 +1077,12 @@ fn feed_impl_<P: TrMessageDecoder>(
                             close_seq_(parser_, state_, read)?;
                         }
                         _ => {
-                            start_leaf_(state_, kind, read)?;
+                            if allow_null && rx[read] == b'n' {
+                                // `Vec<Option<T>>`：元素位置接受跨 feed 的 `null`。
+                                start_null_(state_, kind);
+                            } else {
+                                start_leaf_(state_, kind, read)?;
+                            }
                         }
                     },
                     Some(CommaState::AfterValue) => match rx[read] {
@@ -1097,7 +1102,12 @@ fn feed_impl_<P: TrMessageDecoder>(
                             return Err(syntax_error_(state_, read));
                         }
                         _ => {
-                            start_leaf_(state_, kind, read)?;
+                            if allow_null && rx[read] == b'n' {
+                                // `Vec<Option<T>>`：逗号之后的 null 元素。
+                                start_null_(state_, kind);
+                            } else {
+                                start_leaf_(state_, kind, read)?;
+                            }
                         }
                     },
                     None => {

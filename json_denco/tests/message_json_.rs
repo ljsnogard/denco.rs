@@ -405,6 +405,7 @@ impl TrMessageDecoder for MessageParser {
                 self.state_ = MessageDecodeState::TagsElem;
                 Ok(DecodeAction::NeedElemOrEnd {
                     kind: TokenKind::String,
+                    allow_null: false,
                 })
             }
             (
@@ -417,6 +418,7 @@ impl TrMessageDecoder for MessageParser {
                 self.tags_.push(AbsString::from_str_in(text, Global));
                 Ok(DecodeAction::NeedElemOrEnd {
                     kind: TokenKind::String,
+                    allow_null: false,
                 })
             }
             (MessageDecodeState::TagsElem, TokenEvent::Value { .. }) => {
@@ -3189,6 +3191,7 @@ impl TrMessageDecoder for ContainerMsgParser {
                 self.nums_ = Some(Vec::new());
                 Ok(DecodeAction::NeedElemOrEnd {
                     kind: TokenKind::U64,
+                    allow_null: false,
                 })
             }
             (
@@ -3203,6 +3206,7 @@ impl TrMessageDecoder for ContainerMsgParser {
                 }
                 Ok(DecodeAction::NeedElemOrEnd {
                     kind: TokenKind::U64,
+                    allow_null: false,
                 })
             }
             (ContainerMsgDecodeState::NumsActive, TokenEvent::SeqEnd) => Ok(self.after_value_()),
@@ -3677,4 +3681,471 @@ fn container_option_absent_unaffected_() {
     let decoded = decode_sync_generic_(ContainerMsgParser::new_(), &some_wire, &config)
         .expect("Absent some 同步解码不应失败");
     assert_eq!(decoded, some_sample);
+}
+
+// == 元素位置 Option（Vec<Option<T>>，allow_null） =============================
+
+/// 元素位置 Option 样本。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OptElems {
+    id_: u64,
+    nums_: Vec<Option<u64>>,
+    names_: Vec<Option<AbsString<Global>>>,
+}
+
+/// `OptElems` 的解码状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OptElemsDecodeState {
+    Start,
+    Fields,
+    IdValue,
+    NumsBegin,
+    NumsElem,
+    NamesBegin,
+    NamesElem,
+    Done,
+}
+
+/// `OptElems` 的 parser：元素状态返回 `allow_null = true` 的 `NeedElemOrEnd`。
+#[derive(Debug)]
+struct OptElemsParser {
+    state_: OptElemsDecodeState,
+    id_: Option<u64>,
+    nums_: Vec<Option<u64>>,
+    names_: Vec<Option<AbsString<Global>>>,
+    output_: Option<OptElems>,
+}
+
+impl OptElemsParser {
+    fn new_() -> Self {
+        OptElemsParser {
+            state_: OptElemsDecodeState::Start,
+            id_: None,
+            nums_: Vec::new(),
+            names_: Vec::new(),
+            output_: None,
+        }
+    }
+
+    /// 字段值完成后的公共收尾。
+    fn after_value_(&mut self) -> DecodeAction {
+        self.state_ = OptElemsDecodeState::Fields;
+        DecodeAction::NeedFieldOrEnd
+    }
+}
+
+impl TrMessageDecoder for OptElemsParser {
+    type Output = OptElems;
+
+    const TAG_WIDTH: TagWidth = JSON_TAG_WIDTH;
+
+    fn start(&self) -> DecodeAction {
+        DecodeAction::NeedStructBegin {
+            key_width: Self::TAG_WIDTH,
+        }
+    }
+
+    fn on_event(&mut self, event: TokenEvent<'_>) -> Result<DecodeAction, TrMessageError> {
+        match (self.state_, event) {
+            (OptElemsDecodeState::Start, TokenEvent::StructBegin { .. }) => {
+                self.state_ = OptElemsDecodeState::Fields;
+                Ok(DecodeAction::NeedFieldOrEnd)
+            }
+            (OptElemsDecodeState::Fields, TokenEvent::FieldKey(FieldKey::Name(name))) => match name
+            {
+                "id" => {
+                    self.state_ = OptElemsDecodeState::IdValue;
+                    Ok(DecodeAction::NeedValue {
+                        kind: TokenKind::U64,
+                    })
+                }
+                "nums" => {
+                    self.state_ = OptElemsDecodeState::NumsBegin;
+                    Ok(DecodeAction::NeedSeqBegin)
+                }
+                "names" => {
+                    self.state_ = OptElemsDecodeState::NamesBegin;
+                    Ok(DecodeAction::NeedSeqBegin)
+                }
+                _ => Err(TrMessageError::UnknownField),
+            },
+            (
+                OptElemsDecodeState::IdValue,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(value),
+                },
+            ) => {
+                self.id_ = Some(value);
+                Ok(self.after_value_())
+            }
+            (OptElemsDecodeState::NumsBegin, TokenEvent::SeqBegin { .. }) => {
+                self.state_ = OptElemsDecodeState::NumsElem;
+                Ok(DecodeAction::NeedElemOrEnd {
+                    kind: TokenKind::U64,
+                    allow_null: true,
+                })
+            }
+            (
+                OptElemsDecodeState::NumsElem,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(value),
+                },
+            ) => {
+                self.nums_.push(Some(value));
+                Ok(DecodeAction::NeedElemOrEnd {
+                    kind: TokenKind::U64,
+                    allow_null: true,
+                })
+            }
+            (
+                OptElemsDecodeState::NumsElem,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: ValueRef::Null,
+                },
+            ) => {
+                self.nums_.push(None);
+                Ok(DecodeAction::NeedElemOrEnd {
+                    kind: TokenKind::U64,
+                    allow_null: true,
+                })
+            }
+            (OptElemsDecodeState::NumsElem, TokenEvent::SeqEnd) => Ok(self.after_value_()),
+            (OptElemsDecodeState::NamesBegin, TokenEvent::SeqBegin { .. }) => {
+                self.state_ = OptElemsDecodeState::NamesElem;
+                Ok(DecodeAction::NeedElemOrEnd {
+                    kind: TokenKind::String,
+                    allow_null: true,
+                })
+            }
+            (
+                OptElemsDecodeState::NamesElem,
+                TokenEvent::Value {
+                    kind: TokenKind::String,
+                    value: ValueRef::String(text),
+                },
+            ) => {
+                self.names_.push(Some(AbsString::from_str_in(text, Global)));
+                Ok(DecodeAction::NeedElemOrEnd {
+                    kind: TokenKind::String,
+                    allow_null: true,
+                })
+            }
+            (
+                OptElemsDecodeState::NamesElem,
+                TokenEvent::Value {
+                    kind: TokenKind::String,
+                    value: ValueRef::Null,
+                },
+            ) => {
+                self.names_.push(None);
+                Ok(DecodeAction::NeedElemOrEnd {
+                    kind: TokenKind::String,
+                    allow_null: true,
+                })
+            }
+            (OptElemsDecodeState::NamesElem, TokenEvent::SeqEnd) => Ok(self.after_value_()),
+            (OptElemsDecodeState::Fields, TokenEvent::StructEnd) => {
+                let id = self.id_.take().ok_or(TrMessageError::MissingField)?;
+                self.output_ = Some(OptElems {
+                    id_: id,
+                    nums_: core::mem::take(&mut self.nums_),
+                    names_: core::mem::take(&mut self.names_),
+                });
+                self.state_ = OptElemsDecodeState::Done;
+                Ok(DecodeAction::Done)
+            }
+            _ => Err(TrMessageError::UnexpectedToken),
+        }
+    }
+
+    fn finish(self) -> Result<OptElems, Self> {
+        match self.output_ {
+            Some(output) => Ok(output),
+            None => Err(self),
+        }
+    }
+}
+
+/// `OptElems` 的编码状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OptElemsEncodeState {
+    Start,
+    Fields,
+    NumsBegin,
+    NumsElem,
+    NumsEnd,
+    NamesBegin,
+    NamesElem,
+    NamesEnd,
+    End,
+    Done,
+}
+
+/// `OptElems` 的 generator：`None` 元素写 `null`。
+struct OptElemsGen<'v> {
+    value_: &'v OptElems,
+    state_: OptElemsEncodeState,
+    cursor_: usize,
+    index_: usize,
+}
+
+impl<'v> OptElemsGen<'v> {
+    fn new_(value: &'v OptElems) -> Self {
+        OptElemsGen {
+            value_: value,
+            state_: OptElemsEncodeState::Start,
+            cursor_: 0usize,
+            index_: 0usize,
+        }
+    }
+}
+
+impl<'v> TrMessageEncoder<'v> for OptElemsGen<'v> {
+    const TAG_WIDTH: TagWidth = JSON_TAG_WIDTH;
+
+    fn next(&mut self) -> EncodeAction<'v> {
+        let value: &'v OptElems = self.value_;
+        match self.state_ {
+            OptElemsEncodeState::Start => EncodeAction::WriteStructBegin {
+                count: 3usize,
+                key_width: Self::TAG_WIDTH,
+            },
+            OptElemsEncodeState::Fields => match self.cursor_ {
+                0usize => EncodeAction::WriteField {
+                    field: FieldRef {
+                        index: 0usize,
+                        name: "id",
+                        tag: 0u32,
+                    },
+                    key_width: Self::TAG_WIDTH,
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(value.id_),
+                },
+                1usize => EncodeAction::WriteFieldBegin {
+                    field: FieldRef {
+                        index: 1usize,
+                        name: "nums",
+                        tag: 1u32,
+                    },
+                    key_width: Self::TAG_WIDTH,
+                },
+                2usize => EncodeAction::WriteFieldBegin {
+                    field: FieldRef {
+                        index: 2usize,
+                        name: "names",
+                        tag: 2u32,
+                    },
+                    key_width: Self::TAG_WIDTH,
+                },
+                _ => {
+                    self.state_ = OptElemsEncodeState::End;
+                    EncodeAction::WriteStructEnd
+                }
+            },
+            OptElemsEncodeState::NumsBegin => EncodeAction::WriteSeqBegin {
+                count: value.nums_.len(),
+            },
+            OptElemsEncodeState::NumsElem => {
+                if self.index_ < value.nums_.len() {
+                    EncodeAction::WriteValue {
+                        kind: TokenKind::U64,
+                        value: match value.nums_[self.index_] {
+                            Some(inner) => ValueRef::U64(inner),
+                            None => ValueRef::Null,
+                        },
+                    }
+                } else {
+                    self.state_ = OptElemsEncodeState::NumsEnd;
+                    EncodeAction::WriteSeqEnd
+                }
+            }
+            OptElemsEncodeState::NumsEnd => EncodeAction::WriteFieldEnd,
+            OptElemsEncodeState::NamesBegin => EncodeAction::WriteSeqBegin {
+                count: value.names_.len(),
+            },
+            OptElemsEncodeState::NamesElem => {
+                if self.index_ < value.names_.len() {
+                    EncodeAction::WriteValue {
+                        kind: TokenKind::String,
+                        value: match &value.names_[self.index_] {
+                            Some(inner) => ValueRef::String(inner),
+                            None => ValueRef::Null,
+                        },
+                    }
+                } else {
+                    self.state_ = OptElemsEncodeState::NamesEnd;
+                    EncodeAction::WriteSeqEnd
+                }
+            }
+            OptElemsEncodeState::NamesEnd => EncodeAction::WriteFieldEnd,
+            OptElemsEncodeState::End => EncodeAction::WriteStructEnd,
+            OptElemsEncodeState::Done => EncodeAction::Done,
+        }
+    }
+
+    fn ack(&mut self, ack: EncodeAck) {
+        match (self.state_, ack) {
+            (OptElemsEncodeState::Start, EncodeAck::StructBegin) => {
+                self.cursor_ = 0usize;
+                self.state_ = OptElemsEncodeState::Fields;
+            }
+            (OptElemsEncodeState::Fields, EncodeAck::Field) => {
+                self.cursor_ += 1usize;
+            }
+            (OptElemsEncodeState::Fields, EncodeAck::FieldBegin) => match self.cursor_ {
+                1usize => {
+                    self.index_ = 0usize;
+                    self.state_ = OptElemsEncodeState::NumsBegin;
+                }
+                2usize => {
+                    self.index_ = 0usize;
+                    self.state_ = OptElemsEncodeState::NamesBegin;
+                }
+                _ => {}
+            },
+            (OptElemsEncodeState::NumsBegin, EncodeAck::SeqBegin) => {
+                self.index_ = 0usize;
+                self.state_ = OptElemsEncodeState::NumsElem;
+            }
+            (OptElemsEncodeState::NumsElem, EncodeAck::Value) => {
+                self.index_ += 1usize;
+            }
+            (OptElemsEncodeState::NumsEnd, EncodeAck::FieldEnd) => {
+                self.cursor_ = 2usize;
+                self.state_ = OptElemsEncodeState::Fields;
+            }
+            (OptElemsEncodeState::NamesBegin, EncodeAck::SeqBegin) => {
+                self.index_ = 0usize;
+                self.state_ = OptElemsEncodeState::NamesElem;
+            }
+            (OptElemsEncodeState::NamesElem, EncodeAck::Value) => {
+                self.index_ += 1usize;
+            }
+            (OptElemsEncodeState::NamesEnd, EncodeAck::FieldEnd) => {
+                self.cursor_ = 3usize;
+                self.state_ = OptElemsEncodeState::Fields;
+            }
+            (OptElemsEncodeState::End, EncodeAck::StructEnd) => {
+                self.state_ = OptElemsEncodeState::Done;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 元素位置 Option 样本的期望 wire（JSON）。
+fn wire_opt_elems_(id: u64, nums: &[Option<u64>], names: &[Option<&str>]) -> Vec<u8> {
+    let mut out = String::new();
+    out.push_str("{\"id\":");
+    out.push_str(id.to_string().as_str());
+    out.push_str(",\"nums\":[");
+    for (index, value) in nums.iter().enumerate() {
+        if index > 0usize {
+            out.push(',');
+        }
+        match value {
+            Some(inner) => out.push_str(inner.to_string().as_str()),
+            None => out.push_str("null"),
+        }
+    }
+    out.push_str("],\"names\":[");
+    for (index, value) in names.iter().enumerate() {
+        if index > 0usize {
+            out.push(',');
+        }
+        match value {
+            Some(inner) => out.push_str(format!("\"{inner}\"").as_str()),
+            None => out.push_str("null"),
+        }
+    }
+    out.push_str("]}");
+    out.into_bytes()
+}
+
+/// 验证 `Vec<Option<u64>>` / `Vec<Option<String>>` 的 1 字节 sync/async 往返。
+/// Verify `Vec<Option<u64>>` / `Vec<Option<String>>` through 1-byte sync/async.
+///
+/// - 目标 / Goal：元素状态用 `NeedElemOrEnd { allow_null: true }`，`Some` 解为
+///   正常值、`null` 解为 `None`；编码侧 `None` 用
+///   `WriteValue { kind: T, value: Null }` 写 `null`。
+///   / Element state uses `NeedElemOrEnd { allow_null: true }`: `Some` decodes to a
+///   value and `null` to `None`; encoding writes `null` via
+///   `WriteValue { kind: T, value: Null }` for `None`.
+/// - 手段 / Method：混合样本与空 Vec 样本，1 字节 sync + 真实 async 往返，并与
+///   手写 wire 比较。
+///   / Round-trip mixed and empty samples with 1-byte sync/async, compared against
+///   hand-written wire.
+/// - 判定 / Criteria：编码字节逐字节等于手写 wire；sync/async 解码等于样本。
+///   / Encoded bytes equal the wire byte-for-byte; sync/async decode equals the
+///   samples.
+#[test]
+fn vec_option_elements_roundtrip_() {
+    let config = compact_config_();
+    let samples = [
+        (
+            OptElems {
+                id_: 1u64,
+                nums_: vec![Some(1u64), None, Some(3u64)],
+                names_: vec![None, Some(AbsString::from("a"))],
+            },
+            wire_opt_elems_(1u64, &[Some(1u64), None, Some(3u64)], &[None, Some("a")]),
+        ),
+        (
+            OptElems {
+                id_: 2u64,
+                nums_: Vec::new(),
+                names_: Vec::new(),
+            },
+            wire_opt_elems_(2u64, &[], &[]),
+        ),
+    ];
+    for (sample, expected) in samples {
+        let mut generator = OptElemsGen::new_(&sample);
+        let wire =
+            encode_sync_generic_(&mut generator, &config).expect("元素 Option 同步编码不应失败");
+        assert_eq!(wire, expected);
+        let decoded = decode_sync_generic_(OptElemsParser::new_(), &wire, &config)
+            .expect("元素 Option 同步解码不应失败");
+        assert_eq!(decoded, sample);
+        let async_decoded = decode_async_generic_output_(OptElemsParser::new_(), &wire, &config)
+            .expect("元素 Option 异步解码不应失败");
+        assert_eq!(async_decoded, sample);
+        let mut async_generator = OptElemsGen::new_(&sample);
+        let async_wire = encode_async_generic_bytes_(&mut async_generator, &config)
+            .expect("元素 Option 异步编码不应失败");
+        assert_eq!(async_wire, expected);
+    }
+}
+
+/// 验证全 `null` 元素数组的 1 字节 sync/async 往返。
+/// Verify an all-`null` element array through 1-byte sync/async.
+///
+/// - 目标 / Goal：`nums = [None, None]` 编码为 `[null,null]`，解码回两个 `None`。
+///   / `nums = [None, None]` encodes to `[null,null]` and decodes back to two
+///   `None`s.
+/// - 手段 / Method：固定样本，1 字节 sync 编码/解码 + 真实 async 解码。
+///   / Fixed sample with 1-byte sync encode/decode plus real async decode.
+/// - 判定 / Criteria：wire 逐字节相等；解码等于样本。
+///   / Wire is byte-exact and decoded output equals the sample.
+#[test]
+fn vec_option_all_null_() {
+    let config = compact_config_();
+    let sample = OptElems {
+        id_: 1u64,
+        nums_: vec![None, None],
+        names_: Vec::new(),
+    };
+    let expected = wire_opt_elems_(1u64, &[None, None], &[]);
+    let mut generator = OptElemsGen::new_(&sample);
+    let wire = encode_sync_generic_(&mut generator, &config).expect("全 null 同步编码不应失败");
+    assert_eq!(wire, expected);
+    let decoded = decode_sync_generic_(OptElemsParser::new_(), &wire, &config)
+        .expect("全 null 同步解码不应失败");
+    assert_eq!(decoded, sample);
+    let async_decoded = decode_async_generic_output_(OptElemsParser::new_(), &wire, &config)
+        .expect("全 null 异步解码不应失败");
+    assert_eq!(async_decoded, sample);
 }

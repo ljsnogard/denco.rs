@@ -1159,7 +1159,7 @@ fn feed_impl_<P: TrMessageDecoder>(
                     }
                 }
             }
-            DecodeAction::NeedElemOrEnd { kind } => {
+            DecodeAction::NeedElemOrEnd { kind, allow_null } => {
                 // MP 有 count 头：Seq 帧 entries < count 时读元素，用尽时合成 SeqEnd。
                 let (count, entries) = match state_.stack_.last() {
                     Some(ContainerFrame::Seq { count_, entries_ }) => (*count_, *entries_),
@@ -1190,6 +1190,27 @@ fn feed_impl_<P: TrMessageDecoder>(
                         return Err(message_error_(state_, TrMessageError::CountMismatch, read));
                     }
                     emit_(parser_, state_, TokenEvent::SeqEnd, read)?;
+                } else if allow_null {
+                    // `Vec<Option<T>>`：元素位置可接受显式 null，null 事件仍是
+                    // `Value { kind, value: Null }`（与字段位置 leaf Option 一致）。
+                    let Some(&tag) = rx.get(read) else {
+                        return Ok(progress_(state_, read, 1usize));
+                    };
+                    if tag == 0xc0u8 {
+                        read += 1usize;
+                        consume_element_(state_);
+                        emit_(
+                            parser_,
+                            state_,
+                            TokenEvent::Value {
+                                kind,
+                                value: ValueRef::Null,
+                            },
+                            read,
+                        )?;
+                    } else {
+                        start_leaf_(state_, kind, read)?;
+                    }
                 } else if kind == TokenKind::Unit {
                     // `Vec<Unit>` 不在当前子集；防御路径与 NeedValue{Unit} 相同。
                     let Some(&tag) = rx.get(read) else {
