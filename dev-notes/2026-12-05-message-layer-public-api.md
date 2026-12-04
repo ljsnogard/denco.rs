@@ -167,6 +167,11 @@ pub struct MpMessageEncoder<'a, 'v, G: TrMessageEncoder<'v>> { /* token 状态 +
   `<P as TrMessageDecoder>::TAG_WIDTH` 取得）；
 - 用户类型层的 allocator/借用投影（§4 之后）也不在 v0.2 决定，等 P2/P3。
 
+用户入口方案待确认：推荐「derive 生成私有 parser/generator + inherent RPIT 方法 +
+format crate 泛型 wrapper（`MpDecoder<P>`/`MpEncoder<'v, G>`，解码用 blanket
+`TrDecoder<P::Output>`）」，详见 `2026-12-05-derive-user-entry.md`；若采纳，本节
+「生成物都是 `pub` + `#[doc(hidden)]`」的假设需改为「私有 + RPIT 隐藏」。
+
 ## 5. 机器 trait
 
 ```rust
