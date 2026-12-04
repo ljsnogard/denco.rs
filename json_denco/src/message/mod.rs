@@ -17,15 +17,19 @@
 //! 里跨 `feed` 保留。enum 统一写成 2 元数组 `["VariantName", payload]`，
 //! `Unit` 的 payload 为 `null`。
 //!
-//! 未知字段/重复字段策略与 [`abs_denco::message::DecodeAction::SkipValue`] 留给
-//! Phase B，Phase A 只覆盖对象/数组/字符串/数字/enum 的基础形态。
+//! 用户入口（derive 方案 A）由 [`JsonDecoder`] / [`JsonEncoder`] 提供：它们把
+//! parser/generator、产品机状态与格式配置打包成 `TrDecoder`/`TrEncoder`；
+//! raw 机器 [`JsonMessageDecoder`] / [`JsonMessageEncoder`] 保留给驱动、测试与
+//! 高级用法。
 
 mod config_;
 mod decode_;
 mod encode_;
 mod error_;
+mod wrapper_;
 
 pub use config_::JsonFormatConfig;
 pub use decode_::{JsonDecodeState, JsonMessageDecoder};
 pub use encode_::{JsonEncodeState, JsonMessageEncoder};
 pub use error_::{JsonMessageDecodeError, JsonMessageDecodeKind};
+pub use wrapper_::{JsonDecoder, JsonEncoder};

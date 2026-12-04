@@ -18,15 +18,19 @@
 //! tag key）、`MapName`（map 头 + MP str 字段名 key）、`Array`（array 头 + 位置
 //! key）；`OptionRepr` 等消息语义策略同属该配置。
 //!
-//! 用户类型 → 生成物的构造入口（derive 阶段）尚未定型，因此本模块只暴露
-//! 「parser/generator + 状态 → 产品机」的机器层入口。
+//! 用户入口（derive 方案 A）由 [`MpDecoder`] / [`MpEncoder`] 提供：它们把
+//! parser/generator、产品机状态与格式配置打包成 `TrDecoder`/`TrEncoder`；
+//! raw 机器 [`MpMessageDecoder`] / [`MpMessageEncoder`] 保留给驱动、测试与
+//! 高级用法。
 
 mod config_;
 mod decode_;
 mod encode_;
 mod error_;
+mod wrapper_;
 
 pub use config_::{MpFormatConfig, MpStructLayout};
 pub use decode_::{MpDecodeState, MpMessageDecoder};
 pub use encode_::{MpEncodeState, MpMessageEncoder};
 pub use error_::{MpMessageDecodeError, MpMessageDecodeKind};
+pub use wrapper_::{MpDecoder, MpEncoder};

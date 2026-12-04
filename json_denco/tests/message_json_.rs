@@ -28,8 +28,8 @@ use abs_buff::{
 };
 use abs_cancel::{NonCancellableToken, TrCancellationToken, TrMayCancel};
 use abs_denco::{
-    de::{DecodeMachineStatus, TrDecodeError, TrDecodeMachine},
-    en::{EncodeMachineStatus, TrEncodeError, TrEncodeMachine},
+    de::{DecodeMachineStatus, TrDecodeError, TrDecodeMachine, TrDecoder},
+    en::{EncodeMachineStatus, TrEncodeError, TrEncodeMachine, TrEncoder},
     message::{
         DecodeAction, DuplicatePolicy, EncodeAck, EncodeAction, FieldKey, FieldRef, MessageConfig,
         OptionRepr, OrderPolicy, TagWidth, TokenEvent, TokenKind, TrMessageDecoder,
@@ -40,8 +40,8 @@ use abs_str::String as AbsString;
 use json_denco::{
     JsonDecodeKind, JsonEncodeError,
     message::{
-        JsonDecodeState, JsonEncodeState, JsonFormatConfig, JsonMessageDecodeError,
-        JsonMessageDecodeKind, JsonMessageDecoder, JsonMessageEncoder,
+        JsonDecodeState, JsonDecoder, JsonEncodeState, JsonEncoder, JsonFormatConfig,
+        JsonMessageDecodeError, JsonMessageDecodeKind, JsonMessageDecoder, JsonMessageEncoder,
     },
 };
 
@@ -2602,4 +2602,337 @@ fn unknown_field_skip_edges_() {
         let decoded = decode_sync_bytes_(wire, &config).expect("Skip 边界解码不应失败");
         assert_eq!(decoded, sample_unit_());
     }
+}
+
+// == 用户入口 wrapper（模拟 derive 输出） ======================================
+
+impl Message {
+    /// 模拟 derive 输出：构造解码器（生成物类型在测试模块内私有）。
+    fn denco_decoder(config: &MessageConfig) -> impl TrMessageDecoder<Output = Self> {
+        MessageParser::new_(&JsonFormatConfig::new(*config))
+    }
+
+    /// 模拟 derive 输出：构造编码器。
+    fn denco_encoder(&self, _config: &MessageConfig) -> impl TrMessageEncoder<'_> {
+        MessageGen::new_(self)
+    }
+}
+
+/// 用用户入口 wrapper（`TrDecoder`）做 1 字节同步解码。
+fn decode_sync_wrapper_<T, D>(mut decoder: D, bytes: &[u8]) -> Result<T, DecodeFailure>
+where
+    D: TrDecoder<T, Output = T, Error = JsonMessageDecodeError>,
+{
+    let mut consumed = 0usize;
+    let outcome: Result<(), DecodeFailure> = {
+        let mut machine = decoder.machine();
+        let mut reader = BufReader::with_capacity(1usize, bytes);
+        loop {
+            let window = reader.fill_buf().map_err(DecodeFailure::Io)?;
+            if window.is_empty() {
+                break Err(DecodeFailure::Machine(JsonMessageDecodeError::new(
+                    JsonMessageDecodeKind::Token(JsonDecodeKind::UnexpectedEof),
+                    0usize,
+                    consumed,
+                )));
+            }
+            match machine.feed(window) {
+                Ok(DecodeMachineStatus::Progress { read, .. }) => {
+                    if read > window.len() {
+                        break Err(DecodeFailure::Contract);
+                    }
+                    reader.consume(read);
+                    consumed += read;
+                    if read == 0usize {
+                        break Err(DecodeFailure::Contract);
+                    }
+                }
+                Ok(DecodeMachineStatus::Success { read, .. }) => {
+                    if read > window.len() {
+                        break Err(DecodeFailure::Contract);
+                    }
+                    reader.consume(read);
+                    break Ok(());
+                }
+                Err(error) => {
+                    let read = error.read();
+                    if read > window.len() {
+                        break Err(DecodeFailure::Contract);
+                    }
+                    reader.consume(read);
+                    break Err(DecodeFailure::Machine(error));
+                }
+            }
+        }
+    };
+    outcome?;
+    decoder
+        .try_into_output()
+        .map_err(|_| DecodeFailure::Contract)
+}
+
+/// 用户入口 wrapper 的异步解码核心（1 字节 demand）。
+async fn decode_async_wrapper_core_<T, D, R, C>(
+    decoder: &mut D,
+    reader: &mut R,
+    cancel: C,
+) -> Result<(), AsyncDecodeFailure>
+where
+    D: TrDecoder<T, Output = T, Error = JsonMessageDecodeError>,
+    R: TrBuffRead<u8>,
+    C: TrCancellationToken,
+    <R as TrBuffTryRead<u8>>::Err: fmt::Display,
+{
+    let mut machine = decoder.machine();
+    let mut st = machine.status().map_err(AsyncDecodeFailure::Machine)?;
+    'drive: loop {
+        if matches!(st, DecodeMachineStatus::Success { .. }) {
+            return Ok(());
+        }
+        let demand = Demand::no_more_than(1usize);
+        let mut x = reader
+            .read_async(&demand)
+            .may_cancel_with(cancel.child_token())
+            .await;
+        if let Some(segm) = x.as_mut().pick_left() {
+            let mut fed = 0usize;
+            let mut consumed = 0usize;
+            while let Some(piece) = segm.first_segm_ref() {
+                let manual = piece.into_manual_commit();
+                let piece_len = manual.len();
+                match machine.feed(&manual[..]) {
+                    Ok(next) => {
+                        st = next;
+                        let read = st.read_count();
+                        if read > piece_len {
+                            let _ = manual.commit(0usize);
+                            break 'drive Err(AsyncDecodeFailure::Other(String::from(
+                                "异步解码窗口契约失败",
+                            )));
+                        }
+                        let _ = manual.commit(read);
+                        fed += piece_len;
+                        consumed += read;
+                        if !matches!(st, DecodeMachineStatus::Progress { .. }) {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let read = error.read();
+                        if read > piece_len {
+                            let _ = manual.commit(0usize);
+                            break 'drive Err(AsyncDecodeFailure::Other(String::from(
+                                "异步解码窗口契约失败",
+                            )));
+                        }
+                        let _ = manual.commit(read);
+                        break 'drive Err(AsyncDecodeFailure::Machine(error));
+                    }
+                }
+            }
+            if fed > 0usize
+                && consumed == 0usize
+                && matches!(st, DecodeMachineStatus::Progress { .. })
+            {
+                break 'drive Err(AsyncDecodeFailure::Other(String::from(
+                    "异步解码窗口契约失败",
+                )));
+            }
+        }
+        if let Some(error) = x.pick_right()
+            && error.err_tag().should_terminate()
+            && matches!(st, DecodeMachineStatus::Progress { .. })
+        {
+            break 'drive Err(AsyncDecodeFailure::Other(format!(
+                "异步解码设备错误：{error:?}"
+            )));
+        }
+    }
+}
+
+/// 用用户入口 wrapper 做真实异步解码（1 字节 demand）。
+fn decode_async_wrapper_<T, D>(mut decoder: D, bytes: &[u8]) -> Result<T, AsyncDecodeFailure>
+where
+    D: TrDecoder<T, Output = T, Error = JsonMessageDecodeError>,
+{
+    let mut reader = SliceBuffRead::new(bytes);
+    block_on_(decode_async_wrapper_core_(
+        &mut decoder,
+        &mut reader,
+        NonCancellableToken::new(),
+    ))?;
+    decoder
+        .try_into_output()
+        .map_err(|_| AsyncDecodeFailure::Other(String::from("协议未完成")))
+}
+
+/// 用用户入口 wrapper（`TrEncoder`）做 1 字节同步编码。
+fn encode_sync_wrapper_<T, E>(mut encoder: E) -> Result<Vec<u8>, E::Error>
+where
+    E: TrEncoder<T>,
+{
+    let mut machine = encoder.machine();
+    let mut out = Vec::new();
+    let mut window = [0u8; 1usize];
+    loop {
+        match machine.feed(&mut window) {
+            Ok(EncodeMachineStatus::Progress { written, .. }) => {
+                out.extend_from_slice(&window[..written]);
+            }
+            Ok(EncodeMachineStatus::Success { written, .. }) => {
+                out.extend_from_slice(&window[..written]);
+                return Ok(out);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// 用户入口 wrapper 的异步编码核心（1 字节 demand）。
+async fn encode_async_wrapper_core_<T, E, W, C>(
+    encoder: &mut E,
+    writer: &mut W,
+    cancel: C,
+) -> Result<usize, String>
+where
+    E: TrEncoder<T>,
+    E::Error: fmt::Debug,
+    W: TrBuffWrite<u8>,
+    C: TrCancellationToken,
+    <W as TrBuffTryWrite<u8>>::Err: fmt::Display,
+{
+    let mut machine = encoder.machine();
+    let mut st = machine.status().map_err(|error| format!("{error:?}"))?;
+    loop {
+        if let Some(needed) = st.needed_count() {
+            let cap = match needed {
+                0usize => 1usize,
+                needed => needed.min(1usize),
+            };
+            let demand = Demand::no_more_than(cap);
+            let mut x = writer
+                .write_async(&demand)
+                .may_cancel_with(cancel.child_token())
+                .await;
+            if let Some(segm) = x.as_mut().pick_left() {
+                'segm_loop: while let Some(dst_segm) = segm.first_segm_mut() {
+                    let mut buff = dst_segm.into_manual_commit();
+                    // 沿用基线 driver 的异步编码写入方式（`MaybeUninit` 契约）。
+                    let tx = unsafe {
+                        let p = &mut buff.deref_mut()[0] as *mut MaybeUninit<u8> as *mut u8;
+                        &mut *slice_from_raw_parts_mut(p, buff.len())
+                    };
+                    match machine.feed(tx) {
+                        Ok(next) => {
+                            st = next;
+                            let _ = unsafe { buff.commit_unchecked(st.written_count()) };
+                            if st.total_consumed().is_some() {
+                                break 'segm_loop;
+                            }
+                        }
+                        Err(error) => {
+                            let written = error.written();
+                            if written > buff.len() {
+                                let _ = unsafe { buff.commit_unchecked(0usize) };
+                                return Err(String::from("异步编码窗口契约失败"));
+                            }
+                            let _ = unsafe { buff.commit_unchecked(written) };
+                            return Err(format!("异步编码失败：{error:?}"));
+                        }
+                    }
+                }
+            }
+            if let Some(error) = x.pick_right()
+                && error.err_tag().should_terminate()
+            {
+                return Err(format!("异步编码设备错误：{error:?}"));
+            }
+        }
+        if let Some(consumed) = st.total_consumed() {
+            return Ok(consumed);
+        }
+    }
+}
+
+/// 用用户入口 wrapper 做真实异步编码（1 字节 demand）。
+fn encode_async_wrapper_<T, E>(encoder: &mut E) -> Result<Vec<u8>, String>
+where
+    E: TrEncoder<T>,
+    E::Error: fmt::Debug,
+{
+    let mut buf = [0u8; 512usize];
+    let mut writer = SliceBuffWrite::new(&mut buf[..]);
+    let sum = block_on_(encode_async_wrapper_core_(
+        encoder,
+        &mut writer,
+        NonCancellableToken::new(),
+    ))?;
+    Ok(buf[..sum].to_vec())
+}
+
+// == 用户入口测试 ============================================================
+
+/// 验证 derive 用户入口（`JsonDecoder`）的 1 字节 sync/async 解码。
+/// Verify the derive user entry (`JsonDecoder`) through 1-byte sync/async decode.
+///
+/// - 目标 / Goal：模拟 derive 的 inherent 方法返回 `impl TrMessageDecoder<Output =
+///   Message>`，交给 `JsonDecoder` 后由 blanket `TrDecoder<Message>` 驱动；用户不
+///   需要命名生成物，也不需要 `TrDecoder<Message>` turbofish。
+///   / The simulated derive inherent method returns
+///   `impl TrMessageDecoder<Output = Message>`; `JsonDecoder` provides a blanket
+///   `TrDecoder<Message>`; users name neither the generated type nor the
+///   `TrDecoder<Message>` turbofish.
+/// - 手段 / Method：用 `JsonDecoder::new(Message::denco_decoder(...), config)` 分别
+///   跑 1 字节 sync 与真实 async 解码。
+///   / Decode through `JsonDecoder::new(Message::denco_decoder(...), config)` with
+///   1-byte sync and real async drivers.
+/// - 判定 / Criteria：两种驱动都解出 `sample_unit_()`。
+///   / Both drivers decode to `sample_unit_()`.
+#[test]
+fn user_entry_decode_roundtrip_() {
+    let config = compact_config_();
+    let wire = wire_unit_();
+
+    let decoder = JsonDecoder::new(Message::denco_decoder(&config.message), config);
+    let decoded: Message = decode_sync_wrapper_(decoder, &wire).expect("wrapper sync 解码不应失败");
+    assert_eq!(decoded, sample_unit_());
+
+    let decoder = JsonDecoder::new(Message::denco_decoder(&config.message), config);
+    let async_decoded: Message =
+        decode_async_wrapper_(decoder, &wire).expect("wrapper async 解码不应失败");
+    assert_eq!(async_decoded, sample_unit_());
+}
+
+/// 验证 derive 用户入口（`JsonEncoder`）的编码与 raw 机器逐字节一致。
+/// Verify the derive user entry (`JsonEncoder`) produces the same bytes as the
+/// raw machine.
+///
+/// - 目标 / Goal：模拟 derive 的 `denco_encoder` 返回 `impl TrMessageEncoder<'_>`，
+///   交给 `JsonEncoder` 后编码结果与 raw `JsonMessageEncoder` 路径完全一致；编码
+///   侧在 driver 调用点给一次 `T = Message` 锚点。
+///   / The simulated derive `denco_encoder` returns
+///   `impl TrMessageEncoder<'_>`; `JsonEncoder` output equals the raw machine path;
+///   the encode driver takes a single `T = Message` anchor.
+/// - 手段 / Method：对同一 `sample_unit_()` 分别走 raw 编码与 wrapper 编码
+///   （1 字节 sync + 真实 async），逐字节比较。
+///   / Encode `sample_unit_()` through the raw and wrapper paths (1-byte sync and
+///   real async) and compare bytes.
+/// - 判定 / Criteria：wrapper sync/async 字节都等于 raw 编码字节。
+///   / Wrapper sync/async bytes both equal the raw encoding bytes.
+#[test]
+fn user_entry_encode_matches_raw_() {
+    let config = compact_config_();
+    let sample = sample_unit_();
+    let raw_sync = encode_sync_bytes_(&sample, &config).expect("raw 同步编码不应失败");
+    let raw_async = encode_async_bytes_(&sample, &config).expect("raw 异步编码不应失败");
+
+    let encoder = JsonEncoder::new(sample.denco_encoder(&config.message), config);
+    let wrapper_sync =
+        encode_sync_wrapper_::<Message, _>(encoder).expect("wrapper 同步编码不应失败");
+    assert_eq!(wrapper_sync, raw_sync);
+
+    let mut encoder = JsonEncoder::new(sample.denco_encoder(&config.message), config);
+    let wrapper_async =
+        encode_async_wrapper_::<Message, _>(&mut encoder).expect("wrapper 异步编码不应失败");
+    assert_eq!(wrapper_async, raw_async);
 }
