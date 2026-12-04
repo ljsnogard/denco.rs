@@ -11,6 +11,11 @@
 //! 偏移。对象字段名与 enum variant 名走同一套字符串 decoder；数组/对象元素之间
 //! 的逗号状态分别保存在各自容器帧里。
 //!
+//! 叶子解码覆盖 P1 全部标量（`u8`..`u128` / `i8`..`i128` / `f32`/`f64` /
+//! `bool` / `char` / `()`）与既有 `String` / `Bytes`：数字与布尔走
+//! [`super::leaf_`] 的跨 feed codec（严格 JSON 数字语法 + 目标类型范围检查），
+//! `char` 复用字符串 decoder 解码后校验标量数量，`()` 走 `null` 字面量路径。
+//!
 //! [`DecodeAction::SkipValue`]（未知字段 / 重复字段策略）由本模块的跨 feed
 //! `JsonSkipState` 实现：先跳空白，再按 `null`/`true`/`false` 字面量、数字、
 //! 字符串、对象/数组（括号深度 + in_string + escape 扫描）跳过恰好一个完整
@@ -29,12 +34,13 @@ use abs_str::String;
 
 use crate::{
     JsonDecodeError, JsonDecodeKind,
-    de::{BytesDecoder, StrDecoder, U64Decoder},
+    de::{BytesDecoder, StrDecoder},
 };
 
 use super::{
     config_::JsonFormatConfig,
     error_::{JsonMessageDecodeError, JsonMessageDecodeKind},
+    leaf_::{BoolDecoder, NumberDecoder, ScalarOutput, char_from_text_},
 };
 
 /// 容器内「逗号状态」。
@@ -54,48 +60,96 @@ enum ContainerFrame {
     Seq { entries_: usize, comma_: CommaState },
 }
 
-/// 跨 feed 的叶子解码器（复用 json_denco 的 owned leaf codec）。
+/// 跨 feed 的叶子解码器（标量 codec 见 [`super::leaf_`]，字符串/字节数组复用
+/// json_denco 既有的 owned leaf codec）。
 enum LeafDecoder {
-    U64(U64Decoder),
+    /// 整数 / 浮点数字（内部按 `TokenKind` 做目标语法与范围检查）。
+    Number(NumberDecoder),
+    /// `true` / `false` 字面量。
+    Bool(BoolDecoder),
+    /// `char`：先按 JSON 字符串解码，再校验标量数量。
+    Char(StrDecoder<Global>),
+    /// `String`。
     Str(StrDecoder<Global>),
+    /// `Bytes`（JSON 数字数组）。
     Bytes(BytesDecoder<Global>),
 }
 
 /// 叶子解码输出（owned；先落 scratch 再借出 `ValueRef`）。
 enum LeafOutput {
-    U64(u64),
+    /// 标量（整数 / 浮点 / bool / char）。
+    Scalar(ScalarOutput),
+    /// 字符串（落 scratch 后借出）。
     Str(String<Global>),
+    /// 字节数组（落 scratch 后借出）。
     Bytes(Vec<u8>),
+}
+
+/// 叶子解码器已报「完成」但取不出输出的防御错误。
+fn incomplete_output_error_() -> JsonDecodeError {
+    JsonDecodeError::new_(JsonDecodeKind::InvalidSyntax, 0usize, 0usize)
 }
 
 impl LeafDecoder {
     /// 按语义种类创建叶子解码器；`Unit` 不走这里（`null` 字面量单独匹配）。
     fn new_for_(kind: TokenKind) -> Option<Self> {
         match kind {
-            TokenKind::U64 => Some(LeafDecoder::U64(U64Decoder::new())),
+            TokenKind::U8
+            | TokenKind::U16
+            | TokenKind::U32
+            | TokenKind::U64
+            | TokenKind::U128
+            | TokenKind::I8
+            | TokenKind::I16
+            | TokenKind::I32
+            | TokenKind::I64
+            | TokenKind::I128
+            | TokenKind::F32
+            | TokenKind::F64 => NumberDecoder::new_(kind).map(LeafDecoder::Number),
+            TokenKind::Bool => Some(LeafDecoder::Bool(BoolDecoder::new_())),
+            TokenKind::Char => Some(LeafDecoder::Char(StrDecoder::new())),
             TokenKind::String => Some(LeafDecoder::Str(StrDecoder::new())),
             TokenKind::Bytes => Some(LeafDecoder::Bytes(BytesDecoder::new())),
             TokenKind::Unit => None,
-            // P1 标量集合已加入原语，但各类型 leaf codec 尚未接入；先返回
-            // `None` 由调用方报 `UnexpectedToken`，不 panic、不静默解错。
-            _ => None,
         }
     }
 
     fn feed_(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, JsonDecodeError> {
         match self {
-            LeafDecoder::U64(decoder) => decoder.machine().feed(rx),
+            LeafDecoder::Number(decoder) => decoder.feed_(rx),
+            LeafDecoder::Bool(decoder) => decoder.feed_(rx),
+            LeafDecoder::Char(decoder) => decoder.machine().feed(rx),
             LeafDecoder::Str(decoder) => decoder.machine().feed(rx),
             LeafDecoder::Bytes(decoder) => decoder.machine().feed(rx),
         }
     }
 
-    /// 取出解码输出；状态未完成时返回 `None`（防御路径）。
-    fn take_output_(self) -> Option<LeafOutput> {
+    /// 取出解码输出。
+    ///
+    /// 状态未完成、`char` 不是恰好一个标量、数字装不进目标类型等情况都通过
+    /// `Err` 返回；错误位置由调用方按「token 结束处」rebase。
+    fn take_output_(self) -> Result<LeafOutput, JsonDecodeError> {
         match self {
-            LeafDecoder::U64(decoder) => decoder.try_into_output().ok().map(LeafOutput::U64),
-            LeafDecoder::Str(decoder) => decoder.try_into_output().ok().map(LeafOutput::Str),
-            LeafDecoder::Bytes(decoder) => decoder.try_into_output().ok().map(LeafOutput::Bytes),
+            LeafDecoder::Number(decoder) => decoder.finish_().map(LeafOutput::Scalar),
+            LeafDecoder::Bool(decoder) => decoder
+                .value_()
+                .map(|value_| LeafOutput::Scalar(ScalarOutput::Bool(value_)))
+                .ok_or_else(incomplete_output_error_),
+            LeafDecoder::Char(decoder) => {
+                let text = decoder
+                    .try_into_output()
+                    .map_err(|_| incomplete_output_error_())?;
+                let value = char_from_text_(&text)?;
+                Ok(LeafOutput::Scalar(ScalarOutput::Char(value)))
+            }
+            LeafDecoder::Str(decoder) => decoder
+                .try_into_output()
+                .map(LeafOutput::Str)
+                .map_err(|_| incomplete_output_error_()),
+            LeafDecoder::Bytes(decoder) => decoder
+                .try_into_output()
+                .map(LeafOutput::Bytes)
+                .map_err(|_| incomplete_output_error_()),
         }
     }
 }
@@ -376,7 +430,7 @@ fn is_number_byte_(byte: u8) -> bool {
 /// ```
 pub struct JsonDecodeState {
     stack_: Vec<ContainerFrame>,
-    /// 活跃叶子解码器（数字/字符串/字节数组）。
+    /// 活跃叶子解码器（标量 / 字符串 / 字节数组）。
     active_value_: Option<LeafDecoder>,
     /// 活跃字段名/variant 名解码器（JSON 字符串）。
     active_key_: Option<StrDecoder<Global>>,
@@ -785,16 +839,15 @@ fn feed_impl_<P: TrMessageDecoder>(
                     let Some(decoder) = state_.active_value_.take() else {
                         continue;
                     };
-                    let Some(output) = decoder.take_output_() else {
-                        return Err(syntax_error_(state_, read));
+                    let output = match decoder.take_output_() {
+                        Ok(output) => output,
+                        // 范围/标量数量等错误的位置在 token 结束处，即当前 `read`。
+                        Err(error) => return Err(token_error_(state_, error, read)),
                     };
                     consume_element_(state_);
                     let total_before = state_.total_;
                     let event = match output {
-                        LeafOutput::U64(value) => TokenEvent::Value {
-                            kind: TokenKind::U64,
-                            value: ValueRef::U64(value),
-                        },
+                        LeafOutput::Scalar(value) => value.event_(),
                         LeafOutput::Str(value) => {
                             state_.scratch_ = ScratchValue::Str(value);
                             TokenEvent::Value {

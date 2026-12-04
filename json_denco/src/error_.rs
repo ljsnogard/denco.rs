@@ -10,6 +10,8 @@ pub enum JsonEncodeKind {
     /// 字符串里出现了没有预定义转义的控制字符（`< 0x20`）；`"`、`\`、`\n`、
     /// `\t` 已由 format-layer 转义。
     InvalidString,
+    /// 浮点值不是有限数（NaN / ±Inf）；JSON 没有对应字面量，无法编码。
+    UnsupportedFloat,
 }
 
 /// JSON 编码错误：携带失败前已写出的字节数。
@@ -74,10 +76,17 @@ impl TrEncodeError for JsonEncodeError {
 /// JSON 解码错误种类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JsonDecodeKind {
-    /// 语法不合法。
+    /// 语法不合法（字面量形态、数字语法、`true`/`false` 拼写等）。
     InvalidSyntax,
-    /// 数字超出目标类型范围。
+    /// 数字**文本本身**超出 128 位整数载体（如 39 位十进制整数）。
+    ///
+    /// 与 [`JsonDecodeKind::OutOfRange`] 区分：本变体表示文本已大到无法用
+    /// `u128` 累积，`OutOfRange` 表示文本能解析但装不进目标类型。
     NumberOverflow,
+    /// 值可以解析，但装不进目标类型（如 `u8` 收到 `-1`、`f32` 收到 `1e40`）。
+    OutOfRange,
+    /// `char` 目标收到的字符串不是恰好一个 Unicode 标量。
+    InvalidChar,
     /// 输入提前结束。
     UnexpectedEof,
     /// 本实现不支持该转义。

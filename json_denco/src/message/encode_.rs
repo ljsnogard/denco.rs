@@ -5,10 +5,13 @@
 //! 产品机把**当前一个**动作物化成字节序列并跨窗口/feed 续写，动作完成后用
 //! [`EncodeAck`] 回报，驱动 generator 推进。
 //!
-//! token 层按 [`ValueRef`] 变体选择叶子编码：`U64` 十进制、`String` 带 JSON
-//! 转义、`Bytes` 编码为数字数组、`Null` 写 `null`；因此 `EncodeAction` 里的
-//! `kind` 仅作为协议声明，不影响 JSON wire。字段顺序/未知/重复策略属于解码侧，
-//! 编码由 generator 决定，故本模块不使用 `JsonFormatConfig.message`。
+//! token 层按 [`ValueRef`] 变体选择叶子编码：`U64`（以及 `U8`..`U32`）十进制、
+//! `U128` / `I8`..`I128` 十进制预渲染（`i128::MIN` 正确）、`F32`/`F64` 最短往返
+//! 文本（NaN/±Inf 报 `UnsupportedFloat`）、`Bool` 写 `true`/`false`、`Char` 写
+//! JSON 字符串、`String` 带 JSON 转义、`Bytes` 编码为数字数组、`Null` 写 `null`；
+//! 因此 `EncodeAction` 里的 `kind` 仅作为协议声明，不影响 JSON wire。字段顺序/
+//! 未知/重复策略属于解码侧，编码由 generator 决定，故本模块不使用
+//! `JsonFormatConfig.message`。
 
 use alloc::vec::Vec;
 
@@ -18,11 +21,14 @@ use abs_denco::{
 };
 
 use crate::{
-    JsonEncodeError,
+    JsonEncodeError, JsonEncodeKind,
     en::{BytesEncoder, StrEncoder, U64Encoder},
 };
 
-use super::config_::JsonFormatConfig;
+use super::{
+    config_::JsonFormatConfig,
+    leaf_::{TextWriter, char_text_, float32_text_, float64_text_, signed_text_, unsigned_text_},
+};
 
 /// 单个 token writer 的推进结果（`written_` 相对本次写入切片）。
 enum EncodeTokenStatus {
@@ -61,32 +67,67 @@ impl ByteWriter {
 }
 
 /// 叶子编码器：按 `ValueRef` 变体选择 JSON 编码。
+///
+/// `u8`..=`u64` 交给既有 [`U64Encoder`]（提升到 `u64`）；`u128`、`i8`..=`i128`、
+/// `f32`/`f64`、`bool`、`char` 使用 [`TextWriter`] 预渲染文本（见
+/// [`super::leaf_`]）；`String` / `Bytes` / `Null` 沿用既有 codec。
 enum LeafEncoder<'v> {
     U64(U64Encoder),
+    /// 预渲染好的标量文本（十进制整数 / 最短往返浮点 / 布尔字面量 / JSON 字符串）。
+    Text(TextWriter),
     Str(StrEncoder<'v>),
     Bytes(BytesEncoder<'v>),
     Null {
         pos_: usize,
     },
-    /// P1 标量编码接入前的临时占位：遇到尚未实现的 `ValueRef` 变体时返回
-    /// 明确错误，不静默写错字节。标量编码接入后删除该变体。
-    Unsupported,
+    /// JSON 无法表示的浮点（NaN / ±Inf）：写出时返回 `UnsupportedFloat`。
+    UnsupportedFloat,
 }
 
 impl<'v> LeafEncoder<'v> {
     fn new_(value: ValueRef<'v>) -> Self {
         match value {
+            ValueRef::U8(value) => LeafEncoder::U64(U64Encoder::new(u64::from(value))),
+            ValueRef::U16(value) => LeafEncoder::U64(U64Encoder::new(u64::from(value))),
+            ValueRef::U32(value) => LeafEncoder::U64(U64Encoder::new(u64::from(value))),
             ValueRef::U64(value) => LeafEncoder::U64(U64Encoder::new(value)),
+            ValueRef::U128(value) => LeafEncoder::Text(TextWriter::new_(unsigned_text_(value))),
+            ValueRef::I8(value) => {
+                LeafEncoder::Text(TextWriter::new_(signed_text_(i128::from(value))))
+            }
+            ValueRef::I16(value) => {
+                LeafEncoder::Text(TextWriter::new_(signed_text_(i128::from(value))))
+            }
+            ValueRef::I32(value) => {
+                LeafEncoder::Text(TextWriter::new_(signed_text_(i128::from(value))))
+            }
+            ValueRef::I64(value) => {
+                LeafEncoder::Text(TextWriter::new_(signed_text_(i128::from(value))))
+            }
+            ValueRef::I128(value) => LeafEncoder::Text(TextWriter::new_(signed_text_(value))),
+            ValueRef::F32(value) => match float32_text_(value) {
+                Ok(text) => LeafEncoder::Text(TextWriter::new_(text)),
+                Err(_) => LeafEncoder::UnsupportedFloat,
+            },
+            ValueRef::F64(value) => match float64_text_(value) {
+                Ok(text) => LeafEncoder::Text(TextWriter::new_(text)),
+                Err(_) => LeafEncoder::UnsupportedFloat,
+            },
+            ValueRef::Bool(value) => {
+                let literal_: &[u8] = if value { b"true" } else { b"false" };
+                LeafEncoder::Text(TextWriter::new_(literal_.to_vec()))
+            }
+            ValueRef::Char(value) => LeafEncoder::Text(TextWriter::new_(char_text_(value))),
             ValueRef::String(value) => LeafEncoder::Str(StrEncoder::new(value)),
             ValueRef::Bytes(value) => LeafEncoder::Bytes(BytesEncoder::new(value)),
             ValueRef::Null => LeafEncoder::Null { pos_: 0usize },
-            _ => LeafEncoder::Unsupported,
         }
     }
 
     fn feed_(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, JsonEncodeError> {
         match self {
             LeafEncoder::U64(encoder) => encoder.machine().feed(tx),
+            LeafEncoder::Text(writer) => writer.feed_(tx),
             LeafEncoder::Str(encoder) => encoder.machine().feed(tx),
             LeafEncoder::Bytes(encoder) => encoder.machine().feed(tx),
             LeafEncoder::Null { pos_ } => {
@@ -118,8 +159,8 @@ impl<'v> LeafEncoder<'v> {
                     })
                 }
             }
-            LeafEncoder::Unsupported => Err(JsonEncodeError::new_(
-                crate::JsonEncodeKind::InvalidString,
+            LeafEncoder::UnsupportedFloat => Err(JsonEncodeError::new_(
+                JsonEncodeKind::UnsupportedFloat,
                 0usize,
                 0usize,
             )),
@@ -187,23 +228,26 @@ impl<'v> ChainWriter<'v> {
                 self.index_ += 1usize;
                 continue;
             };
-            match part.feed_(&mut tx[written..])? {
-                EncodeTokenStatus::Progress {
+            let outcome = part.feed_(&mut tx[written..]);
+            match outcome {
+                Ok(EncodeTokenStatus::Progress {
                     written_: part_written,
                     needed_: needed,
-                } => {
+                }) => {
                     written += part_written;
                     return Ok(EncodeTokenStatus::Progress {
                         written_: written,
                         needed_: needed,
                     });
                 }
-                EncodeTokenStatus::Done {
+                Ok(EncodeTokenStatus::Done {
                     written_: part_written,
-                } => {
+                }) => {
                     written += part_written;
                     self.index_ += 1usize;
                 }
+                // 子 part 的错误偏移只相对本 part；补上同一动作里已写出的字节。
+                Err(error) => return Err(error.rebase_(written, 0usize)),
             }
         }
         Ok(EncodeTokenStatus::Done { written_: written })
