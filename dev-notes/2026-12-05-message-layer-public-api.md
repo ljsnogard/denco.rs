@@ -293,4 +293,10 @@ token 事件只给 `ValueRef<'k>`，因此 token 层必须在「借输入」与�
 - 用户类型 → 生成物的构造入口（derive 阶段三选一）；
 - `MessageConfig` 未实现组合（`Skip`/`First`/`Last`/`Fixed` 之外的 v1 行为）的
   错误表达；
-- 生成物命名 `__DencoDecode{Type}` / `__DencoEncode{Type}` 的最终约定。
+- 生成物命名 `__DencoDecode{Type}` / `__DencoEncode{Type}` 的最终约定；
+- **输入结束（EOF）的归属**：`TrDecodeMachine::feed` 没有 end-of-input 信号，
+  机器无法自行产生 `UnexpectedEof`。v0.2 由格式驱动用公开的错误构造器（如
+  `MpMessageDecodeError::new`）合成定位错误；是否给机器增加 `end()`/收尾 API，
+  或将驱动错误类型与机器错误分离，需要在 format 产品机推广前定；
+- `MpDecodeState` 当前假设「一个状态对应一个 parser」（构造时记录 `start()`），
+  复用/重置策略待定。
