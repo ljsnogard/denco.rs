@@ -310,3 +310,6 @@ token 事件只给 `ValueRef<'k>`，因此 token 层必须在「借输入」与�
   或将驱动错误类型与机器错误分离，需要在 format 产品机推广前定；
 - `MpDecodeState` 当前假设「一个状态对应一个 parser」（构造时记录 `start()`），
   复用/重置策略待定。
+- 容器型 `Option` 的析取语义：`NeedStructBegin`/`NeedSeqBegin` 是否接受
+  `ValueRef::Null`（或新增 `...OrNull` 动作）；MP `Option<Option<T>>` 三态在
+  `OptionRepr::Null` 下的表示。
