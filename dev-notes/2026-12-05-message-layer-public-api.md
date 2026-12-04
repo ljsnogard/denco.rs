@@ -294,7 +294,9 @@ token 事件只给 `ValueRef<'k>`，因此 token 层必须在「借输入」与�
    breaking，已接受）。
 7. MP 产品机已实现三种 struct 布局（MapTag/MapName/Array）、
    `OptionRepr::Null`、`SkipValue`（unknown=Skip）与 duplicate First/Last、
-   order Fixed 策略；这些是 format 侧行为，不改变本模块原语契约。
+   order Fixed 策略；JSON 产品机已实现对象/数组/2 元数组 enum、字符串转义、
+   `null`、未知长度数组、SkipValue 与同样三项策略（SkipValue 为宽松扫描）；
+   这些是 format 侧行为，不改变本模块原语契约。
 
 仍待定（不属于 v0.2 公共 API 定型范围，但需在对应阶段前解决）：
 

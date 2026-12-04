@@ -655,8 +655,8 @@ parser 宽度不一致」的运行时状态。
 2. `StructBegin/SeqBegin { count: Option<usize> }` 已定（MP `Some`、JSON `None`）。
 3. `NeedStructEnd` 已定：第一版不构造、原语保留，保留理由写入公开 API 文档；
    若后续用于「字段已耗尽」严格校验，需接受重复/逆序 key 以 token 错误呈现。
-4. 未知字段跳过的 token 层能力（`SkipValue`）：MP 产品机已实现；JSON 与其它
-   格式待做。
+4. 未知字段跳过的 token 层能力（`SkipValue`）：MP 与 JSON 产品机已实现
+   （JSON 为宽松扫描）；其它格式待做。
 5. `OptionRepr::Null` 的槽类型；null 的 kind 已定为字段期望 kind。
 6. 位置模式中间 Optional 的 `HolePolicy` 默认值（已定 Array = NullPlaceholder，
    其它组合仍待定）。
