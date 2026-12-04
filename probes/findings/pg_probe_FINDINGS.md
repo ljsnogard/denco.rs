@@ -55,8 +55,8 @@ struct MpMessageEncoder<'a, 'v, G: TrMessageEncoder<'v>> { generator_: &'a mut G
 2. **产品机泛型化可行**：token 层/驱动只依赖 `TrMessageDecoder` /
    `TrMessageEncoder`，与 nested_probe 的硬编码相比没有协议层改动；这为 P2/P3
    的「父机持有子机」提供了宿主形状。
-3. **`NeedField` 同时接受 key 与 end（设计 v1 约定）在 MP 上落地**：token 层在
-   当前 struct frame 的 `entries == count` 时用 `NeedField` 合成 `StructEnd`；
+3. **`NeedFieldOrEnd` 同时接受 key 与 end（设计 v1 约定）在 MP 上落地**：token 层在
+   当前 struct frame 的 `entries == count` 时用 `NeedFieldOrEnd` 合成 `StructEnd`；
    parser 不再构造 `NeedStructEnd`（原语保留，标 `#[allow(dead_code)]`）。
    这样 JSON token 层后续只需按首字节派发 key/`}`，parser 生成规则不变。
 4. **修复继承自 nested_probe 的 1 字节窗口 bug**：多字节容器头
@@ -116,7 +116,7 @@ Deep   = [vtag_u32, [ InnerKind union ]]          // enum-in-enum 两层 union
   `KindParser` Done → `SampleParser` 收 field，`Done` 从不传给产品机；
   generator 对称（`SampleGen` → `KindGen` → `InnerGen`/`InnerKindGen`）。
 - **Nested 的收尾顺序**（MP 无 end tag 的必然结果）：`Inner` 子机 Done 后，
-  `KindParser` 必须先返回 `NeedField` 让 token 层用 count 合成 payload map(1) 的
+  `KindParser` 必须先返回 `NeedFieldOrEnd` 让 token 层用 count 合成 payload map(1) 的
   `StructEnd`，再返回 `NeedSeqEnd` 关 union；Deep 的 payload 是 union，
   Done 后直接 `NeedSeqEnd`。
 - **mixed TagWidth 系统化负例**（错误在 tag marker 处即暴露）：

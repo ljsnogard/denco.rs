@@ -55,7 +55,7 @@ unit variant、mixed TagWidth、同一 `Inner` 类型出现在两处（enum payl
 5. **A 的协议规则（derive 必须遵守）**：
    - 进入嵌套字段/variant：父机创建子机并调用子机 `start()`，把动作直接上抛；
    - 子机 `on_event` 返回 `Done` 是**内部信号**，父机必须拦截、`finish()` 取
-     `Output`，然后构造自己的收尾动作（如 `NeedSeqEnd` / `NeedField`），不能把
+     `Output`，然后构造自己的收尾动作（如 `NeedSeqEnd` / `NeedFieldOrEnd`），不能把
      `Done` 上抛给产品机；
    - 编码侧对称：子机 `next()` 返回 `Done` 时，父机切换自己的收尾动作并继续，
      `ack` 按当前活跃子机路由。

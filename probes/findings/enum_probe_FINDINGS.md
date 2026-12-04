@@ -55,7 +55,7 @@ enum DecodeAction {
     NeedStructBegin,
     NeedStructEnd,
     NeedVariantTag,
-    NeedField,
+    NeedFieldOrEnd,
     NeedValue { kind: TokenKind },
     Done,
 }
@@ -83,7 +83,7 @@ enum EncodeAck {
 token 层需要：
 
 - 容器栈：每帧记录 `Seq/Struct`、count、entries；
-- `NeedVariantTag` 与 `NeedField` 都读固定宽度 tag，但发出不同事件
+- `NeedVariantTag` 与 `NeedFieldOrEnd` 都读固定宽度 tag，但发出不同事件
   （`VariantTag` vs `FieldKey`）；
 - `NeedSeqBegin`/`NeedStructBegin` 压栈；`NeedSeqEnd`/`NeedStructEnd` 弹栈；
   MP 无 end tag，所以结束动作写 0 字节；

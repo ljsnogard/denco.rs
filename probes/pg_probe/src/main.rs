@@ -151,7 +151,7 @@ enum DecodeAction {
     NeedStructBegin {
         key_width: TagWidth,
     },
-    /// 保留的动作：v1 生成物不构造（设计约定；MP token 层用 `NeedField` 合成 end）。
+    /// 保留的动作：v1 生成物不构造（设计约定；MP token 层用 `NeedFieldOrEnd` 合成 end）。
     #[allow(dead_code)]
     NeedStructEnd,
     NeedSeqBegin,
@@ -160,7 +160,7 @@ enum DecodeAction {
     NeedVariantTag {
         tag_width: TagWidth,
     },
-    NeedField,
+    NeedFieldOrEnd,
     NeedValue {
         kind: TokenKind,
     },
@@ -608,13 +608,13 @@ impl SampleParser {
         }
     }
 
-    /// 字段值完成后的公共收尾：统一回到 `NeedField`。
+    /// 字段值完成后的公共收尾：统一回到 `NeedFieldOrEnd`。
     ///
-    /// MP 无 end tag，token 层在 struct 的 `entries == count` 时用 `NeedField`
-    /// 合成 `StructEnd`（`NeedField` 同时接受 key 与 end，符合设计 v1 约定）。
+    /// MP 无 end tag，token 层在 struct 的 `entries == count` 时用 `NeedFieldOrEnd`
+    /// 合成 `StructEnd`（`NeedFieldOrEnd` 同时接受 key 与 end，符合设计 v1 约定）。
     fn after_value_(&mut self) -> DecodeAction {
         self.state_ = SampleDecodeState::Fields;
-        DecodeAction::NeedField
+        DecodeAction::NeedFieldOrEnd
     }
 
     /// 记录一个已接受的字段 key（重复/超量检查）。
@@ -650,7 +650,7 @@ impl TrMessageDecoder for SampleParser {
                 }
                 self.fields_left_ = count;
                 self.state_ = SampleDecodeState::Fields;
-                Ok(DecodeAction::NeedField)
+                Ok(DecodeAction::NeedFieldOrEnd)
             }
             (SampleDecodeState::Fields, TokenEvent::FieldKey(FieldKey::Tag(tag))) => {
                 let Some(index) = sample_field_index_(tag) else {
@@ -1118,10 +1118,10 @@ impl KindParser {
     /// `Record` 字段值完成后的公共收尾：回到等字段状态。
     ///
     /// MP 无 end tag，token 层在 `Record` struct 的 `entries == count` 时用
-    /// `NeedField` 合成 `StructEnd`。
+    /// `NeedFieldOrEnd` 合成 `StructEnd`。
     fn after_record_value_(&mut self) -> DecodeAction {
         self.state_ = KindDecodeState::RecordField;
-        DecodeAction::NeedField
+        DecodeAction::NeedFieldOrEnd
     }
 }
 
@@ -1276,7 +1276,7 @@ impl TrMessageDecoder for KindParser {
                 }
                 self.record_fields_left_ = count;
                 self.state_ = KindDecodeState::RecordField;
-                Ok(DecodeAction::NeedField)
+                Ok(DecodeAction::NeedFieldOrEnd)
             }
             (KindDecodeState::RecordField, TokenEvent::FieldKey(FieldKey::Tag(tag))) => {
                 let Some(index) = record_field_index_(tag) else {
@@ -1364,7 +1364,7 @@ impl TrMessageDecoder for KindParser {
                 }
                 self.nested_seen_ = false;
                 self.state_ = KindDecodeState::NestedField;
-                Ok(DecodeAction::NeedField)
+                Ok(DecodeAction::NeedFieldOrEnd)
             }
             (KindDecodeState::NestedField, TokenEvent::FieldKey(FieldKey::Tag(tag))) => {
                 if nested_payload_field_index_(tag).is_none() {
@@ -1401,10 +1401,10 @@ impl TrMessageDecoder for KindParser {
                     .ok_or(MessageError::UnexpectedToken)?;
                 let inner = child.finish().map_err(|_| MessageError::MissingField)?;
                 self.inner_value_ = Some(inner);
-                // 先让 token 层用 NeedField 合成 payload map(1) 的 StructEnd，
+                // 先让 token 层用 NeedFieldOrEnd 合成 payload map(1) 的 StructEnd，
                 // 再进 union 收尾（Nested 比 Deep 多一层容器）。
                 self.state_ = KindDecodeState::NestedPayloadEnd;
-                Ok(DecodeAction::NeedField)
+                Ok(DecodeAction::NeedFieldOrEnd)
             }
             (KindDecodeState::NestedPayloadEnd, TokenEvent::StructEnd) => {
                 let inner = self.inner_value_.take().ok_or(MessageError::MissingField)?;
@@ -1747,13 +1747,13 @@ impl InnerParser {
         }
     }
 
-    /// 字段值完成后的公共收尾：统一回到 `NeedField`。
+    /// 字段值完成后的公共收尾：统一回到 `NeedFieldOrEnd`。
     ///
-    /// MP 无 end tag，token 层在 struct 的 `entries == count` 时用 `NeedField`
+    /// MP 无 end tag，token 层在 struct 的 `entries == count` 时用 `NeedFieldOrEnd`
     /// 合成 `StructEnd`。
     fn after_value_(&mut self) -> DecodeAction {
         self.state_ = InnerDecodeState::Fields;
-        DecodeAction::NeedField
+        DecodeAction::NeedFieldOrEnd
     }
 }
 
@@ -1776,7 +1776,7 @@ impl TrMessageDecoder for InnerParser {
                 }
                 self.fields_left_ = count;
                 self.state_ = InnerDecodeState::Fields;
-                Ok(DecodeAction::NeedField)
+                Ok(DecodeAction::NeedFieldOrEnd)
             }
             (InnerDecodeState::Fields, TokenEvent::FieldKey(FieldKey::Tag(tag))) => {
                 let Some(index) = inner_field_index_(tag) else {
@@ -2661,7 +2661,7 @@ impl<P: TrMessageDecoder> TrDecodeMachine for MpMessageDecoder<'_, P> {
                         self.state_.active_tag_ = Some(TagDec::new_(tag_width));
                     }
                 }
-                DecodeAction::NeedField => {
+                DecodeAction::NeedFieldOrEnd => {
                     if self.state_.active_tag_.is_none() {
                         // MP 无 end tag：当前 struct 的 count 已用尽时合成 StructEnd，
                         // 这样 parser 不需要构造 `NeedStructEnd`。

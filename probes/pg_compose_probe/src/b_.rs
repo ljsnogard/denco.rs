@@ -121,7 +121,7 @@ impl TrMessageDecoder for FlatParser {
                     return Err(MessageError::CountMismatch);
                 }
                 self.state_ = FlatDecodeState::OuterField;
-                Ok(DecodeAction::NeedField)
+                Ok(DecodeAction::NeedFieldOrEnd)
             }
             (FlatDecodeState::OuterField, TokenEvent::FieldKey(FieldKey::Tag(tag))) => match tag {
                 OUTER_TAG_ID => {
@@ -159,7 +159,7 @@ impl TrMessageDecoder for FlatParser {
             ) => {
                 self.id_ = Some(value);
                 self.state_ = FlatDecodeState::OuterField;
-                Ok(DecodeAction::NeedField)
+                Ok(DecodeAction::NeedFieldOrEnd)
             }
             (FlatDecodeState::OuterIdValue, TokenEvent::Value { .. }) => {
                 Err(MessageError::WrongType)
@@ -211,7 +211,7 @@ impl TrMessageDecoder for FlatParser {
                     return Err(MessageError::CountMismatch);
                 }
                 self.enter_inner_(FlatDecodeState::KindUnionEnd, InnerSite::KindPayload);
-                Ok(DecodeAction::NeedField)
+                Ok(DecodeAction::NeedFieldOrEnd)
             }
             (FlatDecodeState::KindDeepBegin, TokenEvent::SeqBegin { count }) => {
                 if count != UNION_ARITY {
@@ -267,7 +267,7 @@ impl TrMessageDecoder for FlatParser {
             }
             (FlatDecodeState::KindUnionEnd, TokenEvent::SeqEnd) => {
                 self.state_ = FlatDecodeState::OuterField;
-                Ok(DecodeAction::NeedField)
+                Ok(DecodeAction::NeedFieldOrEnd)
             }
             (FlatDecodeState::InnerField, TokenEvent::FieldKey(FieldKey::Tag(INNER_TAG_CODE))) => {
                 if self.inner_code_.is_some() {
@@ -291,7 +291,7 @@ impl TrMessageDecoder for FlatParser {
             ) => {
                 self.inner_code_ = Some(value);
                 self.state_ = FlatDecodeState::InnerField;
-                Ok(DecodeAction::NeedField)
+                Ok(DecodeAction::NeedFieldOrEnd)
             }
             (FlatDecodeState::InnerCodeValue, TokenEvent::Value { .. }) => {
                 Err(MessageError::WrongType)
@@ -309,7 +309,7 @@ impl TrMessageDecoder for FlatParser {
                     InnerSite::MetaField => {
                         self.meta_value_ = Some(inner);
                         self.state_ = resume;
-                        Ok(DecodeAction::NeedField)
+                        Ok(DecodeAction::NeedFieldOrEnd)
                     }
                 }
             }
@@ -346,14 +346,14 @@ impl TrMessageDecoder for FlatParser {
             (FlatDecodeState::ItemsValue, TokenEvent::Value { .. }) => Err(MessageError::WrongType),
             (FlatDecodeState::ItemsEnd, TokenEvent::SeqEnd) => {
                 self.state_ = FlatDecodeState::OuterField;
-                Ok(DecodeAction::NeedField)
+                Ok(DecodeAction::NeedFieldOrEnd)
             }
             (FlatDecodeState::MetaBegin, TokenEvent::StructBegin { count }) => {
                 if count != INNER_FIELD_COUNT {
                     return Err(MessageError::CountMismatch);
                 }
                 self.enter_inner_(FlatDecodeState::OuterField, InnerSite::MetaField);
-                Ok(DecodeAction::NeedField)
+                Ok(DecodeAction::NeedFieldOrEnd)
             }
             (FlatDecodeState::OuterField, TokenEvent::StructEnd) => {
                 if self.seen_.iter().any(|seen| !seen) {

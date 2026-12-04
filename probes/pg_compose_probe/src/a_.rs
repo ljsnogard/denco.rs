@@ -68,7 +68,7 @@ impl TrMessageDecoder for InnerParser {
                     return Err(MessageError::CountMismatch);
                 }
                 self.state_ = InnerDecodeState::Fields;
-                Ok(DecodeAction::NeedField)
+                Ok(DecodeAction::NeedFieldOrEnd)
             }
             (InnerDecodeState::Fields, TokenEvent::FieldKey(FieldKey::Tag(INNER_TAG_CODE))) => {
                 if self.seen_code_ {
@@ -92,7 +92,7 @@ impl TrMessageDecoder for InnerParser {
             ) => {
                 self.code_ = Some(value);
                 self.state_ = InnerDecodeState::Fields;
-                Ok(DecodeAction::NeedField)
+                Ok(DecodeAction::NeedFieldOrEnd)
             }
             (InnerDecodeState::CodeValue, TokenEvent::Value { .. }) => Err(MessageError::WrongType),
             (InnerDecodeState::Fields, TokenEvent::StructEnd) => {
@@ -677,7 +677,7 @@ impl TrMessageDecoder for OuterParser {
                     return Err(MessageError::CountMismatch);
                 }
                 self.state_ = OuterDecodeState::Fields;
-                Ok(DecodeAction::NeedField)
+                Ok(DecodeAction::NeedFieldOrEnd)
             }
             (OuterDecodeState::Fields, TokenEvent::FieldKey(FieldKey::Tag(tag))) => match tag {
                 OUTER_TAG_ID => {
@@ -719,7 +719,7 @@ impl TrMessageDecoder for OuterParser {
             ) => {
                 self.id_ = Some(value);
                 self.state_ = OuterDecodeState::Fields;
-                Ok(DecodeAction::NeedField)
+                Ok(DecodeAction::NeedFieldOrEnd)
             }
             (OuterDecodeState::IdValue, TokenEvent::Value { .. }) => Err(MessageError::WrongType),
             (OuterDecodeState::KindActive, event) => {
@@ -731,7 +731,7 @@ impl TrMessageDecoder for OuterParser {
                 let child = self.kind_.take().ok_or(MessageError::UnexpectedToken)?;
                 self.kind_value_ = Some(child.finish().map_err(|_| MessageError::MissingField)?);
                 self.state_ = OuterDecodeState::Fields;
-                Ok(DecodeAction::NeedField)
+                Ok(DecodeAction::NeedFieldOrEnd)
             }
             (OuterDecodeState::ItemsBegin, TokenEvent::SeqBegin { count }) => {
                 self.items_left_ = count;
@@ -766,7 +766,7 @@ impl TrMessageDecoder for OuterParser {
             (OuterDecodeState::ItemsElem, TokenEvent::Value { .. }) => Err(MessageError::WrongType),
             (OuterDecodeState::ItemsEnd, TokenEvent::SeqEnd) => {
                 self.state_ = OuterDecodeState::Fields;
-                Ok(DecodeAction::NeedField)
+                Ok(DecodeAction::NeedFieldOrEnd)
             }
             (OuterDecodeState::MetaActive, event) => {
                 let child = self.meta_.as_mut().ok_or(MessageError::UnexpectedToken)?;
@@ -777,7 +777,7 @@ impl TrMessageDecoder for OuterParser {
                 let child = self.meta_.take().ok_or(MessageError::UnexpectedToken)?;
                 self.meta_value_ = Some(child.finish().map_err(|_| MessageError::MissingField)?);
                 self.state_ = OuterDecodeState::Fields;
-                Ok(DecodeAction::NeedField)
+                Ok(DecodeAction::NeedFieldOrEnd)
             }
             (OuterDecodeState::Fields, TokenEvent::StructEnd) => {
                 if self.seen_.iter().any(|seen| !seen) {

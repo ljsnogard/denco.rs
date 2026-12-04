@@ -65,7 +65,7 @@ enum Kind {
    （`json_denco` U64/Str 自身保留半截 token）、字段名/变体名派发上下文、
    `comma_done_` / `colon_pending_` / `null_pos_` 等标点进度；窗口耗尽只返回
    `Progress`，不丢中间态。
-4. **JSON 与 MP 的错误可达性差异**：JSON 有 `}`/`]` 结构符，`NeedField` 可以
+4. **JSON 与 MP 的错误可达性差异**：JSON 有 `}`/`]` 结构符，`NeedFieldOrEnd` 可以
    peek `}` 合成 `StructEnd`，因此缺字段在字节级可达 `MissingField`；MP 由 count
    决定结束，缺字段表现为截断/Contract。payload 类型不符在两种格式下都会先被
    叶子 codec 拦成语法/`InvalidTag` 错误，`WrongType` 是防御分支。

@@ -80,7 +80,7 @@ pub(crate) enum DecodeAction {
     NeedVariantTag {
         tag_width: TagWidth,
     },
-    NeedField,
+    NeedFieldOrEnd,
     NeedValue {
         kind: TokenKind,
     },

@@ -212,11 +212,11 @@ fn expected_decode_nested_() -> Vec<DecodeAction> {
         DecodeAction::NeedStructBegin {
             key_width: OUTER_TAG_WIDTH,
         },
-        DecodeAction::NeedField,
+        DecodeAction::NeedFieldOrEnd,
         DecodeAction::NeedValue {
             kind: TokenKind::U64,
         },
-        DecodeAction::NeedField,
+        DecodeAction::NeedFieldOrEnd,
         DecodeAction::NeedSeqBegin,
         DecodeAction::NeedVariantTag {
             tag_width: KIND_TAG_WIDTH,
@@ -224,13 +224,13 @@ fn expected_decode_nested_() -> Vec<DecodeAction> {
         DecodeAction::NeedStructBegin {
             key_width: INNER_TAG_WIDTH,
         },
-        DecodeAction::NeedField,
+        DecodeAction::NeedFieldOrEnd,
         DecodeAction::NeedValue {
             kind: TokenKind::U64,
         },
-        DecodeAction::NeedField,
+        DecodeAction::NeedFieldOrEnd,
         DecodeAction::NeedSeqEnd,
-        DecodeAction::NeedField,
+        DecodeAction::NeedFieldOrEnd,
         DecodeAction::NeedSeqBegin,
         DecodeAction::NeedValue {
             kind: TokenKind::U64,
@@ -239,16 +239,16 @@ fn expected_decode_nested_() -> Vec<DecodeAction> {
             kind: TokenKind::U64,
         },
         DecodeAction::NeedSeqEnd,
-        DecodeAction::NeedField,
+        DecodeAction::NeedFieldOrEnd,
         DecodeAction::NeedStructBegin {
             key_width: INNER_TAG_WIDTH,
         },
-        DecodeAction::NeedField,
+        DecodeAction::NeedFieldOrEnd,
         DecodeAction::NeedValue {
             kind: TokenKind::U64,
         },
-        DecodeAction::NeedField,
-        DecodeAction::NeedField,
+        DecodeAction::NeedFieldOrEnd,
+        DecodeAction::NeedFieldOrEnd,
         DecodeAction::Done,
     ]
 }

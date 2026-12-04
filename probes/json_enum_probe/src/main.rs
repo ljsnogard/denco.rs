@@ -126,7 +126,7 @@ enum DecodeAction {
     NeedVariantTag {
         tag_width: TagWidth,
     },
-    NeedField,
+    NeedFieldOrEnd,
     NeedValue {
         kind: TokenKind,
     },
@@ -480,10 +480,10 @@ impl JParser {
         }
     }
 
-    /// 字段值完成后的公共收尾：统一回到 `NeedField`。
+    /// 字段值完成后的公共收尾：统一回到 `NeedFieldOrEnd`。
     fn after_value_(&mut self) -> DecodeAction {
         self.state_ = JDecodeState::Fields;
-        DecodeAction::NeedField
+        DecodeAction::NeedFieldOrEnd
     }
 
     /// 记录一个已接受的字段 key（重复检查）。
@@ -516,7 +516,7 @@ impl TrMessageDecoder for JParser {
                     return Err(MessageError::CountMismatch);
                 }
                 self.state_ = JDecodeState::Fields;
-                Ok(DecodeAction::NeedField)
+                Ok(DecodeAction::NeedFieldOrEnd)
             }
             (JDecodeState::Fields, TokenEvent::FieldKey(key)) => {
                 let index = match key {
@@ -755,7 +755,7 @@ impl KindParser {
     /// `Record` 字段值完成后的公共收尾：回到等字段状态。
     fn after_record_value_(&mut self) -> DecodeAction {
         self.state_ = KindDecodeState::RecordField;
-        DecodeAction::NeedField
+        DecodeAction::NeedFieldOrEnd
     }
 }
 
@@ -881,7 +881,7 @@ impl TrMessageDecoder for KindParser {
                 }
                 self.record_fields_left_ = RECORD_FIELD_COUNT;
                 self.state_ = KindDecodeState::RecordField;
-                Ok(DecodeAction::NeedField)
+                Ok(DecodeAction::NeedFieldOrEnd)
             }
             (KindDecodeState::RecordField, TokenEvent::FieldKey(key)) => {
                 let index = match key {
@@ -1551,7 +1551,7 @@ impl<P: TrMessageDecoder> TrDecodeMachine for JsonMessageDecoder<'_, P> {
                     self.state_.leaf_context_ = LeafContext::VariantName;
                     self.state_.pending_leaf_ = Some(PendingLeaf::Str(StrDecoder::new()));
                 }
-                DecodeAction::NeedField => {
+                DecodeAction::NeedFieldOrEnd => {
                     if self.skip_ws_(rx, &mut read) {
                         return Ok(self.progress_(read, 1usize));
                     }

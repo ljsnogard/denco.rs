@@ -41,7 +41,7 @@
 | 决策 | 结论 |
 | --- | --- |
 | 编码 key | `WriteField { field: FieldRef }`（index/name/tag），token 层按 layout 选 |
-| NeedField / NeedStructEnd | `NeedField` = key-or-end；保留 `NeedStructEnd`，第一版生成物不构造 |
+| NeedFieldOrEnd / NeedStructEnd | `NeedFieldOrEnd` = key-or-end；保留 `NeedStructEnd`，第一版生成物不构造 |
 | Fixed 顺序 | 声明顺序子序列：允许跳过 Absent，只拒绝逆序 |
 | TAG_WIDTH | parser 关联 const `TAG_WIDTH: TagWidth`；产品机/token 层读它，格式用同一 const 实例化 |
 | count 默认 | JSON 无 count（Ignore）；MP Array = Exact；MP Map = Range |
@@ -54,7 +54,7 @@
 - parser/语义错误：直接用本次 feed 已消费量 `read` 与 `total + read` 构造，
   不能再 rebase 一次（count 错误在 1 字节窗口下暴露过 read > window 的 bug）。
 - `FieldKey::Name(&str)` 借用 token 层本次解析出的名字缓冲；事件不跨 feed 保存。
-- `NeedField` 下 token 层必须按首字节派发 key/end；只按 layout 固定读
+- `NeedFieldOrEnd` 下 token 层必须按首字节派发 key/end；只按 layout 固定读
   name/tag 会让空 map 失败。
 
 ## 4. 仍未定

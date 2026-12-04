@@ -9,7 +9,7 @@
 
 > **2026-12-04 第三轮修订**：字节级探针（`.tmp/derive_probe/byte_probe/`）
 > 已验证同一产品机接真实同步/异步驱动（含 1 字节窗口、MP 式无 end tag 容器）。
-> 据此确定：编码动作携带 `FieldRef`；`NeedField` 同时接受 key/StructEnd，
+> 据此确定：编码动作携带 `FieldRef`；`NeedFieldOrEnd` 同时接受 key/StructEnd，
 > `NeedStructEnd` 保留但第一版不构造；Fixed = 声明顺序子序列；`TAG_WIDTH`
 > 用 parser 关联 const；`allow_empty` 在容器结束时检查；count 默认值按格式区分。
 > 详见 §2.6、§3.2、§4。
@@ -131,7 +131,7 @@ pub enum TokenEvent<'a> {
 pub enum DecodeAction {
     NeedStructBegin,
     // 期望 field key 或 StructEnd：token 层按格式首字节派发；空容器也走这里。
-    NeedField,
+    NeedFieldOrEnd,
     // 已接受 field key，期望对应值。
     NeedValue { kind: TokenKind },
     // 只期望 StructEnd。保留给「parser 能确定不会再出现 key」的场景；第一版
@@ -279,7 +279,7 @@ loop {
 
 由此固定的实现约束：
 
-1. `NeedField` 必须允许 `StructEnd`；token 层按首字节派发 key/end。只按 layout
+1. `NeedFieldOrEnd` 必须允许 `StructEnd`；token 层按首字节派发 key/end。只按 layout
    固定读 name/tag 会让空 map 失败。
 2. 位置容器（Array / MP array）的 count 是结构长度，token 层靠它决定何时结束；
    `Ignore` 只跳过数值校验，不改变长度语义。MP map 的 count 同样是长度；
@@ -344,7 +344,7 @@ struct Parser {
 
 ```text
 Start + StructBegin { count } -> Fields
-    动作：NeedField
+    动作：NeedFieldOrEnd
 Fields + FieldKey(k) ->
     用 k 匹配 schema：name/alias/tag/index；
     未知字段：按 config.unknown 决定 Fail 或 SkipValue；
@@ -353,7 +353,7 @@ Fields + FieldKey(k) ->
     动作：NeedValue { kind: field.kind }，state = Value { field }
 Value { field } + Value { kind, value } ->
     校验 kind；写入 slot；seen[field] = true；
-    动作：NeedField，state = Fields
+    动作：NeedFieldOrEnd，state = Fields
 Fields + StructEnd ->
     检查所有 Required 字段已 seen；
     对缺失的 Optional/Default/Skipped 填 None/default；
@@ -366,7 +366,7 @@ Fields + StructEnd ->
   跳过 `Absent` 的 Optional 字段（`a`、`c` 出现而 `b` 缺失是合法编码）。
   重复由 seen 检查兜底。不能实现成「下一个未出现下标」，否则 Fixed + Absent
   的常规编码必然报错。
-- `StructEnd` 不在 parser 的 key 分支里单独建模：`NeedField` 同时接受
+- `StructEnd` 不在 parser 的 key 分支里单独建模：`NeedFieldOrEnd` 同时接受
   `FieldKey` 或 `StructEnd`，因此空容器/字段全部结束都能在同一状态收尾。
   `NeedStructEnd` 仅作为「parser 能确定不会再出现 key」时的可选动作保留；
   第一版生成物不用它，以免把重复/逆序 key 变成 token 层错误。
@@ -376,7 +376,7 @@ Fields + StructEnd ->
 - 空结构体 / 全 Optional：`N` 可为 0，或 `StructEnd` 立即到达；上述转移自然
   支持：`Start -> StructBegin -> Fields -> StructEnd -> Done`，Required 为空即成功。
 - `SkipValue`：parser 对未知字段返回该动作；token 层解码/跳过一个值后回到
-  `NeedField`。第一版可先只实现 `Error`。
+  `NeedFieldOrEnd`。第一版可先只实现 `Error`。
 
 ### 3.3 编码 generator 的生成
 
@@ -676,7 +676,7 @@ parser 宽度不一致」的运行时状态。
 3. **all-Optional / 空容器**：`Absent` 空容器的动作序列只有 begin/end；
    `Null` 空容器 count = N、N 个字段 ack；部分 Some 由 generator 的 present
    扫描跳过。
-4. **key 匹配归 parser**：token 层只读/写 key；`NeedField` 表示「key 或
+4. **key 匹配归 parser**：token 层只读/写 key；`NeedFieldOrEnd` 表示「key 或
    StructEnd」，token 层按首字节派发。`Fixed` = 声明顺序子序列，允许跳过
    `Absent` 字段；`Any` 用 seen 集合。
 5. **tag 归 parser**：`TAG_WIDTH` 是 parser 关联 const；最终 tag 是宏展开常量，
