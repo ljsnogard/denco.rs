@@ -70,9 +70,40 @@ struct MpMessageEncoder<'a, 'v, G: TrMessageEncoder<'v>> { generator_: &'a mut G
    因此「少写字段但 count 不变」表现为设备层 Contract/EOF；`MissingField` 只在
    parser 事件级可构造（防御分支），由事件级用例覆盖。
 
+## P2：enum（已加入）
+
+`Sample` 增加第 6 字段 `kind: Kind`；`Kind.TAG_WIDTH = u32`（与 `Sample` 的 u16
+构成 mixed TagWidth，正向路径已覆盖）：
+
+```rust
+enum Kind {
+    Unit,                                                      // [variant_tag, nil]
+    Num(u64),                                                  // [variant_tag, u64]
+    Text(String<Global>),                                      // [variant_tag, str]
+    Pair(u64, String<Global>),                                 // [variant_tag, [u64, str]]
+    Record { id: u64, name: String<Global>, flags: Vec<u8> },   // [variant_tag, {map(3)}]
+}
+```
+
+- variant tag 用 FNV-1a32（u32 值域）+ salt rehash，与字段 tag 独立作用域；
+  `Record` 的字段 tag 也用 u32。
+- A 风格组合链路：`SampleParser` 在 `kind` 字段创建 `KindParser` 并转发事件，
+  子机返回 `Done` 时拦截、`finish()` 取 `Kind`、回到 `after_value_()`；
+  `SampleGen` 在 `WriteFieldBegin(kind)` 后创建 `KindGen` 并委托
+  `next()/ack()`，子机 `Done` 后父机发 `WriteFieldEnd` 再推进 cursor。
+- 8 个样本（5 种 variant + 16 元素多字节头回归 + 空 flags + 空串）1 字节
+  sync/async 往返通过；wire 逐字节断言（`0x86`、`0x92`、`0xc0`、内层 `0x92`、
+  `0x83`、`0xce`+4B）。
+- 14 个错误用例通过：未知 variant `UnknownVariant@31`、union arity
+  `CountMismatch@26`、Record 未知字段 `UnknownField@37`、Record 重复字段
+  `DuplicateField@43`、variant tag 宽度错误 `InvalidTag@26`、payload kind
+  错误（字节层 `InvalidTag` + 事件级 `WrongType`）等。
+- 说明：`WrongType` 在字节层不可达——token 层按 parser 动作的 `TokenKind` 解码，
+  字节不匹配会先报 `InvalidTag`；`WrongType` 由事件级用例覆盖。
+
 ## 未覆盖
 
-- P2 enum（`VariantTag` / `[variant_tag, payload]` / 子机组合）；
+- P3 嵌套用户类型（struct-in-struct / enum-in-enum）与各层级 mixed width 错配；
 - P3 嵌套用户类型 + mixed TagWidth（父机拦截子机 `Done` 后 `finish()` 的完整链路）；
 - JSON enum（variant 名字符串 key）的原语形态；
 - 显式 tag、tag 碰撞多 variant 的产品机路径；未知字段 Skip / duplicate First/Last。

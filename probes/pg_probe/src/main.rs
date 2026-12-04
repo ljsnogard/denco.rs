@@ -1,17 +1,17 @@
-//! P1 探针：真实 MP 字节层上的 A 风格 parser/generator 组合。
+//! P2 探针：真实 MP 字节层上的 A 风格 parser/generator 组合（含 enum）。
 //!
-//! 本探针在 `nested_probe` 的 token 层 / 1 字节窗口 / 同步异步驱动基础上验证：
+//! 本探针在 P1（struct + 字段级 Vec + 泛型产品机）的基础上增加 enum：
 //!
-//! - 每类型一个状态机的复合层（`SampleParser` / `SampleGen`），**不预生成动作
-//!   计划**：动作由真实 cursor / 状态机逐条产生，ack 驱动 cursor 推进；
-//! - 产品机泛型化：`MpMessageDecoder<'a, P>` / `MpMessageEncoder<'a, 'v, G>`，
-//!   token 层与 driver 不再感知 `Parser` / `PlanGenerator` 具体类型；
-//! - 一个 struct（含字段级 `Vec`、`Vec<Vec<u8>>`）的完整往返；
-//! - 字段级 `Vec` 用「count + index/left 计数」收齐，空 Vec 走
-//!   `SeqBegin { count: 0 } -> NeedSeqEnd`；
-//! - 1 字节窗口下同步 `BufReader` 与真实异步 `abs_buff` 共用同一产品机类型。
+//! - `Sample` 的 `kind` 字段为 enum `Kind`，`Kind::TAG_WIDTH = u32`，与
+//!   `Sample` 的 u16 字段 tag 形成 mixed TagWidth；
+//! - `Kind` 覆盖 unit / newtype / newtype(str) / tuple / struct variant；
+//! - 复合层仍是「每类型一个真实状态机 + 静态子机组合」：`SampleParser` 以
+//!   `Option<KindParser>` 持有子机，子机 `Done` 时父机拦截并 `finish()` 取回
+//!   `Kind`；`SampleGen` 委托 `KindGen`，子机 `Done` 时父机发 `WriteFieldEnd`；
+//! - 无预生成动作计划；1 字节窗口下同步 `BufReader` 与真实异步 `abs_buff`
+//!   共用同一泛型产品机类型。
 //!
-//! P1 范围外（后续阶段）：P2 enum、P3 嵌套用户类型 + mixed TagWidth、JSON enum。
+//! P2 范围外（后续阶段）：P3 嵌套用户类型 + mixed width 错误系统化、JSON enum。
 
 use core::{fmt, mem::MaybeUninit, ops::DerefMut, ptr::slice_from_raw_parts_mut};
 use std::alloc::Global;
@@ -37,10 +37,11 @@ use mp_denco::{
 // 用户类型
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
-/// P1 的用户类型：一个 struct + 字段级 `Vec<str>` / `Vec<bin>`。
+/// P2 的用户类型：一个 struct（含字段级 Vec）+ 最后一个 enum 字段。
 ///
-/// 字段顺序固定为 `id, title, payload, tags, blobs`，字段 tag 为 u16
-/// （MP MapTag 布局）。私有字段遵循仓库「私有 struct 字段以 `_` 结尾」约定。
+/// 字段顺序固定为 `id, title, payload, tags, blobs, kind`，struct 字段 tag 为
+/// u16（MP MapTag 布局），`Kind` 的 variant/字段 tag 为 u32。私有 struct 字段
+/// 遵循仓库「私有 struct 字段以 `_` 结尾」约定。
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Sample {
     id_: u64,
@@ -48,6 +49,29 @@ struct Sample {
     payload_: Vec<u8>,
     tags_: Vec<AbsString<Global>>,
     blobs_: Vec<Vec<u8>>,
+    kind_: Kind,
+}
+
+/// P2 的 enum 用户类型：unit / newtype / newtype(str) / tuple / struct variant。
+///
+/// wire 形态是 `[variant_tag, payload]` 的 2 元数组：
+///
+/// - `Unit`：`[variant_tag, nil]`；
+/// - `Num`：`[variant_tag, u64]`；
+/// - `Text`：`[variant_tag, str]`；
+/// - `Pair`：`[variant_tag, [u64, str]]`；
+/// - `Record`：`[variant_tag, {id: u64, name: str, flags: bin}]`。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Kind {
+    Unit,
+    Num(u64),
+    Text(AbsString<Global>),
+    Pair(u64, AbsString<Global>),
+    Record {
+        id: u64,
+        name: AbsString<Global>,
+        flags: Vec<u8>,
+    },
 }
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
@@ -59,8 +83,7 @@ enum TokenKind {
     U64,
     String,
     Bytes,
-    /// P2 enum 预留：unit variant 的 nil payload。
-    #[allow(dead_code)]
+    /// unit variant 的 nil payload。
     Unit,
 }
 
@@ -74,8 +97,7 @@ enum Value {
     U64(u64),
     String(AbsString<Global>),
     Bytes(Vec<u8>),
-    /// P2 enum 预留：unit variant 的 nil payload。
-    #[allow(dead_code)]
+    /// unit variant 的 nil payload。
     Null,
 }
 
@@ -89,8 +111,7 @@ enum TokenEvent {
         count: usize,
     },
     SeqEnd,
-    /// P2 enum 预留：enum union 的 variant tag。
-    #[allow(dead_code)]
+    /// enum union 的 variant tag。
     VariantTag(u32),
     FieldKey(FieldKey),
     Value {
@@ -109,8 +130,7 @@ enum DecodeAction {
     NeedStructEnd,
     NeedSeqBegin,
     NeedSeqEnd,
-    /// P2 enum 预留：读 union 的 variant tag。
-    #[allow(dead_code)]
+    /// 读 union 的 variant tag。
     NeedVariantTag {
         tag_width: TagWidth,
     },
@@ -133,8 +153,7 @@ enum ValueRef<'v> {
     U64(u64),
     String(&'v str),
     Bytes(&'v [u8]),
-    /// P2 enum 预留：unit variant 的 nil payload。
-    #[allow(dead_code)]
+    /// unit variant 的 nil payload。
     Null,
 }
 
@@ -149,8 +168,7 @@ enum EncodeAction<'v> {
         count: usize,
     },
     WriteSeqEnd,
-    /// P2 enum 预留：写 union 的 variant tag。
-    #[allow(dead_code)]
+    /// 写 union 的 variant tag。
     WriteVariantTag {
         tag: u32,
         width: TagWidth,
@@ -191,6 +209,7 @@ enum MessageError {
     UnexpectedToken,
     WrongType,
     UnknownField,
+    UnknownVariant,
     DuplicateField,
     CountMismatch,
     MissingField,
@@ -254,8 +273,6 @@ trait TrMessageEncoder<'v> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TagWidth {
     U16,
-    /// P3 mixed TagWidth 预留：P1 只有 u16 字段。
-    #[allow(dead_code)]
     U32,
 }
 
@@ -292,28 +309,62 @@ const fn fnv1a32_(bytes: &[u8]) -> u32 {
     fnv1a32_update_(0x811c_9dc5u32, bytes)
 }
 
-/// `Sample` 字段 key 的宽度（MP MapTag u16）。
+/// `Sample` 字段 key 的宽度（MP MapTag u16；`Kind` 用 u32 形成 mixed TagWidth）。
 const SAMPLE_TAG_WIDTH: TagWidth = TagWidth::U16;
 
-/// `Sample` 的字段个数。
-const SAMPLE_FIELD_COUNT: usize = 5usize;
+/// `Sample` 的字段个数（`id, title, payload, tags, blobs, kind`）。
+const SAMPLE_FIELD_COUNT: usize = 6usize;
+
+/// `Sample` 的 `kind` 字段下标（最后一个字段）。
+const SAMPLE_FIELD_KIND: usize = SAMPLE_FIELD_COUNT - 1usize;
 
 /// `Sample` 的字段名（声明顺序 = wire 顺序）。
-const SAMPLE_FIELDS: [&str; SAMPLE_FIELD_COUNT] = ["id", "title", "payload", "tags", "blobs"];
+const SAMPLE_FIELDS: [&str; SAMPLE_FIELD_COUNT] =
+    ["id", "title", "payload", "tags", "blobs", "kind"];
 
 /// `Sample` 各字段的 tag：FNV-1a 截断到 u16 值域，冲突时追加 salt 重哈希。
-const SAMPLE_TAGS: [u32; SAMPLE_FIELD_COUNT] = sample_tags_();
+const SAMPLE_TAGS: [u32; SAMPLE_FIELD_COUNT] = resolve_tags_(SAMPLE_TAG_WIDTH, SAMPLE_FIELDS);
 
-/// 在 const 上下文中计算字段 tag 数组。
+/// `Kind` 的 variant tag / 字段 key 宽度（u32，显式 mixed TagWidth）。
+const KIND_TAG_WIDTH: TagWidth = TagWidth::U32;
+
+/// `Kind` union 的固定 arity：`[variant_tag, payload]`。
+const KIND_UNION_ARITY: usize = 2usize;
+
+/// `Kind` 的 variant 个数。
+const KIND_VARIANT_COUNT: usize = 5usize;
+
+/// `Kind` 的 variant 名（声明顺序 = 编码顺序）。
+const KIND_VARIANTS: [&str; KIND_VARIANT_COUNT] = ["Unit", "Num", "Text", "Pair", "Record"];
+
+/// `Kind` 的 variant tag（u32 值域；与 struct 字段 tag 独立作用域）。
+const KIND_TAGS: [u32; KIND_VARIANT_COUNT] = resolve_tags_(KIND_TAG_WIDTH, KIND_VARIANTS);
+
+/// `Record` variant payload struct 的字段 key 宽度（与 `Kind` 同用 u32）。
+const RECORD_TAG_WIDTH: TagWidth = KIND_TAG_WIDTH;
+
+/// `Record` payload 字段个数。
+const RECORD_FIELD_COUNT: usize = 3usize;
+
+/// `Record` payload 字段名（声明顺序 = wire 顺序）。
+const RECORD_FIELDS: [&str; RECORD_FIELD_COUNT] = ["id", "name", "flags"];
+
+/// `Record` payload 字段 tag（u32 值域；独立作用域）。
+const RECORD_TAGS: [u32; RECORD_FIELD_COUNT] = resolve_tags_(RECORD_TAG_WIDTH, RECORD_FIELDS);
+
+/// `Pair` payload tuple 的固定 arity。
+const PAIR_ARITY: usize = 2usize;
+
+/// 在 const 上下文中计算 tag 数组。
 ///
 /// 规则与 nested_probe 的 `resolve_tags_` 一致：先 `fnv1a32(name) & mask`；
 /// 若与已占用的 tag 冲突，则对 `name ++ 0x1f ++ salt.to_be_bytes()` 重哈希。
-const fn sample_tags_() -> [u32; SAMPLE_FIELD_COUNT] {
-    let mask = SAMPLE_TAG_WIDTH.mask_();
-    let mut resolved = [0u32; SAMPLE_FIELD_COUNT];
+const fn resolve_tags_<const N: usize>(width: TagWidth, names: [&'static str; N]) -> [u32; N] {
+    let mask = width.mask_();
+    let mut resolved = [0u32; N];
     let mut current = 0usize;
-    while current < SAMPLE_FIELD_COUNT {
-        let base = fnv1a32_(SAMPLE_FIELDS[current].as_bytes());
+    while current < N {
+        let base = fnv1a32_(names[current].as_bytes());
         let mut salt = 0u32;
         loop {
             let candidate = if salt == 0u32 {
@@ -356,6 +407,36 @@ fn sample_field_ref_(index: usize) -> FieldRef {
     }
 }
 
+/// 按 u32 tag 反查 `Kind` 的 variant 下标。
+fn kind_variant_index_(tag: u32) -> Option<usize> {
+    KIND_TAGS.iter().position(|candidate| *candidate == tag)
+}
+
+/// 取 `Kind` 值对应的 variant 下标（编码侧）。
+fn kind_index_(kind: &Kind) -> usize {
+    match kind {
+        Kind::Unit => 0usize,
+        Kind::Num(_) => 1usize,
+        Kind::Text(_) => 2usize,
+        Kind::Pair(..) => 3usize,
+        Kind::Record { .. } => 4usize,
+    }
+}
+
+/// 按 u32 tag 反查 `Record` payload 字段下标。
+fn record_field_index_(tag: u32) -> Option<usize> {
+    RECORD_TAGS.iter().position(|candidate| *candidate == tag)
+}
+
+/// 构造 `Record` payload 第 `index` 个字段的编码侧身份。
+fn record_field_ref_(index: usize) -> FieldRef {
+    FieldRef {
+        index_: index,
+        name_: RECORD_FIELDS[index],
+        tag_: RECORD_TAGS[index],
+    }
+}
+
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 // 复合层：Sample 的 parser / generator（A 风格，真实状态机）
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
@@ -374,6 +455,7 @@ enum SampleDecodeState {
     BlobsBegin,
     BlobsElem,
     BlobsEnd,
+    KindActive,
     Done,
 }
 
@@ -389,6 +471,9 @@ struct SampleParser {
     tags_left_: usize,
     blobs_: Vec<Vec<u8>>,
     blobs_left_: usize,
+    kind_value_: Option<Kind>,
+    /// enum 子机：`kind` 字段解码期间由父机持有。
+    kind_parser_: Option<KindParser>,
     output_: Option<Sample>,
 }
 
@@ -405,6 +490,8 @@ impl SampleParser {
             tags_left_: 0usize,
             blobs_: Vec::new(),
             blobs_left_: 0usize,
+            kind_value_: None,
+            kind_parser_: None,
             output_: None,
         }
     }
@@ -458,6 +545,14 @@ impl TrMessageDecoder for SampleParser {
                     return Err(MessageError::UnknownField);
                 };
                 self.take_field_(index)?;
+                if index == SAMPLE_FIELD_KIND {
+                    // A 风格组合：创建 enum 子机并把它的首个动作交回 token 层。
+                    let child = KindParser::new_();
+                    let action = child.start();
+                    self.kind_parser_ = Some(child);
+                    self.state_ = SampleDecodeState::KindActive;
+                    return Ok(action);
+                }
                 self.state_ = match index {
                     0usize => SampleDecodeState::IdValue,
                     1usize => SampleDecodeState::TitleValue,
@@ -581,6 +676,25 @@ impl TrMessageDecoder for SampleParser {
                 Err(MessageError::WrongType)
             }
             (SampleDecodeState::BlobsEnd, TokenEvent::SeqEnd) => Ok(self.after_value_()),
+            // A 风格组合：把 token 事件转发给 enum 子机；子机 Done 是内部信号，
+            // 父机拦截、finish() 取回 Kind，然后回到自己的字段收尾。
+            (SampleDecodeState::KindActive, event) => {
+                let child = self
+                    .kind_parser_
+                    .as_mut()
+                    .ok_or(MessageError::UnexpectedToken)?;
+                let action = child.on_event(event)?;
+                if action != DecodeAction::Done {
+                    return Ok(action);
+                }
+                let child = self
+                    .kind_parser_
+                    .take()
+                    .ok_or(MessageError::UnexpectedToken)?;
+                let value = child.finish().map_err(|_| MessageError::MissingField)?;
+                self.kind_value_ = Some(value);
+                Ok(self.after_value_())
+            }
             (SampleDecodeState::Fields, TokenEvent::StructEnd) => {
                 if !self.seen_.iter().all(|seen| *seen) {
                     return Err(MessageError::MissingField);
@@ -593,12 +707,14 @@ impl TrMessageDecoder for SampleParser {
                 let payload = self.payload_.take().ok_or(MessageError::MissingField)?;
                 let tags = core::mem::take(&mut self.tags_);
                 let blobs = core::mem::take(&mut self.blobs_);
+                let kind = self.kind_value_.take().ok_or(MessageError::MissingField)?;
                 self.output_ = Some(Sample {
                     id_: id,
                     title_: title,
                     payload_: payload,
                     tags_: tags,
                     blobs_: blobs,
+                    kind_: kind,
                 });
                 self.state_ = SampleDecodeState::Done;
                 Ok(DecodeAction::Done)
@@ -627,6 +743,8 @@ enum SampleEncodeState {
     BlobsBegin,
     BlobsElem,
     BlobsEnd,
+    KindActive,
+    KindEnd,
     End,
     Done,
 }
@@ -637,6 +755,8 @@ struct SampleGen<'v> {
     state_: SampleEncodeState,
     cursor_: usize,
     elem_index_: usize,
+    /// enum 子机：`kind` 字段编码期间由父机持有。
+    kind_gen_: Option<KindGen<'v>>,
 }
 
 impl<'v> SampleGen<'v> {
@@ -646,6 +766,7 @@ impl<'v> SampleGen<'v> {
             state_: SampleEncodeState::Start,
             cursor_: 0usize,
             elem_index_: 0usize,
+            kind_gen_: None,
         }
     }
 }
@@ -689,6 +810,10 @@ impl<'v> TrMessageEncoder<'v> for SampleGen<'v> {
                     field: sample_field_ref_(4usize),
                     key_width,
                 },
+                5usize => EncodeAction::WriteFieldBegin {
+                    field: sample_field_ref_(5usize),
+                    key_width,
+                },
                 _ => {
                     self.state_ = SampleEncodeState::End;
                     EncodeAction::WriteStructEnd
@@ -724,6 +849,20 @@ impl<'v> TrMessageEncoder<'v> for SampleGen<'v> {
                 }
             }
             SampleEncodeState::BlobsEnd => EncodeAction::WriteFieldEnd,
+            SampleEncodeState::KindActive => {
+                // A 风格组合：委托 enum 子机；子机 Done 时父机发字段收尾。
+                let action = match self.kind_gen_.as_mut() {
+                    Some(child) => child.next(),
+                    None => return EncodeAction::Done,
+                };
+                if action != EncodeAction::Done {
+                    action
+                } else {
+                    self.state_ = SampleEncodeState::KindEnd;
+                    EncodeAction::WriteFieldEnd
+                }
+            }
+            SampleEncodeState::KindEnd => EncodeAction::WriteFieldEnd,
             SampleEncodeState::End => EncodeAction::WriteStructEnd,
             SampleEncodeState::Done => EncodeAction::Done,
         }
@@ -744,6 +883,11 @@ impl<'v> TrMessageEncoder<'v> for SampleGen<'v> {
                 }
                 4usize => {
                     self.state_ = SampleEncodeState::BlobsBegin;
+                }
+                5usize => {
+                    let value: &'v Sample = self.value_;
+                    self.kind_gen_ = Some(KindGen::new_(&value.kind_));
+                    self.state_ = SampleEncodeState::KindActive;
                 }
                 _ => {}
             },
@@ -766,11 +910,504 @@ impl<'v> TrMessageEncoder<'v> for SampleGen<'v> {
                 self.elem_index_ += 1usize;
             }
             (SampleEncodeState::BlobsEnd, EncodeAck::FieldEnd) => {
+                self.cursor_ = SAMPLE_FIELD_KIND;
+                self.state_ = SampleEncodeState::Fields;
+            }
+            (SampleEncodeState::KindActive, ack) => {
+                if let Some(child) = self.kind_gen_.as_mut() {
+                    child.ack(ack);
+                }
+            }
+            (SampleEncodeState::KindEnd, EncodeAck::FieldEnd) => {
                 self.cursor_ = SAMPLE_FIELD_COUNT;
                 self.state_ = SampleEncodeState::Fields;
             }
             (SampleEncodeState::End, EncodeAck::StructEnd) => {
                 self.state_ = SampleEncodeState::Done;
+            }
+            _ => {}
+        }
+    }
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 复合层：Kind enum 子机（A 风格；unit/newtype/tuple/struct variant）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// `Kind` 解码 parser 的状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KindDecodeState {
+    Start,
+    Tag,
+    UnitValue,
+    NumValue,
+    TextValue,
+    PairBegin,
+    PairId,
+    PairText,
+    PairEnd,
+    RecordBegin,
+    RecordField,
+    RecordId,
+    RecordName,
+    RecordFlags,
+    UnionEnd,
+    Done,
+}
+
+/// `Kind` 的解码 parser：union(2) + variant payload 的真实状态机。
+///
+/// `Kind` 的 `TAG_WIDTH` 是 u32，variant tag 与 `Record` payload 字段 key 都按
+/// u32 读取；父机 `SampleParser` 以 `Option<KindParser>` 组合它。
+struct KindParser {
+    state_: KindDecodeState,
+    output_: Option<Kind>,
+    pair_id_: Option<u64>,
+    pair_text_: Option<AbsString<Global>>,
+    record_seen_: [bool; RECORD_FIELD_COUNT],
+    record_fields_left_: usize,
+    record_id_: Option<u64>,
+    record_name_: Option<AbsString<Global>>,
+    record_flags_: Option<Vec<u8>>,
+}
+
+impl KindParser {
+    fn new_() -> Self {
+        KindParser {
+            state_: KindDecodeState::Start,
+            output_: None,
+            pair_id_: None,
+            pair_text_: None,
+            record_seen_: [false; RECORD_FIELD_COUNT],
+            record_fields_left_: 0usize,
+            record_id_: None,
+            record_name_: None,
+            record_flags_: None,
+        }
+    }
+
+    /// `Record` 字段值完成后的公共收尾：回到等字段状态。
+    ///
+    /// MP 无 end tag，token 层在 `Record` struct 的 `entries == count` 时用
+    /// `NeedField` 合成 `StructEnd`。
+    fn after_record_value_(&mut self) -> DecodeAction {
+        self.state_ = KindDecodeState::RecordField;
+        DecodeAction::NeedField
+    }
+}
+
+impl TrMessageDecoder for KindParser {
+    type Output = Kind;
+
+    const TAG_WIDTH: TagWidth = KIND_TAG_WIDTH;
+
+    fn start(&self) -> DecodeAction {
+        DecodeAction::NeedSeqBegin
+    }
+
+    fn on_event(&mut self, event: TokenEvent) -> Result<DecodeAction, MessageError> {
+        match (self.state_, event) {
+            (KindDecodeState::Start, TokenEvent::SeqBegin { count }) => {
+                if count != KIND_UNION_ARITY {
+                    return Err(MessageError::CountMismatch);
+                }
+                self.state_ = KindDecodeState::Tag;
+                Ok(DecodeAction::NeedVariantTag {
+                    tag_width: Self::TAG_WIDTH,
+                })
+            }
+            (KindDecodeState::Tag, TokenEvent::VariantTag(tag)) => {
+                let Some(index) = kind_variant_index_(tag) else {
+                    return Err(MessageError::UnknownVariant);
+                };
+                let (state, action) = match index {
+                    0usize => (
+                        KindDecodeState::UnitValue,
+                        DecodeAction::NeedValue {
+                            kind: TokenKind::Unit,
+                        },
+                    ),
+                    1usize => (
+                        KindDecodeState::NumValue,
+                        DecodeAction::NeedValue {
+                            kind: TokenKind::U64,
+                        },
+                    ),
+                    2usize => (
+                        KindDecodeState::TextValue,
+                        DecodeAction::NeedValue {
+                            kind: TokenKind::String,
+                        },
+                    ),
+                    3usize => (KindDecodeState::PairBegin, DecodeAction::NeedSeqBegin),
+                    _ => (
+                        KindDecodeState::RecordBegin,
+                        DecodeAction::NeedStructBegin {
+                            key_width: RECORD_TAG_WIDTH,
+                        },
+                    ),
+                };
+                self.state_ = state;
+                Ok(action)
+            }
+            (
+                KindDecodeState::UnitValue,
+                TokenEvent::Value {
+                    kind: TokenKind::Unit,
+                    value: Value::Null,
+                },
+            ) => {
+                self.output_ = Some(Kind::Unit);
+                self.state_ = KindDecodeState::UnionEnd;
+                Ok(DecodeAction::NeedSeqEnd)
+            }
+            (KindDecodeState::UnitValue, TokenEvent::Value { .. }) => Err(MessageError::WrongType),
+            (
+                KindDecodeState::NumValue,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: Value::U64(value),
+                },
+            ) => {
+                self.output_ = Some(Kind::Num(value));
+                self.state_ = KindDecodeState::UnionEnd;
+                Ok(DecodeAction::NeedSeqEnd)
+            }
+            (KindDecodeState::NumValue, TokenEvent::Value { .. }) => Err(MessageError::WrongType),
+            (
+                KindDecodeState::TextValue,
+                TokenEvent::Value {
+                    kind: TokenKind::String,
+                    value: Value::String(value),
+                },
+            ) => {
+                self.output_ = Some(Kind::Text(value));
+                self.state_ = KindDecodeState::UnionEnd;
+                Ok(DecodeAction::NeedSeqEnd)
+            }
+            (KindDecodeState::TextValue, TokenEvent::Value { .. }) => Err(MessageError::WrongType),
+            (KindDecodeState::PairBegin, TokenEvent::SeqBegin { count }) => {
+                if count != PAIR_ARITY {
+                    return Err(MessageError::CountMismatch);
+                }
+                self.state_ = KindDecodeState::PairId;
+                Ok(DecodeAction::NeedValue {
+                    kind: TokenKind::U64,
+                })
+            }
+            (
+                KindDecodeState::PairId,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: Value::U64(value),
+                },
+            ) => {
+                self.pair_id_ = Some(value);
+                self.state_ = KindDecodeState::PairText;
+                Ok(DecodeAction::NeedValue {
+                    kind: TokenKind::String,
+                })
+            }
+            (KindDecodeState::PairId, TokenEvent::Value { .. }) => Err(MessageError::WrongType),
+            (
+                KindDecodeState::PairText,
+                TokenEvent::Value {
+                    kind: TokenKind::String,
+                    value: Value::String(value),
+                },
+            ) => {
+                self.pair_text_ = Some(value);
+                self.state_ = KindDecodeState::PairEnd;
+                Ok(DecodeAction::NeedSeqEnd)
+            }
+            (KindDecodeState::PairText, TokenEvent::Value { .. }) => Err(MessageError::WrongType),
+            (KindDecodeState::PairEnd, TokenEvent::SeqEnd) => {
+                let id = self.pair_id_.take().ok_or(MessageError::MissingField)?;
+                let text = self.pair_text_.take().ok_or(MessageError::MissingField)?;
+                self.output_ = Some(Kind::Pair(id, text));
+                self.state_ = KindDecodeState::UnionEnd;
+                Ok(DecodeAction::NeedSeqEnd)
+            }
+            (KindDecodeState::RecordBegin, TokenEvent::StructBegin { count }) => {
+                if count != RECORD_FIELD_COUNT {
+                    return Err(MessageError::CountMismatch);
+                }
+                self.record_fields_left_ = count;
+                self.state_ = KindDecodeState::RecordField;
+                Ok(DecodeAction::NeedField)
+            }
+            (KindDecodeState::RecordField, TokenEvent::FieldKey(FieldKey::Tag(tag))) => {
+                let Some(index) = record_field_index_(tag) else {
+                    return Err(MessageError::UnknownField);
+                };
+                if self.record_seen_[index] {
+                    return Err(MessageError::DuplicateField);
+                }
+                if self.record_fields_left_ == 0usize {
+                    return Err(MessageError::UnexpectedToken);
+                }
+                self.record_seen_[index] = true;
+                self.record_fields_left_ -= 1usize;
+                self.state_ = match index {
+                    0usize => KindDecodeState::RecordId,
+                    1usize => KindDecodeState::RecordName,
+                    _ => KindDecodeState::RecordFlags,
+                };
+                Ok(match index {
+                    0usize => DecodeAction::NeedValue {
+                        kind: TokenKind::U64,
+                    },
+                    1usize => DecodeAction::NeedValue {
+                        kind: TokenKind::String,
+                    },
+                    _ => DecodeAction::NeedValue {
+                        kind: TokenKind::Bytes,
+                    },
+                })
+            }
+            (
+                KindDecodeState::RecordId,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: Value::U64(value),
+                },
+            ) => {
+                self.record_id_ = Some(value);
+                Ok(self.after_record_value_())
+            }
+            (KindDecodeState::RecordId, TokenEvent::Value { .. }) => Err(MessageError::WrongType),
+            (
+                KindDecodeState::RecordName,
+                TokenEvent::Value {
+                    kind: TokenKind::String,
+                    value: Value::String(value),
+                },
+            ) => {
+                self.record_name_ = Some(value);
+                Ok(self.after_record_value_())
+            }
+            (KindDecodeState::RecordName, TokenEvent::Value { .. }) => Err(MessageError::WrongType),
+            (
+                KindDecodeState::RecordFlags,
+                TokenEvent::Value {
+                    kind: TokenKind::Bytes,
+                    value: Value::Bytes(value),
+                },
+            ) => {
+                self.record_flags_ = Some(value);
+                Ok(self.after_record_value_())
+            }
+            (KindDecodeState::RecordFlags, TokenEvent::Value { .. }) => {
+                Err(MessageError::WrongType)
+            }
+            (KindDecodeState::RecordField, TokenEvent::StructEnd) => {
+                if !self.record_seen_.iter().all(|seen| *seen) || self.record_fields_left_ != 0usize
+                {
+                    return Err(MessageError::MissingField);
+                }
+                let id = self.record_id_.take().ok_or(MessageError::MissingField)?;
+                let name = self.record_name_.take().ok_or(MessageError::MissingField)?;
+                let flags = self
+                    .record_flags_
+                    .take()
+                    .ok_or(MessageError::MissingField)?;
+                self.output_ = Some(Kind::Record { id, name, flags });
+                self.state_ = KindDecodeState::UnionEnd;
+                Ok(DecodeAction::NeedSeqEnd)
+            }
+            (KindDecodeState::UnionEnd, TokenEvent::SeqEnd) => {
+                self.state_ = KindDecodeState::Done;
+                Ok(DecodeAction::Done)
+            }
+            _ => Err(MessageError::UnexpectedToken),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn finish(mut self) -> Result<Kind, Self> {
+        match self.output_.take() {
+            Some(output) => Ok(output),
+            None => Err(self),
+        }
+    }
+}
+
+/// `Kind` 编码 generator 的状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KindEncodeState {
+    Start,
+    Tag,
+    UnitValue,
+    NumValue,
+    TextValue,
+    PairBegin,
+    PairId,
+    PairText,
+    PairEnd,
+    RecordBegin,
+    RecordField,
+    RecordEnd,
+    UnionEnd,
+    Done,
+}
+
+/// `Kind` 的编码 generator：真实 cursor（Record 字段下标），ack 驱动推进。
+struct KindGen<'v> {
+    value_: &'v Kind,
+    state_: KindEncodeState,
+    cursor_: usize,
+}
+
+impl<'v> KindGen<'v> {
+    fn new_(value: &'v Kind) -> Self {
+        KindGen {
+            value_: value,
+            state_: KindEncodeState::Start,
+            cursor_: 0usize,
+        }
+    }
+}
+
+impl<'v> TrMessageEncoder<'v> for KindGen<'v> {
+    const TAG_WIDTH: TagWidth = KIND_TAG_WIDTH;
+
+    fn next(&mut self) -> EncodeAction<'v> {
+        // 先把 `&'v Kind` 复制出来，避免通过 `&mut self` 重借用丢生命周期。
+        let value: &'v Kind = self.value_;
+        let tag_width = Self::TAG_WIDTH;
+        match self.state_ {
+            KindEncodeState::Start => EncodeAction::WriteSeqBegin {
+                count: KIND_UNION_ARITY,
+            },
+            KindEncodeState::Tag => EncodeAction::WriteVariantTag {
+                tag: KIND_TAGS[kind_index_(value)],
+                width: tag_width,
+            },
+            KindEncodeState::UnitValue => EncodeAction::WriteValue {
+                kind: TokenKind::Unit,
+                value: ValueRef::Null,
+            },
+            KindEncodeState::NumValue => match value {
+                Kind::Num(num) => EncodeAction::WriteValue {
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(*num),
+                },
+                _ => unreachable!("NumValue 状态只服务于 Num variant"),
+            },
+            KindEncodeState::TextValue => match value {
+                Kind::Text(text) => EncodeAction::WriteValue {
+                    kind: TokenKind::String,
+                    value: ValueRef::String(text),
+                },
+                _ => unreachable!("TextValue 状态只服务于 Text variant"),
+            },
+            KindEncodeState::PairBegin => EncodeAction::WriteSeqBegin { count: PAIR_ARITY },
+            KindEncodeState::PairId => match value {
+                Kind::Pair(id, _) => EncodeAction::WriteValue {
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(*id),
+                },
+                _ => unreachable!("PairId 状态只服务于 Pair variant"),
+            },
+            KindEncodeState::PairText => match value {
+                Kind::Pair(_, text) => EncodeAction::WriteValue {
+                    kind: TokenKind::String,
+                    value: ValueRef::String(text),
+                },
+                _ => unreachable!("PairText 状态只服务于 Pair variant"),
+            },
+            KindEncodeState::PairEnd => EncodeAction::WriteSeqEnd,
+            KindEncodeState::RecordBegin => EncodeAction::WriteStructBegin {
+                count: RECORD_FIELD_COUNT,
+                key_width: RECORD_TAG_WIDTH,
+            },
+            KindEncodeState::RecordField => match self.cursor_ {
+                0usize => match value {
+                    Kind::Record { id, .. } => EncodeAction::WriteField {
+                        field: record_field_ref_(0usize),
+                        key_width: RECORD_TAG_WIDTH,
+                        kind: TokenKind::U64,
+                        value: ValueRef::U64(*id),
+                    },
+                    _ => unreachable!("RecordField 状态只服务于 Record variant"),
+                },
+                1usize => match value {
+                    Kind::Record { name, .. } => EncodeAction::WriteField {
+                        field: record_field_ref_(1usize),
+                        key_width: RECORD_TAG_WIDTH,
+                        kind: TokenKind::String,
+                        value: ValueRef::String(name),
+                    },
+                    _ => unreachable!("RecordField 状态只服务于 Record variant"),
+                },
+                2usize => match value {
+                    Kind::Record { flags, .. } => EncodeAction::WriteField {
+                        field: record_field_ref_(2usize),
+                        key_width: RECORD_TAG_WIDTH,
+                        kind: TokenKind::Bytes,
+                        value: ValueRef::Bytes(flags.as_slice()),
+                    },
+                    _ => unreachable!("RecordField 状态只服务于 Record variant"),
+                },
+                _ => {
+                    self.state_ = KindEncodeState::RecordEnd;
+                    EncodeAction::WriteStructEnd
+                }
+            },
+            KindEncodeState::RecordEnd => EncodeAction::WriteStructEnd,
+            KindEncodeState::UnionEnd => EncodeAction::WriteSeqEnd,
+            KindEncodeState::Done => EncodeAction::Done,
+        }
+    }
+
+    fn ack(&mut self, ack: EncodeAck) {
+        let value: &'v Kind = self.value_;
+        match (self.state_, ack) {
+            (KindEncodeState::Start, EncodeAck::SeqBegin) => {
+                self.state_ = KindEncodeState::Tag;
+            }
+            (KindEncodeState::Tag, EncodeAck::VariantTag) => {
+                self.state_ = match value {
+                    Kind::Unit => KindEncodeState::UnitValue,
+                    Kind::Num(_) => KindEncodeState::NumValue,
+                    Kind::Text(_) => KindEncodeState::TextValue,
+                    Kind::Pair(..) => KindEncodeState::PairBegin,
+                    Kind::Record { .. } => KindEncodeState::RecordBegin,
+                };
+            }
+            (KindEncodeState::UnitValue, EncodeAck::Value) => {
+                self.state_ = KindEncodeState::UnionEnd;
+            }
+            (KindEncodeState::NumValue, EncodeAck::Value) => {
+                self.state_ = KindEncodeState::UnionEnd;
+            }
+            (KindEncodeState::TextValue, EncodeAck::Value) => {
+                self.state_ = KindEncodeState::UnionEnd;
+            }
+            (KindEncodeState::PairBegin, EncodeAck::SeqBegin) => {
+                self.state_ = KindEncodeState::PairId;
+            }
+            (KindEncodeState::PairId, EncodeAck::Value) => {
+                self.state_ = KindEncodeState::PairText;
+            }
+            (KindEncodeState::PairText, EncodeAck::Value) => {
+                self.state_ = KindEncodeState::PairEnd;
+            }
+            (KindEncodeState::PairEnd, EncodeAck::SeqEnd) => {
+                self.state_ = KindEncodeState::UnionEnd;
+            }
+            (KindEncodeState::RecordBegin, EncodeAck::StructBegin) => {
+                self.cursor_ = 0usize;
+                self.state_ = KindEncodeState::RecordField;
+            }
+            (KindEncodeState::RecordField, EncodeAck::Field) => {
+                self.cursor_ += 1usize;
+            }
+            (KindEncodeState::RecordEnd, EncodeAck::StructEnd) => {
+                self.state_ = KindEncodeState::UnionEnd;
+            }
+            (KindEncodeState::UnionEnd, EncodeAck::SeqEnd) => {
+                self.state_ = KindEncodeState::Done;
             }
             _ => {}
         }
@@ -2187,10 +2824,10 @@ fn decode_async_bytes_(bytes: &[u8]) -> Result<Sample, String> {
 }
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
-// 校验场景（P1 验证）
+// 校验场景（P2 验证）
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
-/// 构造 u16 宽度的 MP tag 字节序列。
+/// 构造 MP tag 字节序列（u16：`0xcd`+2B；u32：`0xce`+4B）。
 fn tag_bytes_vec_(tag: u32, width: TagWidth) -> Vec<u8> {
     match width {
         TagWidth::U16 => {
@@ -2202,6 +2839,91 @@ fn tag_bytes_vec_(tag: u32, width: TagWidth) -> Vec<u8> {
             vec![0xceu8, bytes[0], bytes[1], bytes[2], bytes[3]]
         }
     }
+}
+
+/// 追加 `Sample` 第 `index` 个字段的 key 字节。
+fn push_sample_field_key_(bytes: &mut Vec<u8>, index: usize) {
+    bytes.extend(tag_bytes_vec_(SAMPLE_TAGS[index], SAMPLE_TAG_WIDTH));
+}
+
+/// 追加 `Record` payload 第 `index` 个字段的 key 字节。
+fn push_record_field_key_(bytes: &mut Vec<u8>, index: usize) {
+    bytes.extend(tag_bytes_vec_(RECORD_TAGS[index], RECORD_TAG_WIDTH));
+}
+
+/// 追加 `Kind` 的 union 头（`0x92`）与 variant tag 字节。
+fn push_kind_union_prefix_(bytes: &mut Vec<u8>, variant: usize) {
+    bytes.push(0x92u8);
+    bytes.extend(tag_bytes_vec_(KIND_TAGS[variant], KIND_TAG_WIDTH));
+}
+
+/// 返回 `Kind` 的 variant 名（打印用）。
+fn kind_label_(kind: &Kind) -> &'static str {
+    match kind {
+        Kind::Unit => "Unit",
+        Kind::Num(_) => "Num",
+        Kind::Text(_) => "Text",
+        Kind::Pair(..) => "Pair",
+        Kind::Record { .. } => "Record",
+    }
+}
+
+/// 构造到达 `Sample.kind` 字段（含其字段 key）的字节前缀。
+///
+/// id=1、title=""、payload=""、tags=[]、blobs=[]，共 25 字节；随后即 enum
+/// union 的字节，用于构造 enum 错误用例。
+fn enum_prefix_bytes_() -> Vec<u8> {
+    let mut bytes = vec![0x86u8];
+    push_sample_field_key_(&mut bytes, 0usize);
+    bytes.push(0x01u8); // id = 1（fixint）
+    push_sample_field_key_(&mut bytes, 1usize);
+    bytes.push(0xa0u8); // 空 str
+    push_sample_field_key_(&mut bytes, 2usize);
+    bytes.extend_from_slice(&[0xc4u8, 0x00u8]); // 空 bin
+    push_sample_field_key_(&mut bytes, 3usize);
+    bytes.push(0x90u8); // 空 tags seq
+    push_sample_field_key_(&mut bytes, 4usize);
+    bytes.push(0x90u8); // 空 blobs seq
+    push_sample_field_key_(&mut bytes, 5usize);
+    bytes
+}
+
+/// 构造「id/title/payload 可变、tags/blobs 为空、kind 为给定 tail」的期望 wire。
+fn build_expected_wire_(
+    id_value: u8,
+    title_encoded: &[u8],
+    payload_encoded: &[u8],
+    kind_tail: &[u8],
+) -> Vec<u8> {
+    let mut bytes = vec![0x86u8];
+    push_sample_field_key_(&mut bytes, 0usize);
+    bytes.push(id_value);
+    push_sample_field_key_(&mut bytes, 1usize);
+    bytes.extend_from_slice(title_encoded);
+    push_sample_field_key_(&mut bytes, 2usize);
+    bytes.extend_from_slice(payload_encoded);
+    push_sample_field_key_(&mut bytes, 3usize);
+    bytes.push(0x90u8);
+    push_sample_field_key_(&mut bytes, 4usize);
+    bytes.push(0x90u8);
+    push_sample_field_key_(&mut bytes, 5usize);
+    bytes.extend_from_slice(kind_tail);
+    bytes
+}
+
+/// 比较两段字节，失败时给出首个差异位置和实际/期望字节。
+fn compare_bytes_(label: &str, actual: &[u8], expected: &[u8]) -> Result<(), String> {
+    if actual == expected {
+        return Ok(());
+    }
+    let pos = actual
+        .iter()
+        .zip(expected.iter())
+        .position(|(actual_byte, expected_byte)| actual_byte != expected_byte)
+        .unwrap_or(actual.len().min(expected.len()));
+    Err(format!(
+        "{label}：第 {pos} 字节起不同，实际 {actual:02x?}，期望 {expected:02x?}"
+    ))
 }
 
 /// 校验单个样本的编码/解码往返。
@@ -2231,43 +2953,83 @@ fn verify_sample_(sample: &Sample) -> Result<usize, String> {
     Ok(sync_bytes.len())
 }
 
-/// 校验 wire 形状：Map 头 0x85 + 字段 tag 按固定声明顺序出现。
+/// 校验 wire 形状（逐字节断言三个样本）。
 ///
-/// Verify the wire shape: a 5-entry MP map followed by field tags in declared
-/// order.
+/// Verify the wire shape byte-for-byte for three samples.
 ///
-/// - 手段：编码一个各字段非空的样本，从字节流里按顺序搜索各字段 tag。
-/// - 判断：首字节为 0x85，且 5 个字段 tag 的首次出现位置严格递增。
+/// - 手段：构造 Unit / Record / Pair 三个样本的期望字节序列（含 MP 头、字段
+///   key、值编码、enum union 与 variant payload 布局）。
+/// - 判断：同步编码结果与期望序列逐字节相等；覆盖以下形状：
+///   `Sample` map 头 `0x86`、enum union 头 `0x92`、Unit payload `0xc0`、
+///   Pair 内层 tuple 头 `0x92`、Record payload map 头 `0x83`、variant tag 以
+///   `0xce`+4B 出现。
 fn check_wire_shape_() -> Result<(), String> {
-    let sample = Sample {
+    // 1) Unit：[variant_tag, nil]，payload 为 0xc0。
+    let unit = Sample {
         id_: 7u64,
         title_: AbsString::from("hi"),
         payload_: vec![1u8, 2u8],
-        tags_: vec![AbsString::from("a")],
-        blobs_: vec![Vec::new()],
+        tags_: Vec::new(),
+        blobs_: Vec::new(),
+        kind_: Kind::Unit,
     };
-    let bytes = encode_sync_bytes_(&sample)?;
-    if bytes.first().copied() != Some(0x85u8) {
-        return Err(format!(
-            "struct 头不是 0x85，实际首字节 {:?}",
-            bytes.first()
-        ));
-    }
-    let mut cursor = 0usize;
-    for (index, tag) in SAMPLE_TAGS.iter().enumerate() {
-        let tag_bytes = tag_bytes_vec_(*tag, SAMPLE_TAG_WIDTH);
-        let Some(offset) = bytes[cursor..]
-            .windows(tag_bytes.len())
-            .position(|window| window == tag_bytes.as_slice())
-        else {
-            return Err(format!("第 {index} 个字段 tag 未按序出现"));
-        };
-        cursor += offset + tag_bytes.len();
-    }
+    let mut unit_kind = Vec::new();
+    push_kind_union_prefix_(&mut unit_kind, 0usize);
+    unit_kind.push(0xc0u8);
+    let expected = build_expected_wire_(
+        0x07u8,
+        &[0xa2u8, b'h', b'i'],
+        &[0xc4, 0x02, 1, 2],
+        &unit_kind,
+    );
+    compare_bytes_("Unit 样本 wire", &encode_sync_bytes_(&unit)?, &expected)?;
+
+    // 2) Record：payload 是 map(3)，字段 key 为 u32 tag，flags 是 bin leaf。
+    let record = Sample {
+        id_: 1u64,
+        title_: AbsString::from("r"),
+        payload_: Vec::new(),
+        tags_: Vec::new(),
+        blobs_: Vec::new(),
+        kind_: Kind::Record {
+            id: 99u64,
+            name: AbsString::from("z"),
+            flags: vec![0xaau8],
+        },
+    };
+    let mut record_kind = Vec::new();
+    push_kind_union_prefix_(&mut record_kind, 4usize);
+    record_kind.push(0x83u8); // Record payload map(3)
+    push_record_field_key_(&mut record_kind, 0usize);
+    record_kind.push(0x63u8); // id = 99（fixint）
+    push_record_field_key_(&mut record_kind, 1usize);
+    record_kind.extend_from_slice(&[0xa1u8, b'z']);
+    push_record_field_key_(&mut record_kind, 2usize);
+    record_kind.extend_from_slice(&[0xc4u8, 0x01u8, 0xaau8]);
+    let expected = build_expected_wire_(0x01u8, &[0xa1u8, b'r'], &[0xc4, 0x00], &record_kind);
+    compare_bytes_("Record 样本 wire", &encode_sync_bytes_(&record)?, &expected)?;
+
+    // 3) Pair：payload 是内层 tuple seq(2)，头为 0x92。
+    let pair = Sample {
+        id_: 2u64,
+        title_: AbsString::from("p"),
+        payload_: Vec::new(),
+        tags_: Vec::new(),
+        blobs_: Vec::new(),
+        kind_: Kind::Pair(5u64, AbsString::from("q")),
+    };
+    let mut pair_kind = Vec::new();
+    push_kind_union_prefix_(&mut pair_kind, 3usize);
+    pair_kind.push(0x92u8); // Pair payload tuple(2)
+    pair_kind.push(0x05u8);
+    pair_kind.extend_from_slice(&[0xa1u8, b'q']);
+    let expected = build_expected_wire_(0x02u8, &[0xa1u8, b'p'], &[0xc4, 0x00], &pair_kind);
+    compare_bytes_("Pair 样本 wire", &encode_sync_bytes_(&pair)?, &expected)?;
+
     Ok(())
 }
 
-/// 校验一个字节级错误用例的类别与绝对偏移。
+/// 校验一个字节级错误用例：`MessageError` 类别与绝对偏移。
 ///
 /// Verify a byte-level error case: message error category and absolute offset.
 ///
@@ -2301,12 +3063,39 @@ fn check_message_error_(
     }
 }
 
+/// 校验一个字节级 MP token 层错误用例：`MpDecodeKind` 类别与绝对偏移。
+///
+/// Verify a byte-level token-layer error: MP error kind and absolute offset.
+fn check_mp_error_(
+    bytes: &[u8],
+    expected: MpDecodeKind,
+    expected_sum: usize,
+) -> Result<(), String> {
+    match decode_sync_bytes_(bytes) {
+        Err(DriveError::Machine(err)) => {
+            let expected_kind = ErrorKind::Mp(expected);
+            if err.kind_ != expected_kind {
+                return Err(format!(
+                    "错误类别不符：期望 {expected_kind:?}，实际 {:?}",
+                    err.kind_
+                ));
+            }
+            if err.sum_ != expected_sum {
+                return Err(format!(
+                    "绝对偏移不符：期望 {expected_sum}，实际 {}",
+                    err.sum_
+                ));
+            }
+            Ok(())
+        }
+        Ok(sample) => Err(format!("期望解析失败，实际成功：{sample:?}")),
+        Err(other) => Err(format!("期望 token 层错误，实际设备/契约错误：{other:?}")),
+    }
+}
+
 /// 校验截断字节流走到设备层 `Contract`（窗口契约：EOF 无进展）。
 ///
 /// Verify a truncated stream ends in the device-layer `Contract` error.
-///
-/// - 手段：只给 Map 头 0x85，随后 EOF；1 字节窗口同步解码。
-/// - 判断：返回 `DriveError::Contract`（MP 无 end tag，无法在缺字段时继续）。
 fn check_truncated_(bytes: &[u8]) -> Result<(), String> {
     match decode_sync_bytes_(bytes) {
         Err(DriveError::Contract) => Ok(()),
@@ -2315,17 +3104,16 @@ fn check_truncated_(bytes: &[u8]) -> Result<(), String> {
     }
 }
 
-/// 校验缺字段分支（parser 事件级）。
+/// 校验 `Sample` 缺字段分支（parser 事件级）。
 ///
-/// Verify the `MissingField` branch at the parser event level.
+/// Verify the `Sample` `MissingField` branch at the parser event level.
 ///
-/// - 手段：直接向 `SampleParser` 投递 `StructBegin{5}`、前四个字段的
-///   key/value（tags 为空 seq），然后投递 `StructEnd`，跳过 blobs 字段。
+/// - 手段：直接向 `SampleParser` 投递 `StructBegin{6}`、前四个字段的
+///   key/value（tags 为空 seq），然后投递 `StructEnd`，跳过 blobs 与 kind。
 /// - 判断：`on_event(StructEnd)` 返回 `MessageError::MissingField`。
 ///
 /// 说明：MP 的 struct 结束由 header count 决定（无 end tag），字节层的缺字段
-/// 会先被 token 层 `count != entries` 拦截为 `CountMismatch` 或 EOF，因此该
-/// 防御分支无法从字节层直接触发，只能事件级验证。
+/// 会先被 token 层合成/截断逻辑拦截，因此该防御分支无法从字节层直接触发。
 fn check_parser_missing_field_() -> Result<(), String> {
     let mut parser = SampleParser::new_();
     let events = [
@@ -2363,16 +3151,108 @@ fn check_parser_missing_field_() -> Result<(), String> {
     }
 }
 
+/// 校验 `Record` 缺字段分支（parser 事件级）。
+///
+/// Verify the `Record` `MissingField` branch at the parser event level.
+///
+/// - 手段：直接向 `KindParser` 投递 union(2) + `Record` variant tag +
+///   `StructBegin{3}` + id/name 两个字段，然后投递 `StructEnd`（缺 flags）。
+/// - 判断：`on_event(StructEnd)` 返回 `MessageError::MissingField`。
+fn check_parser_record_missing_field_() -> Result<(), String> {
+    let mut parser = KindParser::new_();
+    let events = [
+        TokenEvent::SeqBegin {
+            count: KIND_UNION_ARITY,
+        },
+        TokenEvent::VariantTag(KIND_TAGS[4]),
+        TokenEvent::StructBegin {
+            count: RECORD_FIELD_COUNT,
+        },
+        TokenEvent::FieldKey(FieldKey::Tag(RECORD_TAGS[0])),
+        TokenEvent::Value {
+            kind: TokenKind::U64,
+            value: Value::U64(1u64),
+        },
+        TokenEvent::FieldKey(FieldKey::Tag(RECORD_TAGS[1])),
+        TokenEvent::Value {
+            kind: TokenKind::String,
+            value: Value::String(AbsString::from("n")),
+        },
+    ];
+    for event in events {
+        parser
+            .on_event(event)
+            .map_err(|err| format!("准备事件流时失败：{err:?}"))?;
+    }
+    match parser.on_event(TokenEvent::StructEnd) {
+        Err(MessageError::MissingField) => Ok(()),
+        Err(other) => Err(format!("期望 MissingField，实际 {other:?}")),
+        Ok(action) => Err(format!("期望 MissingField，实际成功：{action:?}")),
+    }
+}
+
+/// 校验 `Record` 字段 payload 类型不符（parser 事件级）。
+///
+/// Verify the `Record` field payload `WrongType` branch at the parser event
+/// level.
+///
+/// - 手段：直接向 `KindParser` 投递 union(2) + `Record` tag + `StructBegin{3}`
+///   + id 字段 key，然后投递 kind=String 的 `Value`（id 应为 u64）。
+/// - 判断：`on_event(Value)` 返回 `MessageError::WrongType`。
+///
+/// 说明：字节层 token 的解码 kind 由 parser 动作决定（`NeedValue{U64}` 只会
+/// 解出 u64 或 token 层 `InvalidTag`），因此 `WrongType` 是 parser 防御分支，
+/// 只能事件级触发；字节层类型不符由下面的 `InvalidTag` 用例覆盖。
+fn check_parser_record_wrong_type_() -> Result<(), String> {
+    let mut parser = KindParser::new_();
+    let events = [
+        TokenEvent::SeqBegin {
+            count: KIND_UNION_ARITY,
+        },
+        TokenEvent::VariantTag(KIND_TAGS[4]),
+        TokenEvent::StructBegin {
+            count: RECORD_FIELD_COUNT,
+        },
+        TokenEvent::FieldKey(FieldKey::Tag(RECORD_TAGS[0])),
+    ];
+    for event in events {
+        parser
+            .on_event(event)
+            .map_err(|err| format!("准备事件流时失败：{err:?}"))?;
+    }
+    match parser.on_event(TokenEvent::Value {
+        kind: TokenKind::String,
+        value: Value::String(AbsString::from("x")),
+    }) {
+        Err(MessageError::WrongType) => Ok(()),
+        Err(other) => Err(format!("期望 WrongType，实际 {other:?}")),
+        Ok(action) => Err(format!("期望 WrongType，实际成功：{action:?}")),
+    }
+}
+
+/// 记录一项检查结果并打印 `[ok]` / `[FAIL]`。
+fn report_check_(failed: &mut usize, label: &str, outcome: Result<(), String>) {
+    match outcome {
+        Ok(()) => println!("[ok] {label}"),
+        Err(message) => {
+            *failed += 1usize;
+            println!("[FAIL] {label}：{message}");
+        }
+    }
+}
+
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
-// main：P1 验证
+// main：P2 验证
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
 fn main() {
     let mut failed = 0usize;
 
     println!("Sample 字段 tag（MP MapTag u16）：{SAMPLE_TAGS:?}");
+    println!("Kind variant tag（u32）：{KIND_TAGS:?}");
+    println!("Record 字段 tag（u32）：{RECORD_TAGS:?}");
 
-    // 1. 至少 5 个样本：普通值、tags 空、blobs 空、blobs 含空 bin、多元素。
+    // 1. 8 个样本：覆盖 5 种 Kind、原有 5 类边界 + 16 元素多字节头回归。
     let samples = [
         Sample {
             id_: 1u64,
@@ -2380,6 +3260,7 @@ fn main() {
             payload_: vec![0x01u8, 0x02u8, 0x03u8],
             tags_: vec![AbsString::from("a"), AbsString::from("bb")],
             blobs_: vec![vec![1u8, 2u8], Vec::new()],
+            kind_: Kind::Unit,
         },
         Sample {
             id_: 2u64,
@@ -2387,6 +3268,7 @@ fn main() {
             payload_: Vec::new(),
             tags_: Vec::new(),
             blobs_: vec![vec![9u8]],
+            kind_: Kind::Num(42u64),
         },
         Sample {
             id_: 3u64,
@@ -2394,6 +3276,7 @@ fn main() {
             payload_: Vec::new(),
             tags_: vec![AbsString::from("x")],
             blobs_: Vec::new(),
+            kind_: Kind::Text(AbsString::from("enum-text")),
         },
         Sample {
             id_: 4u64,
@@ -2401,6 +3284,7 @@ fn main() {
             payload_: Vec::new(),
             tags_: Vec::new(),
             blobs_: vec![Vec::new(), vec![0u8], Vec::new()],
+            kind_: Kind::Pair(7u64, AbsString::from("pair")),
         },
         Sample {
             id_: 5u64,
@@ -2412,6 +3296,11 @@ fn main() {
                 AbsString::from("three"),
             ],
             blobs_: vec![vec![1u8], vec![2u8, 3u8], vec![4u8, 5u8, 6u8]],
+            kind_: Kind::Record {
+                id: 77u64,
+                name: AbsString::from("rec"),
+                flags: vec![0xaau8, 0xbbu8],
+            },
         },
         // 回归：16 个元素触发 array16 多字节容器头（0xdc + 2B count），
         // 覆盖「多字节头跨 1 字节窗口」的 token 层状态保留。
@@ -2423,91 +3312,213 @@ fn main() {
                 .map(|index| AbsString::from(format!("t{index}").as_str()))
                 .collect(),
             blobs_: vec![Vec::new(); 16usize],
+            kind_: Kind::Unit,
+        },
+        // Record flags 空。
+        Sample {
+            id_: 7u64,
+            title_: AbsString::from("record-empty-flags"),
+            payload_: Vec::new(),
+            tags_: Vec::new(),
+            blobs_: Vec::new(),
+            kind_: Kind::Record {
+                id: 0u64,
+                name: AbsString::from(""),
+                flags: Vec::new(),
+            },
+        },
+        // Pair 的空字符串 payload。
+        Sample {
+            id_: 8u64,
+            title_: AbsString::from("pair-empty-text"),
+            payload_: Vec::new(),
+            tags_: Vec::new(),
+            blobs_: Vec::new(),
+            kind_: Kind::Pair(0u64, AbsString::from("")),
         },
     ];
     for (index, sample) in samples.iter().enumerate() {
+        let label = format!("样本 {index}（{}）", kind_label_(&sample.kind_));
         match verify_sample_(sample) {
             Ok(byte_len) => println!(
-                "[ok] 样本 {index}：编码 {byte_len} 字节，同步/异步编码一致，\
+                "[ok] {label}：编码 {byte_len} 字节，同步/异步编码一致，\
                  1 字节窗口同步/异步解码往返相等"
             ),
             Err(message) => {
                 failed += 1usize;
-                println!("[FAIL] 样本 {index}：{message}");
+                println!("[FAIL] {label}：{message}");
             }
         }
     }
 
-    // 2. wire 形状检查。
-    match check_wire_shape_() {
-        Ok(()) => println!("[ok] wire 形状：struct 头 0x85 + 5 个字段 tag 按序出现"),
-        Err(message) => {
-            failed += 1usize;
-            println!("[FAIL] wire 形状：{message}");
-        }
-    }
+    // 2. wire 形状：Map 头 0x86、union 头 0x92、Unit payload 0xc0、
+    //    Pair 内层 0x92、Record payload 0x83、variant tag 0xce+4B。
+    report_check_(
+        &mut failed,
+        "wire 形状（Unit/Record/Pair 逐字节断言）",
+        check_wire_shape_(),
+    );
 
-    // 3. 1 字节窗口错误用例。
-    // 3.1 未知字段 tag：Map 头 0x85 + 未知 tag（3 字节），错误偏移 4。
-    let unknown_tag = (0u32..=0xffffu32)
+    // 3. 错误用例（1 字节窗口；类别 + 绝对偏移）。
+    // 3.1 P1 保留：Sample 未知字段 tag。
+    let unknown_sample_tag = (0u32..=0xffffu32)
         .find(|tag| !SAMPLE_TAGS.contains(tag))
-        .expect("u16 值域内一定存在未知 tag");
-    let mut unknown_bytes = vec![0x85u8];
-    unknown_bytes.extend(tag_bytes_vec_(unknown_tag, SAMPLE_TAG_WIDTH));
-    match check_message_error_(&unknown_bytes, MessageError::UnknownField, 4usize) {
-        Ok(()) => println!("[ok] 错误用例 1（未知字段 tag）：UnknownField，绝对偏移 4"),
-        Err(message) => {
-            failed += 1usize;
-            println!("[FAIL] 错误用例 1（未知字段 tag）：{message}");
-        }
-    }
+        .expect("u16 值域内一定存在未知 Sample 字段 tag");
+    let mut unknown_field_bytes = vec![0x86u8];
+    unknown_field_bytes.extend(tag_bytes_vec_(unknown_sample_tag, SAMPLE_TAG_WIDTH));
+    report_check_(
+        &mut failed,
+        "错误用例 1（Sample 未知字段 tag）：UnknownField，绝对偏移 4",
+        check_message_error_(&unknown_field_bytes, MessageError::UnknownField, 4usize),
+    );
 
-    // 3.2 count 不匹配：Map 头声明 4 个字段，parser 在 Start 直接拒绝，偏移 1。
-    let count_bytes = [0x84u8];
-    match check_message_error_(&count_bytes, MessageError::CountMismatch, 1usize) {
-        Ok(()) => println!("[ok] 错误用例 2（struct count 不匹配）：CountMismatch，绝对偏移 1"),
-        Err(message) => {
-            failed += 1usize;
-            println!("[FAIL] 错误用例 2（struct count 不匹配）：{message}");
-        }
-    }
+    // 3.2 P1 保留：Sample struct count 不匹配（声明 5 个，schema 为 6 个）。
+    let count_bytes = [0x85u8];
+    report_check_(
+        &mut failed,
+        "错误用例 2（Sample struct count 不匹配）：CountMismatch，绝对偏移 1",
+        check_message_error_(&count_bytes, MessageError::CountMismatch, 1usize),
+    );
 
-    // 3.3 重复字段：id 字段出现两次，偏移 = 头 1 + tag 3 + 值 1 + tag 3 = 8。
-    let mut duplicate_bytes = vec![0x85u8];
-    duplicate_bytes.extend(tag_bytes_vec_(SAMPLE_TAGS[0], SAMPLE_TAG_WIDTH));
-    duplicate_bytes.push(0x07u8);
-    duplicate_bytes.extend(tag_bytes_vec_(SAMPLE_TAGS[0], SAMPLE_TAG_WIDTH));
-    match check_message_error_(&duplicate_bytes, MessageError::DuplicateField, 8usize) {
-        Ok(()) => println!("[ok] 错误用例 3（重复字段 tag）：DuplicateField，绝对偏移 8"),
-        Err(message) => {
-            failed += 1usize;
-            println!("[FAIL] 错误用例 3（重复字段 tag）：{message}");
-        }
-    }
+    // 3.3 P1 保留：Sample 重复字段（id 出现两次）。
+    let mut duplicate_field_bytes = vec![0x86u8];
+    duplicate_field_bytes.extend(tag_bytes_vec_(SAMPLE_TAGS[0], SAMPLE_TAG_WIDTH));
+    duplicate_field_bytes.push(0x07u8);
+    duplicate_field_bytes.extend(tag_bytes_vec_(SAMPLE_TAGS[0], SAMPLE_TAG_WIDTH));
+    report_check_(
+        &mut failed,
+        "错误用例 3（Sample 重复字段 tag）：DuplicateField，绝对偏移 8",
+        check_message_error_(&duplicate_field_bytes, MessageError::DuplicateField, 8usize),
+    );
 
-    // 3.4 缺字段的字节级表现：MP 无 end tag，截断走设备层 Contract。
-    let truncated_bytes = [0x85u8];
-    match check_truncated_(&truncated_bytes) {
-        Ok(()) => println!(
-            "[ok] 错误用例 4（缺字段/截断）：设备层 Contract（MP 的 struct 结束由 count 决定）"
+    // 3.4 P1 保留：截断（MP 无 end tag，走设备层 Contract）。
+    let truncated_bytes = [0x86u8];
+    report_check_(
+        &mut failed,
+        "错误用例 4（缺字段/截断）：设备层 Contract",
+        check_truncated_(&truncated_bytes),
+    );
+
+    // 3.5 P1 保留：Sample 缺字段 parser 事件级。
+    report_check_(
+        &mut failed,
+        "错误用例 5（Sample 缺字段，parser 事件级）：MissingField",
+        check_parser_missing_field_(),
+    );
+
+    // 3.6 未知 variant tag：prefix(25) + union 头 + 未知 u32 tag，偏移 31。
+    let unknown_kind_tag = (0u32..)
+        .find(|tag| !KIND_TAGS.contains(tag))
+        .expect("一定存在未知 Kind variant tag");
+    let mut unknown_variant_bytes = enum_prefix_bytes_();
+    unknown_variant_bytes.push(0x92u8);
+    unknown_variant_bytes.extend(tag_bytes_vec_(unknown_kind_tag, KIND_TAG_WIDTH));
+    report_check_(
+        &mut failed,
+        "错误用例 6（未知 variant tag）：UnknownVariant，绝对偏移 31",
+        check_message_error_(
+            &unknown_variant_bytes,
+            MessageError::UnknownVariant,
+            31usize,
         ),
-        Err(message) => {
-            failed += 1usize;
-            println!("[FAIL] 错误用例 4（缺字段/截断）：{message}");
-        }
-    }
+    );
 
-    // 3.5 缺字段的 parser 防御分支：事件级验证 MissingField。
-    match check_parser_missing_field_() {
-        Ok(()) => println!("[ok] 错误用例 5（缺字段，parser 事件级）：MissingField"),
-        Err(message) => {
-            failed += 1usize;
-            println!("[FAIL] 错误用例 5（缺字段，parser 事件级）：{message}");
-        }
-    }
+    // 3.7 union arity 不匹配：union 头声明 1 元（应为 2 元），偏移 26。
+    let mut arity_bytes = enum_prefix_bytes_();
+    arity_bytes.push(0x91u8);
+    report_check_(
+        &mut failed,
+        "错误用例 7（union arity 不匹配）：CountMismatch，绝对偏移 26",
+        check_message_error_(&arity_bytes, MessageError::CountMismatch, 26usize),
+    );
+
+    // 3.8 Record 未知字段 tag：prefix + union + Record tag + map(3) + 未知 u32
+    //     字段 tag，偏移 37。
+    let unknown_record_tag = (0u32..)
+        .find(|tag| !RECORD_TAGS.contains(tag))
+        .expect("一定存在未知 Record 字段 tag");
+    let mut record_unknown_bytes = enum_prefix_bytes_();
+    record_unknown_bytes.push(0x92u8);
+    record_unknown_bytes.extend(tag_bytes_vec_(KIND_TAGS[4], KIND_TAG_WIDTH));
+    record_unknown_bytes.push(0x83u8);
+    record_unknown_bytes.extend(tag_bytes_vec_(unknown_record_tag, RECORD_TAG_WIDTH));
+    report_check_(
+        &mut failed,
+        "错误用例 8（Record 未知字段 tag）：UnknownField，绝对偏移 37",
+        check_message_error_(&record_unknown_bytes, MessageError::UnknownField, 37usize),
+    );
+
+    // 3.9 Record 重复字段：id 字段出现两次，偏移 43。
+    let mut record_duplicate_bytes = enum_prefix_bytes_();
+    record_duplicate_bytes.push(0x92u8);
+    record_duplicate_bytes.extend(tag_bytes_vec_(KIND_TAGS[4], KIND_TAG_WIDTH));
+    record_duplicate_bytes.push(0x83u8);
+    record_duplicate_bytes.extend(tag_bytes_vec_(RECORD_TAGS[0], RECORD_TAG_WIDTH));
+    record_duplicate_bytes.push(0x01u8);
+    record_duplicate_bytes.extend(tag_bytes_vec_(RECORD_TAGS[0], RECORD_TAG_WIDTH));
+    report_check_(
+        &mut failed,
+        "错误用例 9（Record 重复字段 tag）：DuplicateField，绝对偏移 43",
+        check_message_error_(
+            &record_duplicate_bytes,
+            MessageError::DuplicateField,
+            43usize,
+        ),
+    );
+
+    // 3.10 variant tag 宽度错误：u32 tag 位置写入 u16 marker（0xcd），token 层
+    //      InvalidTag，偏移 26。
+    let mut wrong_width_bytes = enum_prefix_bytes_();
+    wrong_width_bytes.push(0x92u8);
+    wrong_width_bytes.extend_from_slice(&[0xcdu8, 0x00u8, 0x00u8]);
+    report_check_(
+        &mut failed,
+        "错误用例 10（variant tag 宽度错误）：token 层 InvalidTag，绝对偏移 26",
+        check_mp_error_(&wrong_width_bytes, MpDecodeKind::InvalidTag, 26usize),
+    );
+
+    // 3.11 enum payload 类型不符（字节层）：Num payload 位置写入 str marker，
+    //      由 token 层 InvalidTag 报告，偏移 31。
+    let mut payload_type_bytes = enum_prefix_bytes_();
+    payload_type_bytes.push(0x92u8);
+    payload_type_bytes.extend(tag_bytes_vec_(KIND_TAGS[1], KIND_TAG_WIDTH));
+    payload_type_bytes.push(0xa1u8);
+    report_check_(
+        &mut failed,
+        "错误用例 11（enum payload 类型不符，字节层）：token 层 InvalidTag，绝对偏移 31",
+        check_mp_error_(&payload_type_bytes, MpDecodeKind::InvalidTag, 31usize),
+    );
+
+    // 3.12 Record 缺字段 parser 事件级。
+    report_check_(
+        &mut failed,
+        "错误用例 12（Record 缺字段，parser 事件级）：MissingField",
+        check_parser_record_missing_field_(),
+    );
+
+    // 3.13 Record 字段 payload 字节类型不符：id 字段位置写入 str marker，
+    //      由 token 层 InvalidTag 报告，偏移 37。
+    let mut record_payload_bytes = enum_prefix_bytes_();
+    record_payload_bytes.push(0x92u8);
+    record_payload_bytes.extend(tag_bytes_vec_(KIND_TAGS[4], KIND_TAG_WIDTH));
+    record_payload_bytes.push(0x83u8);
+    record_payload_bytes.extend(tag_bytes_vec_(RECORD_TAGS[0], RECORD_TAG_WIDTH));
+    record_payload_bytes.push(0xa1u8);
+    report_check_(
+        &mut failed,
+        "错误用例 13（Record 字段 payload 字节类型不符）：token 层 InvalidTag，绝对偏移 37",
+        check_mp_error_(&record_payload_bytes, MpDecodeKind::InvalidTag, 37usize),
+    );
+
+    // 3.14 Record 字段 payload 类型不符 parser 事件级（WrongType 防御分支）。
+    report_check_(
+        &mut failed,
+        "错误用例 14（Record 字段 payload 类型不符，parser 事件级）：WrongType",
+        check_parser_record_wrong_type_(),
+    );
 
     if failed == 0usize {
-        println!("pg probe P1 ok");
+        println!("pg probe P2 ok");
     } else {
         println!("[FAIL] 共 {failed} 项未通过");
         std::process::exit(1);
