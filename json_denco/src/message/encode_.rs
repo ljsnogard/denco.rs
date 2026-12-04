@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 
 use abs_denco::{
     en::{EncodeMachineStatus, TrEncodeError, TrEncodeMachine, TrEncoder},
-    message::{EncodeAck, EncodeAction, TrMessageEncoder, ValueRef},
+    message::{EncodeAck, EncodeAction, TokenKind, TrMessageEncoder, ValueRef},
 };
 
 use crate::{
@@ -172,6 +172,8 @@ impl<'v> LeafEncoder<'v> {
 enum Part<'v> {
     Bytes(ByteWriter),
     Str(StrEncoder<'v>),
+    /// 预渲染好的文本（自由 map 的整数 key 十进制数字，不含引号）。
+    Text(TextWriter),
     Leaf(LeafEncoder<'v>),
 }
 
@@ -179,6 +181,18 @@ impl<'v> Part<'v> {
     fn feed_(&mut self, tx: &mut [u8]) -> Result<EncodeTokenStatus, JsonEncodeError> {
         match self {
             Part::Bytes(writer) => Ok(writer.feed_(tx)),
+            Part::Text(writer) => match writer.feed_(tx) {
+                Ok(EncodeMachineStatus::Progress { written, needed }) => {
+                    Ok(EncodeTokenStatus::Progress {
+                        written_: written,
+                        needed_: needed,
+                    })
+                }
+                Ok(EncodeMachineStatus::Success { written, .. }) => {
+                    Ok(EncodeTokenStatus::Done { written_: written })
+                }
+                Err(error) => Err(error),
+            },
             Part::Str(encoder) => match encoder.machine().feed(tx) {
                 Ok(EncodeMachineStatus::Progress { written, needed }) => {
                     Ok(EncodeTokenStatus::Progress {
@@ -207,14 +221,18 @@ impl<'v> Part<'v> {
     }
 }
 
+/// 单个动作最多可拼接的 part 数（entry 头需要逗号 + 引号 + 文本 + 引号 +
+/// 冒号 + leaf value 共 6 个）。
+const CHAIN_PARTS: usize = 6usize;
+
 /// 串行写多个组成部分的 writer（动作字节 = 若干 part 顺序拼接）。
 struct ChainWriter<'v> {
-    parts_: [Option<Part<'v>>; 4usize],
+    parts_: [Option<Part<'v>>; CHAIN_PARTS],
     index_: usize,
 }
 
 impl<'v> ChainWriter<'v> {
-    fn new_(parts: [Option<Part<'v>>; 4usize]) -> Self {
+    fn new_(parts: [Option<Part<'v>>; CHAIN_PARTS]) -> Self {
         ChainWriter {
             parts_: parts,
             index_: 0usize,
@@ -254,11 +272,12 @@ impl<'v> ChainWriter<'v> {
     }
 }
 
-/// JSON 编码容器帧：记录已写出的字段/元素个数，用于逗号决策。
+/// JSON 编码容器帧：记录已写出的字段/元素/entry 个数，用于逗号决策。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EncodeFrame {
     Struct { entries_: usize },
     Seq { entries_: usize },
+    Map { entries_: usize },
 }
 
 /// JSON 消息层编码状态：活跃 writer、容器栈与累计写出量。
@@ -335,12 +354,106 @@ fn comma_part_(needed: bool) -> Option<Part<'static>> {
     }
 }
 
+/// 当前 map 已有 entry 时需要前导逗号（entry 头）。
+fn map_comma_(state_: &JsonEncodeState<'_>) -> bool {
+    matches!(
+        state_.stack_.last(),
+        Some(EncodeFrame::Map { entries_ }) if *entries_ > 0usize
+    )
+}
+
+/// 当前 map 计数 +1（写入一个 entry 头）。
+fn bump_map_(state_: &mut JsonEncodeState<'_>) {
+    if let Some(EncodeFrame::Map { entries_ }) = state_.stack_.last_mut() {
+        *entries_ += 1usize;
+    }
+}
+
+/// 自由 map 的 key kind 是否受 JSON 对象模型支持：只有 `String` 与整数 kind。
+///
+/// bool / char / float / unit / `Bytes` 作为 key 在写出前报
+/// [`JsonEncodeKind::UnsupportedMapKey`]。
+fn map_key_supported_(kind: TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::String
+            | TokenKind::U8
+            | TokenKind::U16
+            | TokenKind::U32
+            | TokenKind::U64
+            | TokenKind::U128
+            | TokenKind::I8
+            | TokenKind::I16
+            | TokenKind::I32
+            | TokenKind::I64
+            | TokenKind::I128
+    )
+}
+
+/// 构造「不支持 map key kind」错误（尚未写出字节）。
+fn unsupported_map_key_() -> JsonEncodeError {
+    JsonEncodeError::new_(JsonEncodeKind::UnsupportedMapKey, 0usize, 0usize)
+}
+
+/// 整数 key 的十进制文本；`value` 不是整数变体时返回 `None`（防御路径）。
+fn integer_key_text_(value: ValueRef<'_>) -> Option<Vec<u8>> {
+    match value {
+        ValueRef::U8(value) => Some(unsigned_text_(u128::from(value))),
+        ValueRef::U16(value) => Some(unsigned_text_(u128::from(value))),
+        ValueRef::U32(value) => Some(unsigned_text_(u128::from(value))),
+        ValueRef::U64(value) => Some(unsigned_text_(u128::from(value))),
+        ValueRef::U128(value) => Some(unsigned_text_(value)),
+        ValueRef::I8(value) => Some(signed_text_(i128::from(value))),
+        ValueRef::I16(value) => Some(signed_text_(i128::from(value))),
+        ValueRef::I32(value) => Some(signed_text_(i128::from(value))),
+        ValueRef::I64(value) => Some(signed_text_(i128::from(value))),
+        ValueRef::I128(value) => Some(signed_text_(value)),
+        _ => None,
+    }
+}
+
+/// 构造 entry 头 parts：可选逗号 + JSON 双引号 key（整数为十进制文本）+ 冒号。
+fn make_entry_head_<'v>(
+    comma: bool,
+    kind: TokenKind,
+    value: ValueRef<'v>,
+) -> Result<[Option<Part<'v>>; CHAIN_PARTS], JsonEncodeError> {
+    if !map_key_supported_(kind) {
+        return Err(unsupported_map_key_());
+    }
+    let mut parts: [Option<Part<'v>>; CHAIN_PARTS] = [None, None, None, None, None, None];
+    parts[0] = comma_part_(comma);
+    match value {
+        ValueRef::String(text) => {
+            if kind != TokenKind::String {
+                return Err(unsupported_map_key_());
+            }
+            parts[1] = Some(Part::Str(StrEncoder::new(text)));
+            parts[2] = Some(Part::Bytes(ByteWriter::new_(b':')));
+        }
+        _ => {
+            let Some(text) = integer_key_text_(value) else {
+                return Err(unsupported_map_key_());
+            };
+            parts[1] = Some(Part::Bytes(ByteWriter::new_(b'"')));
+            parts[2] = Some(Part::Text(TextWriter::new_(text)));
+            parts[3] = Some(Part::Bytes(ByteWriter::new_(b'"')));
+            parts[4] = Some(Part::Bytes(ByteWriter::new_(b':')));
+        }
+    }
+    Ok(parts)
+}
+
 /// 把一个动作映射为 writer 与完成后应回报的 ack；`Done` 返回 `None`。
+///
+/// 自由 map 的 key kind 不受 JSON 对象模型支持时返回
+/// [`JsonEncodeKind::UnsupportedMapKey`]；错误偏移由产品机按当前 feed 已写出量
+/// 补齐。
 fn make_writer_<'v>(
     state_: &mut JsonEncodeState<'v>,
     action: EncodeAction<'v>,
-) -> Option<(ChainWriter<'v>, EncodeAck)> {
-    match action {
+) -> Result<Option<(ChainWriter<'v>, EncodeAck)>, JsonEncodeError> {
+    let mapped = match action {
         EncodeAction::WriteStructBegin { .. } => {
             let comma = leading_comma_(state_);
             bump_parent_seq_(state_);
@@ -351,6 +464,8 @@ fn make_writer_<'v>(
                     Some(Part::Bytes(ByteWriter::new_(b'{'))),
                     None,
                     None,
+                    None,
+                    None,
                 ]),
                 EncodeAck::StructBegin,
             ))
@@ -358,7 +473,14 @@ fn make_writer_<'v>(
         EncodeAction::WriteStructEnd => {
             state_.stack_.pop();
             Some((
-                ChainWriter::new_([Some(Part::Bytes(ByteWriter::new_(b'}'))), None, None, None]),
+                ChainWriter::new_([
+                    Some(Part::Bytes(ByteWriter::new_(b'}'))),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ]),
                 EncodeAck::StructEnd,
             ))
         }
@@ -372,6 +494,8 @@ fn make_writer_<'v>(
                     Some(Part::Bytes(ByteWriter::new_(b'['))),
                     None,
                     None,
+                    None,
+                    None,
                 ]),
                 EncodeAck::SeqBegin,
             ))
@@ -379,9 +503,69 @@ fn make_writer_<'v>(
         EncodeAction::WriteSeqEnd => {
             state_.stack_.pop();
             Some((
-                ChainWriter::new_([Some(Part::Bytes(ByteWriter::new_(b']'))), None, None, None]),
+                ChainWriter::new_([
+                    Some(Part::Bytes(ByteWriter::new_(b']'))),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ]),
                 EncodeAck::SeqEnd,
             ))
+        }
+        EncodeAction::WriteMapBegin { .. } => {
+            let comma = leading_comma_(state_);
+            bump_parent_seq_(state_);
+            state_.stack_.push(EncodeFrame::Map { entries_: 0usize });
+            Some((
+                ChainWriter::new_([
+                    comma_part_(comma),
+                    Some(Part::Bytes(ByteWriter::new_(b'{'))),
+                    None,
+                    None,
+                    None,
+                    None,
+                ]),
+                EncodeAck::MapBegin,
+            ))
+        }
+        EncodeAction::WriteMapEnd => {
+            state_.stack_.pop();
+            Some((
+                ChainWriter::new_([
+                    Some(Part::Bytes(ByteWriter::new_(b'}'))),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ]),
+                EncodeAck::MapEnd,
+            ))
+        }
+        EncodeAction::WriteEntryBegin { kind, value } => {
+            let comma = map_comma_(state_);
+            bump_map_(state_);
+            let parts = make_entry_head_(comma, kind, value)?;
+            Some((ChainWriter::new_(parts), EncodeAck::EntryBegin))
+        }
+        // JSON 的 entry 收尾无字节输出：只有 ack 推进。
+        EncodeAction::WriteEntryEnd => Some((
+            ChainWriter::new_([None, None, None, None, None, None]),
+            EncodeAck::EntryEnd,
+        )),
+        EncodeAction::WriteEntry {
+            key_kind,
+            key,
+            value,
+            ..
+        } => {
+            let comma = map_comma_(state_);
+            bump_map_(state_);
+            let mut parts = make_entry_head_(comma, key_kind, key)?;
+            parts[5] = Some(Part::Leaf(LeafEncoder::new_(value)));
+            Some((ChainWriter::new_(parts), EncodeAck::Entry))
         }
         EncodeAction::WriteVariantTag { name, .. } => {
             let comma = leading_comma_(state_);
@@ -390,6 +574,8 @@ fn make_writer_<'v>(
                 ChainWriter::new_([
                     comma_part_(comma),
                     Some(Part::Str(StrEncoder::new(name))),
+                    None,
+                    None,
                     None,
                     None,
                 ]),
@@ -405,12 +591,14 @@ fn make_writer_<'v>(
                     Some(Part::Str(StrEncoder::new(field.name))),
                     Some(Part::Bytes(ByteWriter::new_(b':'))),
                     None,
+                    None,
+                    None,
                 ]),
                 EncodeAck::FieldBegin,
             ))
         }
         EncodeAction::WriteFieldEnd => Some((
-            ChainWriter::new_([None, None, None, None]),
+            ChainWriter::new_([None, None, None, None, None, None]),
             EncodeAck::FieldEnd,
         )),
         EncodeAction::WriteField { field, value, .. } => {
@@ -422,6 +610,8 @@ fn make_writer_<'v>(
                     Some(Part::Str(StrEncoder::new(field.name))),
                     Some(Part::Bytes(ByteWriter::new_(b':'))),
                     Some(Part::Leaf(LeafEncoder::new_(value))),
+                    None,
+                    None,
                 ]),
                 EncodeAck::Field,
             ))
@@ -435,12 +625,15 @@ fn make_writer_<'v>(
                     Some(Part::Leaf(LeafEncoder::new_(value))),
                     None,
                     None,
+                    None,
+                    None,
                 ]),
                 EncodeAck::Value,
             ))
         }
         EncodeAction::Done => None,
-    }
+    };
+    Ok(mapped)
 }
 
 /// 泛型化的 JSON 编码产品机：generator 引用 + token 层状态。
@@ -511,7 +704,11 @@ impl<'v, G: TrMessageEncoder<'v>> TrEncodeMachine for JsonMessageEncoder<'_, 'v,
                     }
                 }
             }
-            let Some((writer, ack)) = make_writer_(state_, generator_.next()) else {
+            let mapped = match make_writer_(state_, generator_.next()) {
+                Ok(mapped) => mapped,
+                Err(error) => return Err(error.rebase_(written, state_.total_ + written)),
+            };
+            let Some((writer, ack)) = mapped else {
                 state_.total_ += written;
                 return Ok(EncodeMachineStatus::Success {
                     written,

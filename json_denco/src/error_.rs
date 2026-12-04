@@ -12,6 +12,11 @@ pub enum JsonEncodeKind {
     InvalidString,
     /// 浮点值不是有限数（NaN / ±Inf）；JSON 没有对应字面量，无法编码。
     UnsupportedFloat,
+    /// 自由 map 的 key kind 不受 JSON 对象模型支持。
+    ///
+    /// JSON 对象 key 只能是字符串；整数 key 以十进制文本写进字符串。bool /
+    /// char / float / unit / `Bytes` 不能作为 key，该错误在写出 key 前报出。
+    UnsupportedMapKey,
 }
 
 /// JSON 编码错误：携带失败前已写出的字节数。

@@ -56,8 +56,21 @@ enum CommaState {
 
 /// JSON 容器帧。
 enum ContainerFrame {
-    Struct { entries_: usize, comma_: CommaState },
-    Seq { entries_: usize, comma_: CommaState },
+    Struct {
+        entries_: usize,
+        comma_: CommaState,
+    },
+    Seq {
+        entries_: usize,
+        comma_: CommaState,
+    },
+    /// 自由 map：`entries_` 在 entry 的 value 完成后才 +1（`pending_` 标记
+    /// 「key 已发、value 正在读」）。
+    Map {
+        entries_: usize,
+        comma_: CommaState,
+        pending_: bool,
+    },
 }
 
 /// 跨 feed 的叶子解码器（标量 codec 见 [`super::leaf_`]，字符串/字节数组复用
@@ -164,8 +177,21 @@ enum ScratchValue {
 /// 正在解码的字符串 token 的派发目标。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KeyTarget {
+    /// struct 字段名（消费冒号后发 `FieldKey(Name)`）。
     FieldName,
+    /// enum variant 名。
     VariantName,
+    /// 自由 map 的 key：按该整数/String kind 解析并发出 `Value` 事件。
+    MapKey(TokenKind),
+}
+
+/// 字段名 / map key 之后待消费冒号的语义目标。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColonTarget {
+    /// struct 字段名：消费冒号后发 `FieldKey(Name)`。
+    Field,
+    /// 自由 map 的 key：消费冒号后直接进入 entry value 的动作。
+    MapEntry,
 }
 
 /// `null` 字面量完成后的派发目标。
@@ -440,8 +466,8 @@ pub struct JsonDecodeState {
     scratch_: ScratchValue,
     /// `null` 字面量匹配进度（kind 为最终要发出的语义种类）。
     null_: Option<NullMatcher>,
-    /// 字段名后已消费、等待冒号。
-    colon_pending_: bool,
+    /// 字段名 / map key 之后等待冒号；值是冒号完成后的派发目标。
+    colon_pending_: Option<ColonTarget>,
     /// 活跃 `SkipValue` 状态机（未知/重复字段跳过，可能跨 feed）。
     skip_: Option<JsonSkipState>,
     /// 自解码开始累计消费的字节数。
@@ -460,7 +486,7 @@ impl JsonDecodeState {
             key_target_: KeyTarget::FieldName,
             scratch_: ScratchValue::Empty,
             null_: None,
-            colon_pending_: false,
+            colon_pending_: None,
             skip_: None,
             total_: 0usize,
             action_: None,
@@ -696,6 +722,139 @@ fn start_leaf_(
             )),
         },
     }
+}
+
+/// 自由 map 的 key kind 是否受 JSON 对象模型支持：只有 `String` 与整数 kind。
+///
+/// bool / char / float / unit / `Bytes` 作为 key 由 token 层报
+/// [`JsonMessageDecodeKind::UnsupportedMapKey`]。
+fn map_key_supported_(kind: TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::String
+            | TokenKind::U8
+            | TokenKind::U16
+            | TokenKind::U32
+            | TokenKind::U64
+            | TokenKind::U128
+            | TokenKind::I8
+            | TokenKind::I16
+            | TokenKind::I32
+            | TokenKind::I64
+            | TokenKind::I128
+    )
+}
+
+/// 自由 map key 不支持时的 token 层格式错误。
+fn unsupported_map_key_error_(state_: &JsonDecodeState, read: usize) -> JsonMessageDecodeError {
+    JsonMessageDecodeError::new(
+        JsonMessageDecodeKind::UnsupportedMapKey,
+        read,
+        state_.total_ + read,
+    )
+}
+
+/// 构造 map key 十进制解析错误（错误定位由调用方按 token 结束处补齐）。
+fn key_parse_error_(kind: JsonDecodeKind) -> JsonDecodeError {
+    JsonDecodeError::new_(kind, 0usize, 0usize)
+}
+
+/// 目标类型范围错误。
+fn key_range_error_() -> JsonDecodeError {
+    key_parse_error_(JsonDecodeKind::OutOfRange)
+}
+
+/// 解析无符号十进制文本：只接受数字字符，累积超过 `u128` 报 `NumberOverflow`。
+fn parse_unsigned_key_(text: &str) -> Result<u128, JsonDecodeError> {
+    if text.is_empty() {
+        return Err(key_parse_error_(JsonDecodeKind::InvalidSyntax));
+    }
+    let mut magnitude = 0u128;
+    for byte in text.bytes() {
+        if !byte.is_ascii_digit() {
+            return Err(key_parse_error_(JsonDecodeKind::InvalidSyntax));
+        }
+        magnitude = magnitude
+            .checked_mul(10u128)
+            .and_then(|value| value.checked_add(u128::from(byte - b'0')))
+            .ok_or_else(|| key_parse_error_(JsonDecodeKind::NumberOverflow))?;
+    }
+    Ok(magnitude)
+}
+
+/// 解析有符号十进制文本：可选前导 `-`；超出 `i128` 载体报 `NumberOverflow`。
+fn parse_signed_key_(text: &str) -> Result<i128, JsonDecodeError> {
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let magnitude = parse_unsigned_key_(digits)?;
+    if negative {
+        let min_magnitude = 1u128 << 127usize;
+        if magnitude > min_magnitude {
+            return Err(key_parse_error_(JsonDecodeKind::NumberOverflow));
+        }
+        if magnitude == min_magnitude {
+            return Ok(i128::MIN);
+        }
+        return Ok(-(magnitude as i128));
+    }
+    if magnitude > i128::MAX as u128 {
+        return Err(key_parse_error_(JsonDecodeKind::NumberOverflow));
+    }
+    Ok(magnitude as i128)
+}
+
+/// 按整数 kind 解析 JSON 对象 key 的十进制文本，并做目标类型范围检查。
+fn parse_map_key_integer_(
+    kind: TokenKind,
+    text: &str,
+) -> Result<ValueRef<'static>, JsonDecodeError> {
+    let unsigned = || parse_unsigned_key_(text);
+    let signed = || parse_signed_key_(text);
+    let value = match kind {
+        TokenKind::U8 => ValueRef::U8(u8::try_from(unsigned()?).map_err(|_| key_range_error_())?),
+        TokenKind::U16 => {
+            ValueRef::U16(u16::try_from(unsigned()?).map_err(|_| key_range_error_())?)
+        }
+        TokenKind::U32 => {
+            ValueRef::U32(u32::try_from(unsigned()?).map_err(|_| key_range_error_())?)
+        }
+        TokenKind::U64 => {
+            ValueRef::U64(u64::try_from(unsigned()?).map_err(|_| key_range_error_())?)
+        }
+        TokenKind::U128 => ValueRef::U128(unsigned()?),
+        TokenKind::I8 => ValueRef::I8(i8::try_from(signed()?).map_err(|_| key_range_error_())?),
+        TokenKind::I16 => ValueRef::I16(i16::try_from(signed()?).map_err(|_| key_range_error_())?),
+        TokenKind::I32 => ValueRef::I32(i32::try_from(signed()?).map_err(|_| key_range_error_())?),
+        TokenKind::I64 => ValueRef::I64(i64::try_from(signed()?).map_err(|_| key_range_error_())?),
+        TokenKind::I128 => ValueRef::I128(signed()?),
+        // 调用方已用 `map_key_supported_` 过滤；这里只做防御。
+        _ => return Err(key_parse_error_(JsonDecodeKind::InvalidSyntax)),
+    };
+    Ok(value)
+}
+
+/// 启动自由 map 的 key 字符串解码（JSON 对象 key 一律是字符串 token）。
+fn start_map_key_(state_: &mut JsonDecodeState, kind: TokenKind) {
+    state_.key_target_ = KeyTarget::MapKey(kind);
+    state_.active_key_ = Some(StrDecoder::new());
+}
+
+/// 关闭 top Map 帧并发 `MapEnd`。
+fn close_map_<P: TrMessageDecoder>(
+    parser_: &mut P,
+    state_: &mut JsonDecodeState,
+    read: usize,
+) -> Result<(), JsonMessageDecodeError> {
+    let Some(ContainerFrame::Map { .. }) = state_.stack_.pop() else {
+        return Err(message_error_(
+            state_,
+            TrMessageError::UnexpectedToken,
+            read,
+        ));
+    };
+    emit_(parser_, state_, TokenEvent::MapEnd, read)
 }
 
 /// 关闭 top Struct 帧并发 `StructEnd`。
@@ -963,7 +1122,49 @@ fn feed_impl_<P: TrMessageDecoder>(
                     match state_.key_target_ {
                         KeyTarget::FieldName => {
                             consume_key_(state_);
-                            state_.colon_pending_ = true;
+                            state_.colon_pending_ = Some(ColonTarget::Field);
+                        }
+                        KeyTarget::MapKey(kind) => {
+                            // 先登记 pending 与冒号目标，再构造借用 scratch 的事件。
+                            if let Some(ContainerFrame::Map { pending_, .. }) =
+                                state_.stack_.last_mut()
+                            {
+                                *pending_ = true;
+                            }
+                            state_.colon_pending_ = Some(ColonTarget::MapEntry);
+                            let event = if kind == TokenKind::String {
+                                TokenEvent::Value {
+                                    kind,
+                                    value: scratch_ref_(state_),
+                                }
+                            } else {
+                                let text = match &state_.scratch_ {
+                                    ScratchValue::Str(text) => &**text,
+                                    ScratchValue::Bytes(_) | ScratchValue::Empty => {
+                                        return Err(syntax_error_(state_, read));
+                                    }
+                                };
+                                let value = match parse_map_key_integer_(kind, text) {
+                                    Ok(value) => value,
+                                    Err(error) => {
+                                        return Err(token_error_(state_, error, read));
+                                    }
+                                };
+                                TokenEvent::Value { kind, value }
+                            };
+                            let total_before = state_.total_;
+                            let outcome = parser_.on_event(event);
+                            let action = match outcome {
+                                Ok(action) => action,
+                                Err(error) => {
+                                    return Err(JsonMessageDecodeError::new(
+                                        JsonMessageDecodeKind::Message(error),
+                                        read,
+                                        total_before + read,
+                                    ));
+                                }
+                            };
+                            state_.action_ = Some(action);
                         }
                         KeyTarget::VariantName => {
                             consume_element_(state_);
@@ -996,8 +1197,8 @@ fn feed_impl_<P: TrMessageDecoder>(
                 }
             }
         }
-        // 4) 字段名后待消费的冒号；消费后发出 `FieldKey(Name)`。
-        if state_.colon_pending_ {
+        // 4) 字段名 / map key 后待消费的冒号。
+        if let Some(target) = state_.colon_pending_ {
             if skip_ws_(rx, &mut read) {
                 return Ok(progress_(state_, read, 1usize));
             }
@@ -1005,25 +1206,31 @@ fn feed_impl_<P: TrMessageDecoder>(
                 return Err(syntax_error_(state_, read));
             }
             read += 1usize;
-            state_.colon_pending_ = false;
-            let total_before = state_.total_;
-            let outcome = match &state_.scratch_ {
-                ScratchValue::Str(text) => {
-                    parser_.on_event(TokenEvent::FieldKey(FieldKey::Name(text)))
+            state_.colon_pending_ = None;
+            match target {
+                ColonTarget::Field => {
+                    let total_before = state_.total_;
+                    let outcome = match &state_.scratch_ {
+                        ScratchValue::Str(text) => {
+                            parser_.on_event(TokenEvent::FieldKey(FieldKey::Name(text)))
+                        }
+                        _ => return Err(syntax_error_(state_, read)),
+                    };
+                    let action = match outcome {
+                        Ok(action) => action,
+                        Err(error) => {
+                            return Err(JsonMessageDecodeError::new(
+                                JsonMessageDecodeKind::Message(error),
+                                read,
+                                total_before + read,
+                            ));
+                        }
+                    };
+                    state_.action_ = Some(action);
                 }
-                _ => return Err(syntax_error_(state_, read)),
-            };
-            let action = match outcome {
-                Ok(action) => action,
-                Err(error) => {
-                    return Err(JsonMessageDecodeError::new(
-                        JsonMessageDecodeKind::Message(error),
-                        read,
-                        total_before + read,
-                    ));
-                }
-            };
-            state_.action_ = Some(action);
+                // map entry：冒号已消费，entry value 的动作在下一轮派发。
+                ColonTarget::MapEntry => {}
+            }
             continue;
         }
         // 5) 动作派发。
@@ -1098,6 +1305,93 @@ fn feed_impl_<P: TrMessageDecoder>(
                     comma_: CommaState::Start,
                 });
                 emit_(parser_, state_, TokenEvent::SeqBegin { count: None }, read)?;
+            }
+            DecodeAction::NeedMapBegin => {
+                // 自由 map：JSON 对象 `{`。父帧是序列（union payload）时先消费逗号。
+                if take_seq_comma_(state_, rx, &mut read)? {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                if skip_ws_(rx, &mut read) {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                if rx[read] != b'{' {
+                    return Err(syntax_error_(state_, read));
+                }
+                read += 1usize;
+                consume_element_(state_);
+                state_.stack_.push(ContainerFrame::Map {
+                    entries_: 0usize,
+                    comma_: CommaState::Start,
+                    pending_: false,
+                });
+                emit_(parser_, state_, TokenEvent::MapBegin { count: None }, read)?;
+            }
+            DecodeAction::NeedEntryOrEnd { key } => {
+                let comma = match state_.stack_.last_mut() {
+                    Some(ContainerFrame::Map {
+                        entries_,
+                        comma_,
+                        pending_,
+                    }) => {
+                        // 上一个 entry 的 value 已完成：推进计数与逗号状态。
+                        if *pending_ {
+                            *pending_ = false;
+                            *entries_ += 1usize;
+                            *comma_ = CommaState::AfterValue;
+                        }
+                        *comma_
+                    }
+                    _ => {
+                        return Err(message_error_(
+                            state_,
+                            TrMessageError::UnexpectedToken,
+                            read,
+                        ));
+                    }
+                };
+                if skip_ws_(rx, &mut read) {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                match comma {
+                    CommaState::Start => match rx[read] {
+                        b'}' => {
+                            read += 1usize;
+                            close_map_(parser_, state_, read)?;
+                        }
+                        b'"' => {
+                            if !map_key_supported_(key) {
+                                return Err(unsupported_map_key_error_(state_, read));
+                            }
+                            start_map_key_(state_, key);
+                        }
+                        _ => return Err(syntax_error_(state_, read)),
+                    },
+                    CommaState::AfterValue => match rx[read] {
+                        b'}' => {
+                            read += 1usize;
+                            close_map_(parser_, state_, read)?;
+                        }
+                        b',' => {
+                            read += 1usize;
+                            if let Some(ContainerFrame::Map { comma_, .. }) =
+                                state_.stack_.last_mut()
+                            {
+                                *comma_ = CommaState::AfterComma;
+                            }
+                        }
+                        _ => return Err(syntax_error_(state_, read)),
+                    },
+                    CommaState::AfterComma => match rx[read] {
+                        b'"' => {
+                            if !map_key_supported_(key) {
+                                return Err(unsupported_map_key_error_(state_, read));
+                            }
+                            start_map_key_(state_, key);
+                        }
+                        // 尾逗号 `{"a":1,}` 非法。
+                        _ => return Err(syntax_error_(state_, read)),
+                    },
+                }
             }
             DecodeAction::NeedVariantTag { .. } => {
                 if take_seq_comma_(state_, rx, &mut read)? {

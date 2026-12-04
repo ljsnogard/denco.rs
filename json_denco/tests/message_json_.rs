@@ -38,7 +38,7 @@ use abs_denco::{
 };
 use abs_str::String as AbsString;
 use json_denco::{
-    JsonDecodeKind, JsonEncodeError,
+    JsonDecodeKind, JsonEncodeError, JsonEncodeKind,
     message::{
         JsonDecodeState, JsonDecoder, JsonEncodeState, JsonEncoder, JsonFormatConfig,
         JsonMessageDecodeError, JsonMessageDecodeKind, JsonMessageDecoder, JsonMessageEncoder,
@@ -4148,4 +4148,1315 @@ fn vec_option_all_null_() {
     let async_decoded = decode_async_generic_output_(OptElemsParser::new_(), &wire, &config)
         .expect("全 null 异步解码不应失败");
     assert_eq!(async_decoded, sample);
+}
+/// `Map<u64, u64>` 解码 parser：交替读 key/value，验证 `NeedEntryOrEnd` 与
+/// `MapEnd` 的计数推进。
+#[derive(Debug)]
+struct MapU64U64Parser {
+    count_: Option<usize>,
+    key_: Option<u64>,
+    entries_: Vec<(u64, u64)>,
+    output_: Option<Vec<(u64, u64)>>,
+}
+
+impl MapU64U64Parser {
+    fn new_() -> Self {
+        MapU64U64Parser {
+            count_: None,
+            key_: None,
+            entries_: Vec::new(),
+            output_: None,
+        }
+    }
+}
+
+impl TrMessageDecoder for MapU64U64Parser {
+    type Output = Vec<(u64, u64)>;
+
+    const TAG_WIDTH: TagWidth = TagWidth::U16;
+
+    fn start(&self) -> DecodeAction {
+        DecodeAction::NeedMapBegin
+    }
+
+    fn on_event(&mut self, event: TokenEvent<'_>) -> Result<DecodeAction, TrMessageError> {
+        match event {
+            TokenEvent::MapBegin { count } => {
+                self.count_ = count;
+                Ok(DecodeAction::NeedEntryOrEnd {
+                    key: TokenKind::U64,
+                })
+            }
+            TokenEvent::Value {
+                kind: TokenKind::U64,
+                value: ValueRef::U64(value),
+            } => match self.key_.take() {
+                None => {
+                    self.key_ = Some(value);
+                    Ok(DecodeAction::NeedValue {
+                        kind: TokenKind::U64,
+                    })
+                }
+                Some(key) => {
+                    self.entries_.push((key, value));
+                    Ok(DecodeAction::NeedEntryOrEnd {
+                        key: TokenKind::U64,
+                    })
+                }
+            },
+            TokenEvent::MapEnd => {
+                if let Some(count) = self.count_
+                    && count != self.entries_.len()
+                {
+                    return Err(TrMessageError::CountMismatch);
+                }
+                self.output_ = Some(core::mem::take(&mut self.entries_));
+                Ok(DecodeAction::Done)
+            }
+            _ => Err(TrMessageError::UnexpectedToken),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn finish(mut self) -> Result<Self::Output, Self> {
+        match self.output_.take() {
+            Some(output) => Ok(output),
+            None => Err(self),
+        }
+    }
+}
+
+/// `Map<u64, u64>` 编码 generator：leaf value 用 `WriteEntry` 一次写出。
+struct MapU64U64Gen<'v> {
+    entries_: &'v [(u64, u64)],
+    index_: usize,
+    state_: MapGenState,
+}
+
+/// leaf entry map 的 generator 阶段。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MapGenState {
+    Begin,
+    Entry,
+    End,
+    Done,
+}
+
+impl<'v> MapU64U64Gen<'v> {
+    fn new_(entries: &'v [(u64, u64)]) -> Self {
+        MapU64U64Gen {
+            entries_: entries,
+            index_: 0usize,
+            state_: MapGenState::Begin,
+        }
+    }
+}
+
+impl<'v> TrMessageEncoder<'v> for MapU64U64Gen<'v> {
+    const TAG_WIDTH: TagWidth = TagWidth::U16;
+
+    fn next(&mut self) -> EncodeAction<'v> {
+        match self.state_ {
+            MapGenState::Begin => EncodeAction::WriteMapBegin {
+                count: self.entries_.len(),
+            },
+            MapGenState::Entry => {
+                let (key, value) = self.entries_[self.index_];
+                EncodeAction::WriteEntry {
+                    key_kind: TokenKind::U64,
+                    key: ValueRef::U64(key),
+                    value_kind: TokenKind::U64,
+                    value: ValueRef::U64(value),
+                }
+            }
+            MapGenState::End => EncodeAction::WriteMapEnd,
+            MapGenState::Done => EncodeAction::Done,
+        }
+    }
+
+    fn ack(&mut self, ack: EncodeAck) {
+        match (self.state_, ack) {
+            (MapGenState::Begin, EncodeAck::MapBegin) => {
+                self.state_ = if self.entries_.is_empty() {
+                    MapGenState::End
+                } else {
+                    MapGenState::Entry
+                };
+            }
+            (MapGenState::Entry, EncodeAck::Entry) => {
+                self.index_ += 1usize;
+                if self.index_ >= self.entries_.len() {
+                    self.state_ = MapGenState::End;
+                }
+            }
+            (MapGenState::End, EncodeAck::MapEnd) => self.state_ = MapGenState::Done,
+            _ => {}
+        }
+    }
+}
+
+/// `Map<String, u64>` 解码 parser：JSON/MP 的 key 都是字符串。
+#[derive(Debug)]
+struct MapStrU64Parser {
+    count_: Option<usize>,
+    key_: Option<AbsString<Global>>,
+    entries_: Vec<(AbsString<Global>, u64)>,
+    output_: Option<Vec<(AbsString<Global>, u64)>>,
+}
+
+impl MapStrU64Parser {
+    fn new_() -> Self {
+        MapStrU64Parser {
+            count_: None,
+            key_: None,
+            entries_: Vec::new(),
+            output_: None,
+        }
+    }
+}
+
+impl TrMessageDecoder for MapStrU64Parser {
+    type Output = Vec<(AbsString<Global>, u64)>;
+
+    const TAG_WIDTH: TagWidth = TagWidth::U16;
+
+    fn start(&self) -> DecodeAction {
+        DecodeAction::NeedMapBegin
+    }
+
+    fn on_event(&mut self, event: TokenEvent<'_>) -> Result<DecodeAction, TrMessageError> {
+        match event {
+            TokenEvent::MapBegin { count } => {
+                self.count_ = count;
+                Ok(DecodeAction::NeedEntryOrEnd {
+                    key: TokenKind::String,
+                })
+            }
+            TokenEvent::Value {
+                kind: TokenKind::String,
+                value: ValueRef::String(text),
+            } => {
+                self.key_ = Some(AbsString::from(text));
+                Ok(DecodeAction::NeedValue {
+                    kind: TokenKind::U64,
+                })
+            }
+            TokenEvent::Value {
+                kind: TokenKind::U64,
+                value: ValueRef::U64(value),
+            } => {
+                let key = self.key_.take().ok_or(TrMessageError::UnexpectedToken)?;
+                self.entries_.push((key, value));
+                Ok(DecodeAction::NeedEntryOrEnd {
+                    key: TokenKind::String,
+                })
+            }
+            TokenEvent::MapEnd => {
+                if let Some(count) = self.count_
+                    && count != self.entries_.len()
+                {
+                    return Err(TrMessageError::CountMismatch);
+                }
+                self.output_ = Some(core::mem::take(&mut self.entries_));
+                Ok(DecodeAction::Done)
+            }
+            _ => Err(TrMessageError::UnexpectedToken),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn finish(mut self) -> Result<Self::Output, Self> {
+        match self.output_.take() {
+            Some(output) => Ok(output),
+            None => Err(self),
+        }
+    }
+}
+
+/// `Map<String, u64>` 编码 generator。
+struct MapStrU64Gen<'v> {
+    entries_: &'v [(&'v str, u64)],
+    index_: usize,
+    state_: MapGenState,
+}
+
+impl<'v> MapStrU64Gen<'v> {
+    fn new_(entries: &'v [(&'v str, u64)]) -> Self {
+        MapStrU64Gen {
+            entries_: entries,
+            index_: 0usize,
+            state_: MapGenState::Begin,
+        }
+    }
+}
+
+impl<'v> TrMessageEncoder<'v> for MapStrU64Gen<'v> {
+    const TAG_WIDTH: TagWidth = TagWidth::U16;
+
+    fn next(&mut self) -> EncodeAction<'v> {
+        match self.state_ {
+            MapGenState::Begin => EncodeAction::WriteMapBegin {
+                count: self.entries_.len(),
+            },
+            MapGenState::Entry => {
+                let (key, value) = self.entries_[self.index_];
+                EncodeAction::WriteEntry {
+                    key_kind: TokenKind::String,
+                    key: ValueRef::String(key),
+                    value_kind: TokenKind::U64,
+                    value: ValueRef::U64(value),
+                }
+            }
+            MapGenState::End => EncodeAction::WriteMapEnd,
+            MapGenState::Done => EncodeAction::Done,
+        }
+    }
+
+    fn ack(&mut self, ack: EncodeAck) {
+        match (self.state_, ack) {
+            (MapGenState::Begin, EncodeAck::MapBegin) => {
+                self.state_ = if self.entries_.is_empty() {
+                    MapGenState::End
+                } else {
+                    MapGenState::Entry
+                };
+            }
+            (MapGenState::Entry, EncodeAck::Entry) => {
+                self.index_ += 1usize;
+                if self.index_ >= self.entries_.len() {
+                    self.state_ = MapGenState::End;
+                }
+            }
+            (MapGenState::End, EncodeAck::MapEnd) => self.state_ = MapGenState::Done,
+            _ => {}
+        }
+    }
+}
+
+/// `Map<u64, Vec<u64>>` 解码 parser：value 走容器（`WriteEntryBegin` +
+/// `WriteSeqBegin` + ... + `WriteSeqEnd` + `WriteEntryEnd` 的镜像）。
+#[derive(Debug)]
+struct MapU64VecParser {
+    phase_: MapU64VecPhase,
+    count_: Option<usize>,
+    map_count_: Option<usize>,
+    key_: Option<u64>,
+    bucket_: Vec<u64>,
+    entries_: Vec<(u64, Vec<u64>)>,
+    output_: Option<Vec<(u64, Vec<u64>)>>,
+}
+
+/// `Map<u64, Vec<u64>>` 解码阶段。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MapU64VecPhase {
+    Start,
+    Key,
+    SeqBegin,
+    Elem,
+    Done,
+}
+
+impl MapU64VecParser {
+    fn new_() -> Self {
+        MapU64VecParser {
+            phase_: MapU64VecPhase::Start,
+            count_: None,
+            map_count_: None,
+            key_: None,
+            bucket_: Vec::new(),
+            entries_: Vec::new(),
+            output_: None,
+        }
+    }
+}
+
+impl TrMessageDecoder for MapU64VecParser {
+    type Output = Vec<(u64, Vec<u64>)>;
+
+    const TAG_WIDTH: TagWidth = TagWidth::U16;
+
+    fn start(&self) -> DecodeAction {
+        DecodeAction::NeedMapBegin
+    }
+
+    fn on_event(&mut self, event: TokenEvent<'_>) -> Result<DecodeAction, TrMessageError> {
+        match (self.phase_, event) {
+            (MapU64VecPhase::Start, TokenEvent::MapBegin { count }) => {
+                self.map_count_ = count;
+                self.phase_ = MapU64VecPhase::Key;
+                Ok(DecodeAction::NeedEntryOrEnd {
+                    key: TokenKind::U64,
+                })
+            }
+            (
+                MapU64VecPhase::Key,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(key),
+                },
+            ) => {
+                self.key_ = Some(key);
+                self.phase_ = MapU64VecPhase::SeqBegin;
+                Ok(DecodeAction::NeedSeqBegin)
+            }
+            (MapU64VecPhase::SeqBegin, TokenEvent::SeqBegin { count }) => {
+                self.count_ = count;
+                self.bucket_ = Vec::new();
+                self.phase_ = MapU64VecPhase::Elem;
+                Ok(DecodeAction::NeedElemOrEnd {
+                    elem: ElemKind::Value(TokenKind::U64),
+                    allow_null: false,
+                })
+            }
+            (
+                MapU64VecPhase::Elem,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(value),
+                },
+            ) => {
+                self.bucket_.push(value);
+                Ok(DecodeAction::NeedElemOrEnd {
+                    elem: ElemKind::Value(TokenKind::U64),
+                    allow_null: false,
+                })
+            }
+            (MapU64VecPhase::Elem, TokenEvent::SeqEnd) => {
+                if let Some(count) = self.count_
+                    && count != self.bucket_.len()
+                {
+                    return Err(TrMessageError::CountMismatch);
+                }
+                let key = self.key_.take().ok_or(TrMessageError::UnexpectedToken)?;
+                let bucket = core::mem::take(&mut self.bucket_);
+                self.entries_.push((key, bucket));
+                self.phase_ = MapU64VecPhase::Key;
+                Ok(DecodeAction::NeedEntryOrEnd {
+                    key: TokenKind::U64,
+                })
+            }
+            (MapU64VecPhase::Key, TokenEvent::MapEnd) => {
+                if let Some(count) = self.map_count_
+                    && count != self.entries_.len()
+                {
+                    return Err(TrMessageError::CountMismatch);
+                }
+                self.output_ = Some(core::mem::take(&mut self.entries_));
+                self.phase_ = MapU64VecPhase::Done;
+                Ok(DecodeAction::Done)
+            }
+            _ => Err(TrMessageError::UnexpectedToken),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn finish(mut self) -> Result<Self::Output, Self> {
+        match self.output_.take() {
+            Some(output) => Ok(output),
+            None => Err(self),
+        }
+    }
+}
+
+/// `Map<u64, Vec<u64>>` 编码 generator（容器 value 走 Begin/End 组合）。
+struct MapU64VecGen<'v> {
+    entries_: &'v [(u64, Vec<u64>)],
+    outer_: usize,
+    inner_: usize,
+    state_: MapVecGenState,
+}
+
+/// `Map<u64, Vec<u64>>` generator 阶段。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MapVecGenState {
+    Begin,
+    EntryBegin,
+    SeqBegin,
+    Value,
+    SeqEnd,
+    EntryEnd,
+    End,
+    Done,
+}
+
+impl<'v> MapU64VecGen<'v> {
+    fn new_(entries: &'v [(u64, Vec<u64>)]) -> Self {
+        MapU64VecGen {
+            entries_: entries,
+            outer_: 0usize,
+            inner_: 0usize,
+            state_: MapVecGenState::Begin,
+        }
+    }
+}
+
+impl<'v> TrMessageEncoder<'v> for MapU64VecGen<'v> {
+    const TAG_WIDTH: TagWidth = TagWidth::U16;
+
+    fn next(&mut self) -> EncodeAction<'v> {
+        match self.state_ {
+            MapVecGenState::Begin => EncodeAction::WriteMapBegin {
+                count: self.entries_.len(),
+            },
+            MapVecGenState::EntryBegin => EncodeAction::WriteEntryBegin {
+                kind: TokenKind::U64,
+                value: ValueRef::U64(self.entries_[self.outer_].0),
+            },
+            MapVecGenState::SeqBegin => EncodeAction::WriteSeqBegin {
+                count: self.entries_[self.outer_].1.len(),
+            },
+            MapVecGenState::Value => EncodeAction::WriteValue {
+                kind: TokenKind::U64,
+                value: ValueRef::U64(self.entries_[self.outer_].1[self.inner_]),
+            },
+            MapVecGenState::SeqEnd => EncodeAction::WriteSeqEnd,
+            MapVecGenState::EntryEnd => EncodeAction::WriteEntryEnd,
+            MapVecGenState::End => EncodeAction::WriteMapEnd,
+            MapVecGenState::Done => EncodeAction::Done,
+        }
+    }
+
+    fn ack(&mut self, ack: EncodeAck) {
+        match (self.state_, ack) {
+            (MapVecGenState::Begin, EncodeAck::MapBegin) => {
+                self.state_ = if self.entries_.is_empty() {
+                    MapVecGenState::End
+                } else {
+                    MapVecGenState::EntryBegin
+                };
+            }
+            (MapVecGenState::EntryBegin, EncodeAck::EntryBegin) => {
+                self.state_ = MapVecGenState::SeqBegin;
+            }
+            (MapVecGenState::SeqBegin, EncodeAck::SeqBegin) => {
+                self.inner_ = 0usize;
+                self.state_ = if self.entries_[self.outer_].1.is_empty() {
+                    MapVecGenState::SeqEnd
+                } else {
+                    MapVecGenState::Value
+                };
+            }
+            (MapVecGenState::Value, EncodeAck::Value) => {
+                self.inner_ += 1usize;
+                if self.inner_ >= self.entries_[self.outer_].1.len() {
+                    self.state_ = MapVecGenState::SeqEnd;
+                }
+            }
+            (MapVecGenState::SeqEnd, EncodeAck::SeqEnd) => {
+                self.state_ = MapVecGenState::EntryEnd;
+            }
+            (MapVecGenState::EntryEnd, EncodeAck::EntryEnd) => {
+                self.outer_ += 1usize;
+                if self.outer_ >= self.entries_.len() {
+                    self.state_ = MapVecGenState::End;
+                } else {
+                    self.state_ = MapVecGenState::EntryBegin;
+                }
+            }
+            (MapVecGenState::End, EncodeAck::MapEnd) => self.state_ = MapVecGenState::Done,
+            _ => {}
+        }
+    }
+}
+
+/// 嵌套 map 的 entry 列表（`u64 -> Vec<(u64, u64)>`），别名避免复杂类型。
+type NestedEntries = Vec<(u64, Vec<(u64, u64)>)>;
+
+/// `Map<u64, Map<u64, u64>>` 解码 parser：value 是嵌套 map（`NeedMapBegin`
+/// 出现在 entry value 位置）。
+#[derive(Debug)]
+struct NestedMapParser {
+    phase_: NestedMapPhase,
+    outer_key_: Option<u64>,
+    inner_key_: Option<u64>,
+    inner_count_: Option<usize>,
+    inner_: Vec<(u64, u64)>,
+    entries_: NestedEntries,
+    output_: Option<NestedEntries>,
+}
+
+/// 嵌套 map 解码阶段。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NestedMapPhase {
+    Start,
+    OuterKey,
+    InnerBegin,
+    InnerEntries,
+    InnerValue,
+    Done,
+}
+
+impl NestedMapParser {
+    fn new_() -> Self {
+        NestedMapParser {
+            phase_: NestedMapPhase::Start,
+            outer_key_: None,
+            inner_key_: None,
+            inner_count_: None,
+            inner_: Vec::new(),
+            entries_: Vec::new(),
+            output_: None,
+        }
+    }
+}
+
+impl TrMessageDecoder for NestedMapParser {
+    type Output = NestedEntries;
+
+    const TAG_WIDTH: TagWidth = TagWidth::U16;
+
+    fn start(&self) -> DecodeAction {
+        DecodeAction::NeedMapBegin
+    }
+
+    fn on_event(&mut self, event: TokenEvent<'_>) -> Result<DecodeAction, TrMessageError> {
+        match (self.phase_, event) {
+            (NestedMapPhase::Start, TokenEvent::MapBegin { .. }) => {
+                self.phase_ = NestedMapPhase::OuterKey;
+                Ok(DecodeAction::NeedEntryOrEnd {
+                    key: TokenKind::U64,
+                })
+            }
+            (
+                NestedMapPhase::OuterKey,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(key),
+                },
+            ) => {
+                self.outer_key_ = Some(key);
+                self.phase_ = NestedMapPhase::InnerBegin;
+                Ok(DecodeAction::NeedMapBegin)
+            }
+            (NestedMapPhase::InnerBegin, TokenEvent::MapBegin { count }) => {
+                self.inner_count_ = count;
+                self.inner_ = Vec::new();
+                self.phase_ = NestedMapPhase::InnerEntries;
+                Ok(DecodeAction::NeedEntryOrEnd {
+                    key: TokenKind::U64,
+                })
+            }
+            (
+                NestedMapPhase::InnerEntries,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(key),
+                },
+            ) => {
+                self.inner_key_ = Some(key);
+                self.phase_ = NestedMapPhase::InnerValue;
+                Ok(DecodeAction::NeedValue {
+                    kind: TokenKind::U64,
+                })
+            }
+            (
+                NestedMapPhase::InnerValue,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(value),
+                },
+            ) => {
+                let key = self
+                    .inner_key_
+                    .take()
+                    .ok_or(TrMessageError::UnexpectedToken)?;
+                self.inner_.push((key, value));
+                self.phase_ = NestedMapPhase::InnerEntries;
+                Ok(DecodeAction::NeedEntryOrEnd {
+                    key: TokenKind::U64,
+                })
+            }
+            (NestedMapPhase::InnerEntries, TokenEvent::MapEnd) => {
+                if let Some(count) = self.inner_count_
+                    && count != self.inner_.len()
+                {
+                    return Err(TrMessageError::CountMismatch);
+                }
+                let key = self
+                    .outer_key_
+                    .take()
+                    .ok_or(TrMessageError::UnexpectedToken)?;
+                let inner = core::mem::take(&mut self.inner_);
+                self.entries_.push((key, inner));
+                self.phase_ = NestedMapPhase::OuterKey;
+                Ok(DecodeAction::NeedEntryOrEnd {
+                    key: TokenKind::U64,
+                })
+            }
+            (NestedMapPhase::OuterKey, TokenEvent::MapEnd) => {
+                self.output_ = Some(core::mem::take(&mut self.entries_));
+                self.phase_ = NestedMapPhase::Done;
+                Ok(DecodeAction::Done)
+            }
+            _ => Err(TrMessageError::UnexpectedToken),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn finish(mut self) -> Result<Self::Output, Self> {
+        match self.output_.take() {
+            Some(output) => Ok(output),
+            None => Err(self),
+        }
+    }
+}
+
+/// `Map<u64, Map<u64, u64>>` 编码 generator（嵌套 map value）。
+struct NestedMapGen<'v> {
+    entries_: &'v [(u64, Vec<(u64, u64)>)],
+    outer_: usize,
+    inner_: usize,
+    state_: NestedGenState,
+}
+
+/// 嵌套 map generator 阶段。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NestedGenState {
+    Begin,
+    EntryBegin,
+    InnerBegin,
+    InnerEntry,
+    InnerEnd,
+    EntryEnd,
+    End,
+    Done,
+}
+
+impl<'v> NestedMapGen<'v> {
+    fn new_(entries: &'v [(u64, Vec<(u64, u64)>)]) -> Self {
+        NestedMapGen {
+            entries_: entries,
+            outer_: 0usize,
+            inner_: 0usize,
+            state_: NestedGenState::Begin,
+        }
+    }
+}
+
+impl<'v> TrMessageEncoder<'v> for NestedMapGen<'v> {
+    const TAG_WIDTH: TagWidth = TagWidth::U16;
+
+    fn next(&mut self) -> EncodeAction<'v> {
+        match self.state_ {
+            NestedGenState::Begin => EncodeAction::WriteMapBegin {
+                count: self.entries_.len(),
+            },
+            NestedGenState::EntryBegin => EncodeAction::WriteEntryBegin {
+                kind: TokenKind::U64,
+                value: ValueRef::U64(self.entries_[self.outer_].0),
+            },
+            NestedGenState::InnerBegin => EncodeAction::WriteMapBegin {
+                count: self.entries_[self.outer_].1.len(),
+            },
+            NestedGenState::InnerEntry => {
+                let (key, value) = self.entries_[self.outer_].1[self.inner_];
+                EncodeAction::WriteEntry {
+                    key_kind: TokenKind::U64,
+                    key: ValueRef::U64(key),
+                    value_kind: TokenKind::U64,
+                    value: ValueRef::U64(value),
+                }
+            }
+            NestedGenState::InnerEnd => EncodeAction::WriteMapEnd,
+            NestedGenState::EntryEnd => EncodeAction::WriteEntryEnd,
+            NestedGenState::End => EncodeAction::WriteMapEnd,
+            NestedGenState::Done => EncodeAction::Done,
+        }
+    }
+
+    fn ack(&mut self, ack: EncodeAck) {
+        match (self.state_, ack) {
+            (NestedGenState::Begin, EncodeAck::MapBegin) => {
+                self.state_ = if self.entries_.is_empty() {
+                    NestedGenState::End
+                } else {
+                    NestedGenState::EntryBegin
+                };
+            }
+            (NestedGenState::EntryBegin, EncodeAck::EntryBegin) => {
+                self.state_ = NestedGenState::InnerBegin;
+            }
+            (NestedGenState::InnerBegin, EncodeAck::MapBegin) => {
+                self.inner_ = 0usize;
+                self.state_ = if self.entries_[self.outer_].1.is_empty() {
+                    NestedGenState::InnerEnd
+                } else {
+                    NestedGenState::InnerEntry
+                };
+            }
+            (NestedGenState::InnerEntry, EncodeAck::Entry) => {
+                self.inner_ += 1usize;
+                if self.inner_ >= self.entries_[self.outer_].1.len() {
+                    self.state_ = NestedGenState::InnerEnd;
+                }
+            }
+            (NestedGenState::InnerEnd, EncodeAck::MapEnd) => {
+                self.state_ = NestedGenState::EntryEnd;
+            }
+            (NestedGenState::EntryEnd, EncodeAck::EntryEnd) => {
+                self.outer_ += 1usize;
+                if self.outer_ >= self.entries_.len() {
+                    self.state_ = NestedGenState::End;
+                } else {
+                    self.state_ = NestedGenState::EntryBegin;
+                }
+            }
+            (NestedGenState::End, EncodeAck::MapEnd) => self.state_ = NestedGenState::Done,
+            _ => {}
+        }
+    }
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 自由 map：NeedMapBegin / NeedEntryOrEnd / MapBegin / MapEnd / WriteMap* / WriteEntry*
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 任意 `ValueRef` 整数变体 → `i128`（测试断言用；非整数返回 `None`）。
+fn integer_value_(value: ValueRef<'_>) -> Option<i128> {
+    match value {
+        ValueRef::U8(value) => Some(i128::from(value)),
+        ValueRef::U16(value) => Some(i128::from(value)),
+        ValueRef::U32(value) => Some(i128::from(value)),
+        ValueRef::U64(value) => Some(i128::from(value)),
+        ValueRef::U128(value) => i128::try_from(value).ok(),
+        ValueRef::I8(value) => Some(i128::from(value)),
+        ValueRef::I16(value) => Some(i128::from(value)),
+        ValueRef::I32(value) => Some(i128::from(value)),
+        ValueRef::I64(value) => Some(i128::from(value)),
+        ValueRef::I128(value) => Some(value),
+        _ => None,
+    }
+}
+
+/// 指定 key kind 的 `Map<K, u64>` 解码 parser（key 统一折成 `i128` 便于断言）。
+#[derive(Debug)]
+struct IntegerKeyParser {
+    kind_: TokenKind,
+    count_: Option<usize>,
+    key_: Option<i128>,
+    entries_: Vec<(i128, u64)>,
+    output_: Option<Vec<(i128, u64)>>,
+}
+
+impl IntegerKeyParser {
+    fn new_(kind: TokenKind) -> Self {
+        IntegerKeyParser {
+            kind_: kind,
+            count_: None,
+            key_: None,
+            entries_: Vec::new(),
+            output_: None,
+        }
+    }
+}
+
+impl TrMessageDecoder for IntegerKeyParser {
+    type Output = Vec<(i128, u64)>;
+
+    const TAG_WIDTH: TagWidth = TagWidth::U16;
+
+    fn start(&self) -> DecodeAction {
+        DecodeAction::NeedMapBegin
+    }
+
+    fn on_event(&mut self, event: TokenEvent<'_>) -> Result<DecodeAction, TrMessageError> {
+        match event {
+            TokenEvent::MapBegin { count } => {
+                self.count_ = count;
+                Ok(DecodeAction::NeedEntryOrEnd { key: self.kind_ })
+            }
+            TokenEvent::Value { kind, value } if kind == self.kind_ => {
+                let parsed = integer_value_(value).ok_or(TrMessageError::WrongType)?;
+                self.key_ = Some(parsed);
+                Ok(DecodeAction::NeedValue {
+                    kind: TokenKind::U64,
+                })
+            }
+            TokenEvent::Value {
+                kind: TokenKind::U64,
+                value: ValueRef::U64(value),
+            } => {
+                let key = self.key_.take().ok_or(TrMessageError::UnexpectedToken)?;
+                self.entries_.push((key, value));
+                Ok(DecodeAction::NeedEntryOrEnd { key: self.kind_ })
+            }
+            TokenEvent::MapEnd => {
+                if let Some(count) = self.count_
+                    && count != self.entries_.len()
+                {
+                    return Err(TrMessageError::CountMismatch);
+                }
+                self.output_ = Some(core::mem::take(&mut self.entries_));
+                Ok(DecodeAction::Done)
+            }
+            _ => Err(TrMessageError::UnexpectedToken),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn finish(mut self) -> Result<Self::Output, Self> {
+        match self.output_.take() {
+            Some(output) => Ok(output),
+            None => Err(self),
+        }
+    }
+}
+
+/// 只写一个 entry 的 generator（key kind / key / value 由测试指定）。
+struct SingleEntryGen<'v> {
+    key_kind_: TokenKind,
+    key_: ValueRef<'v>,
+    value_: ValueRef<'v>,
+    state_: SingleEntryState,
+}
+
+/// 单 entry generator 阶段。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SingleEntryState {
+    Begin,
+    Entry,
+    End,
+    Done,
+}
+
+impl<'v> SingleEntryGen<'v> {
+    fn new_(key_kind: TokenKind, key: ValueRef<'v>, value: ValueRef<'v>) -> Self {
+        SingleEntryGen {
+            key_kind_: key_kind,
+            key_: key,
+            value_: value,
+            state_: SingleEntryState::Begin,
+        }
+    }
+}
+
+impl<'v> TrMessageEncoder<'v> for SingleEntryGen<'v> {
+    const TAG_WIDTH: TagWidth = TagWidth::U16;
+
+    fn next(&mut self) -> EncodeAction<'v> {
+        match self.state_ {
+            SingleEntryState::Begin => EncodeAction::WriteMapBegin { count: 1usize },
+            SingleEntryState::Entry => EncodeAction::WriteEntry {
+                key_kind: self.key_kind_,
+                key: self.key_,
+                value_kind: TokenKind::U64,
+                value: self.value_,
+            },
+            SingleEntryState::End => EncodeAction::WriteMapEnd,
+            SingleEntryState::Done => EncodeAction::Done,
+        }
+    }
+
+    fn ack(&mut self, ack: EncodeAck) {
+        match (self.state_, ack) {
+            (SingleEntryState::Begin, EncodeAck::MapBegin) => {
+                self.state_ = SingleEntryState::Entry;
+            }
+            (SingleEntryState::Entry, EncodeAck::Entry) => {
+                self.state_ = SingleEntryState::End;
+            }
+            (SingleEntryState::End, EncodeAck::MapEnd) => {
+                self.state_ = SingleEntryState::Done;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 只请求一个「不支持的 key kind」的 parser（错误路径测试用）。
+struct UnsupportedKeyParser;
+
+impl TrMessageDecoder for UnsupportedKeyParser {
+    type Output = ();
+
+    const TAG_WIDTH: TagWidth = TagWidth::U16;
+
+    fn start(&self) -> DecodeAction {
+        DecodeAction::NeedMapBegin
+    }
+
+    fn on_event(&mut self, event: TokenEvent<'_>) -> Result<DecodeAction, TrMessageError> {
+        match event {
+            TokenEvent::MapBegin { .. } => Ok(DecodeAction::NeedEntryOrEnd {
+                key: TokenKind::Bool,
+            }),
+            _ => Err(TrMessageError::UnexpectedToken),
+        }
+    }
+
+    fn finish(self) -> Result<(), Self> {
+        Ok(())
+    }
+}
+
+/// 验证 `Map<u64, u64>` 的 1 字节窗口往返与精确 JSON 文本。
+/// Verify one-byte-window round-trip and exact JSON text for `Map<u64, u64>`.
+///
+/// - 目标 / Goal：leaf entry 用 `WriteEntry` 一次写出 `"key":value`；整数 key
+///   以十进制文本写进 JSON 字符串；解码按 `NeedMapBegin` → `NeedEntryOrEnd`
+///   推进并把字符串 key 解析回 `u64`。
+///   / Leaf entries are written by `WriteEntry` as `"key":value`; integer keys
+///   become decimal text inside JSON strings; decoding advances through
+///   `NeedMapBegin` → `NeedEntryOrEnd` and parses the string keys back to `u64`.
+/// - 手段 / Method：两个 entry（含多字节 key/value）同步编码并与手写 JSON
+///   比较，再用 1 字节输入窗口解码。
+///   / Encode two entries (multi-digit key/value), compare with hand-written
+///   JSON, then decode through a one-byte input window.
+/// - 判定 / Criteria：文本等于 `{"1":2,"300":400}`；解码结果与输入相等。
+///   / The text equals `{"1":2,"300":400}` and decoding yields the input.
+#[test]
+fn map_u64_u64_roundtrip_and_wire_() {
+    let entries: Vec<(u64, u64)> = vec![(1u64, 2u64), (300u64, 400u64)];
+    let config = compact_config_();
+    let mut generator = MapU64U64Gen::new_(&entries);
+    let bytes = encode_sync_generic_(&mut generator, &config).expect("map 编码不应失败");
+    assert_eq!(bytes, br#"{"1":2,"300":400}"#.to_vec());
+    let decoded: Vec<(u64, u64)> =
+        decode_sync_generic_(MapU64U64Parser::new_(), &bytes, &config).expect("map 解码不应失败");
+    assert_eq!(decoded, entries);
+}
+
+/// 验证 `Map<String, u64>` 的往返与 key 转义。
+/// Verify `Map<String, u64>` round-trip and key escaping.
+///
+/// - 目标 / Goal：String key 以 JSON 字符串（含转义）写出，解码按
+///   `NeedEntryOrEnd{key: String}` 借用并拷贝 key。
+///   / String keys are written as JSON strings (with escaping) and decoded via
+///   `NeedEntryOrEnd{key: String}`.
+/// - 手段 / Method：两个 entry（第二个 key 含 `"`）同步编码、手写 JSON 比较、
+///   1 字节窗口解码。
+///   / Encode two entries (the second key contains `"`), compare with
+///   hand-written JSON and decode through a one-byte window.
+/// - 判定 / Criteria：文本等于 `{"a":1,"b\"c":2}`；解码结果与输入相等。
+///   / The text equals `{"a":1,"b\"c":2}` and decoding yields the input.
+#[test]
+fn map_str_u64_roundtrip_and_wire_() {
+    let entries: Vec<(&str, u64)> = vec![("a", 1u64), ("b\"c", 2u64)];
+    let config = compact_config_();
+    let mut generator = MapStrU64Gen::new_(&entries);
+    let bytes = encode_sync_generic_(&mut generator, &config).expect("map 编码不应失败");
+    assert_eq!(bytes, br#"{"a":1,"b\"c":2}"#.to_vec());
+    let decoded: Vec<(AbsString<Global>, u64)> =
+        decode_sync_generic_(MapStrU64Parser::new_(), &bytes, &config).expect("map 解码不应失败");
+    let expected: Vec<(AbsString<Global>, u64)> = vec![
+        (AbsString::from("a"), 1u64),
+        (AbsString::from("b\"c"), 2u64),
+    ];
+    assert_eq!(decoded, expected);
+}
+
+/// 验证 `Map<u64, Vec<u64>>`（容器 value）的往返与 JSON 文本。
+/// Verify `Map<u64, Vec<u64>>` round-trip and JSON text (container values).
+///
+/// - 目标 / Goal：容器 value 用 `WriteEntryBegin` + `WriteSeqBegin` +
+///   `WriteValue` + `WriteSeqEnd` + `WriteEntryEnd` 写出，逗号/冒号由产品机
+///   状态处理；解码在 key 事件后走 `NeedSeqBegin`。
+///   / Container values use `WriteEntryBegin` + `WriteSeqBegin` + `WriteValue` +
+///   `WriteSeqEnd` + `WriteEntryEnd`; commas/colons are handled by the product
+///   machine state and decoding goes through `NeedSeqBegin` after the key.
+/// - 手段 / Method：一个 2 元素 seq 与一个空 seq 的 entry 同步编码/解码。
+///   / Encode and decode entries with a 2-element seq and an empty seq.
+/// - 判定 / Criteria：文本等于 `{"1":[2,300],"4":[]}`；解码结果与输入相等。
+///   / The text equals `{"1":[2,300],"4":[]}` and decoding yields the input.
+#[test]
+fn map_u64_vec_roundtrip_and_wire_() {
+    let entries: Vec<(u64, Vec<u64>)> = vec![(1u64, vec![2u64, 300u64]), (4u64, Vec::new())];
+    let config = compact_config_();
+    let mut generator = MapU64VecGen::new_(&entries);
+    let bytes = encode_sync_generic_(&mut generator, &config).expect("map 编码不应失败");
+    assert_eq!(bytes, br#"{"1":[2,300],"4":[]}"#.to_vec());
+    let decoded: Vec<(u64, Vec<u64>)> =
+        decode_sync_generic_(MapU64VecParser::new_(), &bytes, &config).expect("map 解码不应失败");
+    assert_eq!(decoded, entries);
+}
+
+/// 验证嵌套 map value 的往返与 JSON 文本。
+/// Verify nested-map values round-trip and JSON text.
+///
+/// - 目标 / Goal：entry value 是另一个自由 map 时 `NeedMapBegin` 在 entry
+///   value 位置工作，内层 `}` 后回到外层 `NeedEntryOrEnd`。
+///   / When an entry value is another free map, `NeedMapBegin` works at the
+///   entry-value position and returns to the outer `NeedEntryOrEnd` after the
+///   inner `}`.
+/// - 手段 / Method：一个含 1 个内层 entry 的 value 与一个空内层 map 的 value
+///   同步编码/解码。
+///   / Encode and decode a value with one inner entry and a value with an empty
+///   inner map.
+/// - 判定 / Criteria：文本等于 `{"1":{"2":3},"4":{}}`；解码结果与输入相等。
+///   / The text equals `{"1":{"2":3},"4":{}}` and decoding yields the input.
+#[test]
+fn map_nested_value_roundtrip_and_wire_() {
+    let entries: Vec<(u64, Vec<(u64, u64)>)> = vec![(1u64, vec![(2u64, 3u64)]), (4u64, Vec::new())];
+    let config = compact_config_();
+    let mut generator = NestedMapGen::new_(&entries);
+    let bytes = encode_sync_generic_(&mut generator, &config).expect("map 编码不应失败");
+    assert_eq!(bytes, br#"{"1":{"2":3},"4":{}}"#.to_vec());
+    let decoded: Vec<(u64, Vec<(u64, u64)>)> =
+        decode_sync_generic_(NestedMapParser::new_(), &bytes, &config).expect("map 解码不应失败");
+    assert_eq!(decoded, entries);
+}
+
+/// 验证空 map 的编码与解码。
+/// Verify encoding and decoding of an empty map.
+///
+/// - 目标 / Goal：空 map 编码为 `{}`；解码 `MapBegin{count:None}` 后 peek `}` 即
+///   发 `MapEnd`，不读任何 key。
+///   / An empty map encodes as `{}`; after `MapBegin{count:None}` the decoder
+///   peeks `}` and emits `MapEnd` without reading any key.
+/// - 手段 / Method：用空 entry 列表编码/解码。
+///   / Encode and decode with an empty entry list.
+/// - 判定 / Criteria：文本为 `{}`；解码结果为空 `Vec`。
+///   / The text is `{}` and the decoded output is an empty `Vec`.
+#[test]
+fn map_empty_roundtrip_() {
+    let entries: Vec<(u64, u64)> = Vec::new();
+    let config = compact_config_();
+    let mut generator = MapU64U64Gen::new_(&entries);
+    let bytes = encode_sync_generic_(&mut generator, &config).expect("空 map 编码不应失败");
+    assert_eq!(bytes, b"{}".to_vec());
+    let decoded: Vec<(u64, u64)> = decode_sync_generic_(MapU64U64Parser::new_(), &bytes, &config)
+        .expect("空 map 解码不应失败");
+    assert!(decoded.is_empty());
+}
+
+/// 验证整数 key 的十进制格式化（含 `u128::MAX` / `i128::MIN`）。
+/// Verify decimal formatting of integer keys (including `u128::MAX` / `i128::MIN`).
+///
+/// - 目标 / Goal：整数 key 按十进制写进 JSON 字符串；无符号不写正号、有符号
+///   负数带 `-`，且 128 位极值也正确。
+///   / Integer keys become decimal JSON strings; unsigned keys have no `+` sign,
+///   signed negatives keep `-`, and 128-bit extremes are rendered correctly.
+/// - 手段 / Method：用单 entry generator 分别写 U8=200、I32=-5、
+///   U128=u128::MAX、I128=i128::MIN 的 map。
+///   / Use a single-entry generator to write maps keyed by U8=200, I32=-5,
+///   U128=u128::MAX and I128=i128::MIN.
+/// - 判定 / Criteria：文本分别为 `{"200":7}`、`{"-5":7}`、
+///   `{"340282366920938463463374607431768211455":7}`、
+///   `{"-170141183460469231731687303715884105728":7}`。
+///   / The texts are the four expected strings.
+#[test]
+fn map_integer_key_format_() {
+    let config = compact_config_();
+    let cases: Vec<(TokenKind, ValueRef<'static>, &str)> = vec![
+        (TokenKind::U8, ValueRef::U8(200u8), r#"{"200":7}"#),
+        (TokenKind::I32, ValueRef::I32(-5i32), r#"{"-5":7}"#),
+        (
+            TokenKind::U128,
+            ValueRef::U128(u128::MAX),
+            r#"{"340282366920938463463374607431768211455":7}"#,
+        ),
+        (
+            TokenKind::I128,
+            ValueRef::I128(i128::MIN),
+            r#"{"-170141183460469231731687303715884105728":7}"#,
+        ),
+    ];
+    for (kind, key, expected) in cases {
+        let mut generator = SingleEntryGen::new_(kind, key, ValueRef::U64(7u64));
+        let bytes = encode_sync_generic_(&mut generator, &config).expect("整数 key 编码不应失败");
+        assert_eq!(bytes, expected.as_bytes().to_vec(), "kind = {kind:?}");
+    }
+}
+
+/// 验证 JSON 整数 key 的十进制解析（含负数）。
+/// Verify decimal parsing of JSON integer keys (including negatives).
+///
+/// - 目标 / Goal：对象 key 字符串按 K 类型解析成对应整数：`{"200":7}` 对
+///   `u8` key 得到 200，`{"-5":7}` 对 `i32` key 得到 -5。
+///   / Object key strings parse into the K integer type: `{"200":7}` gives 200
+///   for a `u8` key and `{"-5":7}` gives -5 for an `i32` key.
+/// - 手段 / Method：用按 kind 参数化的 parser 分别解码两段 JSON。
+///   / Decode both JSON texts with a kind-parameterized parser.
+/// - 判定 / Criteria：解码结果分别为 `[(200, 7)]` 与 `[(-5, 7)]`。
+///   / The decoded outputs are `[(200, 7)]` and `[(-5, 7)]`.
+#[test]
+fn map_integer_key_decode_() {
+    let config = compact_config_();
+    let decoded: Vec<(i128, u64)> = decode_sync_generic_(
+        IntegerKeyParser::new_(TokenKind::U8),
+        br#"{"200":7}"#,
+        &config,
+    )
+    .expect("u8 key 解码不应失败");
+    assert_eq!(decoded, vec![(200i128, 7u64)]);
+    let decoded: Vec<(i128, u64)> = decode_sync_generic_(
+        IntegerKeyParser::new_(TokenKind::I32),
+        br#"{"-5":7}"#,
+        &config,
+    )
+    .expect("i32 key 解码不应失败");
+    assert_eq!(decoded, vec![(-5i128, 7u64)]);
+}
+
+/// 验证整数 key 的范围 / 语法 / 溢出错误。
+/// Verify range / syntax / overflow errors for integer keys.
+///
+/// - 目标 / Goal：key 文本装不进目标类型报 `OutOfRange`；非数字文本报
+///   `InvalidSyntax`；文本超出 `u128` 载体报 `NumberOverflow`。
+///   / A key text that does not fit the target type yields `OutOfRange`; a
+///   non-digit text yields `InvalidSyntax`; a text beyond the `u128` carrier
+///   yields `NumberOverflow`.
+/// - 手段 / Method：分别用 u8 key 解码 `{"300":1}` / `{"abc":1}`，用 u128 key
+///   解码 40 位数字 key。
+///   / Decode `{"300":1}` / `{"abc":1}` with a u8 key and a 40-digit key with a
+///   u128 key.
+/// - 判定 / Criteria：错误种类依次为 `Token(OutOfRange)`、`Token(InvalidSyntax)`、
+///   `Token(NumberOverflow)`，且错误定位在 key 字符串结束处（`sum()` 分别为
+///   6、6、43）。
+///   / The kinds are `Token(OutOfRange)`, `Token(InvalidSyntax)` and
+///   `Token(NumberOverflow)`, positioned at the end of the key string (`sum()`
+///   is 6, 6 and 43).
+#[test]
+fn map_key_range_and_syntax_errors_() {
+    let config = compact_config_();
+    let cases: Vec<(TokenKind, &[u8], JsonDecodeKind, usize)> = vec![
+        (
+            TokenKind::U8,
+            br#"{"300":1}"#,
+            JsonDecodeKind::OutOfRange,
+            6usize,
+        ),
+        (
+            TokenKind::U8,
+            br#"{"abc":1}"#,
+            JsonDecodeKind::InvalidSyntax,
+            6usize,
+        ),
+        (
+            TokenKind::U128,
+            b"{\"1111111111111111111111111111111111111111\":1}",
+            JsonDecodeKind::NumberOverflow,
+            43usize,
+        ),
+    ];
+    for (kind, bytes, expected_kind, expected_sum) in cases {
+        match decode_sync_generic_(IntegerKeyParser::new_(kind), bytes, &config) {
+            Err(DecodeFailure::Machine(error)) => {
+                assert_eq!(
+                    error.kind(),
+                    JsonMessageDecodeKind::Token(expected_kind),
+                    "kind = {kind:?}"
+                );
+                assert_eq!(error.sum(), expected_sum, "kind = {kind:?}");
+            }
+            other => panic!("应报 {expected_kind:?}，实际：{other:?}"),
+        }
+    }
+}
+
+/// 验证不支持 key kind 的解码错误。
+/// Verify the decode error for an unsupported key kind.
+///
+/// - 目标 / Goal：parser 请求 bool key 时，token 层在对象首个 key 位置报
+///   `UnsupportedMapKey`（尚未读字符串）。
+///   / When the parser requests a bool key, the token layer reports
+///   `UnsupportedMapKey` at the first key position (before reading the string).
+/// - 手段 / Method：用只请求 bool key 的 parser 解码 `{"1":2}`。
+///   / Decode `{"1":2}` with a parser that requests a bool key.
+/// - 判定 / Criteria：错误种类为 `JsonMessageDecodeKind::UnsupportedMapKey`，
+///   `sum() == 1`（错误定位在 `{` 之后）。
+///   / The kind is `JsonMessageDecodeKind::UnsupportedMapKey` with `sum() == 1`
+///   (positioned right after `{`).
+#[test]
+fn error_unsupported_map_key_decode_() {
+    let config = compact_config_();
+    match decode_sync_generic_(UnsupportedKeyParser, br#"{"1":2}"#, &config) {
+        Err(DecodeFailure::Machine(error)) => {
+            assert_eq!(error.kind(), JsonMessageDecodeKind::UnsupportedMapKey);
+            assert_eq!(error.sum(), 1usize);
+        }
+        other => panic!("应报 UnsupportedMapKey，实际：{other:?}"),
+    }
+}
+
+/// 验证不支持 key kind 的编码错误。
+/// Verify the encode error for an unsupported key kind.
+///
+/// - 目标 / Goal：generator 用 `WriteEntry{key_kind: Bool, ...}` 写 bool key 时，
+///   产品机在写出 key 之前报 `JsonEncodeKind::UnsupportedMapKey`。
+///   / When a generator writes a bool key via `WriteEntry{key_kind: Bool, ...}`,
+///   the product machine reports `JsonEncodeKind::UnsupportedMapKey` before
+///   writing the key.
+/// - 手段 / Method：用单 entry generator 写 bool key。
+///   / Write a bool key with the single-entry generator.
+/// - 判定 / Criteria：错误种类为 `JsonEncodeKind::UnsupportedMapKey`，且
+///   `written() == 1`（`{` 已写出）。
+///   / The kind is `JsonEncodeKind::UnsupportedMapKey` with `written() == 1`
+///   (the `{` was already written).
+#[test]
+fn error_unsupported_map_key_encode_() {
+    let config = compact_config_();
+    let mut generator =
+        SingleEntryGen::new_(TokenKind::Bool, ValueRef::Bool(true), ValueRef::U64(7u64));
+    match encode_sync_generic_(&mut generator, &config) {
+        Err(error) => {
+            assert_eq!(error.kind(), JsonEncodeKind::UnsupportedMapKey);
+            assert_eq!(error.written(), 1usize);
+        }
+        Ok(bytes) => panic!("应报 UnsupportedMapKey，实际写出：{bytes:?}"),
+    }
+}
+
+/// 验证自由 map 的语法错误（缺冒号 / 尾逗号）。
+/// Verify free-map syntax errors (missing colon / trailing comma).
+///
+/// - 目标 / Goal：`{"1" 2}` 缺冒号、`{"1":2,}` 尾逗号都报 JSON 语法错误。
+///   / `{"1" 2}` (missing colon) and `{"1":2,}` (trailing comma) both yield JSON
+///   syntax errors.
+/// - 手段 / Method：用 `Map<u64, u64>` parser 解码这两段文本。
+///   / Decode both texts with the `Map<u64, u64>` parser.
+/// - 判定 / Criteria：错误种类为 `Token(InvalidSyntax)`。
+///   / The kind is `Token(InvalidSyntax)`.
+#[test]
+fn error_map_syntax_() {
+    let config = compact_config_();
+    let cases: [&[u8]; 2usize] = [br#"{"1" 2}"#, br#"{"1":2,}"#];
+    for bytes in cases {
+        match decode_sync_generic_(MapU64U64Parser::new_(), bytes, &config) {
+            Err(DecodeFailure::Machine(error)) => {
+                assert_eq!(
+                    error.kind(),
+                    JsonMessageDecodeKind::Token(JsonDecodeKind::InvalidSyntax)
+                );
+            }
+            other => panic!("应报 InvalidSyntax，实际：{other:?}"),
+        }
+    }
+}
+
+/// 验证自由 map 的真实异步编解码与同步一致。
+/// Verify real async free-map encode/decode matches the sync path.
+///
+/// - 目标 / Goal：同一产品机在 `abs_buff` 异步设备（1 字节 demand）下产出与
+///   同步一致的 JSON 文本和输出。
+///   / The same product machine produces identical JSON text and output on
+///   `abs_buff` devices with a one-byte demand.
+/// - 手段 / Method：先取同步编码字节，再用异步 generator 编码、异步 parser
+///   解码。
+///   / Take the sync bytes, then run async encode and async decode.
+/// - 判定 / Criteria：异步编码文本 == 同步文本；异步解码输出 == 同步输出。
+///   / Async encode text equals sync text and async decode output equals sync
+///   output.
+#[test]
+fn async_map_matches_sync_() {
+    let entries: Vec<(u64, u64)> = vec![(1u64, 2u64), (300u64, 400u64)];
+    let config = compact_config_();
+    let mut sync_generator = MapU64U64Gen::new_(&entries);
+    let sync_bytes =
+        encode_sync_generic_(&mut sync_generator, &config).expect("同步 map 编码不应失败");
+    let mut async_generator = MapU64U64Gen::new_(&entries);
+    let async_bytes =
+        encode_async_generic_bytes_(&mut async_generator, &config).expect("异步 map 编码不应失败");
+    assert_eq!(async_bytes, sync_bytes);
+    let mut parser = MapU64U64Parser::new_();
+    let mut reader = SliceBuffRead::new(&async_bytes);
+    block_on_(decode_async_generic_(
+        &mut parser,
+        &config,
+        &mut reader,
+        NonCancellableToken::new(),
+    ))
+    .expect("异步 map 解码不应失败");
+    let decoded = parser.finish().expect("异步 map 协议应完成");
+    assert_eq!(decoded, entries);
 }
