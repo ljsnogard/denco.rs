@@ -3291,3 +3291,749 @@ fn user_entry_encode_matches_raw_() {
         encode_async_wrapper_::<Message, _>(&mut encoder).expect("wrapper 异步编码不应失败");
     assert_eq!(wrapper_async, raw_async);
 }
+
+// == 容器型 Option 的析取语义（NeedStructBeginOrNull / NeedSeqBeginOrNull） =====
+
+/// 与现有 `Message` 分开的容器 Option 样本。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ContainerInner {
+    code_: u64,
+    label_: AbsString<Global>,
+}
+
+/// 带容器型 Option 字段的样本。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ContainerMsg {
+    id_: u64,
+    inner_: Option<ContainerInner>,
+    nums_: Option<Vec<u64>>,
+}
+
+/// `ContainerInner` 的解码状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContainerInnerDecodeState {
+    Start,
+    Fields,
+    CodeValue,
+    LabelValue,
+    Done,
+}
+
+/// `ContainerInner` 的 parser。
+#[derive(Debug)]
+struct ContainerInnerParser {
+    state_: ContainerInnerDecodeState,
+    code_: Option<u64>,
+    label_: Option<AbsString<Global>>,
+    output_: Option<ContainerInner>,
+}
+
+impl ContainerInnerParser {
+    fn new_() -> Self {
+        ContainerInnerParser {
+            state_: ContainerInnerDecodeState::Start,
+            code_: None,
+            label_: None,
+            output_: None,
+        }
+    }
+}
+
+impl TrMessageDecoder for ContainerInnerParser {
+    type Output = ContainerInner;
+
+    const TAG_WIDTH: TagWidth = MESSAGE_TAG_WIDTH;
+
+    fn start(&self) -> DecodeAction {
+        DecodeAction::NeedStructBegin {
+            key_width: Self::TAG_WIDTH,
+        }
+    }
+
+    fn on_event(&mut self, event: TokenEvent<'_>) -> Result<DecodeAction, TrMessageError> {
+        match (self.state_, event) {
+            (ContainerInnerDecodeState::Start, TokenEvent::StructBegin { .. }) => {
+                self.state_ = ContainerInnerDecodeState::Fields;
+                Ok(DecodeAction::NeedFieldOrEnd)
+            }
+            (ContainerInnerDecodeState::Fields, TokenEvent::FieldKey(FieldKey::Tag(tag))) => {
+                match tag {
+                    0u32 => {
+                        self.state_ = ContainerInnerDecodeState::CodeValue;
+                        Ok(DecodeAction::NeedValue {
+                            kind: TokenKind::U64,
+                        })
+                    }
+                    1u32 => {
+                        self.state_ = ContainerInnerDecodeState::LabelValue;
+                        Ok(DecodeAction::NeedValue {
+                            kind: TokenKind::String,
+                        })
+                    }
+                    _ => Err(TrMessageError::UnknownField),
+                }
+            }
+            (
+                ContainerInnerDecodeState::CodeValue,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(value),
+                },
+            ) => {
+                self.code_ = Some(value);
+                self.state_ = ContainerInnerDecodeState::Fields;
+                Ok(DecodeAction::NeedFieldOrEnd)
+            }
+            (
+                ContainerInnerDecodeState::LabelValue,
+                TokenEvent::Value {
+                    kind: TokenKind::String,
+                    value: ValueRef::String(text),
+                },
+            ) => {
+                self.label_ = Some(AbsString::from_str_in(text, Global));
+                self.state_ = ContainerInnerDecodeState::Fields;
+                Ok(DecodeAction::NeedFieldOrEnd)
+            }
+            (ContainerInnerDecodeState::Fields, TokenEvent::StructEnd) => {
+                let code = self.code_.take().ok_or(TrMessageError::MissingField)?;
+                let label = self.label_.take().ok_or(TrMessageError::MissingField)?;
+                self.output_ = Some(ContainerInner {
+                    code_: code,
+                    label_: label,
+                });
+                self.state_ = ContainerInnerDecodeState::Done;
+                Ok(DecodeAction::Done)
+            }
+            _ => Err(TrMessageError::UnexpectedToken),
+        }
+    }
+
+    fn finish(self) -> Result<ContainerInner, Self> {
+        match self.output_ {
+            Some(output) => Ok(output),
+            None => Err(self),
+        }
+    }
+}
+
+/// `ContainerMsg` 的解码状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContainerMsgDecodeState {
+    Start,
+    Fields,
+    IdValue,
+    InnerOrNull,
+    NumsOrNull,
+    InnerActive,
+    NumsActive,
+    Done,
+}
+
+/// `ContainerMsg` 的 parser：容器型 Option 字段返回 `...OrNull` 动作。
+#[derive(Debug)]
+struct ContainerMsgParser {
+    state_: ContainerMsgDecodeState,
+    id_: Option<u64>,
+    inner_parser_: Option<ContainerInnerParser>,
+    inner_: Option<ContainerInner>,
+    nums_: Option<Vec<u64>>,
+    output_: Option<ContainerMsg>,
+}
+
+impl ContainerMsgParser {
+    fn new_() -> Self {
+        ContainerMsgParser {
+            state_: ContainerMsgDecodeState::Start,
+            id_: None,
+            inner_parser_: None,
+            inner_: None,
+            nums_: None,
+            output_: None,
+        }
+    }
+
+    /// 字段值完成后的公共收尾。
+    fn after_value_(&mut self) -> DecodeAction {
+        self.state_ = ContainerMsgDecodeState::Fields;
+        DecodeAction::NeedFieldOrEnd
+    }
+}
+
+impl TrMessageDecoder for ContainerMsgParser {
+    type Output = ContainerMsg;
+
+    const TAG_WIDTH: TagWidth = MESSAGE_TAG_WIDTH;
+
+    fn start(&self) -> DecodeAction {
+        DecodeAction::NeedStructBegin {
+            key_width: Self::TAG_WIDTH,
+        }
+    }
+
+    fn on_event(&mut self, event: TokenEvent<'_>) -> Result<DecodeAction, TrMessageError> {
+        match (self.state_, event) {
+            (ContainerMsgDecodeState::Start, TokenEvent::StructBegin { .. }) => {
+                self.state_ = ContainerMsgDecodeState::Fields;
+                Ok(DecodeAction::NeedFieldOrEnd)
+            }
+            (ContainerMsgDecodeState::Fields, TokenEvent::FieldKey(FieldKey::Tag(tag))) => {
+                match tag {
+                    0u32 => {
+                        self.state_ = ContainerMsgDecodeState::IdValue;
+                        Ok(DecodeAction::NeedValue {
+                            kind: TokenKind::U64,
+                        })
+                    }
+                    1u32 => {
+                        self.state_ = ContainerMsgDecodeState::InnerOrNull;
+                        Ok(DecodeAction::NeedStructBeginOrNull {
+                            key_width: Self::TAG_WIDTH,
+                        })
+                    }
+                    2u32 => {
+                        self.state_ = ContainerMsgDecodeState::NumsOrNull;
+                        Ok(DecodeAction::NeedSeqBeginOrNull)
+                    }
+                    _ => Err(TrMessageError::UnknownField),
+                }
+            }
+            (
+                ContainerMsgDecodeState::IdValue,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(value),
+                },
+            ) => {
+                self.id_ = Some(value);
+                Ok(self.after_value_())
+            }
+            (ContainerMsgDecodeState::InnerOrNull, TokenEvent::Null) => {
+                self.inner_ = None;
+                Ok(self.after_value_())
+            }
+            (ContainerMsgDecodeState::InnerOrNull, TokenEvent::StructBegin { count }) => {
+                let mut child = ContainerInnerParser::new_();
+                let action = child.on_event(TokenEvent::StructBegin { count })?;
+                self.inner_parser_ = Some(child);
+                self.state_ = ContainerMsgDecodeState::InnerActive;
+                Ok(action)
+            }
+            (ContainerMsgDecodeState::InnerActive, event) => {
+                let child = self
+                    .inner_parser_
+                    .as_mut()
+                    .ok_or(TrMessageError::UnexpectedToken)?;
+                let action = child.on_event(event)?;
+                if action != DecodeAction::Done {
+                    return Ok(action);
+                }
+                let child = self
+                    .inner_parser_
+                    .take()
+                    .ok_or(TrMessageError::UnexpectedToken)?;
+                self.inner_ = Some(child.finish().map_err(|_| TrMessageError::MissingField)?);
+                Ok(self.after_value_())
+            }
+            (ContainerMsgDecodeState::NumsOrNull, TokenEvent::Null) => {
+                self.nums_ = None;
+                Ok(self.after_value_())
+            }
+            (ContainerMsgDecodeState::NumsOrNull, TokenEvent::SeqBegin { .. }) => {
+                self.state_ = ContainerMsgDecodeState::NumsActive;
+                self.nums_ = Some(Vec::new());
+                Ok(DecodeAction::NeedElemOrEnd {
+                    kind: TokenKind::U64,
+                })
+            }
+            (
+                ContainerMsgDecodeState::NumsActive,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(value),
+                },
+            ) => {
+                if let Some(nums) = self.nums_.as_mut() {
+                    nums.push(value);
+                }
+                Ok(DecodeAction::NeedElemOrEnd {
+                    kind: TokenKind::U64,
+                })
+            }
+            (ContainerMsgDecodeState::NumsActive, TokenEvent::SeqEnd) => Ok(self.after_value_()),
+            (ContainerMsgDecodeState::Fields, TokenEvent::StructEnd) => {
+                let id = self.id_.take().ok_or(TrMessageError::MissingField)?;
+                self.output_ = Some(ContainerMsg {
+                    id_: id,
+                    inner_: self.inner_.take(),
+                    nums_: self.nums_.take(),
+                });
+                self.state_ = ContainerMsgDecodeState::Done;
+                Ok(DecodeAction::Done)
+            }
+            _ => Err(TrMessageError::UnexpectedToken),
+        }
+    }
+
+    fn finish(self) -> Result<ContainerMsg, Self> {
+        match self.output_ {
+            Some(output) => Ok(output),
+            None => Err(self),
+        }
+    }
+}
+
+/// `ContainerInner` 的编码状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContainerInnerEncodeState {
+    Start,
+    Fields,
+    Done,
+}
+
+/// `ContainerInner` 的 generator。
+struct ContainerInnerGen<'v> {
+    value_: &'v ContainerInner,
+    state_: ContainerInnerEncodeState,
+    cursor_: usize,
+}
+
+impl<'v> ContainerInnerGen<'v> {
+    fn new_(value: &'v ContainerInner) -> Self {
+        ContainerInnerGen {
+            value_: value,
+            state_: ContainerInnerEncodeState::Start,
+            cursor_: 0usize,
+        }
+    }
+}
+
+impl<'v> TrMessageEncoder<'v> for ContainerInnerGen<'v> {
+    const TAG_WIDTH: TagWidth = MESSAGE_TAG_WIDTH;
+
+    fn next(&mut self) -> EncodeAction<'v> {
+        let value: &'v ContainerInner = self.value_;
+        match self.state_ {
+            ContainerInnerEncodeState::Start => EncodeAction::WriteStructBegin {
+                count: 2usize,
+                key_width: Self::TAG_WIDTH,
+            },
+            ContainerInnerEncodeState::Fields => match self.cursor_ {
+                0usize => EncodeAction::WriteField {
+                    field: FieldRef {
+                        index: 0usize,
+                        name: "code",
+                        tag: 0u32,
+                    },
+                    key_width: Self::TAG_WIDTH,
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(value.code_),
+                },
+                1usize => EncodeAction::WriteField {
+                    field: FieldRef {
+                        index: 1usize,
+                        name: "label",
+                        tag: 1u32,
+                    },
+                    key_width: Self::TAG_WIDTH,
+                    kind: TokenKind::String,
+                    value: ValueRef::String(&value.label_),
+                },
+                _ => EncodeAction::WriteStructEnd,
+            },
+            ContainerInnerEncodeState::Done => EncodeAction::Done,
+        }
+    }
+
+    fn ack(&mut self, ack: EncodeAck) {
+        match (self.state_, ack) {
+            (ContainerInnerEncodeState::Start, EncodeAck::StructBegin) => {
+                self.cursor_ = 0usize;
+                self.state_ = ContainerInnerEncodeState::Fields;
+            }
+            (ContainerInnerEncodeState::Fields, EncodeAck::Field) => {
+                self.cursor_ += 1usize;
+            }
+            (ContainerInnerEncodeState::Fields, EncodeAck::StructEnd) => {
+                self.state_ = ContainerInnerEncodeState::Done;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `ContainerMsg` 的编码状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContainerMsgEncodeState {
+    Start,
+    Fields,
+    InnerActive,
+    InnerEnd,
+    NumsBegin,
+    NumsActive,
+    NumsEnd,
+    End,
+    Done,
+}
+
+/// `ContainerMsg` 的 generator：None 时按 `null_repr_` 写 nil 或省略字段。
+struct ContainerMsgGen<'v> {
+    value_: &'v ContainerMsg,
+    null_repr_: bool,
+    state_: ContainerMsgEncodeState,
+    cursor_: usize,
+    nums_index_: usize,
+    inner_gen_: Option<ContainerInnerGen<'v>>,
+}
+
+impl<'v> ContainerMsgGen<'v> {
+    fn new_(value: &'v ContainerMsg, null_repr: bool) -> Self {
+        ContainerMsgGen {
+            value_: value,
+            null_repr_: null_repr,
+            state_: ContainerMsgEncodeState::Start,
+            cursor_: 0usize,
+            nums_index_: 0usize,
+            inner_gen_: None,
+        }
+    }
+
+    /// 当前字段是否要写（Absent 且 None 时省略）。
+    fn present_(&self, some: bool) -> bool {
+        some || self.null_repr_
+    }
+}
+
+impl<'v> TrMessageEncoder<'v> for ContainerMsgGen<'v> {
+    const TAG_WIDTH: TagWidth = MESSAGE_TAG_WIDTH;
+
+    fn next(&mut self) -> EncodeAction<'v> {
+        let value: &'v ContainerMsg = self.value_;
+        match self.state_ {
+            ContainerMsgEncodeState::Start => {
+                let count = 1usize
+                    + usize::from(self.present_(value.inner_.is_some()))
+                    + usize::from(self.present_(value.nums_.is_some()));
+                EncodeAction::WriteStructBegin {
+                    count,
+                    key_width: Self::TAG_WIDTH,
+                }
+            }
+            ContainerMsgEncodeState::Fields => match self.cursor_ {
+                0usize => EncodeAction::WriteField {
+                    field: FieldRef {
+                        index: 0usize,
+                        name: "id",
+                        tag: 0u32,
+                    },
+                    key_width: Self::TAG_WIDTH,
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(value.id_),
+                },
+                1usize => match value.inner_.as_ref() {
+                    Some(_) => EncodeAction::WriteFieldBegin {
+                        field: FieldRef {
+                            index: 1usize,
+                            name: "inner",
+                            tag: 1u32,
+                        },
+                        key_width: Self::TAG_WIDTH,
+                    },
+                    None => {
+                        if self.null_repr_ {
+                            EncodeAction::WriteField {
+                                field: FieldRef {
+                                    index: 1usize,
+                                    name: "inner",
+                                    tag: 1u32,
+                                },
+                                key_width: Self::TAG_WIDTH,
+                                kind: TokenKind::Unit,
+                                value: ValueRef::Null,
+                            }
+                        } else {
+                            self.cursor_ = 2usize;
+                            self.next()
+                        }
+                    }
+                },
+                2usize => match value.nums_.as_ref() {
+                    Some(_) => EncodeAction::WriteFieldBegin {
+                        field: FieldRef {
+                            index: 2usize,
+                            name: "nums",
+                            tag: 2u32,
+                        },
+                        key_width: Self::TAG_WIDTH,
+                    },
+                    None => {
+                        if self.null_repr_ {
+                            EncodeAction::WriteField {
+                                field: FieldRef {
+                                    index: 2usize,
+                                    name: "nums",
+                                    tag: 2u32,
+                                },
+                                key_width: Self::TAG_WIDTH,
+                                kind: TokenKind::Unit,
+                                value: ValueRef::Null,
+                            }
+                        } else {
+                            self.cursor_ = 3usize;
+                            self.next()
+                        }
+                    }
+                },
+                _ => {
+                    self.state_ = ContainerMsgEncodeState::End;
+                    EncodeAction::WriteStructEnd
+                }
+            },
+            ContainerMsgEncodeState::InnerActive => {
+                let action = match self.inner_gen_.as_mut() {
+                    Some(child) => child.next(),
+                    None => return EncodeAction::Done,
+                };
+                if action != EncodeAction::Done {
+                    action
+                } else {
+                    self.state_ = ContainerMsgEncodeState::InnerEnd;
+                    EncodeAction::WriteFieldEnd
+                }
+            }
+            ContainerMsgEncodeState::InnerEnd => EncodeAction::WriteFieldEnd,
+            ContainerMsgEncodeState::NumsBegin => {
+                let nums = match value.nums_.as_ref() {
+                    Some(nums) => nums,
+                    None => return EncodeAction::Done,
+                };
+                EncodeAction::WriteSeqBegin { count: nums.len() }
+            }
+            ContainerMsgEncodeState::NumsActive => {
+                let nums = match value.nums_.as_ref() {
+                    Some(nums) => nums,
+                    None => return EncodeAction::Done,
+                };
+                if self.nums_index_ < nums.len() {
+                    EncodeAction::WriteValue {
+                        kind: TokenKind::U64,
+                        value: ValueRef::U64(nums[self.nums_index_]),
+                    }
+                } else {
+                    self.state_ = ContainerMsgEncodeState::NumsEnd;
+                    EncodeAction::WriteSeqEnd
+                }
+            }
+            ContainerMsgEncodeState::NumsEnd => EncodeAction::WriteFieldEnd,
+            ContainerMsgEncodeState::End => EncodeAction::WriteStructEnd,
+            ContainerMsgEncodeState::Done => EncodeAction::Done,
+        }
+    }
+
+    fn ack(&mut self, ack: EncodeAck) {
+        match (self.state_, ack) {
+            (ContainerMsgEncodeState::Start, EncodeAck::StructBegin) => {
+                self.cursor_ = 0usize;
+                self.state_ = ContainerMsgEncodeState::Fields;
+            }
+            (ContainerMsgEncodeState::Fields, EncodeAck::Field) => {
+                self.cursor_ += 1usize;
+            }
+            (ContainerMsgEncodeState::Fields, EncodeAck::FieldBegin) => match self.cursor_ {
+                1usize => {
+                    let value: &'v ContainerMsg = self.value_;
+                    if let Some(inner) = value.inner_.as_ref() {
+                        self.inner_gen_ = Some(ContainerInnerGen::new_(inner));
+                    }
+                    self.state_ = ContainerMsgEncodeState::InnerActive;
+                }
+                2usize => {
+                    self.nums_index_ = 0usize;
+                    self.state_ = ContainerMsgEncodeState::NumsBegin;
+                }
+                _ => {}
+            },
+            (ContainerMsgEncodeState::InnerActive, ack) => {
+                if let Some(child) = self.inner_gen_.as_mut() {
+                    child.ack(ack);
+                }
+            }
+            (ContainerMsgEncodeState::InnerEnd, EncodeAck::FieldEnd) => {
+                self.cursor_ = 2usize;
+                self.state_ = ContainerMsgEncodeState::Fields;
+            }
+            (ContainerMsgEncodeState::NumsBegin, EncodeAck::SeqBegin) => {
+                self.state_ = ContainerMsgEncodeState::NumsActive;
+            }
+            (ContainerMsgEncodeState::NumsActive, EncodeAck::Value) => {
+                self.nums_index_ += 1usize;
+            }
+            (ContainerMsgEncodeState::NumsActive, EncodeAck::SeqEnd) => {
+                self.state_ = ContainerMsgEncodeState::NumsEnd;
+            }
+            (ContainerMsgEncodeState::NumsEnd, EncodeAck::FieldEnd) => {
+                self.cursor_ = 3usize;
+                self.state_ = ContainerMsgEncodeState::Fields;
+            }
+            (ContainerMsgEncodeState::End, EncodeAck::StructEnd) => {
+                self.state_ = ContainerMsgEncodeState::Done;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// 容器 Option 样本的期望 wire（MapTag 布局）。
+fn wire_container_msg_(
+    null_repr: bool,
+    id: u64,
+    inner: Option<(&u64, &str)>,
+    nums: Option<&[u64]>,
+) -> Vec<u8> {
+    let count = 1usize
+        + usize::from(inner.is_some() || null_repr)
+        + usize::from(nums.is_some() || null_repr);
+    let mut bytes = vec![0x80u8 | count as u8];
+    bytes.extend(tag_bytes_(0u32, MESSAGE_TAG_WIDTH));
+    bytes.extend(u64_bytes_(id));
+    if inner.is_some() || null_repr {
+        bytes.extend(tag_bytes_(1u32, MESSAGE_TAG_WIDTH));
+        match inner {
+            Some((code, label)) => {
+                bytes.push(0x82u8);
+                bytes.extend(tag_bytes_(0u32, MESSAGE_TAG_WIDTH));
+                bytes.extend(u64_bytes_(*code));
+                bytes.extend(tag_bytes_(1u32, MESSAGE_TAG_WIDTH));
+                bytes.extend(str_bytes_(label));
+            }
+            None => bytes.push(0xc0u8),
+        }
+    }
+    if nums.is_some() || null_repr {
+        bytes.extend(tag_bytes_(2u32, MESSAGE_TAG_WIDTH));
+        match nums {
+            Some(nums) => {
+                bytes.push(0x90u8 | nums.len() as u8);
+                for value in nums {
+                    bytes.extend(u64_bytes_(*value));
+                }
+            }
+            None => bytes.push(0xc0u8),
+        }
+    }
+    bytes
+}
+
+/// 验证容器型 Option 的显式 null 析取（MP 产品机）。
+/// Verify the explicit-null disjunction for container `Option`s (MP machine).
+///
+/// - 目标 / Goal：`Option<Inner>` / `Option<Vec<u64>>` 为 `None` 时用
+///   `NeedStructBeginOrNull`/`NeedSeqBeginOrNull` 消费 nil 并收到
+///   `TokenEvent::Null`；`Some` 时走正常 map/array 头。
+///   / `None` uses the OrNull actions to consume nil and deliver
+///   `TokenEvent::Null`; `Some` takes the normal map/array header path.
+/// - 手段 / Method：两种样本（全 None / 全 Some）经 `ContainerMsgParser`/
+///   `ContainerMsgGen`，1 字节 sync + 真实 async 往返，并与手写 wire 比较。
+///   / Two samples (all-none / all-some) round-trip through
+///   `ContainerMsgParser`/`ContainerMsgGen` with 1-byte sync and real async,
+///   compared against hand-written wire.
+/// - 判定 / Criteria：编码字节逐字节等于手写 wire；sync/async 解码等于样本。
+///   / Encoded bytes equal the wire byte-for-byte; sync/async decode equals the
+///   samples.
+#[test]
+fn container_option_null_roundtrip_() {
+    let config = policy_config_with_option_(
+        MpStructLayout::MapTag,
+        OrderPolicy::Any,
+        UnknownPolicy::Error,
+        DuplicatePolicy::Error,
+        OptionRepr::Null,
+    );
+    let samples = [
+        (
+            ContainerMsg {
+                id_: 1u64,
+                inner_: None,
+                nums_: None,
+            },
+            wire_container_msg_(true, 1u64, None, None),
+        ),
+        (
+            ContainerMsg {
+                id_: 1u64,
+                inner_: Some(ContainerInner {
+                    code_: 2u64,
+                    label_: AbsString::from("x"),
+                }),
+                nums_: Some(vec![1u64, 2u64]),
+            },
+            wire_container_msg_(true, 1u64, Some((&2u64, "x")), Some(&[1u64, 2u64])),
+        ),
+    ];
+    for (sample, expected) in samples {
+        let mut generator = ContainerMsgGen::new_(&sample, true);
+        let wire =
+            encode_sync_generic_(&mut generator, &config).expect("容器 null 同步编码不应失败");
+        assert_eq!(wire, expected);
+        let decoded = decode_sync_generic_(ContainerMsgParser::new_(), &wire, &config)
+            .expect("容器 null 同步解码不应失败");
+        assert_eq!(decoded, sample);
+        let async_decoded =
+            decode_async_generic_output_(ContainerMsgParser::new_(), &wire, &config)
+                .expect("容器 null 异步解码不应失败");
+        assert_eq!(async_decoded, sample);
+        let mut async_generator = ContainerMsgGen::new_(&sample, true);
+        let async_wire = encode_async_generic_bytes_(&mut async_generator, &config)
+            .expect("容器 null 异步编码不应失败");
+        assert_eq!(async_wire, expected);
+    }
+}
+
+/// 验证 `OptionRepr::Absent` 下容器型 Option 的既有行为不变。
+/// Verify `OptionRepr::Absent` keeps the existing container-Option behavior.
+///
+/// - 目标 / Goal：Absent 下 `None` 字段不出现在 wire（不触发 OrNull 动作），
+///   `Some` 字段仍可正常出现并解码。
+///   / Under Absent, `None` fields are omitted (no OrNull action) while `Some`
+///   fields still appear and decode.
+/// - 手段 / Method：同一 parser/gen（`null_repr=false`）对全 None、全 Some 两种
+///   样本做 1 字节 sync 往返与手写 wire 比较。
+///   / The same parser/gen (`null_repr=false`) runs 1-byte sync round-trips for
+///   all-none and all-some samples against hand-written wire.
+/// - 判定 / Criteria：全 None 的 wire 只有 `id` 字段；两种样本解码等于输入。
+///   / The all-none wire contains only `id`; both decode back to the samples.
+#[test]
+fn container_option_absent_unaffected_() {
+    let config = policy_config_with_option_(
+        MpStructLayout::MapTag,
+        OrderPolicy::Any,
+        UnknownPolicy::Error,
+        DuplicatePolicy::Error,
+        OptionRepr::Absent,
+    );
+    let none_sample = ContainerMsg {
+        id_: 1u64,
+        inner_: None,
+        nums_: None,
+    };
+    let none_wire = wire_container_msg_(false, 1u64, None, None);
+    let decoded = decode_sync_generic_(ContainerMsgParser::new_(), &none_wire, &config)
+        .expect("Absent 同步解码不应失败");
+    assert_eq!(decoded, none_sample);
+    let mut generator = ContainerMsgGen::new_(&none_sample, false);
+    let wire = encode_sync_generic_(&mut generator, &config).expect("Absent 同步编码不应失败");
+    assert_eq!(wire, none_wire);
+
+    let some_sample = ContainerMsg {
+        id_: 1u64,
+        inner_: Some(ContainerInner {
+            code_: 2u64,
+            label_: AbsString::from("x"),
+        }),
+        nums_: Some(vec![1u64, 2u64]),
+    };
+    let some_wire = wire_container_msg_(false, 1u64, Some((&2u64, "x")), Some(&[1u64, 2u64]));
+    let decoded = decode_sync_generic_(ContainerMsgParser::new_(), &some_wire, &config)
+        .expect("Absent some 同步解码不应失败");
+    assert_eq!(decoded, some_sample);
+}

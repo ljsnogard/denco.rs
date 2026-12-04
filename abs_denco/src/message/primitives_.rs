@@ -152,6 +152,15 @@ pub enum TokenEvent<'k> {
         /// 借出的值。
         value: ValueRef<'k>,
     },
+    /// 容器位置的显式 null（容器型 `Option`，如 `Option<Inner>` /
+    /// `Option<Vec<T>>`）。
+    ///
+    /// 与 [`TokenEvent::Value`] 携带 `ValueRef::Null` 的区别：leaf 的
+    /// `Option<T>` 仍发 `Value { kind, value: Null }`（`kind` 是 `T` 的类型
+    /// 信息）；本事件**没有 kind**，仅表示「此容器位置是显式 null」。token 层
+    /// 在 [`DecodeAction::NeedStructBeginOrNull`] /
+    /// [`DecodeAction::NeedSeqBeginOrNull`] 下探测到 null 时发出。
+    Null,
 }
 
 /// 复合层 → 字节层：下一步读什么。
@@ -164,6 +173,16 @@ pub enum DecodeAction {
         /// 字段 key 的固定宽度。
         key_width: TagWidth,
     },
+    /// 读一个 struct / map 头，**或**该位置是显式 null（容器型 `Option`）。
+    ///
+    /// token 层先探测下一个 token 是否为格式的显式 null（MP nil `0xc0`、
+    /// JSON `null`）：是则消费并发出 [`TokenEvent::Null`]；否则按
+    /// [`DecodeAction::NeedStructBegin`] 继续读 map 头。与
+    /// [`DecodeAction::NeedFieldOrEnd`] 同属「命名析取」，不引入动作集合。
+    NeedStructBeginOrNull {
+        /// 字段 key 的固定宽度。
+        key_width: TagWidth,
+    },
     /// 读 struct 结束。
     ///
     /// v1 不构造：MP 由 token 层在 `entries == count` 时合成 `StructEnd`，
@@ -171,6 +190,12 @@ pub enum DecodeAction {
     NeedStructEnd,
     /// 读一个序列 / 数组头。
     NeedSeqBegin,
+    /// 读一个序列 / 数组头，**或**该位置是显式 null（容器型 `Option`）。
+    ///
+    /// token 层先探测下一个 token 是否为格式的显式 null：是则消费并发出
+    /// [`TokenEvent::Null`]；否则按 [`DecodeAction::NeedSeqBegin`] 继续读数组
+    /// 头。与 [`DecodeAction::NeedElemOrEnd`] 同属「命名析取」。
+    NeedSeqBeginOrNull,
     /// 读序列结束。
     NeedSeqEnd,
     /// 读 union 的 variant tag；tag 宽度为 `tag_width`。

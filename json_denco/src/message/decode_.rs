@@ -111,10 +111,19 @@ enum KeyTarget {
     VariantName,
 }
 
+/// `null` 字面量完成后的派发目标。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NullTarget {
+    /// leaf `Option<T>`：发 `Value { kind, value: Null }`。
+    Leaf(TokenKind),
+    /// 容器型 `Option`：发 [`TokenEvent::Null`]（无 kind）。
+    Container,
+}
+
 /// `null` 字面量的跨 feed 匹配进度。
 struct NullMatcher {
     pos_: usize,
-    kind_: TokenKind,
+    target_: NullTarget,
 }
 
 /// `SkipValue` 的推进结果（`read_` 相对本次 `feed`）。
@@ -595,7 +604,15 @@ fn scratch_ref_(state_: &JsonDecodeState) -> ValueRef<'_> {
 fn start_null_(state_: &mut JsonDecodeState, kind: TokenKind) {
     state_.null_ = Some(NullMatcher {
         pos_: 0usize,
-        kind_: kind,
+        target_: NullTarget::Leaf(kind),
+    });
+}
+
+/// 启动容器型 `Option` 的 `null` 匹配（完成后发 `TokenEvent::Null`）。
+fn start_container_null_(state_: &mut JsonDecodeState) {
+    state_.null_ = Some(NullMatcher {
+        pos_: 0usize,
+        target_: NullTarget::Container,
     });
 }
 
@@ -701,7 +718,7 @@ fn feed_impl_<P: TrMessageDecoder>(
         // 1) `null` 字面量（跨 feed 逐字节匹配）。
         if state_.null_.is_some() {
             let mut matched = 0usize;
-            let mut done_kind = None;
+            let mut done_target = None;
             if let Some(matcher) = state_.null_.as_mut() {
                 let literal = b"null";
                 while matcher.pos_ < literal.len() && read + matched < rx.len() {
@@ -716,12 +733,12 @@ fn feed_impl_<P: TrMessageDecoder>(
                     matcher.pos_ += 1usize;
                 }
                 if matcher.pos_ == literal.len() {
-                    done_kind = Some(matcher.kind_);
+                    done_target = Some(matcher.target_);
                 }
             }
             read += matched;
-            match done_kind {
-                Some(kind) => {
+            match done_target {
+                Some(NullTarget::Leaf(kind)) => {
                     state_.null_ = None;
                     consume_element_(state_);
                     emit_(
@@ -733,6 +750,12 @@ fn feed_impl_<P: TrMessageDecoder>(
                         },
                         read,
                     )?;
+                    continue;
+                }
+                Some(NullTarget::Container) => {
+                    state_.null_ = None;
+                    consume_element_(state_);
+                    emit_(parser_, state_, TokenEvent::Null, read)?;
                     continue;
                 }
                 None => return Ok(progress_(state_, read, 1usize)),
@@ -894,6 +917,36 @@ fn feed_impl_<P: TrMessageDecoder>(
         }
         // 5) 动作派发。
         match action {
+            DecodeAction::NeedStructBeginOrNull { key_width } => {
+                // 容器型 Option：先探测 JSON `null`（跨 feed 匹配）。
+                if take_seq_comma_(state_, rx, &mut read)? {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                if skip_ws_(rx, &mut read) {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                if rx[read] == b'n' {
+                    start_container_null_(state_);
+                    continue;
+                }
+                state_.action_ = Some(DecodeAction::NeedStructBegin { key_width });
+                continue;
+            }
+            DecodeAction::NeedSeqBeginOrNull => {
+                // 容器型 Option：先探测 JSON `null`（跨 feed 匹配）。
+                if take_seq_comma_(state_, rx, &mut read)? {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                if skip_ws_(rx, &mut read) {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                if rx[read] == b'n' {
+                    start_container_null_(state_);
+                    continue;
+                }
+                state_.action_ = Some(DecodeAction::NeedSeqBegin);
+                continue;
+            }
             DecodeAction::NeedStructBegin { .. } => {
                 if take_seq_comma_(state_, rx, &mut read)? {
                     return Ok(progress_(state_, read, 1usize));

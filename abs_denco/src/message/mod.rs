@@ -11,6 +11,15 @@
 //! 状态或槽。需要保留时必须在 `on_event` 内拷贝到自有槽（v0.2 采用
 //! span + scratch 路径，见 `dev-notes/2026-12-05-message-layer-public-api.md`）。
 //!
+//! # 显式 null 的两种表示
+//!
+//! - leaf `Option<T>`：发 [`TokenEvent::Value`] 且 `value = ValueRef::Null`，
+//!   `kind` 仍携带 `T` 的类型信息；
+//! - 容器型 `Option<struct>` / `Option<seq>`：发 [`TokenEvent::Null`]（无 kind）。
+//!   token 层在 [`DecodeAction::NeedStructBeginOrNull`] /
+//!   [`DecodeAction::NeedSeqBeginOrNull`] 下探测到格式显式 null 时发出，否则按
+//!   普通 begin 动作继续。
+//!
 //! # 封闭枚举
 //!
 //! 本模块的公共枚举都不加 `#[non_exhaustive]`：新增变体视为 breaking（0.x

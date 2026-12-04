@@ -968,6 +968,38 @@ fn feed_impl_<P: TrMessageDecoder>(
         }
         // 4) 动作派发。
         match action {
+            DecodeAction::NeedStructBeginOrNull { key_width } => {
+                // 容器型 Option：先探测显式 null（MP nil 0xc0）。
+                let Some(&tag) = rx.get(read) else {
+                    return Ok(progress_(state_, read, 1usize));
+                };
+                if tag == 0xc0u8 {
+                    read += 1usize;
+                    if parent_is_seq_(state_) {
+                        consume_element_(state_);
+                    }
+                    emit_(parser_, state_, TokenEvent::Null, read)?;
+                    continue;
+                }
+                state_.action_ = Some(DecodeAction::NeedStructBegin { key_width });
+                continue;
+            }
+            DecodeAction::NeedSeqBeginOrNull => {
+                // 容器型 Option：先探测显式 null（MP nil 0xc0）。
+                let Some(&tag) = rx.get(read) else {
+                    return Ok(progress_(state_, read, 1usize));
+                };
+                if tag == 0xc0u8 {
+                    read += 1usize;
+                    if parent_is_seq_(state_) {
+                        consume_element_(state_);
+                    }
+                    emit_(parser_, state_, TokenEvent::Null, read)?;
+                    continue;
+                }
+                state_.action_ = Some(DecodeAction::NeedSeqBegin);
+                continue;
+            }
             DecodeAction::NeedStructBegin { key_width } => {
                 let layout = config_.layout;
                 let kind = match layout {
