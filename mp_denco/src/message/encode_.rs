@@ -15,7 +15,7 @@
 
 use abs_denco::{
     en::{EncodeMachineStatus, TrEncodeError, TrEncodeMachine, TrEncoder},
-    message::{EncodeAck, EncodeAction, FieldRef, TagWidth, TrMessageEncoder, ValueRef},
+    message::{EncodeAck, EncodeAction, FieldRef, TagWidth, TokenKind, TrMessageEncoder, ValueRef},
 };
 
 use crate::{MpEncodeError, en::StrEncoder};
@@ -108,11 +108,14 @@ impl BytesWriter {
     }
 }
 
-/// 字段 key 的 writer：MapTag=固定宽度 tag，MapName=MP str 字段名，Array=无字节。
+/// entry/字段 key 的 writer：MapTag=固定宽度 tag，MapName=MP str 字段名，
+/// Array=无字节，自由 map=按 [`ValueRef`] 写出的普通 MP 值。
 enum FieldHead<'v> {
     Tag(BytesWriter),
     Name(StrEncoder<'v>),
     None,
+    /// 自由 map 的 key：普通 MP 叶子值（`String` / 整数）。
+    Leaf(LeafEncoder<'v>),
 }
 
 impl<'v> FieldHead<'v> {
@@ -132,8 +135,46 @@ impl<'v> FieldHead<'v> {
                 Err(error) => Err(error),
             },
             FieldHead::None => Ok(EncodeTokenStatus::Done { written_: 0usize }),
+            FieldHead::Leaf(encoder) => match encoder.feed_(tx) {
+                Ok(EncodeMachineStatus::Progress { written, needed }) => {
+                    Ok(EncodeTokenStatus::Progress {
+                        written_: written,
+                        needed_: needed,
+                    })
+                }
+                Ok(EncodeMachineStatus::Success { written, .. }) => {
+                    Ok(EncodeTokenStatus::Done { written_: written })
+                }
+                Err(error) => Err(error),
+            },
         }
     }
+}
+
+/// 自由 map 的 key kind 是否受协议支持：只有 `String` 与整数 kind。
+///
+/// bool / char / float / unit / `Bytes` 作为 key 在写出前报
+/// [`MpEncodeKind::UnsupportedMapKey`](crate::MpEncodeKind::UnsupportedMapKey)。
+fn map_key_supported_(kind: TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::String
+            | TokenKind::U8
+            | TokenKind::U16
+            | TokenKind::U32
+            | TokenKind::U64
+            | TokenKind::U128
+            | TokenKind::I8
+            | TokenKind::I16
+            | TokenKind::I32
+            | TokenKind::I64
+            | TokenKind::I128
+    )
+}
+
+/// 构造「不支持 map key kind」错误（尚未写出字节）。
+fn unsupported_map_key_() -> MpEncodeError {
+    MpEncodeError::new_(crate::MpEncodeKind::UnsupportedMapKey, 0usize, 0usize)
 }
 
 /// 按布局构造字段 key writer。
@@ -248,11 +289,15 @@ impl<'v> ActionWriter<'v> {
 }
 
 /// 把一个动作映射为 writer 与完成后应回报的 ack；`Done` 没有 writer，返回 `None`。
+///
+/// 自由 map 的 key kind 不受协议支持时返回
+/// [`MpEncodeKind::UnsupportedMapKey`](crate::MpEncodeKind::UnsupportedMapKey)；
+/// 错误偏移由产品机按当前 feed 已写出量补齐。
 fn make_writer_<'v>(
     config_: &MpFormatConfig,
     action: EncodeAction<'v>,
-) -> Option<(ActionWriter<'v>, EncodeAck)> {
-    match action {
+) -> Result<Option<(ActionWriter<'v>, EncodeAck)>, MpEncodeError> {
+    let mapped = match action {
         EncodeAction::WriteStructBegin { count, .. } => {
             let (bytes, len) = match config_.layout {
                 MpStructLayout::MapTag | MpStructLayout::MapName => map_header_(count),
@@ -272,6 +317,41 @@ fn make_writer_<'v>(
             ))
         }
         EncodeAction::WriteSeqEnd => Some((ActionWriter::Noop, EncodeAck::SeqEnd)),
+        EncodeAction::WriteMapBegin { count } => {
+            // 自由 map 永远是普通 MP map 头，不受 struct layout 影响。
+            let (bytes, len) = map_header_(count);
+            Some((
+                ActionWriter::Bytes(BytesWriter::new_(bytes, len)),
+                EncodeAck::MapBegin,
+            ))
+        }
+        // MP 无 map end 标记：只有 ack 推进。
+        EncodeAction::WriteMapEnd => Some((ActionWriter::Noop, EncodeAck::MapEnd)),
+        EncodeAction::WriteEntryBegin { kind, value } => {
+            if !map_key_supported_(kind) {
+                return Err(unsupported_map_key_());
+            }
+            Some((
+                ActionWriter::Leaf(LeafEncoder::new_(value)),
+                EncodeAck::EntryBegin,
+            ))
+        }
+        EncodeAction::WriteEntryEnd => Some((ActionWriter::Noop, EncodeAck::EntryEnd)),
+        EncodeAction::WriteEntry {
+            key_kind,
+            key,
+            value,
+            ..
+        } => {
+            if !map_key_supported_(key_kind) {
+                return Err(unsupported_map_key_());
+            }
+            let head = FieldHead::Leaf(LeafEncoder::new_(key));
+            Some((
+                ActionWriter::Field(FieldWriter::new_(head, value)),
+                EncodeAck::Entry,
+            ))
+        }
         EncodeAction::WriteVariantTag { tag, width, .. } => {
             // MP 只使用 tag/width；`name` 供 JSON 等文本格式使用。
             let (bytes, len) = tag_bytes_(tag, width);
@@ -302,7 +382,8 @@ fn make_writer_<'v>(
             EncodeAck::Value,
         )),
         EncodeAction::Done => None,
-    }
+    };
+    Ok(mapped)
 }
 
 /// MP 消息层编码状态：活跃 writer 与累计写出量。
@@ -407,7 +488,11 @@ impl<'v, G: TrMessageEncoder<'v>> TrEncodeMachine for MpMessageEncoder<'_, 'v, G
                     }
                 }
             }
-            let Some((writer, ack)) = make_writer_(config_, generator_.next()) else {
+            let mapped = match make_writer_(config_, generator_.next()) {
+                Ok(mapped) => mapped,
+                Err(error) => return Err(error.rebase_(written, state_.total_ + written)),
+            };
+            let Some((writer, ack)) = mapped else {
                 state_.total_ += written;
                 return Ok(EncodeMachineStatus::Success {
                     written,

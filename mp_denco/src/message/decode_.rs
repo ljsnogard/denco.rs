@@ -220,6 +220,13 @@ enum ContainerFrame {
         layout_: MpStructLayout,
         key_width_: TagWidth,
     },
+    /// 自由 map：`entries_` 在 entry 的 value 完成后才 +1（`pending_` 标记
+    /// 「key 已发、value 正在读」），因此 MapEnd 判定不会提前。
+    Map {
+        count_: usize,
+        entries_: usize,
+        pending_: bool,
+    },
 }
 
 /// 叶子值落槽位置：让 `ValueRef::String/Bytes` 借用产品机自有的 scratch。
@@ -534,6 +541,8 @@ pub struct MpDecodeState {
     tag_is_field_: bool,
     /// 活跃叶子解码器。
     active_value_: Option<LeafDecoder>,
+    /// 活跃叶子是否是自由 map 的 key（完成时记 pending，而不是计入父序列）。
+    active_value_is_key_: bool,
     /// 活跃 MapName 字段名解码器（MP str，跨 feed）。
     active_key_: Option<StrDecoder<Global>>,
     /// `ValueRef` 借用的临时槽（owned 输出；只在本次 `on_event` 内借出）。
@@ -555,6 +564,7 @@ impl MpDecodeState {
             active_tag_: None,
             tag_is_field_: false,
             active_value_: None,
+            active_value_is_key_: false,
             active_key_: None,
             scratch_: ScratchValue::Empty,
             skip_: None,
@@ -663,6 +673,49 @@ fn consume_element_(state_: &mut MpDecodeState) {
 fn consume_key_(state_: &mut MpDecodeState) {
     if let Some(ContainerFrame::Struct { entries_, .. }) = state_.stack_.last_mut() {
         *entries_ += 1usize;
+    }
+}
+
+/// 自由 map 的 key kind 是否受协议支持：只有 `String` 与整数 kind。
+///
+/// bool / char / float / unit / `Bytes` 作为 map key 由 token 层报
+/// [`MpMessageDecodeKind::UnsupportedMapKey`]（JSON 与 MP 一致）。
+fn map_key_supported_(kind: TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::String
+            | TokenKind::U8
+            | TokenKind::U16
+            | TokenKind::U32
+            | TokenKind::U64
+            | TokenKind::U128
+            | TokenKind::I8
+            | TokenKind::I16
+            | TokenKind::I32
+            | TokenKind::I64
+            | TokenKind::I128
+    )
+}
+
+/// 自由 map key 不支持时的 token 层格式错误。
+fn unsupported_map_key_error_(state_: &MpDecodeState, read: usize) -> MpMessageDecodeError {
+    MpMessageDecodeError::new(
+        MpMessageDecodeKind::UnsupportedMapKey,
+        read,
+        state_.total_ + read,
+    )
+}
+
+/// 完成一个已解码的叶子值：自由 map 的 key 只记 pending（entry 计数等 value
+/// 完成后再 +1），其它位置计入父序列元素。
+fn consume_value_(state_: &mut MpDecodeState) {
+    if state_.active_value_is_key_ {
+        state_.active_value_is_key_ = false;
+        if let Some(ContainerFrame::Map { pending_, .. }) = state_.stack_.last_mut() {
+            *pending_ = true;
+        }
+    } else {
+        consume_element_(state_);
     }
 }
 
@@ -782,7 +835,7 @@ fn feed_impl_<P: TrMessageDecoder>(
                         Ok(output) => output,
                         Err(kind) => return Err(synthetic_token_error_(state_, kind, read)),
                     };
-                    consume_element_(state_);
+                    consume_value_(state_);
                     let total_before = state_.total_;
                     let event = match output {
                         LeafOutput::U8(value) => TokenEvent::Value {
@@ -1089,6 +1142,87 @@ fn feed_impl_<P: TrMessageDecoder>(
                         return Err(token_error_(state_, error, read));
                     }
                 }
+            }
+            DecodeAction::NeedMapBegin => {
+                // 自由 map 永远是普通 MP map 头（fixmap/map16/map32），与
+                // `MpStructLayout` 无关。
+                let mut decoder = match state_.active_header_.take() {
+                    Some(decoder) => decoder,
+                    None => ContainerHeaderDec::new_(ContainerKind::Map),
+                };
+                match decoder.feed_(&rx[read..]) {
+                    Ok(HeaderStatus::Progress {
+                        read_: header_read,
+                        needed_: needed,
+                    }) => {
+                        state_.active_header_ = Some(decoder);
+                        read += header_read;
+                        return Ok(progress_(state_, read, needed));
+                    }
+                    Ok(HeaderStatus::Done {
+                        read_: header_read,
+                        count_: count,
+                    }) => {
+                        read += header_read;
+                        if parent_is_seq_(state_) {
+                            consume_element_(state_);
+                        }
+                        state_.stack_.push(ContainerFrame::Map {
+                            count_: count,
+                            entries_: 0usize,
+                            pending_: false,
+                        });
+                        emit_(
+                            parser_,
+                            state_,
+                            TokenEvent::MapBegin { count: Some(count) },
+                            read,
+                        )?;
+                    }
+                    Err(error) => {
+                        return Err(token_error_(state_, error, read));
+                    }
+                }
+            }
+            DecodeAction::NeedEntryOrEnd { key } => {
+                // 先推进 pending：上一个 entry 的 value 已经完成。
+                let (count_, entries_) = match state_.stack_.last_mut() {
+                    Some(ContainerFrame::Map {
+                        count_,
+                        entries_,
+                        pending_,
+                    }) => {
+                        if *pending_ {
+                            *pending_ = false;
+                            *entries_ += 1usize;
+                        }
+                        (*count_, *entries_)
+                    }
+                    _ => {
+                        return Err(message_error_(
+                            state_,
+                            TrMessageError::UnexpectedToken,
+                            read,
+                        ));
+                    }
+                };
+                if entries_ >= count_ {
+                    // MP 无 end tag：entry 计数用尽即合成 MapEnd。
+                    let Some(ContainerFrame::Map { .. }) = state_.stack_.pop() else {
+                        return Err(message_error_(
+                            state_,
+                            TrMessageError::UnexpectedToken,
+                            read,
+                        ));
+                    };
+                    emit_(parser_, state_, TokenEvent::MapEnd, read)?;
+                    continue;
+                }
+                if !map_key_supported_(key) {
+                    return Err(unsupported_map_key_error_(state_, read));
+                }
+                state_.active_value_is_key_ = true;
+                start_leaf_(state_, key, read)?;
             }
             DecodeAction::NeedVariantTag { tag_width } => {
                 if state_.active_tag_.is_none() {

@@ -17,6 +17,12 @@ pub enum MpMessageDecodeKind {
     Token(MpDecodeKind),
     /// 复合层语义错误（字段/variant/类型/计数）。
     Message(TrMessageError),
+    /// 自由 map 的 key kind 不受协议支持。
+    ///
+    /// [`DecodeAction::NeedEntryOrEnd`](abs_denco::message::DecodeAction::NeedEntryOrEnd)
+    /// 的 `key` 只允许 `String` 与整数 kind；bool / char / float / unit /
+    /// `Bytes` 作为 key 是 schema 错误，由 token 层在 entry 位置报出。
+    UnsupportedMapKey,
 }
 
 /// MP 消息层解码错误：携带失败定位。
@@ -89,6 +95,11 @@ impl fmt::Display for MpMessageDecodeError {
             MpMessageDecodeKind::Message(error) => write!(
                 f,
                 "MessagePack 消息层语义错误（{error}），本次读取 {}，累计 {} 字节",
+                self.read_, self.sum_
+            ),
+            MpMessageDecodeKind::UnsupportedMapKey => write!(
+                f,
+                "MessagePack 消息层不支持该 map key 类型，本次读取 {}，累计 {} 字节",
                 self.read_, self.sum_
             ),
         }

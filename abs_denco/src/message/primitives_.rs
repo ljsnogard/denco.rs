@@ -203,6 +203,20 @@ pub enum TokenEvent<'k> {
     },
     /// 离开序列 / 数组。
     SeqEnd,
+    /// 进入自由 map（运行时任意 key 的 map）；`count` 为声明的 entry 数
+    /// （未知时为 `None`）。
+    ///
+    /// 自由 map 与 struct 的 wire 布局无关：MP 下它永远读普通 MP map 头
+    /// （fixmap/map16/map32），不受 `MpStructLayout` 影响；JSON 下是对象 `{`。
+    MapBegin {
+        /// 声明的 entry 数；格式没有长度头时为 `None`。
+        count: Option<usize>,
+    },
+    /// 离开自由 map。
+    ///
+    /// MP 由 `entries == count` 合成，JSON 由 `}` 合成。之后 parser 应重新
+    /// 回到外层容器（字段位置 / entry 位置 / 元素位置）的析取动作。
+    MapEnd,
     /// MP union 的 variant tag。
     VariantTag(u32),
     /// JSON union 的 variant 名字；借用本次 token 解析出的字符串。
@@ -315,6 +329,30 @@ pub enum DecodeAction {
         /// 叶子值的语义种类。
         kind: TokenKind,
     },
+    /// 读一个自由 map 头：MP fixmap/map16/map32 头、JSON `{`。
+    ///
+    /// 自由 map 与 struct 布局无关（MP 下永远是普通 MP map，不受
+    /// `MpStructLayout` 影响）。token 层读头后 push Map 帧并发
+    /// [`TokenEvent::MapBegin`]；空 map 的 `MapEnd` 由随后的
+    /// [`DecodeAction::NeedEntryOrEnd`] 立即合成。
+    NeedMapBegin,
+    /// 自由 map 的 entry 位置：下一个 token 可能是 map 结束，也可能是下一个
+    /// entry 的 key。
+    ///
+    /// key 是一个 leaf 值，kind 由 schema 的 `K` 类型决定；parser 收到 key 的
+    /// [`TokenEvent::Value`]（`kind == key`）后返回该 entry **value** 的动作
+    /// （[`DecodeAction::NeedValue`] / [`DecodeAction::NeedSeqBegin`] /
+    /// [`DecodeAction::NeedStructBegin`] / [`DecodeAction::NeedMapBegin`] ...）。
+    /// value 完成后 parser 再次返回本动作；token 层据此推进 entry 计数，
+    /// 计数用尽（MP）或 peek `}`（JSON）时发 [`TokenEvent::MapEnd`]。
+    ///
+    /// `key` 只支持 [`TokenKind::String`] 与整数 kind（`U8`..`U128`、
+    /// `I8`..`I128`）；bool / char / float / unit / `Bytes` 作为 map key 由
+    /// token 层报格式错误（JSON 与 MP 一致），derive 侧应拒绝这些 `K` 类型。
+    NeedEntryOrEnd {
+        /// key 的叶子语义种类。
+        key: TokenKind,
+    },
     /// 解码完成。
     Done,
     /// 跳过当前位置的值。
@@ -346,6 +384,48 @@ pub enum EncodeAction<'v> {
     },
     /// 写序列结束。
     WriteSeqEnd,
+    /// 写一个自由 map 头（entry 数 + 头字节）。
+    ///
+    /// 自由 map 与 struct 布局无关：MP 下永远是普通 MP map 头
+    /// （fixmap/map16/map32），JSON 下是 `{`。
+    WriteMapBegin {
+        /// entry 数。
+        count: usize,
+    },
+    /// 写自由 map 结束；JSON 写 `}`，MP 无字节输出（仅 ack 推进）。
+    WriteMapEnd,
+    /// 写 entry 的 key（值容器随后由 `WriteSeq*` / `WriteStruct*` /
+    /// `WriteMap*` 等动作写出，最后用 [`EncodeAction::WriteEntryEnd`] 收尾）。
+    ///
+    /// `kind` / `value` 是 **key** 的语义种类与借用值；token 层用 `value` 的
+    /// [`ValueRef`] 变体决定 wire 写法，`kind` 用于 JSON key 策略与「不支持
+    /// 的 key kind」校验（只有 `String` 与整数 kind 可用作 key）。
+    WriteEntryBegin {
+        /// key 的叶子语义种类。
+        kind: TokenKind,
+        /// 借出的 key 值。
+        value: ValueRef<'v>,
+    },
+    /// 结束一个 `WriteEntryBegin` 开始的 entry。
+    ///
+    /// JSON / MP 都无字节输出，仅用于把 ack 推进到 generator（generator 据此
+    /// 回到 entry 循环）。
+    WriteEntryEnd,
+    /// 一次写 entry 的 key 与 leaf value。
+    ///
+    /// `key_kind` / `key` 是 key 的语义种类与借用值；`value_kind` / `value` 是
+    /// leaf value 的语义种类与借用值。value 是容器时改用
+    /// [`EncodeAction::WriteEntryBegin`] + 容器动作 + `WriteEntryEnd`。
+    WriteEntry {
+        /// key 的叶子语义种类。
+        key_kind: TokenKind,
+        /// 借出的 key 值。
+        key: ValueRef<'v>,
+        /// leaf value 的语义种类。
+        value_kind: TokenKind,
+        /// 借出的 leaf value。
+        value: ValueRef<'v>,
+    },
     /// 写 union 的 variant 标识。
     ///
     /// `tag` / `width` 供 MP token 层写固定宽度 uint，`name` 供 JSON token 层写
@@ -402,6 +482,16 @@ pub enum EncodeAck {
     SeqBegin,
     /// `WriteSeqEnd` 完成。
     SeqEnd,
+    /// `WriteMapBegin` 完成。
+    MapBegin,
+    /// `WriteMapEnd` 完成。
+    MapEnd,
+    /// `WriteEntryBegin` 完成（key 已写出）。
+    EntryBegin,
+    /// `WriteEntryEnd` 完成。
+    EntryEnd,
+    /// `WriteEntry` 完成（key 与 leaf value 都已写出）。
+    Entry,
     /// `WriteVariantTag` 完成。
     VariantTag,
     /// `WriteFieldBegin` 完成。
