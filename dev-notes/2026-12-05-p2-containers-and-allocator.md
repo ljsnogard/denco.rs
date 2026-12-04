@@ -212,36 +212,80 @@ pub enum DecodeAction {
 - `BinaryHeap` 的 wire 是数组；解码后可接受任意顺序，编码按堆内部迭代顺序写出，
   **roundtrip 不保证元素顺序相等**（语义上是集合）；是否排序后写由后续策略定。
 
-### 2.2 Map 的 key 协议（独立于 ElemKind，需要单独决策）
+### 2.2 Map 的 key 协议（已拍板：方案 2「通用 key」）
 
-Seq/Set 可以只靠 `ElemKind` 解决；Map 还缺「任意 key 的读写动作」。现有的
-`NeedFieldOrEnd` + `FieldKey`（Name/Tag/Index）+ `WriteField{FieldRef}` 只适合
-**schema 的字段/variant**，不适合运行时任意 key：
+**已拍板（2026-12-05）**：采用方案 2「通用 key」。理由：
 
-- `FieldRef.name` 是 `&'static str`，无法表示任意运行时字符串 key；
-- JSON 对象 key 只能是字符串；MP map key 可以是任意值；
-- 需要新的 entry 级析取（暂命名）：
+- 方案 1（受限 key）无法表达 `HashMap<K, V>` 的任意 `K`：JSON 下整数 key 需要
+  转字符串策略，且 `FieldRef.name` 是 `&'static str` 的 schema 字段身份，不能
+  承载运行时任意字符串 key；
+- 方案 2 的 key / value 都用语义 token 表达，JSON 侧把 key 限制为字符串并在
+  token 层做整数解析/格式化，MP 侧 key 与 value 都是普通 MP 值。
 
-```rust
-DecodeAction::NeedEntryOrEnd { key: ElemKind, value: ElemKind }
-EncodeAction::WriteEntry { key: ValueRef<'v>, value: ValueRef<'v> } // 或 Begin/End 组合
-```
+最终动作形状（公共封闭枚举，新增变体属于 breaking，0.x 接受）：
 
-方案取舍（P2 需拍板）：
+| 方向 | 原语 | 语义 |
+|---|---|---|
+| 解码 | `DecodeAction::NeedMapBegin` | 读自由 map 头：JSON `{`、MP `fixmap/map16/map32` |
+| 解码 | `DecodeAction::NeedEntryOrEnd { key }` | entry 位置：可能是 map 结束，也可能是下一个 key；`key` 只支持 `String` 与整数 kind |
+| 事件 | `TokenEvent::MapBegin { count }` | JSON `None`、MP `Some(len)` |
+| 事件 | `TokenEvent::MapEnd` | JSON 由 `}` 合成、MP 由 `entries == count` 合成 |
+| 编码 | `EncodeAction::WriteMapBegin { count }` / `WriteMapEnd` | JSON `{` / `}`；MP map 头 / 无字节（仅 ack） |
+| 编码 | `WriteEntryBegin { kind, value }` / `WriteEntryEnd` | 写 entry 的 key（`kind/value` 语义 = key）；value 容器随后由 `WriteSeq*` / `WriteStruct*` / `WriteMap*` 写出，最后 `WriteEntryEnd` 收尾 |
+| 编码 | `WriteEntry { key_kind, key, value_kind, value }` | 一次写 entry 的 key 与 leaf value |
+| ack | `EncodeAck::{MapBegin, MapEnd, EntryBegin, EntryEnd, Entry}` | 与上述编码动作一一对应 |
 
-1. **受限 key**：只支持字符串 key（JSON object / MP MapName layout）与固定宽度
-   uint key（MP MapTag layout），复用现有 `FieldKey` 语义；
-   - 优点：动作面不扩大；
-   - 缺点：`FieldRef.name` 的 `&'static str` 限制仍在编码侧，仍需新的 key
-     写出动作；JSON 下整数 key 无法直接表达（需要转字符串，属策略）。
-2. **通用 key**：新增 `NeedEntryOrEnd` / `WriteEntry`，key/value 用 `ElemKind`
-   表达，JSON 侧限制 key 为字符串并做解析/格式化策略；MP 全支持。
-   - 优点：语义完整、与 `HashMap<K,V>` 对齐；
-   - 缺点：动作与产品机改动大，JSON key 类型策略（整数/枚举 key 转字符串）
-     需要额外约定。
+形状说明：任务最初给的 `WriteEntry { kind, value }` 只有一个 value，无法同时
+承载 key 与 leaf value；经 lead 确认补为
+`{ key_kind, key, value_kind, value }`，`WriteEntryBegin { kind, value }` 的
+`kind/value` 语义固定为 key。
 
-推荐顺序：**P2a 先做 Seq/Set/包装容器**（只依赖 ElemKind/Value），
-**P2b 再做 Map**（决定 key 协议后再实现）。不要在 P2a 中承诺任意 Map。
+协议约定：
+
+- **key kind 白名单**：`TokenKind::String` + 整数 kind（`U8`..`U128`、
+  `I8`..`I128`）。bool / char / float / unit / `Bytes` 作为 key 由 token 层报
+  格式错误（JSON 与 MP 一致），derive 侧拒绝这些 `K` 类型。
+- **与 struct 布局无关**：MP 下自由 map 永远是普通 MP map
+  （`fixmap/map16/map32`），不受 `MpStructLayout::{MapTag, MapName, Array}`
+  影响；struct 仍按 layout。
+- **JSON**：map 是对象 `{...}`，key 只能是字符串字面量。解码按 key kind 从字符串
+  解析（整数走十进制文本 + 目标范围检查；String 直接借用）；编码按 kind 格式化
+  （整数写十进制、String 走 JSON 字符串转义）。JSON 不支持整数以外的非 String
+  kind。
+- **MP**：key 与 value 都是普通 MP 值；key 用现有 leaf codec 读写
+  （String/整数），value 可以是 leaf 或容器（由 parser 后续动作决定）；map 头
+  `count` 驱动 `MapEnd`，写侧没有 end 标记。
+- **解码推进**：parser 返回 `NeedMapBegin` → token 层读头、push Map 帧、发
+  `MapBegin{count}`；parser 之后返回 `NeedEntryOrEnd{key}` → token 层先按
+  pending 标记推进上一个 entry 的计数（JSON 同时把逗号状态置为「需要逗号」），
+  再判结束（JSON peek `}` / MP `entries >= count`）：结束时发 `MapEnd`，否则读
+  一个 key leaf 并发 `Value{kind,value}`（JSON 读 `"..."` 后按 kind 解析、并置
+  「待吃冒号」）；parser 收到 key 事件后返回 value 动作，token 层照常读取 value
+  （JSON 先吃掉 `:`）；value 完成后再回到 `NeedEntryOrEnd`。空 map 在
+  `MapBegin` 之后立即 `MapEnd`。
+- **编码推进**：`WriteMapBegin{count}` → 每个 entry 用 `WriteEntry`（leaf value）
+  或 `WriteEntryBegin` + 容器动作 + `WriteEntryEnd` → `WriteMapEnd`。JSON 的
+  逗号/冒号由产品机帧状态处理；MP 的 `WriteMapEnd`/`WriteEntryEnd` 无字节输出，
+  仅用于 ack 推进。
+- **错误**：新增
+  `MpMessageDecodeKind::UnsupportedMapKey` / `JsonMessageDecodeKind::UnsupportedMapKey`
+  （不支持 key kind，两格式对称）与
+  `MpEncodeKind::UnsupportedMapKey` / `JsonEncodeKind::UnsupportedMapKey`；
+  JSON key 解析错误复用 `JsonDecodeKind::{InvalidSyntax, NumberOverflow, OutOfRange}`，
+  定位在 key 字符串结束处。`TrMessageError` 不新增变体。
+- **`SkipValue` 兼容**：跳过动作不经过 `NeedMapBegin`（未知/重复字段位置由
+  `NeedFieldOrEnd` 之后触发），其跨 feed 跳过状态机本来就把嵌套 map 折算为
+  `2*count` 个子值，因此含 map 的嵌套值仍能整体跳过（既有 MP/JSON 测试覆盖）。
+
+实现位置与提交：
+
+- `abs_denco/src/message/primitives_.rs`：动作/事件/ack 原语；
+- `mp_denco/src/message/{decode_,encode_,error_}.rs`：MP token 层与错误种类；
+- `json_denco/src/message/{decode_,encode_,error_}.rs`：JSON token 层与错误种类；
+- 测试：`mp_denco/tests/message_mp_.rs`、`json_denco/tests/message_json_.rs`
+  （手写 parser/generator，不依赖 derive）；
+- 落地提交：`e477a60`（原语 + MP 产品机 + MP 测试）、`74db788`（JSON 产品机 +
+  JSON 测试）。
 
 ### 2.3 Set 的细节
 
