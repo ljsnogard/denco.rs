@@ -345,14 +345,23 @@ token 事件只给 `ValueRef<'k>`，因此 token 层必须在「借输入」与�
   `#[doc(hidden)]`；实现 `TrMessageDecoder` / `TrMessageEncoder`，并由 derive
   为用户类型实现 `TrMessageDecodable` / `TrMessageEncodable`。
 - 旧单层 API 删除：`TrDecodable` / `TrDecodeCtx` / `TrDecodeValue`、
-  `TrEncodable` / `TrEncodeCtx` / `TrEncodeValue` 及旧宏生成物；建议分两步：
+  `TrEncodable` / `TrEncodeCtx` / `TrEncodeValue` 及旧宏生成物；分两步：
   1. additive 提升 `abs_denco::message` + 探针测试迁入 `mp_denco/tests`、
      `json_denco/tests`（已完成）；
-  2. 删除旧 API 与 `denco_macro` 旧生成路径。**`denco_macro` 旧生成路径已随
-     derive 重写删除**；旧 `de`/`en` 用户类型层 API 与其测试（`two_layer_*`、
-     `derive_probe_` 等）尚未删除，留待迁移阶段（需要先确定旧 API 的使用面）。
+  2. 删除旧 API 与 `denco_macro` 旧生成路径。**已完成**（迁移提交
+     `78e3388`）：
+     - `denco_macro` 旧生成路径已随 derive 重写删除（`138b1b2` 起）；
+     - `abs_denco` 的 `de`/`en` 旧用户类型层（`ctx_` / `decodable_` /
+       `encodable_` / `value_` / `example_`）已删除，只保留
+       `decoder_` / `encoder_` / `machine_` / `error_` / `status_` 基础
+       sans-io 层；
+     - `mp_denco` / `json_denco` 的旧单层格式上下文 `ctx_` 已删除；其
+       `str_` / `u64_` / `bytes_` / `vec_u64_` / `borrowing_str_` 等叶子 codec
+       因新消息层仍复用而保留；
+     - 依赖旧 API 的 `two_layer_*`、`derive_probe_` 测试已删除；
+       `tests/support` 因 `async_runtime_` 仍使用而保留。
 - 现有探针（`probes/pg_probe` 等）是 owned `Value` 形状的历史证据；提升后由
-  正式测试替代，`probes/` 按约定整体删除。
+  正式测试替代，`probes/` 已整体删除（`2f10ff1`）。
 
 ## 10. 待拍板清单
 
