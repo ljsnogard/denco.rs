@@ -31,6 +31,18 @@
 §2.7 的约定。`ElemKind` 是这两者的**元素位置推广**：把「leaf / 显式 null /
 结束」扩展为「leaf / 嵌套容器 begin / 显式 null / 结束」。
 
+需要区分两个不同的问题（这是理解 `Option<用户类型>` 与 `Vec<用户类型>` 关系的
+关键）：
+
+| 问题 | 说明 | 解决方式 |
+|---|---|---|
+| **形状发现**：父机不知道子机是 struct 还是 enum | 宏只看到类型路径，看不到子类型定义 | 父机在需要时调用子机 `start()`，按返回的 begin 动作得到形状；**`Option<用户类型>` 与 `Vec<用户类型>` 完全相同**，都不需要 dyn/trait |
+| **位置析取面**：目标位置的动作能否表达「容器 begin 或结束/null」 | 字段位置已有 `NeedStructBeginOrNull`/`NeedSeqBeginOrNull`；元素位置只有 leaf 版 `NeedElemOrEnd{TokenKind}` | `Option<用户类型>` 可直接复写为已有 `...OrNull` 动作；`Vec<用户类型>` 需要给元素位置补「容器 begin」形态（即 `ElemKind`，或等价的 begin-or-end 动作） |
+
+也就是说：`Vec<Inner>` 与 `Option<Inner>` 的**形状发现机制一样**；差别只在
+「元素位置」缺少一个能携带容器 begin 的析取动作。这是动作面的扩展，不是
+schema 信息缺失，更不是能力上做不到。
+
 ### 1.2 现有动作为什么不够
 
 `NeedElemOrEnd { kind: TokenKind, allow_null }` 能表达的信息只有：
@@ -53,6 +65,11 @@
 
 因此现有动作**没有地方**携带「元素是嵌套容器、其 begin 形状是什么」的信息，
 只能新增动作或扩展动作载荷。
+
+补充：这个形状本身**不需要静态知道**——父机可以从子机 `start()` 取到
+（`NeedStructBegin{key_width}` / `NeedSeqBegin`），再填进扩展后的动作载荷，
+与 §3 的 `Option<用户类型>` 是同一个模式。`Vec<Inner>` 之所以需要改动作面，
+是因为元素位置的析取动作没有容器形态，而不是因为父机拿不到形状。
 
 ### 1.3 为什么不给 `TokenKind` 加 `Mixed/Obj/Enum`
 
@@ -128,10 +145,19 @@ pub enum DecodeAction {
   既有手写 parser 测试（`message_mp_`/`message_json_`/`scalar_*` 中构造
   `NeedElemOrEnd{kind,..}` 的位置）。
 - `TokenKind`、`ValueRef`、`NeedValue` 不变；leaf 元素语义不变。
-- 备选方案：新增独立动作 `NeedElemBeginOrEnd { begin: BeginKind, allow_null }`，
-  保留 `NeedElemOrEnd` 给 leaf。缺点是元素位置出现两个名字相近的析取动作，
-  parser 需要按元素类型分派；若 lead 更偏好「不改旧动作」，可采用该方案，
-  `ElemKind` 的语义表不变。
+- 备选方案：新增独立动作，保留 `NeedElemOrEnd` 给 leaf，例如
+  `NeedStructBeginOrEnd { key_width, allow_null }` /
+  `NeedSeqBeginOrEnd { allow_null }`（与字段位置 `...OrNull` 命名对称），或
+  一个 `NeedElemBeginOrEnd { begin: BeginKind, allow_null }`。语义表与
+  `ElemKind` 相同，只是把「元素或结束」拆成多个动作；缺点是元素位置出现多个
+  名字相近的析取动作、parser 需按元素类型分派，且公共动作集合变大。
+  若 lead 更偏好「不改旧动作」，可采用该方案。
+- 不能做成「形状无关的元素位 action，由 token 层 peek 首字节决定读 map 还是
+  array」：MP 的 struct layout 是格式级配置（`MpStructLayout::Array` 时嵌套
+  struct 也以 array 头开始），与 enum union 的 array 头字节上不可区分；
+  token 层必须由 parser 的 begin 形状（`ElemKind`）才知道 push struct 帧还是
+  seq 帧、以及 key_width。JSON 的 `{`/`[` 虽可 peek 区分，但 MP 不行，
+  不能作为统一方案。
 
 ## 2. 通用 Map / Seq 的范围
 
@@ -237,6 +263,26 @@ let action = match child.start() {
 编码方向没有形状问题：`None` 按 Absent 跳过或按 Null 写 `ValueRef::Null`；
 `Some` 时 `WriteFieldBegin` + 子 generator 动作 + `WriteFieldEnd`（generator 在
 入口处用 `Option<G>` 通过 `value.as_ref().map(|v| v.denco_encoder(config))` 构造）。
+
+### 3.3 与 `Vec<用户类型>` 的统一视角
+
+两者共享同一个模式：
+
+```text
+父机拿到子机 child
+begin = child.start()                  // 形状发现（纯函数，无副作用）
+把 begin 改写为「当前位置的析取动作」：
+  字段位置 Option<Inner>：  NeedStructBeginOrNull / NeedSeqBeginOrNull
+  元素位置 Vec<Inner>：     NeedElemOrEnd { elem: ElemKind::Struct/Seq, allow_null }
+子机 Done 后：
+  字段位置：槽写 Some(output)
+  元素位置：push 到容器并创建下一个子机（同样 start() 取形状）
+```
+
+所以“`Option<用户类型>` 能解决、`Vec<用户类型>` 不能”是描述上的误导：`Vec`
+仅多需要一次 §1 的动作面扩展；扩展完成后两者用完全相同的子机生命周期与
+形状发现逻辑。`Vec<Option<Inner>>` 则是两者组合（`ElemKind` + 容器 null →
+`TokenEvent::Null`）。
 
 ### 3.3 残留限制
 

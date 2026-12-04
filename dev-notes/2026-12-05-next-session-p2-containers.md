@@ -49,8 +49,9 @@
    §1）：`NeedElemOrEnd` 的 `kind` 目前只表达 leaf。非 leaf 未知长度序列
    （`Vec<Inner>`、`Vec<Kind>`、`Vec<Option<容器>>`）需要独立的
    `ElemKind { Value(TokenKind), Struct{key_width}, Seq }`（不动 `TokenKind`
-   加入 `Mixed/Obj`）。这会 **breaking 修改
-   `DecodeAction::NeedElemOrEnd`**，需要团队确认（AGENTS.md §1）。
+   加入 `Mixed/Obj`）。形状发现与 `Option<用户类型>` 相同（子机 `start()`），
+   `Vec` 只多需要元素位置的容器形态；详见设计文件 §1/§3.3。这会 **breaking
+   修改 `DecodeAction::NeedElemOrEnd`**，需要团队确认（AGENTS.md §1）。
 2. **通用 map/seq**：`BTreeMap`/`HashMap`/`BTreeSet`/`HashSet`/`VecDeque`/
    `LinkedList`/`BinaryHeap`/`Box`/`Rc`/`Arc`/`Cow` 的 key/value 形态与
    allocator 投影（`String<&A>`/`Vec<T,&A>`）；feature 门控与
