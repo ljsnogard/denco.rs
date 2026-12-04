@@ -1,3 +1,6 @@
+> **2026-12-04 完成**：本提示词对应的阶段 A–C 已完成；后续见
+> `2026-12-04-next-session-parser-generator-prompt.md`。探针历史见 `probes/`。
+
 # 下一个工作会话提示词：双层状态机的字节级 probe 与 JSON/MP 集成
 
 ## 0. 仓库与基线
