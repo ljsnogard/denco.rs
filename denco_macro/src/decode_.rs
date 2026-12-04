@@ -71,6 +71,8 @@ struct StructVecChildDec {
     field_optional: bool,
     /// 元素类型是 `Option<Inner>`。
     elem_optional: bool,
+    /// 容器 allocator 类型（`Vec<Inner, A>` 的第二个实参）。
+    allocator: Option<Type>,
 }
 
 /// 收集 struct 的 `Vec<用户类型>` / `Vec<Option<用户类型>>` 字段。
@@ -93,6 +95,7 @@ fn struct_vec_children_decode_(fields: &[FieldSchema]) -> Vec<StructVecChildDec>
             user_ty: sequence_user_ty_(&field.ty),
             field_optional: field.presence == Presence::Optional,
             elem_optional,
+            allocator: field.allocator.clone(),
         });
     }
     children
@@ -109,6 +112,9 @@ fn expand_struct_decode_(
     let match_fn_ident = format_ident!("__denco_decode_match_field_{}", ident);
     let tag_width = schema.tag_width.tokens();
     let decoder_name = &schema.decoder_name;
+    let self_ty = schema.self_ty_tokens_();
+    let user_decode_params = schema.decode_impl_params_();
+    let user_generic_args = schema.generic_args_();
     let fields = &struct_schema.fields;
     let field_count = fields.len();
     if field_count > 64usize {
@@ -346,8 +352,12 @@ fn expand_struct_decode_(
         .collect();
     let owned_slot_inits: Vec<TokenStream2> = owned_children
         .iter()
-        .map(|(_, aux, _, _, _, _, _)| {
-            quote! { #aux: ::core::default::Default::default(), }
+        .map(|(_, aux, _, alloc_tokens, _, _, _)| {
+            quote! {
+                #aux: ::abs_denco::allocator::Vec::new_in(
+                    <#alloc_tokens as ::core::default::Default>::default(),
+                ),
+            }
         })
         .collect();
     let array_slot_decls: Vec<TokenStream2> = array_field_slots
@@ -403,6 +413,16 @@ fn expand_struct_decode_(
         })
         .collect();
 
+    let struct_generic_params: Vec<TokenStream2> = user_decode_params
+        .iter()
+        .cloned()
+        .chain(all_generic_params.iter().cloned())
+        .collect();
+    let struct_generic_args: Vec<TokenStream2> = user_generic_args
+        .iter()
+        .cloned()
+        .chain(all_generic_idents.iter().map(|ident| quote! { #ident }))
+        .collect();
     let MatchArms {
         name: match_name_arms,
         tag: match_tag_arms,
@@ -593,19 +613,19 @@ fn expand_struct_decode_(
         }
 
         #[allow(non_camel_case_types)]
-        struct #decoder_ident<#(#all_generic_params),*> {
+        struct #decoder_ident<#(#struct_generic_params),*> {
             config_: ::abs_denco::message::MessageConfig,
             state_: #state_ident,
             seen_: u64,
             last_index_: ::core::option::Option<usize>,
-            output_: ::core::option::Option<#ident>,
+            output_: ::core::option::Option<#self_ty>,
             #(#slot_decls)*
             #(#array_slot_decls)*
             #(#owned_slot_decls)*
             #(#all_child_decls)*
         }
 
-        impl<#(#all_generic_params),*> #decoder_ident<#(#all_generic_idents),*> {
+        impl<#(#struct_generic_params),*> #decoder_ident<#(#struct_generic_args),*> {
             fn new_(
                 config: ::abs_denco::message::MessageConfig,
                 #(#all_child_params),*
@@ -627,10 +647,10 @@ fn expand_struct_decode_(
         }
 
         #[automatically_derived]
-        impl<#(#all_generic_params),*> ::abs_denco::message::TrMessageDecoder
-            for #decoder_ident<#(#all_generic_idents),*>
+        impl<#(#struct_generic_params),*> ::abs_denco::message::TrMessageDecoder
+            for #decoder_ident<#(#struct_generic_args),*>
         {
-            type Output = #ident;
+            type Output = #self_ty;
 
             const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
 
@@ -774,7 +794,7 @@ fn expand_struct_decode_(
                 }
             }
 
-            fn finish(mut self) -> ::core::result::Result<#ident, Self> {
+            fn finish(mut self) -> ::core::result::Result<#self_ty, Self> {
                 match self.output_.take() {
                     ::core::option::Option::Some(__output) => {
                         ::core::result::Result::Ok(__output)
@@ -784,14 +804,15 @@ fn expand_struct_decode_(
             }
         }
 
-        impl #ident {
+        impl<#(#user_decode_params),*> #self_ty {
             /// 构造格式无关的解码 parser。
             ///
             /// `config` 为复合层消息策略（顺序/未知/重复/Option 表示）。
             #[automatically_derived]
             pub fn #decoder_name(
                 config: &::abs_denco::message::MessageConfig,
-            ) -> impl ::abs_denco::message::TrMessageDecoder<Output = Self> + use<> {
+            ) -> impl ::abs_denco::message::TrMessageDecoder<Output = Self>
+                + use<#(#user_generic_args),*> {
                 #decoder_ident::new_(*config, #(#all_child_ctor_args),*)
             }
         }
@@ -896,7 +917,6 @@ fn build_field_dispatch_arms_(
                 }
             }
             WireShape::OwnedSlice { kind, .. } => {
-                let kind_tokens = kind.token_kind();
                 if kind == LeafKind::Bytes {
                     quote! {
                         #field_index => {
@@ -1025,7 +1045,7 @@ fn build_value_arms_(
         let field_index = field.index;
         let kind_tokens = kind.token_kind();
         let optional = field.presence == Presence::Optional;
-        let store = build_leaf_store_(kind, slot, optional);
+        let store = build_leaf_store_(kind, slot, optional, field.allocator.as_ref());
         arms.push(quote! {
             #field_index => {
                 if kind != #kind_tokens {
@@ -1040,13 +1060,65 @@ fn build_value_arms_(
     arms
 }
 
+/// 生成容器 allocator 的构造表达式。
+///
+/// `None`（类型没有显式 allocator 实参）用 `Global`；`Some(A)` 用
+/// `A::default()`（P2 假设用户 allocator 实现 `Default`，见
+/// `dev-notes/2026-12-05-p2-containers-and-allocator.md` §4）。
+fn allocator_init_expr_(allocator: Option<&Type>) -> TokenStream2 {
+    match allocator {
+        None => quote! { ::abs_denco::allocator::Global },
+        Some(ty) => quote! { <#ty as ::core::default::Default>::default() },
+    }
+}
+
 /// 生成把 `value: ValueRef` 落进叶子槽的语句。
+///
+/// `allocator` 只对 Bytes（`Vec<u8, A>`）有效：解码侧要用显式 allocator 构造
+/// 输出 `Vec`，不能依赖 `Vec<u8, A>: From<&[u8]>`（标准库只为默认 allocator
+/// 提供该转换）。
 fn build_leaf_store_(
     kind: LeafKind,
     slot: &zyn::proc_macro2::Ident,
     optional: bool,
+    allocator: Option<&Type>,
 ) -> TokenStream2 {
     let variant = kind.value_variant();
+    if kind == LeafKind::Bytes {
+        let alloc_expr = allocator_init_expr_(allocator);
+        let build = quote! {
+            let mut __bytes = ::abs_denco::allocator::Vec::new_in(#alloc_expr);
+            __bytes.extend_from_slice(__payload);
+            __bytes
+        };
+        if optional {
+            return quote! {
+                self.#slot = match value {
+                    ::abs_denco::message::ValueRef::Null => {
+                        ::core::option::Option::Some(::core::option::Option::None)
+                    }
+                    ::abs_denco::message::ValueRef::Bytes(__payload) => {
+                        ::core::option::Option::Some(::core::option::Option::Some({
+                            #build
+                        }))
+                    }
+                    _ => {
+                        return ::core::result::Result::Err(TrMessageError::WrongType);
+                    }
+                };
+            };
+        }
+        return quote! {
+            self.#slot = match value {
+                ::abs_denco::message::ValueRef::Bytes(__payload) => {
+                    ::core::option::Option::Some({ #build })
+                }
+                _ => {
+                    return ::core::result::Result::Err(TrMessageError::WrongType);
+                }
+            };
+        };
+    }
     if kind == LeafKind::Unit {
         if optional {
             return quote! {
@@ -1119,15 +1191,20 @@ fn build_seq_begin_arms_(
         let field_index = field.index;
         let kind_tokens = kind.token_kind();
         let optional = field.presence == Presence::Optional;
+        let alloc_expr = allocator_init_expr_(field.allocator.as_ref());
         let alloc = if optional {
             quote! {
                 self.#slot = ::core::option::Option::Some(
-                    ::core::option::Option::Some(::core::default::Default::default()),
+                    ::core::option::Option::Some(
+                        ::abs_denco::allocator::Vec::new_in(#alloc_expr),
+                    ),
                 );
             }
         } else {
             quote! {
-                self.#slot = ::core::option::Option::Some(::core::default::Default::default());
+                self.#slot = ::core::option::Option::Some(
+                    ::abs_denco::allocator::Vec::new_in(#alloc_expr),
+                );
             }
         };
         arms.push(quote! {
@@ -1394,6 +1471,9 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
     let state_ident = format_ident!("__DencoDecode{}State", ident);
     let tag_width = schema.tag_width.tokens();
     let decoder_name = &schema.decoder_name;
+    let self_ty = schema.self_ty_tokens_();
+    let user_decode_params = schema.decode_impl_params_();
+    let user_generic_args = schema.generic_args_();
     let variant_name_fn_ident = format_ident!("__denco_decode_match_variant_{}", ident);
     let variants = &enum_schema.variants;
     let children = enum_children_decode_(enum_schema)?;
@@ -1532,7 +1612,8 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 })
                             }
                         });
-                        let store = build_leaf_store_(kind, &slot, false);
+                        let store =
+                            build_leaf_store_(kind, &slot, false, element.allocator.as_ref());
                         payload_value_arms.push(quote! {
                             #variant_index => {
                                 if kind != #kind_tokens {
@@ -1567,10 +1648,11 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 ::core::result::Result::Ok(DecodeAction::NeedSeqBegin)
                             }
                         });
+                        let alloc_expr = allocator_init_expr_(element.allocator.as_ref());
                         payload_seq_begin_arms.push(quote! {
                             #variant_index => {
                                 self.#slot = ::core::option::Option::Some(
-                                    ::core::default::Default::default(),
+                                    ::abs_denco::allocator::Vec::new_in(#alloc_expr),
                                 );
                                 self.state_ = #state_ident::PayloadSeqElem(#variant_index);
                                 ::core::result::Result::Ok(DecodeAction::NeedElemOrEnd {
@@ -1797,7 +1879,8 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             let kind_tokens = kind.token_kind();
                             let slot =
                                 format_ident!("__slot_tuple_{}_{}_", variant_index, element_index);
-                            let store = build_leaf_store_(kind, &slot, false);
+                            let store =
+                                build_leaf_store_(kind, &slot, false, element.allocator.as_ref());
                             value_element_arms.push(quote! {
                                 #element_index => {
                                     if kind != #kind_tokens {
@@ -1928,6 +2011,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 kind,
                                 &slot,
                                 field.presence == Presence::Optional,
+                                field.allocator.as_ref(),
                             );
                             struct_value_arms.push(quote! {
                                 (#variant_index, #field_index) => {
@@ -1972,18 +2056,19 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                     }
                                 });
                             }
+                            let alloc_expr = allocator_init_expr_(field.allocator.as_ref());
                             let alloc = if optional {
                                 quote! {
                                     self.#slot = ::core::option::Option::Some(
                                         ::core::option::Option::Some(
-                                            ::core::default::Default::default(),
+                                            ::abs_denco::allocator::Vec::new_in(#alloc_expr),
                                         ),
                                     );
                                 }
                             } else {
                                 quote! {
                                     self.#slot = ::core::option::Option::Some(
-                                        ::core::default::Default::default(),
+                                        ::abs_denco::allocator::Vec::new_in(#alloc_expr),
                                     );
                                 }
                             };
@@ -2310,6 +2395,17 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         }
     }
 
+    let enum_generic_params: Vec<TokenStream2> = user_decode_params
+        .iter()
+        .cloned()
+        .chain(generic_params.iter().cloned())
+        .collect();
+    let enum_generic_args: Vec<TokenStream2> = user_generic_args
+        .iter()
+        .cloned()
+        .chain(generic_idents.iter().map(|ident| quote! { #ident }))
+        .collect();
+
     Ok(quote! {
         #[allow(non_camel_case_types)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2343,17 +2439,17 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         }
 
         #[allow(non_camel_case_types)]
-        struct #decoder_ident<#(#generic_params),*> {
+        struct #decoder_ident<#(#enum_generic_params),*> {
             config_: ::abs_denco::message::MessageConfig,
             state_: #state_ident,
             seen_: u64,
             last_index_: ::core::option::Option<usize>,
-            output_: ::core::option::Option<#ident>,
+            output_: ::core::option::Option<#self_ty>,
             #(#slot_decls)*
             #(#child_decls)*
         }
 
-        impl<#(#generic_params),*> #decoder_ident<#(#generic_idents),*> {
+        impl<#(#enum_generic_params),*> #decoder_ident<#(#enum_generic_args),*> {
             fn new_(
                 config: ::abs_denco::message::MessageConfig,
                 #(#child_params),*
@@ -2372,10 +2468,10 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         }
 
         #[automatically_derived]
-        impl<#(#generic_params),*> ::abs_denco::message::TrMessageDecoder
-            for #decoder_ident<#(#generic_idents),*>
+        impl<#(#enum_generic_params),*> ::abs_denco::message::TrMessageDecoder
+            for #decoder_ident<#(#enum_generic_args),*>
         {
-            type Output = #ident;
+            type Output = #self_ty;
 
             const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
 
@@ -2563,7 +2659,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                 }
             }
 
-            fn finish(mut self) -> ::core::result::Result<#ident, Self> {
+            fn finish(mut self) -> ::core::result::Result<#self_ty, Self> {
                 match self.output_.take() {
                     ::core::option::Option::Some(__output) => {
                         ::core::result::Result::Ok(__output)
@@ -2573,14 +2669,15 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
             }
         }
 
-        impl #ident {
+        impl<#(#user_decode_params),*> #self_ty {
             /// 构造格式无关的解码 parser。
             ///
             /// `config` 为复合层消息策略（顺序/未知/重复/Option 表示）。
             #[automatically_derived]
             pub fn #decoder_name(
                 config: &::abs_denco::message::MessageConfig,
-            ) -> impl ::abs_denco::message::TrMessageDecoder<Output = Self> + use<> {
+            ) -> impl ::abs_denco::message::TrMessageDecoder<Output = Self>
+                + use<#(#user_generic_args),*> {
                 #decoder_ident::new_(
                     *config,
                     #(#child_ctor_args),*
@@ -2717,16 +2814,20 @@ fn build_vec_seq_begin_arms_(
         let field_index = child.field_index;
         let slot = format_ident!("__slot_{}_", field_index);
         let helper_ident = format_ident!("__denco_elem_field_{}", field_index);
+        let alloc_expr = allocator_init_expr_(child.allocator.as_ref());
         let alloc = if child.field_optional {
             quote! {
                 self.#slot = ::core::option::Option::Some(
-                    ::core::option::Option::Some(::core::default::Default::default()),
+                    ::core::option::Option::Some(
+                        ::abs_denco::allocator::Vec::new_in(#alloc_expr),
+                    ),
                 );
             }
         } else {
             quote! {
-                self.#slot =
-                    ::core::option::Option::Some(::core::default::Default::default());
+                self.#slot = ::core::option::Option::Some(
+                    ::abs_denco::allocator::Vec::new_in(#alloc_expr),
+                );
             }
         };
         arms.push(quote! {
@@ -3025,8 +3126,11 @@ fn build_owned_arms_(
                             return ::core::result::Result::Err(TrMessageError::WrongType);
                         }
                     };
-                    let __vec: ::abs_denco::allocator::Vec<#elem_ty, #alloc_tokens> =
-                        ::abs_denco::allocator::Vec::from(__payload);
+                    let mut __vec: ::abs_denco::allocator::Vec<#elem_ty, #alloc_tokens> =
+                        ::abs_denco::allocator::Vec::new_in(
+                            <#alloc_tokens as ::core::default::Default>::default(),
+                        );
+                    __vec.extend_from_slice(__payload);
                     let __out: #field_ty = __vec.into();
                     self.#value_slot = ::core::option::Option::Some(__out);
                     self.state_ = #state_ident::Fields;
@@ -3065,7 +3169,12 @@ fn build_owned_arms_(
         });
         end_arms.push(quote! {
             #field_index => {
-                let __vec = ::core::mem::take(&mut self.#aux);
+                let __vec = ::core::mem::replace(
+                    &mut self.#aux,
+                    ::abs_denco::allocator::Vec::new_in(
+                        <#alloc_tokens as ::core::default::Default>::default(),
+                    ),
+                );
                 let __out: #field_ty = __vec.into();
                 self.#value_slot = ::core::option::Option::Some(__out);
                 self.state_ = #state_ident::Fields;

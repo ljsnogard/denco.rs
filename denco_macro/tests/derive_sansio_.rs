@@ -1507,3 +1507,212 @@ fn derive_owned_slice_containers_() {
     let decoded = decode_1byte_::<_, OwnedSlices>(decoder, &mp_bytes).expect("解码不应失败");
     assert_eq!(decoded, value);
 }
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// P2：allocator 投影（具体 allocator 字段 + allocator 泛型用户类型）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+use core::alloc::{AllocError, Allocator, Layout};
+use std::ptr::NonNull;
+
+/// 委托 `Global` 的测试 allocator（验证 `A: Allocator + Default` 投影）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TestAlloc;
+
+unsafe impl Allocator for TestAlloc {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        Global.allocate(layout)
+    }
+
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        unsafe { Global.deallocate(ptr, layout) }
+    }
+}
+
+impl Default for TestAlloc {
+    fn default() -> Self {
+        TestAlloc
+    }
+}
+
+/// 字段直接写具体 allocator 的类型。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct AllocConcrete {
+    data: Vec<u8, TestAlloc>,
+    nums: Vec<u64, TestAlloc>,
+    boxed: Box<[u32], TestAlloc>,
+}
+
+/// allocator 泛型用户类型（解码侧要求 `Default`，编码侧只需 `Allocator`）。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct AllocGeneric<A: Allocator + Default> {
+    data: Vec<u8, A>,
+    nums: Vec<u64, A>,
+    names: Vec<abs_str::String<A>, A>,
+    title: abs_str::String<A>,
+    maybe: Option<Vec<u64, A>>,
+}
+
+/// allocator 泛型 + 用户类型元素的序列。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct AllocVecUser<A: Allocator + Default> {
+    items: Vec<NestedLeaf, A>,
+    maybe_items: Vec<Option<NestedLeaf>, A>,
+}
+
+/// 验证具体 allocator 字段的 JSON 往返。
+/// Verify concrete-allocator fields round-trip through JSON.
+///
+/// - 目标 / Goal：`Vec<u8, A>` 走 Bytes、`Vec<u64, A>` 走序列、
+///   `Box<[u32], A>` 走 owned 切片；解码用 `A::default()` 重建容器。
+///   / `Vec<u8, A>` maps Bytes, `Vec<u64, A>` a sequence, `Box<[u32], A>` an owned
+///   slice; decoding rebuilds containers with `A::default()`.
+/// - 手段 / Method：用 JSON encoder/decoder 1 字节窗口编解码 `AllocConcrete`。
+///   / Encode/decode `AllocConcrete` through JSON wrappers with 1-byte windows.
+/// - 判定 / Criteria：JSON 文本与声明顺序一致；解码结果等于原值。
+///   / JSON text matches declaration order; decoding returns the value.
+#[test]
+fn derive_allocator_concrete_fields_() {
+    let value = AllocConcrete {
+        data: {
+            let mut vec = Vec::new_in(TestAlloc);
+            vec.extend_from_slice(&[1u8, 2u8, 3u8]);
+            vec
+        },
+        nums: {
+            let mut vec = Vec::new_in(TestAlloc);
+            vec.extend_from_slice(&[7u64, 8u64]);
+            vec
+        },
+        boxed: {
+            let mut vec: Vec<u32, TestAlloc> = Vec::new_in(TestAlloc);
+            vec.extend_from_slice(&[9u32, 10u32]);
+            vec.into()
+        },
+    };
+    let json = json_config_();
+    let bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, AllocConcrete>(&mut encoder)
+    };
+    assert_eq!(
+        bytes.as_slice(),
+        br#"{"data":[1,2,3],"nums":[7,8],"boxed":[9,10]}"#
+    );
+    let parser = AllocConcrete::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, AllocConcrete>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+}
+
+/// 验证 allocator 泛型用户类型的 JSON/MP 往返与显式 allocator 选择。
+/// Verify allocator-generic user types round-trip and select the allocator.
+///
+/// - 目标 / Goal：生成的 parser/generator 按用户声明的 `A` 参数化，输出原类型
+///   `AllocGeneric<TestAlloc>`；`Vec<u8, A>` 的 Bytes 分配用 `A::default()`。
+///   / Generated machines are parameterized by the user's `A` and output the
+///   original type; Bytes allocation uses `A::default()`.
+/// - 手段 / Method：以 `AllocGeneric::<TestAlloc>` 为类型参数，用 JSON/MP 的
+///   1 字节窗口编码后再解码。
+///   / Specify `AllocGeneric::<TestAlloc>` and encode/decode with JSON/MP
+///   1-byte windows.
+/// - 判定 / Criteria：JSON 文本一致；两种格式解码结果等于原值。
+///   / JSON text matches; both formats decode back to the value.
+#[test]
+fn derive_allocator_generic_user_type_() {
+    let value = AllocGeneric::<TestAlloc> {
+        data: {
+            let mut vec = Vec::new_in(TestAlloc);
+            vec.extend_from_slice(&[4u8, 5u8]);
+            vec
+        },
+        nums: {
+            let mut vec = Vec::new_in(TestAlloc);
+            vec.extend_from_slice(&[11u64]);
+            vec
+        },
+        names: {
+            let mut vec = Vec::new_in(TestAlloc);
+            vec.push(AbsString::from_str_in("a", TestAlloc));
+            vec.push(AbsString::from_str_in("b", TestAlloc));
+            vec
+        },
+        title: AbsString::from_str_in("t", TestAlloc),
+        maybe: None,
+    };
+    let json = json_config_();
+    let bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, AllocGeneric<TestAlloc>>(&mut encoder)
+    };
+    assert_eq!(
+        bytes.as_slice(),
+        br#"{"data":[4,5],"nums":[11],"names":["a","b"],"title":"t"}"#
+    );
+    let parser = AllocGeneric::<TestAlloc>::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded =
+        decode_1byte_::<_, AllocGeneric<TestAlloc>>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+
+    let mp = mp_map_tag_config_();
+    let mp_bytes = {
+        let generator = value.denco_encoder(&mp.message);
+        let mut encoder = MpEncoder::new(generator, mp);
+        encode_1byte_::<_, AllocGeneric<TestAlloc>>(&mut encoder)
+    };
+    let parser = AllocGeneric::<TestAlloc>::denco_decoder(&mp.message);
+    let decoder = MpDecoder::new(parser, mp);
+    let decoded =
+        decode_1byte_::<_, AllocGeneric<TestAlloc>>(decoder, &mp_bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+}
+
+/// 验证 allocator 泛型 + 用户类型元素序列（`Vec<Inner, A>`）的往返。
+/// Verify allocator-generic sequences of user types (`Vec<Inner, A>`).
+///
+/// - 目标 / Goal：`ElemKind` 子机路径与显式 allocator 的 `Vec` 构造组合可用；
+///   `Vec<Option<Inner>, A>` 的 null 元素仍解为 `None`。
+///   / The `ElemKind` child-machine path combines with explicit-allocator `Vec`
+///   construction; null elements in `Vec<Option<Inner>, A>` decode to `None`.
+/// - 手段 / Method：JSON 编码后 1 字节窗口解码 `AllocVecUser<TestAlloc>`。
+///   / Encode as JSON and decode `AllocVecUser<TestAlloc>` with 1-byte windows.
+/// - 判定 / Criteria：JSON 文本一致；解码结果等于原值。
+///   / JSON text matches; decoding returns the value.
+#[test]
+fn derive_allocator_vec_user_type_() {
+    let value = AllocVecUser::<TestAlloc> {
+        items: {
+            let mut vec = Vec::new_in(TestAlloc);
+            vec.push(nested_leaf_());
+            vec
+        },
+        maybe_items: {
+            let mut vec = Vec::new_in(TestAlloc);
+            vec.push(::core::option::Option::None);
+            vec.push(::core::option::Option::Some(nested_leaf_()));
+            vec
+        },
+    };
+    let json = json_config_();
+    let bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, AllocVecUser<TestAlloc>>(&mut encoder)
+    };
+    assert_eq!(
+        bytes.as_slice(),
+        concat!(
+            r#"{"items":[{"id":5,"name":"x"}],"#,
+            r#""maybe_items":[null,{"id":5,"name":"x"}]}"#,
+        )
+        .as_bytes()
+    );
+    let parser = AllocVecUser::<TestAlloc>::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded =
+        decode_1byte_::<_, AllocVecUser<TestAlloc>>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+}

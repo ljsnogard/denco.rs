@@ -128,24 +128,13 @@ fn expand_struct_encode_(
     let state_ident = format_ident!("__DencoEncode{}State", ident);
     let tag_width = schema.tag_width.tokens();
     let encoder_name = &schema.encoder_name;
-    let lifetime_params: Vec<TokenStream2> = schema
-        .lifetimes
-        .iter()
-        .map(|param| {
-            let lifetime = &param.lifetime;
-            quote! { #lifetime }
-        })
-        .collect();
-    let lifetime_idents: Vec<TokenStream2> = lifetime_params.clone();
-    let value_ty = if lifetime_params.is_empty() {
-        quote! { #ident }
-    } else {
-        quote! { #ident<#(#lifetime_idents),*> }
-    };
-    let use_tokens = if lifetime_params.is_empty() {
+    let value_ty = schema.self_ty_tokens_();
+    let user_encode_params = schema.encode_impl_params_();
+    let user_generic_args = schema.generic_args_();
+    let use_tokens = if user_generic_args.is_empty() {
         quote! { 'v }
     } else {
-        quote! { 'v, #(#lifetime_idents),* }
+        quote! { 'v, #(#user_generic_args),* }
     };
     let fields = &struct_schema.fields;
     let field_count = fields.len();
@@ -307,7 +296,7 @@ fn expand_struct_encode_(
     let array_start_arms = build_array_start_arms_encode_(&array_children, &state_ident);
     let array_next_arms = build_array_next_arms_encode_(&array_children, &state_ident);
     let array_begin_ack_arms = build_array_begin_ack_arms_encode_(&array_children, &state_ident);
-    let lifetime_generic_params: Vec<TokenStream2> = lifetime_params.clone();
+    let lifetime_generic_params: Vec<TokenStream2> = Vec::new();
     let all_generic_params: Vec<TokenStream2> = lifetime_generic_params
         .iter()
         .chain(generic_params.iter())
@@ -315,10 +304,9 @@ fn expand_struct_encode_(
         .chain(vec_factory_generic_params.iter())
         .cloned()
         .collect();
-    let all_generic_idents: Vec<TokenStream2> = lifetime_idents
+    let all_generic_idents: Vec<TokenStream2> = generic_idents
         .iter()
-        .cloned()
-        .chain(generic_idents.iter().map(|ident| quote! { #ident }))
+        .map(|ident| quote! { #ident })
         .chain(vec_generic_idents.iter().map(|ident| quote! { #ident }))
         .chain(
             vec_factory_generic_idents
@@ -438,6 +426,17 @@ fn expand_struct_encode_(
         })
         .collect();
 
+    let encode_generic_params: Vec<TokenStream2> = user_encode_params
+        .iter()
+        .cloned()
+        .chain(all_generic_params.iter().cloned())
+        .collect();
+    let encode_generic_args: Vec<TokenStream2> = user_generic_args
+        .iter()
+        .cloned()
+        .chain(all_generic_idents.iter().map(|ident| quote! { #ident }))
+        .collect();
+
     Ok(quote! {
         #[allow(non_camel_case_types)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -462,7 +461,7 @@ fn expand_struct_encode_(
         }
 
         #[allow(non_camel_case_types)]
-        struct #encoder_ident<'v, #(#all_generic_params),*> {
+        struct #encoder_ident<'v, #(#encode_generic_params),*> {
             value_: &'v #value_ty,
             config_: ::abs_denco::message::MessageConfig,
             state_: #state_ident,
@@ -470,7 +469,7 @@ fn expand_struct_encode_(
             #(#all_child_slot_decls)*
         }
 
-        impl<'v, #(#all_generic_params),*> #encoder_ident<'v, #(#all_generic_idents),*> {
+        impl<'v, #(#encode_generic_params),*> #encoder_ident<'v, #(#encode_generic_args),*> {
             fn new_(
                 __value: &'v #value_ty,
                 config: ::abs_denco::message::MessageConfig,
@@ -489,8 +488,8 @@ fn expand_struct_encode_(
         }
 
         #[automatically_derived]
-        impl<'v, #(#all_generic_params),*> ::abs_denco::message::TrMessageEncoder<'v>
-            for #encoder_ident<'v, #(#all_generic_idents),*>
+        impl<'v, #(#encode_generic_params),*> ::abs_denco::message::TrMessageEncoder<'v>
+            for #encoder_ident<'v, #(#encode_generic_args),*>
         {
             const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
 
@@ -623,7 +622,7 @@ fn expand_struct_encode_(
             }
         }
 
-        impl<#(#lifetime_params),*> #value_ty {
+        impl<#(#user_encode_params),*> #value_ty {
             /// 构造借用 `self` 的格式无关编码 generator。
             ///
             /// `config` 为复合层消息策略（`Option` 表示决定 `None` 字段是否
@@ -1171,6 +1170,14 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
     let state_ident = format_ident!("__DencoEncode{}State", ident);
     let tag_width = schema.tag_width.tokens();
     let encoder_name = &schema.encoder_name;
+    let self_ty = schema.self_ty_tokens_();
+    let user_encode_params = schema.encode_impl_params_();
+    let user_generic_args = schema.generic_args_();
+    let use_tokens = if user_generic_args.is_empty() {
+        quote! { 'v }
+    } else {
+        quote! { 'v, #(#user_generic_args),* }
+    };
     let variants = &enum_schema.variants;
     let children = enum_children_(enum_schema)?;
 
@@ -1717,6 +1724,17 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         }
     }
 
+    let encode_generic_params: Vec<TokenStream2> = user_encode_params
+        .iter()
+        .cloned()
+        .chain(generic_params.iter().cloned())
+        .collect();
+    let encode_generic_args: Vec<TokenStream2> = user_generic_args
+        .iter()
+        .cloned()
+        .chain(generic_idents.iter().map(|ident| quote! { #ident }))
+        .collect();
+
     Ok(quote! {
         #[allow(non_camel_case_types)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1739,17 +1757,17 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         }
 
         #[allow(non_camel_case_types)]
-        struct #encoder_ident<'v, #(#generic_params),*> {
-            value_: &'v #ident,
+        struct #encoder_ident<'v, #(#encode_generic_params),*> {
+            value_: &'v #self_ty,
             config_: ::abs_denco::message::MessageConfig,
             state_: #state_ident,
             variant_: usize,
             #(#child_slot_decls)*
         }
 
-        impl<'v, #(#generic_params),*> #encoder_ident<'v, #(#generic_idents),*> {
+        impl<'v, #(#encode_generic_params),*> #encoder_ident<'v, #(#encode_generic_args),*> {
             fn new_(
-                __value: &'v #ident,
+                __value: &'v #self_ty,
                 config: ::abs_denco::message::MessageConfig,
                 #(#child_params),*
             ) -> Self {
@@ -1767,8 +1785,8 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         }
 
         #[automatically_derived]
-        impl<'v, #(#generic_params),*> ::abs_denco::message::TrMessageEncoder<'v>
-            for #encoder_ident<'v, #(#generic_idents),*>
+        impl<'v, #(#encode_generic_params),*> ::abs_denco::message::TrMessageEncoder<'v>
+            for #encoder_ident<'v, #(#encode_generic_args),*>
         {
             const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
 
@@ -1882,16 +1900,16 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
             }
         }
 
-        impl #ident {
+        impl<#(#user_encode_params),*> #self_ty {
             /// 构造借用 `self` 的格式无关编码 generator。
             ///
             /// `config` 为复合层消息策略（`Option` 表示决定 `None` 字段是否
             /// 省略；编码侧由 generator 执行）。
             #[automatically_derived]
-            pub fn #encoder_name(
-                &self,
+            pub fn #encoder_name<'v>(
+                &'v self,
                 config: &::abs_denco::message::MessageConfig,
-            ) -> impl ::abs_denco::message::TrMessageEncoder<'_> {
+            ) -> impl ::abs_denco::message::TrMessageEncoder<'v> + use<#use_tokens> {
                 #encoder_ident::new_(self, *config, #(#child_ctor_args),*)
             }
         }
