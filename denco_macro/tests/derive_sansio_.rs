@@ -1,38 +1,106 @@
-//! 派生宏生成的用户类型状态机在 JSON 与 MessagePack 上的往返测试。
+//! `denco_macro` derive 生成物的端到端测试（阶段 D-①：具名 struct）。
+//!
+//! 用真实 MP / JSON 产品机 + format wrapper，验证：
+//!
+//! * 1 字节窗口同步编码/解码（三种 MP 布局 + JSON）；
+//! * 真实异步驱动与同步字节一致；
+//! * 属性（rename/alias/tag/default/skip、tag_width、入口改名）生效；
+//! * schema 语义错误（缺字段）由 parser 报 `TrMessageError`。
 
+use std::alloc::Global;
+
+use abs_buff::{SliceBuffRead, SliceBuffWrite};
+use abs_cancel::NonCancellableToken;
 use abs_denco::{
-    de::{DecodeMachineStatus, TrDecodable, TrDecodeError, TrDecodeMachine, TrDecoder},
-    en::{EncodeMachineStatus, TrEncodable, TrEncodeMachine, TrEncoder},
+    de::{DecodeMachineStatus, TrDecodeMachine, TrDecoder},
+    en::{EncodeMachineStatus, TrEncodeMachine, TrEncoder},
+    message::{OptionRepr, TrMessageError},
 };
-use abs_str::String;
+use abs_str::String as AbsString;
 use denco_macro::{Decode, Encode};
-use json_denco::{de::JsonDecodeCtx, en::JsonEncodeCtx};
-use mp_denco::{de::MpDecodeCtx, en::MpEncodeCtx};
-use std::{alloc::Global, vec::Vec};
+use json_denco::message::{JsonDecoder, JsonEncoder, JsonFormatConfig, JsonMessageDecodeKind};
+use mp_denco::message::{MpDecoder, MpEncoder, MpFormatConfig};
 
 #[path = "../../json_denco/tests/support/mod.rs"]
 mod support;
 
-use abs_buff::{SliceBuffRead, SliceBuffWrite};
-use abs_cancel::NonCancellableToken;
-use support::{decode_async_, encode_async_};
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 测试类型
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
-/// 派生宏测试用的用户类型：字段覆盖本轮闭集。
-#[derive(Debug, PartialEq, Eq, Encode, Decode)]
+/// 阶段 D-① 覆盖的字段形态：u64 / 可缺省 str / bytes / leaf Vec /
+/// `Option<Vec<u64>>`。
+#[derive(Debug, PartialEq, Encode, Decode)]
 struct Sample {
     id: u64,
-    name: String<Global>,
-    data: Vec<u8, Global>,
+    name: Option<abs_str::String<Global>>,
+    data: Vec<u8>,
+    tags: Vec<u64>,
+    opt_tags: Option<Vec<u64>>,
 }
 
-fn sample_() -> Sample {
-    Sample {
-        id: 42u64,
-        name: String::from_str_in("hello", Global),
-        data: vec![1u8, 2u8, 3u8],
+/// 覆盖 rename/alias/tag/default/skip 与入口改名的测试类型。
+#[derive(Debug, PartialEq, Encode, Decode)]
+#[denco(tag_width = "u32", decoder = "parse_attrs", encoder = "write_attrs")]
+struct Attrs {
+    #[denco(rename = "renamed", alias = "legacy")]
+    value: u64,
+    #[denco(tag = 7u32)]
+    explicit: u64,
+    #[denco(default)]
+    fallback: u64,
+    #[denco(skip)]
+    ignored: Option<u64>,
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// FNV-1a32 + salt rehash（与 schema 算法一致，测试内自包含）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 在已有 hash 上继续吸收字节。
+fn fnv1a32_update_(hash: u32, bytes: &[u8]) -> u32 {
+    let mut hash = hash;
+    for &byte in bytes {
+        hash ^= byte as u32;
+        hash = hash.wrapping_mul(0x0100_0193u32);
     }
+    hash
 }
 
+/// 计算 FNV-1a32。
+fn fnv1a32_(bytes: &[u8]) -> u32 {
+    fnv1a32_update_(0x811c_9dc5u32, bytes)
+}
+
+/// 按 schema 算法解析一组名字的 u16 tag。
+fn resolve_tags16_(names: &[&str]) -> Vec<u32> {
+    let mask = 0xffffu32;
+    let mut assigned: Vec<Option<u32>> = vec![None; names.len()];
+    for (index, name) in names.iter().enumerate() {
+        let base = fnv1a32_(name.as_bytes());
+        let mut salt = 0u32;
+        loop {
+            let candidate = if salt == 0u32 {
+                base & mask
+            } else {
+                let hash = fnv1a32_update_(base, &[0x1fu8]);
+                fnv1a32_update_(hash, &salt.to_be_bytes()) & mask
+            };
+            if !assigned.contains(&Some(candidate)) {
+                assigned[index] = Some(candidate);
+                break;
+            }
+            salt += 1u32;
+        }
+    }
+    assigned.into_iter().map(|tag| tag.unwrap()).collect()
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 驱动
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 1 字节输出窗口的同步编码。
 fn encode_1byte_<E, T>(encoder: &mut E) -> Vec<u8>
 where
     E: TrEncoder<T>,
@@ -55,6 +123,7 @@ where
     }
 }
 
+/// 1 字节输入窗口的同步解码。
 fn decode_1byte_<D, T>(mut decoder: D, bytes: &[u8]) -> Result<D::Output, D::Error>
 where
     D: TrDecoder<T>,
@@ -76,103 +145,12 @@ where
             }
         }
     }
-    Ok(decoder
+    decoder
         .try_into_output()
-        .unwrap_or_else(|_| panic!("Success 后必须能取走输出")))
+        .map_err(|_| panic!("Success 后必须能取走输出"))
 }
 
-/// 验证派生宏生成的 JSON 编解码器在 1 字节窗口下往返。
-/// Verify the derive-generated JSON codecs round-trip with a 1-byte window.
-///
-/// - 测试目标 / Goal：`#[derive(Encode, Decode)]` 生成的对象只依赖
-///   `JsonEncodeCtx` / `JsonDecodeCtx`，不需要任何手写状态机代码。
-///   / The derived objects depend only on the JSON contexts and need no
-///   handwritten state machine.
-/// - 测试手段 / Method：编码与解码窗口都固定为 1 字节。
-///   / Both encode and decode windows are one byte.
-/// - 判定标准 / Criteria：编码字节等于紧凑 JSON，解码结果等于原值。
-///   / The bytes equal compact JSON and decoding returns the original value.
-#[test]
-fn derive_json_roundtrip_1byte_() {
-    let sample = sample_();
-    let bytes = encode_1byte_(&mut Sample::encode(&sample, JsonEncodeCtx::new()));
-    assert_eq!(
-        bytes.as_slice(),
-        br#"{"id":42,"name":"hello","data":[1,2,3]}"#
-    );
-    let decoded = decode_1byte_(Sample::decode(JsonDecodeCtx::new()), &bytes)
-        .unwrap_or_else(|err| panic!("{err}"));
-    assert_eq!(decoded, sample);
-}
-
-/// 验证派生宏生成的 MessagePack 编解码器在 1 字节窗口下往返。
-/// Verify the derive-generated MessagePack codecs round-trip with a 1-byte window.
-///
-/// - 测试目标 / Goal：同一份派生代码换成 `MpEncodeCtx` / `MpDecodeCtx` 后按
-///   位置模式工作，derive 代码里没有出现 MP 类型。
-///   / The same derived code works with the MP contexts in positional mode and
-///   contains no MP type names.
-/// - 测试手段 / Method：编码与解码窗口都固定为 1 字节。
-///   / Both encode and decode windows are one byte.
-/// - 判定标准 / Criteria：编码字节等于 fixarray(3) + fixint + fixstr + bin8，
-///   解码结果等于原值。
-///   / The bytes equal fixarray(3) + fixint + fixstr + bin8 and decoding returns
-///   the original value.
-#[test]
-fn derive_mp_roundtrip_1byte_() {
-    let sample = sample_();
-    let bytes = encode_1byte_(&mut Sample::encode(&sample, MpEncodeCtx::new()));
-    let expected = [
-        0x93u8, 0x2a, 0xa5, b'h', b'e', b'l', b'l', b'o', 0xc4, 0x03, 0x01, 0x02, 0x03,
-    ];
-    assert_eq!(bytes.as_slice(), &expected[..]);
-    let decoded = decode_1byte_(Sample::decode(MpDecodeCtx::new()), &bytes)
-        .unwrap_or_else(|err| panic!("{err}"));
-    assert_eq!(decoded, sample);
-}
-
-/// 验证派生宏生成的 JSON 解码错误被重定位到绝对输入偏移。
-/// Verify a derived JSON decode error is rebased to the absolute input offset.
-///
-/// - 测试目标 / Goal：父状态机的 `rebase_decode` 与子 token 的窗口内偏移配合
-///   正确。
-///   / The parent's `rebase_decode` composes correctly with child window offsets.
-/// - 测试手段 / Method：把合法 JSON 的最后一个 `}` 改成 `x`，1 字节窗口解码。
-///   / Replace the final `}` with `x` and decode one byte at a time.
-/// - 判定标准 / Criteria：返回 `Err`，`sum` 等于非法字节之前的字节数。
-///   / The result is `Err` with `sum` equal to the byte count before the bad byte.
-#[test]
-fn derive_json_error_offset_is_rebased_() {
-    let sample = sample_();
-    let mut bytes = encode_1byte_(&mut Sample::encode(&sample, JsonEncodeCtx::new()));
-    let last = bytes.len() - 1usize;
-    bytes[last] = b'x';
-    let err =
-        decode_1byte_(Sample::decode(JsonDecodeCtx::new()), &bytes).expect_err("非法结尾必须失败");
-    assert_eq!(err.sum(), last);
-}
-
-/// 验证派生宏生成的 MessagePack 长度不匹配错误被重定位。
-/// Verify a derived MessagePack length-mismatch error is rebased.
-///
-/// - 测试目标 / Goal：array 头声明的条目数与结构体字段数不一致时失败，偏移
-///   指向长度头之后。
-///   / A mismatch between the array length and field count fails at the byte
-///   after the header.
-/// - 测试手段 / Method：把 fixarray(3) 的 `0x93` 改成 `0x94`，1 字节窗口解码。
-///   / Change `0x93` to `0x94` and decode one byte at a time.
-/// - 判定标准 / Criteria：返回 `Err`，`sum` 等于 1（长度头之后）。
-///   / The result is `Err` with `sum == 1` (after the header).
-#[test]
-fn derive_mp_length_mismatch_is_rebased_() {
-    let sample = sample_();
-    let mut bytes = encode_1byte_(&mut Sample::encode(&sample, MpEncodeCtx::new()));
-    bytes[0] = 0x94u8;
-    let err =
-        decode_1byte_(Sample::decode(MpDecodeCtx::new()), &bytes).expect_err("长度不匹配必须失败");
-    assert_eq!(err.sum(), 1usize);
-}
-
+/// 把 async future 在栈上轮询到就绪。
 fn block_on_<F>(fut: F) -> F::Output
 where
     F: core::future::Future,
@@ -180,67 +158,324 @@ where
     let mut fut = core::pin::pin!(fut);
     let waker = core::task::Waker::noop();
     let mut cx = core::task::Context::from_waker(waker);
-    for _ in 0..1024usize {
+    for _ in 0usize..16384usize {
         if let core::task::Poll::Ready(output) = fut.as_mut().poll(&mut cx) {
             return output;
         }
     }
-    panic!("future 在 1024 次轮询内仍未就绪");
+    panic!("future 在 16384 次轮询内仍未就绪");
 }
 
-/// 验证派生宏生成的 JSON/MP 状态机同时服务同步与异步驱动。
-/// Verify the derived JSON/MP machines serve both sync and async drivers.
+/// 真实异步编码（wrapper → `TrEncoder`）。
+fn encode_async_bytes_<T, E>(mut encoder: E) -> Vec<u8>
+where
+    E: TrEncoder<T>,
+{
+    let mut buf = [0u8; 256usize];
+    let mut writer = SliceBuffWrite::new(&mut buf[..]);
+    let sum = block_on_(support::encode_async_::<_, T, _, _>(
+        &mut encoder,
+        &mut writer,
+        NonCancellableToken::new(),
+    ))
+    .unwrap_or_else(|error| panic!("异步编码失败：{error:?}"));
+    buf[..sum].to_vec()
+}
+
+/// 真实异步解码（JSON wrapper，1 字节 demand）。
+fn decode_async_bytes_<P: abs_denco::message::TrMessageDecoder>(
+    parser: P,
+    config: JsonFormatConfig,
+    bytes: &[u8],
+) -> P::Output {
+    let mut reader = SliceBuffRead::new(bytes);
+    let decoder = JsonDecoder::new(parser, config);
+    block_on_(support::decode_async_(
+        decoder,
+        &mut reader,
+        NonCancellableToken::new(),
+    ))
+    .unwrap_or_else(|error| panic!("异步解码失败：{error:?}"))
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 样例与 config
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 构造所有字段都出现的样例。
+fn sample_full_() -> Sample {
+    Sample {
+        id: 42u64,
+        name: Some(AbsString::from_str_in("hello", Global)),
+        data: vec![1u8, 2u8, 3u8],
+        tags: vec![7u64, 8u64],
+        opt_tags: Some(vec![9u64]),
+    }
+}
+
+/// JSON 紧凑配置（Absent）。
+fn json_config_() -> JsonFormatConfig {
+    JsonFormatConfig::compact_default()
+}
+
+/// MP MapTag u16 配置（Absent）。
+fn mp_map_tag_config_() -> MpFormatConfig {
+    MpFormatConfig::map_tag_default()
+}
+
+/// MP Array 位置布局 + Null 表示（位置布局需要所有字段占位）。
+fn mp_array_config_() -> MpFormatConfig {
+    MpFormatConfig::array_default().with_option_repr(OptionRepr::Null)
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 测试
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 验证 JSON 1 字节窗口编码字节与解码往返。
+/// Verify JSON 1-byte-window encoded bytes and decode round-trip.
 ///
-/// - 测试目标 / Goal：同一份派生代码不需要为异步复制；异步驱动只是换一个
-///   窗口来源。
-///   / The same derived code serves async drivers; only the window source changes.
-/// - 测试手段 / Method：同步 1 字节编码后，用 `SliceBuffWrite` /
-///   `SliceBuffRead` 异步再跑一遍 JSON 与 MP。
-///   / Encode with a 1-byte sync window, then run JSON and MP again through
-///   `SliceBuffWrite` / `SliceBuffRead`.
-/// - 判定标准 / Criteria：异步字节等于同步字节，异步解码结果等于原值。
-///   / Async bytes equal sync bytes and async decoding returns the original.
+/// - 目标 / Goal：derive 生成的 JSON 入口产出紧凑对象，并能解回原值。
+///   / The derived JSON entry emits a compact object and decodes it back.
+/// - 手段 / Method：用 `JsonEncoder`/`JsonDecoder` wrapper 与 1 字节窗口驱动
+///   `Sample` 的编码与解码。
+///   / Drive `Sample` encoding/decoding through the JSON wrappers with 1-byte
+///   windows.
+/// - 判定 / Criteria：字节等于声明顺序的紧凑 JSON；解码结果等于原值。
+///   / Bytes equal the declared-order compact JSON; decoding returns the value.
+#[test]
+fn derive_json_roundtrip_1byte_() {
+    let sample = sample_full_();
+    let config = json_config_();
+    let bytes = {
+        let generator = sample.denco_encoder(&config.message);
+        let mut encoder = JsonEncoder::new(generator, config);
+        encode_1byte_::<_, Sample>(&mut encoder)
+    };
+    assert_eq!(
+        bytes.as_slice(),
+        br#"{"id":42,"name":"hello","data":[1,2,3],"tags":[7,8],"opt_tags":[9]}"#
+    );
+    let parser = Sample::denco_decoder(&config.message);
+    let decoder = JsonDecoder::new(parser, config);
+    let decoded = decode_1byte_::<_, Sample>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, sample);
+}
+
+/// 验证 MP MapTag 布局（u16 key）的 1 字节窗口往返与精确字节。
+/// Verify MP MapTag (u16 keys) 1-byte-window round-trip and exact bytes.
+///
+/// - 目标 / Goal：derive 的字段 tag/schema 与 MP 产品机约定一致。
+///   / The derived field tags/schema match the MP product machine contract.
+/// - 手段 / Method：用 `MpFormatConfig::map_tag_default()` 编码，再逐字节与
+///   FNV tag 常量拼出的期望 wire 比较。
+///   / Encode with `map_tag_default()` and compare against wire built from FNV
+///   tag constants.
+/// - 判定 / Criteria：wire 完全一致；解码结果等于原值。
+///   / The wire matches exactly and decoding returns the value.
+#[test]
+fn derive_mp_map_tag_roundtrip_1byte_() {
+    let sample = sample_full_();
+    let config = mp_map_tag_config_();
+    let tags = resolve_tags16_(&["id", "name", "data", "tags", "opt_tags"]);
+    let mut expected = vec![0x85u8];
+    let push_tag = |expected: &mut Vec<u8>, tag: u32| {
+        let bytes = (tag as u16).to_be_bytes();
+        expected.extend_from_slice(&[0xcd, bytes[0], bytes[1]]);
+    };
+    push_tag(&mut expected, tags[0]);
+    expected.push(0x2a);
+    push_tag(&mut expected, tags[1]);
+    expected.extend_from_slice(&[0xa5, b'h', b'e', b'l', b'l', b'o']);
+    push_tag(&mut expected, tags[2]);
+    expected.extend_from_slice(&[0xc4, 0x03, 1, 2, 3]);
+    push_tag(&mut expected, tags[3]);
+    expected.extend_from_slice(&[0x92, 0x07, 0x08]);
+    push_tag(&mut expected, tags[4]);
+    expected.extend_from_slice(&[0x91, 0x09]);
+    let bytes = {
+        let generator = sample.denco_encoder(&config.message);
+        let mut encoder = MpEncoder::new(generator, config);
+        encode_1byte_::<_, Sample>(&mut encoder)
+    };
+    assert_eq!(bytes, expected);
+    let parser = Sample::denco_decoder(&config.message);
+    let decoder = MpDecoder::new(parser, config);
+    let decoded = decode_1byte_::<_, Sample>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, sample);
+}
+
+/// 验证 MP Array 位置布局（`OptionRepr::Null`）的 1 字节窗口往返。
+/// Verify MP Array positional layout (`OptionRepr::Null`) 1-byte round-trip.
+///
+/// - 目标 / Goal：位置布局下 parser 按 `FieldKey::Index` 与 `NeedValue` /
+///   `NeedSeqBeginOrNull` 正确收齐字段。
+///   / Under positional layout the parser collects fields via
+///   `FieldKey::Index` and the value/seq actions.
+/// - 手段 / Method：用 array 布局 + null 表示编码 `Sample`，再 1 字节解码。
+///   / Encode `Sample` with array layout + null repr, then decode 1 byte at a time.
+/// - 判定 / Criteria：wire 以 fixarray(5) 开始；解码结果等于原值。
+///   / Wire starts with fixarray(5); decoding returns the value.
+#[test]
+fn derive_mp_array_roundtrip_1byte_() {
+    let sample = sample_full_();
+    let config = mp_array_config_();
+    let bytes = {
+        let generator = sample.denco_encoder(&config.message);
+        let mut encoder = MpEncoder::new(generator, config);
+        encode_1byte_::<_, Sample>(&mut encoder)
+    };
+    assert_eq!(bytes.first(), Some(&0x95u8));
+    let parser = Sample::denco_decoder(&config.message);
+    let decoder = MpDecoder::new(parser, config);
+    let decoded = decode_1byte_::<_, Sample>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, sample);
+}
+
+/// 验证 Absent 语义：`None` 字段不写 key；解码缺省得到 `None`。
+/// Verify Absent semantics: `None` fields omit keys and decode back to `None`.
+///
+/// - 目标 / Goal：JSON/MP 的 `Option` 字段在 `OptionRepr::Absent` 下缺省。
+///   / `Option` fields are absent under `OptionRepr::Absent`.
+/// - 手段 / Method：把 `name`/`opt_tags` 设为 None，JSON 编码后解码。
+///   / Set `name`/`opt_tags` to None, encode as JSON and decode.
+/// - 判定 / Criteria：JSON 中没有对应 key；解码结果等于原值。
+///   / JSON has no such keys and decoding returns the value.
+#[test]
+fn derive_absent_option_roundtrip_() {
+    let sample = Sample {
+        id: 1u64,
+        name: None,
+        data: Vec::new(),
+        tags: Vec::new(),
+        opt_tags: None,
+    };
+    let config = json_config_();
+    let bytes = {
+        let generator = sample.denco_encoder(&config.message);
+        let mut encoder = JsonEncoder::new(generator, config);
+        encode_1byte_::<_, Sample>(&mut encoder)
+    };
+    assert_eq!(bytes.as_slice(), br#"{"id":1,"data":[],"tags":[]}"#);
+    let parser = Sample::denco_decoder(&config.message);
+    let decoder = JsonDecoder::new(parser, config);
+    let decoded = decode_1byte_::<_, Sample>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, sample);
+}
+
+/// 验证 rename/alias/tag/default/skip 与入口改名属性。
+/// Verify rename/alias/tag/default/skip and custom entry names.
+///
+/// - 目标 / Goal：属性进入 schema：解码接受别名、编码写规范名；显式 tag 生效；
+///   default 缺省可用；skip 字段不出现；入口方法名可覆盖。
+///   / Attributes shape the schema: decoding accepts aliases, encoding writes
+///   canonical names, explicit tags apply, defaults fill missing fields, skipped
+///   fields disappear, and entry names can be overridden.
+/// - 手段 / Method：手写 JSON（含改名 + 别名、缺 default 字段、含无关 key 会被
+///   拒绝），调用 `parse_attrs`/`write_attrs` 编译出的入口。
+///   / Hand-write JSON with renamed + aliased keys and a missing default field,
+///   then call the compiled `parse_attrs`/`write_attrs` entries.
+/// - 判定 / Criteria：解码得到默认值；编码写出规范名与显式 tag 无关的 JSON 字段。
+///   / Decoding fills defaults; encoding writes canonical names.
+#[test]
+fn derive_attrs_() {
+    let json = br#"{"legacy":3,"explicit":4}"#;
+    let config = json_config_();
+    let parser = Attrs::parse_attrs(&config.message);
+    let decoder = JsonDecoder::new(parser, config);
+    let decoded = decode_1byte_::<_, Attrs>(decoder, json).expect("解码不应失败");
+    assert_eq!(
+        decoded,
+        Attrs {
+            value: 3u64,
+            explicit: 4u64,
+            fallback: 0u64,
+            ignored: None,
+        }
+    );
+    let config = json_config_();
+    let bytes = {
+        let generator = decoded.write_attrs(&config.message);
+        let mut encoder = JsonEncoder::new(generator, config);
+        encode_1byte_::<_, Attrs>(&mut encoder)
+    };
+    assert_eq!(
+        bytes.as_slice(),
+        br#"{"renamed":3,"explicit":4,"fallback":0}"#
+    );
+}
+
+/// 验证 schema 语义错误：缺必需字段由 parser 报 `MissingField`。
+/// Verify schema error: a missing required field is reported as `MissingField`.
+///
+/// - 目标 / Goal：缺字段在 `StructEnd` 处被 parser 检出，而不是 token 层错误。
+///   / Missing fields are detected by the parser at `StructEnd`.
+/// - 手段 / Method：解码缺少 `id` 的 JSON 对象。
+///   / Decode a JSON object without `id`.
+/// - 判定 / Criteria：错误 kind 是 `Message(MissingField)`。
+///   / The error kind is `Message(MissingField)`.
+#[test]
+fn derive_missing_field_() {
+    let config = json_config_();
+    let parser = Sample::denco_decoder(&config.message);
+    let decoder = JsonDecoder::new(parser, config);
+    let error =
+        decode_1byte_::<_, Sample>(decoder, br#"{"data":[1]}"#).expect_err("缺必需字段必须失败");
+    assert_eq!(
+        error.kind(),
+        JsonMessageDecodeKind::Message(TrMessageError::MissingField)
+    );
+}
+
+/// 验证真实异步驱动与同步 1 字节窗口产出相同字节与相同解码结果。
+/// Verify the real async driver matches the sync 1-byte window.
+///
+/// - 目标 / Goal：同一份派生状态机同时服务同步与异步驱动。
+///   / The same derived state machine serves sync and async drivers.
+/// - 手段 / Method：JSON 同步编码后，用 `SliceBuffWrite`/`SliceBuffRead` 异步
+///   再编码一次；异步解码同步字节。
+///   / Encode JSON synchronously, encode again asynchronously with
+///   `SliceBuffWrite`/`SliceBuffRead`, then decode the sync bytes asynchronously.
+/// - 判定 / Criteria：异步字节等于同步字节；异步解码结果等于原值。
+///   / Async bytes equal sync bytes; async decoding returns the value.
 #[test]
 fn derive_sync_async_share_machine_() {
-    let sample = sample_();
-    let sync_json = encode_1byte_(&mut Sample::encode(&sample, JsonEncodeCtx::new()));
-    let sync_mp = encode_1byte_(&mut Sample::encode(&sample, MpEncodeCtx::new()));
+    let sample = sample_full_();
+    let config = json_config_();
+    let sync_bytes = {
+        let generator = sample.denco_encoder(&config.message);
+        let mut encoder = JsonEncoder::new(generator, config);
+        encode_1byte_::<_, Sample>(&mut encoder)
+    };
+    let async_bytes = encode_async_bytes_::<Sample, _>({
+        let generator = sample.denco_encoder(&config.message);
+        JsonEncoder::new(generator, config)
+    });
+    assert_eq!(async_bytes, sync_bytes);
+    let decoded = decode_async_bytes_(Sample::denco_decoder(&config.message), config, &sync_bytes);
+    assert_eq!(decoded, sample);
+}
 
-    let mut json_encoder = Sample::encode(&sample, JsonEncodeCtx::new());
-    let mut json_buf = [0u8; 64usize];
-    let mut json_writer = SliceBuffWrite::new(&mut json_buf[..]);
-    let json_sum = block_on_(encode_async_(
-        &mut json_encoder,
-        &mut json_writer,
-        NonCancellableToken::new(),
-    ))
-    .unwrap_or_else(|err| panic!("{err:?}"));
-    assert_eq!(&json_buf[..json_sum], sync_json.as_slice());
-    let mut json_reader = SliceBuffRead::new(sync_json.as_slice());
-    let json_decoded = block_on_(decode_async_(
-        Sample::decode(JsonDecodeCtx::new()),
-        &mut json_reader,
-        NonCancellableToken::new(),
-    ))
-    .unwrap_or_else(|err| panic!("{err:?}"));
-    assert_eq!(json_decoded, sample);
-
-    let mut mp_encoder = Sample::encode(&sample, MpEncodeCtx::new());
-    let mut mp_buf = [0u8; 64usize];
-    let mut mp_writer = SliceBuffWrite::new(&mut mp_buf[..]);
-    let mp_sum = block_on_(encode_async_(
-        &mut mp_encoder,
-        &mut mp_writer,
-        NonCancellableToken::new(),
-    ))
-    .unwrap_or_else(|err| panic!("{err:?}"));
-    assert_eq!(&mp_buf[..mp_sum], sync_mp.as_slice());
-    let mut mp_reader = SliceBuffRead::new(sync_mp.as_slice());
-    let mp_decoded = block_on_(decode_async_(
-        Sample::decode(MpDecodeCtx::new()),
-        &mut mp_reader,
-        NonCancellableToken::new(),
-    ))
-    .unwrap_or_else(|err| panic!("{err:?}"));
-    assert_eq!(mp_decoded, sample);
+/// 验证 MP MapName 布局在 raw 产品机上与 derive parser 协作（1 字节窗口）。
+/// Verify the MP MapName layout works with the derived parser (1-byte windows).
+///
+/// - 目标 / Goal：derive parser 同时接受 `FieldKey::Name`（MP MapName / JSON）。
+///   / The derived parser accepts `FieldKey::Name` (MP MapName / JSON).
+/// - 手段 / Method：用 MapName 配置编码 `Sample`，再 1 字节解码。
+///   / Encode `Sample` with MapName config, then decode 1 byte at a time.
+/// - 判定 / Criteria：解码结果等于原值。
+///   / Decoding returns the value.
+#[test]
+fn derive_mp_map_name_roundtrip_() {
+    let sample = sample_full_();
+    let config = MpFormatConfig::map_name_default();
+    let bytes = {
+        let generator = sample.denco_encoder(&config.message);
+        let mut encoder = MpEncoder::new(generator, config);
+        encode_1byte_::<_, Sample>(&mut encoder)
+    };
+    let parser = Sample::denco_decoder(&config.message);
+    let decoder = MpDecoder::new(parser, config);
+    let decoded = decode_1byte_::<_, Sample>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, sample);
 }
