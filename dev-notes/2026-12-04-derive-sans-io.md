@@ -114,62 +114,6 @@ pub enum FieldKey<'k> {
     Index(usize),  // 位置/下标 key
 }
 
-pub enum Value {
-    U64(u64),
-    String(String<Global>), // 第一版 owned
-    Bytes(Vec<u8, Global>),
-    Null,
-}
-
-pub enum TokenEvent<'a> {
-    StructBegin { count: Option<usize> }, // JSON 无 count；MP array/map 有
-    FieldKey(FieldKey<'a>),
-    Value { kind: TokenKind, value: Value },
-    StructEnd,
-}
-
-pub enum DecodeAction {
-    NeedStructBegin,
-    // 期望 field key 或 StructEnd：token 层按格式首字节派发；空容器也走这里。
-    NeedFieldOrEnd,
-    // 已接受 field key，期望对应值。
-    NeedValue { kind: TokenKind },
-    // 未知长度序列的元素位置：元素或 SeqEnd；由 token 层按 count/peek 派发。
-    NeedElemOrEnd { kind: TokenKind },
-    // 只期望 StructEnd。保留给「parser 能确定不会再出现 key」的场景；第一版
-    // 生成物不构造它，避免把重复/逆序 key 降级成 token 层错误。
-    NeedStructEnd,
-    Done,
-    SkipValue,                    // 未知字段：token 层跳过下一个值
-}
-
-/// 编码侧的字段身份：复合层一次给出 index/name/tag，token 层按 layout 选用。
-///
-/// 设计初版只带一个 `FieldKey` 变体，token 层无法在 Name/Tag/Index 之间切换；
-/// 这里改为显式给出全部身份，复合层仍然不知道 layout。
-pub struct FieldRef {
-    pub index: usize,
-    pub name: &'static str,
-    pub tag: u32,
-}
-
-pub enum EncodeAction<'v> {
-    WriteStructBegin { count: usize }, // count = 实际写出的字段数
-    WriteField {
-        field: FieldRef, // 来自 schema；token 层按 layout 选用
-        kind: TokenKind,
-        value: ValueRef<'v>,
-    },
-    WriteStructEnd,
-    Done,
-}
-
-pub enum EncodeAck {
-    StructBegin,
-    Field,
-    StructEnd,
-}
-
 pub enum ValueRef<'v> {
     U64(u64),
     String(&'v str),
@@ -197,8 +141,9 @@ pub enum MessageError {
   可以在有 count 时做校验，没有时依赖 `StructEnd`。
 - `SkipValue` 让「未知字段跳过」成为可选能力；是否使用由配置决定，第一版可以
   先实现 `Error`。
-- `Value` / `ValueRef` 目前覆盖 owned；arena/borrow 时把 `String`/`Bytes`
-  换成 handle 类型，原语形状不变。显式 null 用 `Value::Null` 表示，
+- 事件只携带 `ValueRef`（不携带 owned 值）：token 层借出输入 span 或写 sink，
+  消息层在 `on_event` 内同步落槽并分配（allocator 来自 `DecoderCtx`）；
+  `TokenEvent` 的生命周期不跨 feed。显式 null 用 `ValueRef::Null` 表示，
   `TokenKind` 不含 `Null`：事件里的 `kind` 取字段期望的 kind；只有
   `OptionRepr::Null` 时 token 层才产出/写出它。
 
@@ -380,7 +325,7 @@ Fields + StructEnd ->
 - `SkipValue`：parser 对未知字段返回该动作；token 层解码/跳过一个值后回到
   `NeedFieldOrEnd`。第一版可先只实现 `Error`。
 - 字段级 `Vec<T>`（叶子元素）：parser **不记录 count**；进入元素状态后返回
-  `NeedElemOrEnd { kind }`，每次 `Value` 后回到同一状态，`SeqEnd` 后收字段。
+  `NeedElemOrEnd { kind }`，每次 `ValueRef` 事件后回到同一状态，`SeqEnd` 后收字段。
   MP 由 token 层 `entries == count` 合成 `SeqEnd`，JSON 由 peek `]`/`,` 派发。
   固定 arity 的 tuple/union 仍用 `NeedSeqEnd`。
 
@@ -666,7 +611,7 @@ parser 宽度不一致」的运行时状态。
   - decode：`StructBegin { count: 0 }` → `StructEnd` → 全填 None。
 - `Null` + 全 None：
   - encode：count = N，每个字段写一个 null；N 个字段 ack；
-  - decode：每个字段先 `FieldKey` 再 `Value::Null`，parser 存 `Some(None)`。
+  - decode：每个字段先 `FieldKey` 再 `ValueRef::Null`，parser 存 `Some(None)`。
 - 部分 Some：
   - `Absent`：count = Some 的个数；encode 跳过 None 字段，ack 只对应写出的字段；
   - `Null`：count = N；所有字段都写。
@@ -718,6 +663,8 @@ parser 宽度不一致」的运行时状态。
 8. 产品机与 `TrEncoder`/`TrDecoder` 对象/machine 的分工：字节级探针已确认
    「产品机作为 machine、encoder/decoder 持有 parser/state/config」的形状可行；
    剩余是公开类型路径与命名。
-9. `NeedElemOrEnd { kind }` 只覆盖 leaf 元素；`Vec<用户类型>` 的元素形态扩展用
+9. 公共枚举封闭（不加 `#[non_exhaustive]`），新增 `TokenKind`/动作/事件变体视为
+   breaking，0.x 接受；derive 生成物穷尽 match。
+10. `NeedElemOrEnd { kind }` 只覆盖 leaf 元素；`Vec<用户类型>` 的元素形态扩展用
    独立 `ElemKind`（`Value`/`Struct`/`Seq`/`Enum`），不往 `TokenKind` 加
    `Mixed`/`Obj`；固定 arity 仍用 `NeedSeqEnd`。
