@@ -71,6 +71,8 @@ struct StructVecChildDec {
     field_optional: bool,
     /// 元素类型是 `Option<Inner>`。
     elem_optional: bool,
+    /// 容器种类（`Vec` / `VecDeque` / `BTreeSet` 等）。
+    container: crate::schema_::SeqContainerKind,
     /// 容器 allocator 类型（`Vec<Inner, A>` 的第二个实参）。
     allocator: Option<Type>,
 }
@@ -79,7 +81,11 @@ struct StructVecChildDec {
 fn struct_vec_children_decode_(fields: &[FieldSchema]) -> Vec<StructVecChildDec> {
     let mut children = Vec::new();
     for field in fields {
-        let WireShape::VecUser { elem_optional } = field.wire else {
+        let WireShape::VecUser {
+            container,
+            elem_optional,
+        } = field.wire
+        else {
             continue;
         };
         if field.presence == Presence::Skipped {
@@ -95,6 +101,7 @@ fn struct_vec_children_decode_(fields: &[FieldSchema]) -> Vec<StructVecChildDec>
             user_ty: sequence_user_ty_(&field.ty),
             field_optional: field.presence == Presence::Optional,
             elem_optional,
+            container,
             allocator: field.allocator.clone(),
         });
     }
@@ -127,19 +134,23 @@ fn expand_struct_decode_(
     let vec_children = struct_vec_children_decode_(fields);
     for field in fields {
         match field.wire {
-            WireShape::SliceLeaf { .. } | WireShape::SliceBytes => {
+            WireShape::SliceLeaf { .. } | WireShape::SliceBytes | WireShape::SliceUser => {
                 return Err(Error::new_spanned(
                     &field.ty,
                     "denco derive 暂不支持切片解码（&[T]/&mut [T] 属 P3 arena/借用输出；P2 可编码）",
                 ));
             }
-            WireShape::OwnedSlice { .. } if field.presence == Presence::Optional => {
+            WireShape::OwnedSlice { .. } | WireShape::OwnedSliceUser { .. }
+                if field.presence == Presence::Optional =>
+            {
                 return Err(Error::new_spanned(
                     &field.ty,
                     "denco derive 暂不支持 Option<Box/Rc/Arc<[T]>> 字段",
                 ));
             }
-            WireShape::ArrayLeaf { .. } if field.presence == Presence::Optional => {
+            WireShape::ArrayLeaf { .. } | WireShape::ArrayUser { .. }
+                if field.presence == Presence::Optional =>
+            {
                 return Err(Error::new_spanned(
                     &field.ty,
                     "denco derive 暂不支持 Option<[T; N]> 字段（P2c 后续）",
@@ -163,6 +174,47 @@ fn expand_struct_decode_(
         })
         .collect();
     let array_field_slots: Vec<(usize, Ident, Type, usize, LeafKind)> = array_children;
+    // `[Inner; N]`：固定 arity 的用户类型元素数组（每个位置一个子机）。
+    let array_user_children: Vec<(usize, Ident, Type, usize)> = fields
+        .iter()
+        .filter_map(|field| match field.wire {
+            WireShape::ArrayUser { len } => {
+                let Type::Array(array) = &field.ty else {
+                    return None;
+                };
+                let elem_ty = (*array.elem).clone();
+                let slot = format_ident!("__array_user_{}_", field.index);
+                Some((field.index, slot, elem_ty, len))
+            }
+            _ => None,
+        })
+        .collect();
+    // owned 切片容器 + 用户类型元素：先累积到 `Vec<Inner, A>`，SeqEnd 转入容器。
+    let owned_user_children: Vec<(usize, Ident, Type, TokenStream2, Type, Type)> = fields
+        .iter()
+        .filter_map(|field| match field.wire {
+            WireShape::OwnedSliceUser { .. } => {
+                let Some((elem_ty, allocator)) = crate::schema_::owned_slice_parts_(&field.ty)
+                else {
+                    return None;
+                };
+                let alloc_tokens = match allocator {
+                    Some(alloc) => quote! { #alloc },
+                    None => quote! { ::abs_denco::allocator::Global },
+                };
+                let accum = format_ident!("__owned_user_{}_", field.index);
+                Some((
+                    field.index,
+                    accum,
+                    elem_ty.clone(),
+                    alloc_tokens,
+                    field.ty.clone(),
+                    elem_ty,
+                ))
+            }
+            _ => None,
+        })
+        .collect();
     let owned_children: Vec<(
         usize,
         Ident,
@@ -315,10 +367,198 @@ fn expand_struct_decode_(
         .iter()
         .map(|child| build_vec_elem_helper_(child, &state_ident))
         .collect();
+    // `[Inner; N]` 的固定 arity 子机：每个位置惰性创建一个子机。
+    let array_user_generic_params: Vec<TokenStream2> = array_user_children
+        .iter()
+        .enumerate()
+        .map(|(ordinal, (_, _, elem_ty, _))| {
+            let generic = format_ident!("__AUC{}", ordinal);
+            quote! {
+                #generic: ::abs_denco::message::TrMessageDecoder<Output = #elem_ty>
+            }
+        })
+        .collect();
+    let array_user_factory_generic_params: Vec<TokenStream2> = (0usize..array_user_children.len())
+        .map(|ordinal| {
+            let factory_generic = format_ident!("__AUF{}", ordinal);
+            let generic = format_ident!("__AUC{}", ordinal);
+            quote! {
+                #factory_generic: ::core::ops::Fn(
+                    &::abs_denco::message::MessageConfig,
+                ) -> #generic
+            }
+        })
+        .collect();
+    let array_user_generic_idents: Vec<Ident> = (0usize..array_user_children.len())
+        .map(|ordinal| format_ident!("__AUC{}", ordinal))
+        .collect();
+    let array_user_factory_generic_idents: Vec<Ident> = (0usize..array_user_children.len())
+        .map(|ordinal| format_ident!("__AUF{}", ordinal))
+        .collect();
+    let array_user_child_slots: Vec<Ident> = (0usize..array_user_children.len())
+        .map(|ordinal| format_ident!("__child_array_user_{}_", ordinal))
+        .collect();
+    let array_user_factory_slots: Vec<Ident> = (0usize..array_user_children.len())
+        .map(|ordinal| format_ident!("__child_array_user_factory_{}_", ordinal))
+        .collect();
+    let array_user_child_decls: Vec<TokenStream2> = array_user_children
+        .iter()
+        .enumerate()
+        .map(|(ordinal, _)| {
+            let slot = &array_user_child_slots[ordinal];
+            let generic = &array_user_generic_idents[ordinal];
+            let factory_slot = &array_user_factory_slots[ordinal];
+            let factory_generic = &array_user_factory_generic_idents[ordinal];
+            quote! {
+                #slot: ::core::option::Option<#generic>,
+                #factory_slot: #factory_generic,
+            }
+        })
+        .collect();
+    let array_user_child_params: Vec<TokenStream2> = (0usize..array_user_children.len())
+        .map(|ordinal| {
+            let factory_slot = &array_user_factory_slots[ordinal];
+            let factory_generic = &array_user_factory_generic_idents[ordinal];
+            quote! { #factory_slot: #factory_generic }
+        })
+        .collect();
+    let array_user_child_inits: Vec<TokenStream2> = (0usize..array_user_children.len())
+        .map(|ordinal| {
+            let slot = &array_user_child_slots[ordinal];
+            let factory_slot = &array_user_factory_slots[ordinal];
+            quote! {
+                #slot: ::core::option::Option::None,
+                #factory_slot,
+            }
+        })
+        .collect();
+    let array_user_child_ctor_args: Vec<TokenStream2> = array_user_children
+        .iter()
+        .map(|(_, _, elem_ty, _)| {
+            quote! {
+                |__config: &::abs_denco::message::MessageConfig| {
+                    <#elem_ty>::denco_decoder(__config)
+                }
+            }
+        })
+        .collect();
+    // owned 切片容器 + 用户类型元素：累积缓冲 `Vec<Inner, A>` 与子机。
+    let owned_user_generic_params: Vec<TokenStream2> = owned_user_children
+        .iter()
+        .enumerate()
+        .map(|(ordinal, (_, _, elem_ty, _, _, _))| {
+            let generic = format_ident!("__OUC{}", ordinal);
+            quote! {
+                #generic: ::abs_denco::message::TrMessageDecoder<Output = #elem_ty>
+            }
+        })
+        .collect();
+    let owned_user_factory_generic_params: Vec<TokenStream2> = (0usize..owned_user_children.len())
+        .map(|ordinal| {
+            let factory_generic = format_ident!("__OUF{}", ordinal);
+            let generic = format_ident!("__OUC{}", ordinal);
+            quote! {
+                #factory_generic: ::core::ops::Fn(
+                    &::abs_denco::message::MessageConfig,
+                ) -> #generic
+            }
+        })
+        .collect();
+    let owned_user_generic_idents: Vec<Ident> = (0usize..owned_user_children.len())
+        .map(|ordinal| format_ident!("__OUC{}", ordinal))
+        .collect();
+    let owned_user_factory_generic_idents: Vec<Ident> = (0usize..owned_user_children.len())
+        .map(|ordinal| format_ident!("__OUF{}", ordinal))
+        .collect();
+    let owned_user_child_slots: Vec<Ident> = (0usize..owned_user_children.len())
+        .map(|ordinal| format_ident!("__child_owned_user_{}_", ordinal))
+        .collect();
+    let owned_user_factory_slots: Vec<Ident> = (0usize..owned_user_children.len())
+        .map(|ordinal| format_ident!("__child_owned_user_factory_{}_", ordinal))
+        .collect();
+    let owned_user_child_decls: Vec<TokenStream2> = owned_user_children
+        .iter()
+        .enumerate()
+        .map(|(ordinal, _)| {
+            let slot = &owned_user_child_slots[ordinal];
+            let generic = &owned_user_generic_idents[ordinal];
+            let factory_slot = &owned_user_factory_slots[ordinal];
+            let factory_generic = &owned_user_factory_generic_idents[ordinal];
+            quote! {
+                #slot: ::core::option::Option<#generic>,
+                #factory_slot: #factory_generic,
+            }
+        })
+        .collect();
+    let owned_user_child_params: Vec<TokenStream2> = (0usize..owned_user_children.len())
+        .map(|ordinal| {
+            let factory_slot = &owned_user_factory_slots[ordinal];
+            let factory_generic = &owned_user_factory_generic_idents[ordinal];
+            quote! { #factory_slot: #factory_generic }
+        })
+        .collect();
+    let owned_user_child_inits: Vec<TokenStream2> = (0usize..owned_user_children.len())
+        .map(|ordinal| {
+            let slot = &owned_user_child_slots[ordinal];
+            let factory_slot = &owned_user_factory_slots[ordinal];
+            quote! {
+                #slot: ::core::option::Option::None,
+                #factory_slot,
+            }
+        })
+        .collect();
+    let owned_user_child_ctor_args: Vec<TokenStream2> = owned_user_children
+        .iter()
+        .map(|(_, _, elem_ty, _, _, _)| {
+            quote! {
+                |__config: &::abs_denco::message::MessageConfig| {
+                    <#elem_ty>::denco_decoder(__config)
+                }
+            }
+        })
+        .collect();
+    let array_user_slot_decls: Vec<TokenStream2> = array_user_children
+        .iter()
+        .map(|(_, slot, elem_ty, len)| {
+            quote! {
+                #slot: [::core::option::Option<#elem_ty>; #len],
+            }
+        })
+        .collect();
+    let array_user_slot_inits: Vec<TokenStream2> = array_user_children
+        .iter()
+        .map(|(_, slot, _, _)| {
+            quote! {
+                #slot: ::core::array::from_fn(|_| ::core::option::Option::None),
+            }
+        })
+        .collect();
+    let owned_user_accum_decls: Vec<TokenStream2> = owned_user_children
+        .iter()
+        .map(|(_, accum, elem_ty, alloc_tokens, _, _)| {
+            quote! {
+                #accum: ::abs_denco::allocator::Vec<#elem_ty, #alloc_tokens>,
+            }
+        })
+        .collect();
+    let owned_user_accum_inits: Vec<TokenStream2> = owned_user_children
+        .iter()
+        .map(|(_, accum, _, alloc_tokens, _, _)| {
+            quote! {
+                #accum: ::abs_denco::allocator::Vec::new_in(
+                    <#alloc_tokens as ::core::default::Default>::default(),
+                ),
+            }
+        })
+        .collect();
     let all_generic_params: Vec<TokenStream2> = generic_params
         .iter()
         .chain(vec_generic_params.iter())
         .chain(vec_factory_generic_params.iter())
+        .chain(array_user_generic_params.iter())
+        .chain(array_user_factory_generic_params.iter())
+        .chain(owned_user_generic_params.iter())
+        .chain(owned_user_factory_generic_params.iter())
         .cloned()
         .collect();
     let all_generic_idents: Vec<&Ident> = generic_idents
@@ -326,20 +566,30 @@ fn expand_struct_decode_(
         .copied()
         .chain(vec_generic_idents.iter().copied())
         .chain(vec_factory_generic_idents.iter().copied())
+        .chain(array_user_generic_idents.iter())
+        .chain(array_user_factory_generic_idents.iter())
+        .chain(owned_user_generic_idents.iter())
+        .chain(owned_user_factory_generic_idents.iter())
         .collect();
     let all_child_decls: Vec<TokenStream2> = child_decls
         .iter()
         .chain(vec_child_decls.iter())
+        .chain(array_user_child_decls.iter())
+        .chain(owned_user_child_decls.iter())
         .cloned()
         .collect();
     let all_child_params: Vec<TokenStream2> = child_params
         .iter()
         .chain(vec_child_params.iter())
+        .chain(array_user_child_params.iter())
+        .chain(owned_user_child_params.iter())
         .cloned()
         .collect();
     let all_child_inits: Vec<TokenStream2> = child_inits
         .iter()
         .chain(vec_child_inits.iter())
+        .chain(array_user_child_inits.iter())
+        .chain(owned_user_child_inits.iter())
         .cloned()
         .collect();
     let owned_slot_decls: Vec<TokenStream2> = owned_children
@@ -379,6 +629,8 @@ fn expand_struct_decode_(
     let all_child_ctor_args: Vec<TokenStream2> = child_ctor_args
         .iter()
         .chain(vec_child_ctor_args.iter())
+        .chain(array_user_child_ctor_args.iter())
+        .chain(owned_user_child_ctor_args.iter())
         .cloned()
         .collect();
     let child_field_slots: Vec<(usize, Ident, bool)> = children
@@ -443,11 +695,36 @@ fn expand_struct_decode_(
     let seq_end_arms = build_seq_end_arms_(fields, &state_ident);
     seq_begin_arms.extend(build_vec_seq_begin_arms_(&vec_children, &state_ident));
     seq_null_arms.extend(build_vec_seq_null_arms_(&vec_children, &state_ident));
-    let seq_user_arms = build_vec_seq_user_arms_(&vec_children, &state_ident);
-    let array_begin_arms = build_array_begin_arms_(&array_field_slots, &state_ident);
+    let mut seq_user_arms = build_vec_seq_user_arms_(&vec_children, &state_ident);
+    seq_user_arms.extend(build_owned_user_event_arms_(
+        &owned_user_children,
+        &owned_user_child_slots,
+        &owned_user_factory_slots,
+        &state_ident,
+    ));
+    let mut array_begin_arms = build_array_begin_arms_(&array_field_slots, &state_ident);
+    array_begin_arms.extend(build_array_user_begin_arms_(
+        &array_user_children,
+        &array_user_child_slots,
+        &array_user_factory_slots,
+        &state_ident,
+    ));
+    let array_user_value_arms = build_array_user_value_arms_(
+        &array_user_children,
+        &array_user_child_slots,
+        &array_user_factory_slots,
+        &state_ident,
+    );
+    let array_user_end_arms = build_array_user_end_arms_(&array_user_children, &state_ident);
     let (owned_seq_begin_arms, owned_bytes_arms, owned_seq_value_arms, owned_seq_end_arms) =
         build_owned_arms_(&owned_children, &state_ident);
     seq_begin_arms.extend(owned_seq_begin_arms);
+    seq_begin_arms.extend(build_owned_user_begin_arms_(
+        &owned_user_children,
+        &owned_user_child_slots,
+        &owned_user_factory_slots,
+        &state_ident,
+    ));
     let array_value_arms = build_array_value_arms_(&array_field_slots, &state_ident);
     let array_end_arms = build_array_end_arms_(&array_field_slots, &state_ident);
     let child_event_arms: Vec<TokenStream2> = children
@@ -584,6 +861,8 @@ fn expand_struct_decode_(
             ArrayBegin(usize),
             ArrayValue(usize, usize),
             ArrayEnd(usize),
+            ArrayUserValue(usize, usize),
+            ArrayUserEnd(usize),
             OwnedBytes(usize),
             SeqOwned(usize),
             Child(usize),
@@ -621,7 +900,9 @@ fn expand_struct_decode_(
             output_: ::core::option::Option<#self_ty>,
             #(#slot_decls)*
             #(#array_slot_decls)*
+            #(#array_user_slot_decls)*
             #(#owned_slot_decls)*
+            #(#owned_user_accum_decls)*
             #(#all_child_decls)*
         }
 
@@ -638,7 +919,9 @@ fn expand_struct_decode_(
                     output_: ::core::option::Option::None,
                     #(#slot_inits)*
                     #(#array_slot_inits)*
+                    #(#array_user_slot_inits)*
                     #(#owned_slot_inits)*
+                    #(#owned_user_accum_inits)*
                     #(#all_child_inits)*
                 }
             }
@@ -757,6 +1040,17 @@ fn expand_struct_decode_(
                     },
                     (#state_ident::ArrayEnd(__index), TokenEvent::SeqEnd) => match __index {
                         #(#array_end_arms)*
+                        _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
+                    },
+                    (
+                        #state_ident::ArrayUserValue(__index, __offset),
+                        __event,
+                    ) => match __index {
+                        #(#array_user_value_arms)*
+                        _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
+                    },
+                    (#state_ident::ArrayUserEnd(__index), TokenEvent::SeqEnd) => match __index {
+                        #(#array_user_end_arms)*
                         _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
                     },
                     (#state_ident::OwnedBytes(__index), TokenEvent::Value { kind, value }) => match __index {
@@ -896,6 +1190,7 @@ fn build_field_dispatch_arms_(
                 }
             }
             WireShape::VecLeaf {
+                container: _,
                 kind,
                 elem_optional,
             } => {
@@ -935,13 +1230,19 @@ fn build_field_dispatch_arms_(
                     }
                 }
             }
-            WireShape::ArrayLeaf { .. } => quote! {
+            WireShape::ArrayLeaf { .. } | WireShape::ArrayUser { .. } => quote! {
                 #field_index => {
                     self.state_ = #state_ident::ArrayBegin(#field_index);
                     ::core::result::Result::Ok(DecodeAction::NeedSeqBegin)
                 }
             },
-            WireShape::SliceLeaf { .. } | WireShape::SliceBytes => quote! {
+            WireShape::OwnedSliceUser { .. } => quote! {
+                #field_index => {
+                    self.state_ = #state_ident::SeqBegin(#field_index);
+                    ::core::result::Result::Ok(DecodeAction::NeedSeqBegin)
+                }
+            },
+            WireShape::SliceLeaf { .. } | WireShape::SliceBytes | WireShape::SliceUser => quote! {
                 #field_index => {
                     ::core::result::Result::Err(TrMessageError::UnexpectedToken)
                 }
@@ -1179,6 +1480,7 @@ fn build_seq_begin_arms_(
     let mut arms = Vec::new();
     for (field, slot) in fields.iter().zip(slot_idents) {
         let WireShape::VecLeaf {
+            container,
             kind,
             elem_optional,
         } = field.wire
@@ -1191,20 +1493,16 @@ fn build_seq_begin_arms_(
         let field_index = field.index;
         let kind_tokens = kind.token_kind();
         let optional = field.presence == Presence::Optional;
-        let alloc_expr = allocator_init_expr_(field.allocator.as_ref());
+        let new_expr = container.new_expr_(field.allocator.as_ref());
         let alloc = if optional {
             quote! {
                 self.#slot = ::core::option::Option::Some(
-                    ::core::option::Option::Some(
-                        ::abs_denco::allocator::Vec::new_in(#alloc_expr),
-                    ),
+                    ::core::option::Option::Some(#new_expr),
                 );
             }
         } else {
             quote! {
-                self.#slot = ::core::option::Option::Some(
-                    ::abs_denco::allocator::Vec::new_in(#alloc_expr),
-                );
+                self.#slot = ::core::option::Option::Some(#new_expr);
             }
         };
         arms.push(quote! {
@@ -1253,6 +1551,7 @@ fn build_seq_value_arms_(
     let mut arms = Vec::new();
     for (field, slot) in fields.iter().zip(slot_idents) {
         let WireShape::VecLeaf {
+            container,
             kind,
             elem_optional,
         } = field.wire
@@ -1319,6 +1618,7 @@ fn build_seq_value_arms_(
                 };
             }
         };
+        let push_stmt = container.push_stmt_(quote! { __vec }, quote! { __element });
         arms.push(quote! {
             #field_index => {
                 if kind != #kind_tokens {
@@ -1326,7 +1626,9 @@ fn build_seq_value_arms_(
                 }
                 #element
                 match self.#slot.as_mut() {
-                    #push_pattern => __vec.push(__element),
+                    #push_pattern => {
+                        #push_stmt
+                    }
                     _ => {
                         return ::core::result::Result::Err(TrMessageError::UnexpectedToken);
                     }
@@ -1408,9 +1710,12 @@ fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> 
                     ));
                 }
                 WireShape::ArrayLeaf { .. }
+                | WireShape::ArrayUser { .. }
                 | WireShape::SliceLeaf { .. }
                 | WireShape::SliceBytes
-                | WireShape::OwnedSlice { .. } => {
+                | WireShape::SliceUser
+                | WireShape::OwnedSlice { .. }
+                | WireShape::OwnedSliceUser { .. } => {
                     return Err(Error::new_spanned(
                         &element.ty,
                         "denco derive 暂不支持 enum payload 为数组/切片（P2c 后续）",
@@ -1433,9 +1738,12 @@ fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> 
                         WireShape::VecLeaf { .. }
                         | WireShape::VecUser { .. }
                         | WireShape::ArrayLeaf { .. }
+                        | WireShape::ArrayUser { .. }
                         | WireShape::SliceLeaf { .. }
                         | WireShape::SliceBytes
-                        | WireShape::OwnedSlice { .. } => {
+                        | WireShape::SliceUser
+                        | WireShape::OwnedSlice { .. }
+                        | WireShape::OwnedSliceUser { .. } => {
                             return Err(Error::new_spanned(
                                 &element.ty,
                                 "denco derive 暂不支持 tuple variant 元素为容器类型",
@@ -1638,6 +1946,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         });
                     }
                     WireShape::VecLeaf {
+                        container,
                         kind,
                         elem_optional,
                     } => {
@@ -1648,12 +1957,10 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 ::core::result::Result::Ok(DecodeAction::NeedSeqBegin)
                             }
                         });
-                        let alloc_expr = allocator_init_expr_(element.allocator.as_ref());
+                        let new_expr = container.new_expr_(element.allocator.as_ref());
                         payload_seq_begin_arms.push(quote! {
                             #variant_index => {
-                                self.#slot = ::core::option::Option::Some(
-                                    ::abs_denco::allocator::Vec::new_in(#alloc_expr),
-                                );
+                                self.#slot = ::core::option::Option::Some(#new_expr);
                                 self.state_ = #state_ident::PayloadSeqElem(#variant_index);
                                 ::core::result::Result::Ok(DecodeAction::NeedElemOrEnd {
                                     elem: ::abs_denco::message::ElemKind::Value(#kind_tokens),
@@ -1662,6 +1969,8 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             }
                         });
                         let element_expr = build_element_expr_(kind, elem_optional);
+                        let push_stmt =
+                            container.push_stmt_(quote! { __vec }, quote! { __element });
                         payload_seq_value_arms.push(quote! {
                             #variant_index => {
                                 if kind != #kind_tokens {
@@ -1669,7 +1978,9 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 }
                                 #element_expr
                                 match self.#slot.as_mut() {
-                                    ::core::option::Option::Some(__vec) => __vec.push(__element),
+                                    ::core::option::Option::Some(__vec) => {
+                                        #push_stmt
+                                    }
                                     ::core::option::Option::None => {
                                         return ::core::result::Result::Err(
                                             TrMessageError::UnexpectedToken,
@@ -1708,9 +2019,12 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         ));
                     }
                     WireShape::ArrayLeaf { .. }
+                    | WireShape::ArrayUser { .. }
                     | WireShape::SliceLeaf { .. }
                     | WireShape::SliceBytes
-                    | WireShape::OwnedSlice { .. } => {
+                    | WireShape::SliceUser
+                    | WireShape::OwnedSlice { .. }
+                    | WireShape::OwnedSliceUser { .. } => {
                         return Err(Error::new_spanned(
                             element_ty,
                             "denco derive 暂不支持 enum payload 为数组/切片（P2c 后续）",
@@ -1819,9 +2133,12 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         WireShape::VecLeaf { .. }
                         | WireShape::VecUser { .. }
                         | WireShape::ArrayLeaf { .. }
+                        | WireShape::ArrayUser { .. }
                         | WireShape::SliceLeaf { .. }
                         | WireShape::SliceBytes
-                        | WireShape::OwnedSlice { .. } => quote! {
+                        | WireShape::SliceUser
+                        | WireShape::OwnedSlice { .. }
+                        | WireShape::OwnedSliceUser { .. } => quote! {
                             ::core::result::Result::Err(TrMessageError::UnexpectedToken)
                         },
                     }
@@ -1937,9 +2254,12 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         WireShape::VecLeaf { .. }
                         | WireShape::VecUser { .. }
                         | WireShape::ArrayLeaf { .. }
+                        | WireShape::ArrayUser { .. }
                         | WireShape::SliceLeaf { .. }
                         | WireShape::SliceBytes
-                        | WireShape::OwnedSlice { .. } => {}
+                        | WireShape::SliceUser
+                        | WireShape::OwnedSlice { .. }
+                        | WireShape::OwnedSliceUser { .. } => {}
                     }
                 }
                 tuple_value_arms.push(quote! {
@@ -2027,6 +2347,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             });
                         }
                         WireShape::VecLeaf {
+                            container,
                             kind,
                             elem_optional,
                         } => {
@@ -2056,20 +2377,16 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                     }
                                 });
                             }
-                            let alloc_expr = allocator_init_expr_(field.allocator.as_ref());
+                            let new_expr = container.new_expr_(field.allocator.as_ref());
                             let alloc = if optional {
                                 quote! {
                                     self.#slot = ::core::option::Option::Some(
-                                        ::core::option::Option::Some(
-                                            ::abs_denco::allocator::Vec::new_in(#alloc_expr),
-                                        ),
+                                        ::core::option::Option::Some(#new_expr),
                                     );
                                 }
                             } else {
                                 quote! {
-                                    self.#slot = ::core::option::Option::Some(
-                                        ::abs_denco::allocator::Vec::new_in(#alloc_expr),
-                                    );
+                                    self.#slot = ::core::option::Option::Some(#new_expr);
                                 }
                             };
                             struct_seq_begin_arms.push(quote! {
@@ -2109,6 +2426,8 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             } else {
                                 quote! { ::core::option::Option::Some(__vec) }
                             };
+                            let push_stmt =
+                                container.push_stmt_(quote! { __vec }, quote! { __element });
                             struct_seq_value_arms.push(quote! {
                                 (#variant_index, #field_index) => {
                                     if kind != #kind_tokens {
@@ -2118,7 +2437,9 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                     }
                                     #element_expr
                                     match self.#slot.as_mut() {
-                                        #push_pattern => __vec.push(__element),
+                                        #push_pattern => {
+                                            #push_stmt
+                                        }
                                         _ => {
                                             return ::core::result::Result::Err(
                                                 TrMessageError::UnexpectedToken,
@@ -2145,9 +2466,12 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             ));
                         }
                         WireShape::ArrayLeaf { .. }
+                        | WireShape::ArrayUser { .. }
                         | WireShape::SliceLeaf { .. }
                         | WireShape::SliceBytes
-                        | WireShape::OwnedSlice { .. } => {
+                        | WireShape::SliceUser
+                        | WireShape::OwnedSlice { .. }
+                        | WireShape::OwnedSliceUser { .. } => {
                             return Err(Error::new_spanned(
                                 &field.ty,
                                 "denco derive 暂不支持 struct variant 字段为数组/切片（P2c 后续）",
@@ -2814,20 +3138,16 @@ fn build_vec_seq_begin_arms_(
         let field_index = child.field_index;
         let slot = format_ident!("__slot_{}_", field_index);
         let helper_ident = format_ident!("__denco_elem_field_{}", field_index);
-        let alloc_expr = allocator_init_expr_(child.allocator.as_ref());
+        let new_expr = child.container.new_expr_(child.allocator.as_ref());
         let alloc = if child.field_optional {
             quote! {
                 self.#slot = ::core::option::Option::Some(
-                    ::core::option::Option::Some(
-                        ::abs_denco::allocator::Vec::new_in(#alloc_expr),
-                    ),
+                    ::core::option::Option::Some(#new_expr),
                 );
             }
         } else {
             quote! {
-                self.#slot = ::core::option::Option::Some(
-                    ::abs_denco::allocator::Vec::new_in(#alloc_expr),
-                );
+                self.#slot = ::core::option::Option::Some(#new_expr);
             }
         };
         arms.push(quote! {
@@ -2880,16 +3200,26 @@ fn build_vec_seq_user_arms_(
         } else {
             quote! { ::core::option::Option::Some(__vec) }
         };
-        let pushed = if child.elem_optional {
-            quote! { ::core::option::Option::Some(__output) }
+        let push_none_stmt = child
+            .container
+            .push_stmt_(quote! { __vec }, quote! { ::core::option::Option::None });
+        let push_value_stmt = if child.elem_optional {
+            child.container.push_stmt_(
+                quote! { __vec },
+                quote! { ::core::option::Option::Some(__output) },
+            )
         } else {
-            quote! { __output }
+            child
+                .container
+                .push_stmt_(quote! { __vec }, quote! { __output })
         };
         let null_arm = if child.elem_optional {
             quote! {
                 let _ = self.#child_slot.take();
                 match self.#slot.as_mut() {
-                    #push_pattern => __vec.push(::core::option::Option::None),
+                    #push_pattern => {
+                        #push_none_stmt
+                    }
                     _ => {
                         return ::core::result::Result::Err(
                             TrMessageError::UnexpectedToken,
@@ -2938,7 +3268,9 @@ fn build_vec_seq_user_arms_(
                         }
                     };
                     match self.#slot.as_mut() {
-                        #push_pattern => __vec.push(#pushed),
+                        #push_pattern => {
+                            #push_value_stmt
+                        }
                         _ => {
                             return ::core::result::Result::Err(
                                 TrMessageError::UnexpectedToken,
@@ -3183,4 +3515,323 @@ fn build_owned_arms_(
         });
     }
     (begin_arms, bytes_arms, value_arms, end_arms)
+}
+
+/// `[Inner; N]` 的序列头分支：校验 count、初始化槽并创建首个子机。
+fn build_array_user_begin_arms_(
+    children: &[(usize, Ident, Type, usize)],
+    child_slots: &[Ident],
+    factory_slots: &[Ident],
+    state_ident: &Ident,
+) -> Vec<TokenStream2> {
+    children
+        .iter()
+        .enumerate()
+        .map(|(ordinal, (field_index, slot, _elem_ty, len))| {
+            let child_slot = &child_slots[ordinal];
+            let factory_slot = &factory_slots[ordinal];
+            quote! {
+                #field_index => {
+                    if let ::core::option::Option::Some(__count) = count
+                        && __count != #len
+                    {
+                        return ::core::result::Result::Err(TrMessageError::CountMismatch);
+                    }
+                    self.#slot =
+                        ::core::array::from_fn(|_| ::core::option::Option::None);
+                    if #len == 0usize {
+                        self.state_ = #state_ident::ArrayUserEnd(#field_index);
+                        return ::core::result::Result::Ok(
+                            DecodeAction::NeedSeqEnd,
+                        );
+                    }
+                    self.#child_slot = ::core::option::Option::Some(
+                        (self.#factory_slot)(&self.config_),
+                    );
+                    let Some(__child) = self.#child_slot.as_ref() else {
+                        return ::core::result::Result::Err(
+                            TrMessageError::UnexpectedToken,
+                        );
+                    };
+                    let __action = __child.start();
+                    self.state_ =
+                        #state_ident::ArrayUserValue(#field_index, 0usize);
+                    ::core::result::Result::Ok(__action)
+                }
+            }
+        })
+        .collect()
+}
+
+/// `[Inner; N]` 的元素事件：路由子机、Done 后落槽并创建下一个子机。
+fn build_array_user_value_arms_(
+    children: &[(usize, Ident, Type, usize)],
+    child_slots: &[Ident],
+    factory_slots: &[Ident],
+    state_ident: &Ident,
+) -> Vec<TokenStream2> {
+    children
+        .iter()
+        .enumerate()
+        .map(|(ordinal, (field_index, slot, _elem_ty, len))| {
+            let child_slot = &child_slots[ordinal];
+            let factory_slot = &factory_slots[ordinal];
+            quote! {
+                #field_index => {
+                    let __action = match self.#child_slot.as_mut() {
+                        ::core::option::Option::Some(__child) => {
+                            __child.on_event(__event)?
+                        }
+                        ::core::option::Option::None => {
+                            return ::core::result::Result::Err(
+                                TrMessageError::UnexpectedToken,
+                            );
+                        }
+                    };
+                    if matches!(__action, DecodeAction::Done) {
+                        let Some(__child) = self.#child_slot.take() else {
+                            return ::core::result::Result::Err(
+                                TrMessageError::UnexpectedToken,
+                            );
+                        };
+                        let __output = match __child.finish() {
+                            ::core::result::Result::Ok(__output) => __output,
+                            ::core::result::Result::Err(_) => {
+                                return ::core::result::Result::Err(
+                                    TrMessageError::UnexpectedToken,
+                                );
+                            }
+                        };
+                        match self.#slot.get_mut(__offset) {
+                            ::core::option::Option::Some(__target) => {
+                                *__target = ::core::option::Option::Some(__output);
+                            }
+                            ::core::option::Option::None => {
+                                return ::core::result::Result::Err(
+                                    TrMessageError::UnexpectedToken,
+                                );
+                            }
+                        }
+                        let __next = __offset + 1usize;
+                        if __next < #len {
+                            self.#child_slot = ::core::option::Option::Some(
+                                (self.#factory_slot)(&self.config_),
+                            );
+                            let Some(__child) = self.#child_slot.as_ref() else {
+                                return ::core::result::Result::Err(
+                                    TrMessageError::UnexpectedToken,
+                                );
+                            };
+                            let __action = __child.start();
+                            self.state_ = #state_ident::ArrayUserValue(
+                                #field_index,
+                                __next,
+                            );
+                            return ::core::result::Result::Ok(__action);
+                        }
+                        self.state_ = #state_ident::ArrayUserEnd(#field_index);
+                        return ::core::result::Result::Ok(
+                            DecodeAction::NeedSeqEnd,
+                        );
+                    }
+                    ::core::result::Result::Ok(__action)
+                }
+            }
+        })
+        .collect()
+}
+
+/// `[Inner; N]` 的序列尾分支：装配数组并回到字段循环。
+fn build_array_user_end_arms_(
+    children: &[(usize, Ident, Type, usize)],
+    state_ident: &Ident,
+) -> Vec<TokenStream2> {
+    children
+        .iter()
+        .map(|(field_index, slot, elem_ty, len)| {
+            let value_slot = format_ident!("__slot_{}_", field_index);
+            quote! {
+                #field_index => {
+                    let mut __slots = ::core::mem::replace(
+                        &mut self.#slot,
+                        ::core::array::from_fn(|_| ::core::option::Option::None),
+                    );
+                    let mut __vec: ::abs_denco::allocator::Vec<#elem_ty> =
+                        ::abs_denco::allocator::Vec::new();
+                    for __item in __slots.iter_mut() {
+                        match __item.take() {
+                            ::core::option::Option::Some(__value) => __vec.push(__value),
+                            ::core::option::Option::None => {
+                                return ::core::result::Result::Err(
+                                    TrMessageError::UnexpectedToken,
+                                );
+                            }
+                        }
+                    }
+                    let __array: [#elem_ty; #len] =
+                        match ::core::convert::TryInto::<[#elem_ty; #len]>::try_into(__vec) {
+                            ::core::result::Result::Ok(__array) => __array,
+                            ::core::result::Result::Err(_) => {
+                                return ::core::result::Result::Err(
+                                    TrMessageError::UnexpectedToken,
+                                );
+                            }
+                        };
+                    self.#value_slot = ::core::option::Option::Some(__array);
+                    self.state_ = #state_ident::Fields;
+                    ::core::result::Result::Ok(DecodeAction::NeedFieldOrEnd)
+                }
+            }
+        })
+        .collect()
+}
+
+/// owned 切片容器 + 用户类型元素的序列头分支：重置累积缓冲并创建首个子机。
+fn build_owned_user_begin_arms_(
+    children: &[(usize, Ident, Type, TokenStream2, Type, Type)],
+    child_slots: &[Ident],
+    factory_slots: &[Ident],
+    state_ident: &Ident,
+) -> Vec<TokenStream2> {
+    children
+        .iter()
+        .enumerate()
+        .map(
+            |(ordinal, (field_index, accum, _elem_ty, alloc_tokens, _field_ty, _user_ty))| {
+                let child_slot = &child_slots[ordinal];
+                let factory_slot = &factory_slots[ordinal];
+                quote! {
+                    #field_index => {
+                        self.#accum = ::abs_denco::allocator::Vec::new_in(
+                            <#alloc_tokens as ::core::default::Default>::default(),
+                        );
+                        self.#child_slot = ::core::option::Option::Some(
+                            (self.#factory_slot)(&self.config_),
+                        );
+                        let Some(__child) = self.#child_slot.as_ref() else {
+                            return ::core::result::Result::Err(
+                                TrMessageError::UnexpectedToken,
+                            );
+                        };
+                        let __elem = match __child.start() {
+                            DecodeAction::NeedStructBegin { key_width } => {
+                                ::abs_denco::message::ElemKind::Struct { key_width }
+                            }
+                            DecodeAction::NeedSeqBegin => ::abs_denco::message::ElemKind::Seq,
+                            _ => {
+                                return ::core::result::Result::Err(
+                                    TrMessageError::UnexpectedToken,
+                                );
+                            }
+                        };
+                        self.state_ = #state_ident::SeqUser(#field_index);
+                        ::core::result::Result::Ok(
+                            DecodeAction::NeedElemOrEnd {
+                                elem: __elem,
+                                allow_null: false,
+                            },
+                        )
+                    }
+                }
+            },
+        )
+        .collect()
+}
+
+/// owned 切片容器 + 用户类型元素的 `SeqUser` 事件分支。
+fn build_owned_user_event_arms_(
+    children: &[(usize, Ident, Type, TokenStream2, Type, Type)],
+    child_slots: &[Ident],
+    factory_slots: &[Ident],
+    state_ident: &Ident,
+) -> Vec<TokenStream2> {
+    children
+        .iter()
+        .enumerate()
+        .map(
+            |(ordinal, (field_index, accum, _elem_ty, alloc_tokens, field_ty, _user_ty))| {
+                let child_slot = &child_slots[ordinal];
+                let factory_slot = &factory_slots[ordinal];
+                let value_slot = format_ident!("__slot_{}_", field_index);
+                quote! {
+                    #field_index => {
+                        if matches!(__event, TokenEvent::SeqEnd) {
+                            let _ = self.#child_slot.take();
+                            let __vec = ::core::mem::replace(
+                                &mut self.#accum,
+                                ::abs_denco::allocator::Vec::new_in(
+                                    <#alloc_tokens as ::core::default::Default>::default(),
+                                ),
+                            );
+                            let __out: #field_ty = __vec.into();
+                            self.#value_slot = ::core::option::Option::Some(__out);
+                            self.state_ = #state_ident::Fields;
+                            return ::core::result::Result::Ok(
+                                DecodeAction::NeedFieldOrEnd,
+                            );
+                        }
+                        if matches!(__event, TokenEvent::Null) {
+                            return ::core::result::Result::Err(
+                                TrMessageError::UnexpectedToken,
+                            );
+                        }
+                        let __action = match self.#child_slot.as_mut() {
+                            ::core::option::Option::Some(__child) => {
+                                __child.on_event(__event)?
+                            }
+                            ::core::option::Option::None => {
+                                return ::core::result::Result::Err(
+                                    TrMessageError::UnexpectedToken,
+                                );
+                            }
+                        };
+                        if matches!(__action, DecodeAction::Done) {
+                            let Some(__child) = self.#child_slot.take() else {
+                                return ::core::result::Result::Err(
+                                    TrMessageError::UnexpectedToken,
+                                );
+                            };
+                            let __output = match __child.finish() {
+                                ::core::result::Result::Ok(__output) => __output,
+                                ::core::result::Result::Err(_) => {
+                                    return ::core::result::Result::Err(
+                                        TrMessageError::UnexpectedToken,
+                                    );
+                                }
+                            };
+                            self.#accum.push(__output);
+                            self.#child_slot = ::core::option::Option::Some(
+                                (self.#factory_slot)(&self.config_),
+                            );
+                            let Some(__child) = self.#child_slot.as_ref() else {
+                                return ::core::result::Result::Err(
+                                    TrMessageError::UnexpectedToken,
+                                );
+                            };
+                            let __elem = match __child.start() {
+                                DecodeAction::NeedStructBegin { key_width } => {
+                                    ::abs_denco::message::ElemKind::Struct { key_width }
+                                }
+                                DecodeAction::NeedSeqBegin => {
+                                    ::abs_denco::message::ElemKind::Seq
+                                }
+                                _ => {
+                                    return ::core::result::Result::Err(
+                                        TrMessageError::UnexpectedToken,
+                                    );
+                                }
+                            };
+                            return ::core::result::Result::Ok(
+                                DecodeAction::NeedElemOrEnd {
+                                    elem: __elem,
+                                    allow_null: false,
+                                },
+                            );
+                        }
+                        ::core::result::Result::Ok(__action)
+                    }
+                }
+            },
+        )
+        .collect()
 }

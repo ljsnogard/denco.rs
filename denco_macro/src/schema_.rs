@@ -115,6 +115,97 @@ impl LeafKind {
     }
 }
 
+/// 未知长度序列 / 集合的容器种类。
+///
+/// 这些容器的 wire 表示都是「元素序列」，差别只在解码构造、元素插入方法与
+/// 编码时的元素访问方式；`BTreeSet` 额外是集合语义（解码自动去重）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SeqContainerKind {
+    /// `Vec<T, A>` / `Vec<T>`。
+    Vec,
+    /// `VecDeque<T, A>` / `VecDeque<T>`。
+    VecDeque,
+    /// `LinkedList<T, A>` / `LinkedList<T>`。
+    LinkedList,
+    /// `BinaryHeap<T, A>` / `BinaryHeap<T>`。
+    BinaryHeap,
+    /// `BTreeSet<T, A>` / `BTreeSet<T>`。
+    BTreeSet,
+}
+
+impl SeqContainerKind {
+    /// 是否是集合（元素位置不允许显式 null）。
+    pub(crate) fn is_set_(self) -> bool {
+        matches!(self, SeqContainerKind::BTreeSet)
+    }
+
+    /// 容器类型在生成物中的路径。
+    pub(crate) fn path_tokens_(self) -> TokenStream2 {
+        match self {
+            SeqContainerKind::Vec => quote! { ::abs_denco::allocator::Vec },
+            SeqContainerKind::VecDeque => quote! { ::abs_denco::allocator::VecDeque },
+            SeqContainerKind::LinkedList => quote! { ::abs_denco::allocator::LinkedList },
+            SeqContainerKind::BinaryHeap => quote! { ::abs_denco::allocator::BinaryHeap },
+            SeqContainerKind::BTreeSet => quote! { ::abs_denco::allocator::BTreeSet },
+        }
+    }
+
+    /// 解码侧「构造空容器」表达式。
+    ///
+    /// `allocator` 为 `None` 时用各容器稳定的 `new()`（对 `Vec` 用
+    /// `Vec::new_in(Global)` 亦可，但这里保持与其余容器一致的 `new()`）；
+    /// `Some(alloc_expr)` 时用 `new_in`（需要 allocator_api；集合容器暂不支持
+    /// allocator 参数，见 schema 校验）。
+    pub(crate) fn new_expr_(self, allocator: Option<&Type>) -> TokenStream2 {
+        let path = self.path_tokens_();
+        match allocator {
+            None => quote! { #path::new() },
+            Some(alloc_ty) => quote! {
+                #path::new_in(<#alloc_ty as ::core::default::Default>::default())
+            },
+        }
+    }
+
+    /// 解码侧把元素放进容器的语句。
+    pub(crate) fn push_stmt_(self, recv: TokenStream2, element: TokenStream2) -> TokenStream2 {
+        match self {
+            SeqContainerKind::Vec | SeqContainerKind::BinaryHeap => {
+                quote! { #recv.push(#element); }
+            }
+            SeqContainerKind::VecDeque | SeqContainerKind::LinkedList => {
+                quote! { #recv.push_back(#element); }
+            }
+            SeqContainerKind::BTreeSet => quote! { #recv.insert(#element); },
+        }
+    }
+
+    /// 编码侧按下标取元素引用的表达式。
+    ///
+    /// 有 `Index<usize>` 的容器直接下标；`LinkedList`/`BinaryHeap`/`BTreeSet`
+    /// 用 `iter().nth()`（编码时 offset 单调递增，整体 O(n^2) 但语义正确）。
+    pub(crate) fn elem_ref_expr_(
+        self,
+        seq_expr: TokenStream2,
+        offset: TokenStream2,
+    ) -> TokenStream2 {
+        match self {
+            SeqContainerKind::Vec | SeqContainerKind::VecDeque => {
+                quote! { &#seq_expr[#offset] }
+            }
+            SeqContainerKind::LinkedList
+            | SeqContainerKind::BinaryHeap
+            | SeqContainerKind::BTreeSet => quote! {
+                match #seq_expr.iter().nth(#offset) {
+                    ::core::option::Option::Some(__elem) => __elem,
+                    ::core::option::Option::None => {
+                        return ::abs_denco::message::EncodeAction::WriteSeqEnd;
+                    }
+                }
+            },
+        }
+    }
+}
+
 /// owned 切片容器种类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OwnedSliceContainer {
@@ -131,16 +222,21 @@ pub(crate) enum OwnedSliceContainer {
 pub(crate) enum WireShape {
     /// 单个叶子值。
     Leaf(LeafKind),
-    /// 未知长度序列，元素是 leaf（`Vec<T>` / `Vec<Option<T>>`）。
+    /// 未知长度序列，元素是 leaf（`Vec<T>` / `VecDeque<T>` / `BTreeSet<T>` 等
+    /// 与它们的 `Option` 元素形式）。
     VecLeaf {
+        /// 容器种类。
+        container: SeqContainerKind,
         /// 元素 kind。
         kind: LeafKind,
         /// 元素类型是否 `Option<T>`（元素位置接受显式 null）。
         elem_optional: bool,
     },
     /// 未知长度序列，元素是已派生用户类型（`Vec<Inner>` /
-    /// `Vec<Option<Inner>>`）。
+    /// `VecDeque<Inner>` / `BTreeSet<Inner>` 等与它们的 `Option` 元素形式）。
     VecUser {
+        /// 容器种类。
+        container: SeqContainerKind,
         /// 元素类型是否 `Option<Inner>`（元素位置接受容器显式 null）。
         elem_optional: bool,
     },
@@ -149,6 +245,11 @@ pub(crate) enum WireShape {
         /// 元素 kind。
         kind: LeafKind,
         /// 数组长度（要求字面量，生成物用常量长度填充）。
+        len: usize,
+    },
+    /// 定长数组 `[T; N]`，元素是已派生用户类型（固定 arity，逐个元素子机）。
+    ArrayUser {
+        /// 数组长度（要求字面量）。
         len: usize,
     },
     /// 切片 `&[T]` / `&mut [T]`，元素是 leaf。P2 只支持**编码**（借用输入），
@@ -168,6 +269,13 @@ pub(crate) enum WireShape {
         /// 元素 kind（`u8` 元素为 `Bytes`）。
         kind: LeafKind,
     },
+    /// owned 切片容器，元素是已派生用户类型。
+    OwnedSliceUser {
+        /// 容器种类。
+        container: OwnedSliceContainer,
+    },
+    /// 借入切片 `&[T]` / `&mut [T]`，元素是已派生用户类型（只支持编码）。
+    SliceUser,
     /// 嵌套用户类型（子状态机由 derive 生成的 `denco_decoder`/`denco_encoder`
     /// 提供）。
     UserType,
@@ -675,12 +783,13 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                 "denco derive 暂不支持 Option<...> 作为数组元素",
             ));
         }
-        let kind = match element.wire {
-            WireShape::Leaf(kind) => kind,
+        let wire = match element.wire {
+            WireShape::Leaf(kind) => WireShape::ArrayLeaf { kind, len: 0usize },
+            WireShape::UserType => WireShape::ArrayUser { len: 0usize },
             _ => {
                 return Err(Error::new_spanned(
                     ty,
-                    "denco derive 暂不支持用户类型作为数组元素（P2c 后续）",
+                    "denco derive 暂不支持嵌套容器作为数组元素",
                 ));
             }
         };
@@ -701,7 +810,11 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                 ));
             }
         };
-        return Ok(AnalyzedType::plain_(WireShape::ArrayLeaf { kind, len }));
+        let wire = match wire {
+            WireShape::ArrayLeaf { kind, .. } => WireShape::ArrayLeaf { kind, len },
+            _ => WireShape::ArrayUser { len },
+        };
+        return Ok(AnalyzedType::plain_(wire));
     }
     // 切片 `&[T]` / `&mut [T]`：P2 只支持编码（解码属 P3 arena/借用输出）。
     if let Type::Reference(reference) = ty
@@ -718,16 +831,17 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                     "denco derive 暂不支持 Option<...> 作为切片元素",
                 ));
             }
-            let kind = match element.wire {
-                WireShape::Leaf(kind) => kind,
+            let wire = match element.wire {
+                WireShape::Leaf(kind) => WireShape::SliceLeaf { kind },
+                WireShape::UserType => WireShape::SliceUser,
                 _ => {
                     return Err(Error::new_spanned(
                         ty,
-                        "denco derive 暂不支持用户类型作为切片元素（P2c 后续）",
+                        "denco derive 暂不支持嵌套容器作为切片元素",
                     ));
                 }
             };
-            return Ok(AnalyzedType::plain_(WireShape::SliceLeaf { kind }));
+            return Ok(AnalyzedType::plain_(wire));
         }
     }
     let Some(ident) = path_last_ident_(ty) else {
@@ -756,20 +870,35 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
             allocator: inner_analyzed.allocator,
         });
     }
-    // Vec<T> / Vec<T, A>：u8 走 Bytes；其余 leaf 走序列；Option<leaf> 元素允许
-    // null。第二个类型实参是 allocator（P2 假设它实现 `Default`）。
-    if ident == "Vec" {
+    // 序列 / 集合容器：`Vec<T> / VecDeque<T> / LinkedList<T> / BinaryHeap<T> /
+    // BTreeSet<T>`（可选 allocator 实参；集合暂不支持 allocator 参数）。
+    let container = match ident.to_string().as_str() {
+        "Vec" => Some(SeqContainerKind::Vec),
+        "VecDeque" => Some(SeqContainerKind::VecDeque),
+        "LinkedList" => Some(SeqContainerKind::LinkedList),
+        "BinaryHeap" => Some(SeqContainerKind::BinaryHeap),
+        "BTreeSet" => Some(SeqContainerKind::BTreeSet),
+        _ => None,
+    };
+    if let Some(container) = container {
         let Some(first) = args.first() else {
-            return Err(Error::new_spanned(ty, "Vec 必须至少有一个类型实参"));
+            return Err(Error::new_spanned(ty, "序列容器必须至少有一个元素类型实参"));
         };
         if args.len() > 2usize {
             return Err(Error::new_spanned(
                 ty,
-                "denco derive 的 Vec 最多支持一个元素类型与一个 allocator 实参",
+                "denco derive 的序列容器最多支持一个元素类型与一个 allocator 实参",
             ));
         }
         let allocator = args.get(1usize).map(|allocator| (*allocator).clone());
-        if is_u8_(first) {
+        if container.is_set_() && allocator.is_some() {
+            return Err(Error::new_spanned(
+                ty,
+                "denco derive 暂不支持 allocator 泛型的 BTreeSet（P3；默认 allocator 集合可用）",
+            ));
+        }
+        // 只有 `Vec<u8>` 映射 Bytes（与既有约定一致）；其余容器 u8 仍是元素序列。
+        if container == SeqContainerKind::Vec && is_u8_(first) {
             return Ok(AnalyzedType {
                 optional: false,
                 wire: WireShape::Leaf(LeafKind::Bytes),
@@ -777,20 +906,31 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
             });
         }
         let element = analyze_type_(first, type_params)?;
+        if container.is_set_() && element.optional {
+            return Err(Error::new_spanned(
+                ty,
+                "denco derive 暂不支持 Option<...> 作为集合元素",
+            ));
+        }
         let wire = match (element.optional, element.wire) {
             (true, WireShape::Leaf(kind)) => WireShape::VecLeaf {
+                container,
                 kind,
                 elem_optional: true,
             },
             (false, WireShape::Leaf(kind)) => WireShape::VecLeaf {
+                container,
                 kind,
                 elem_optional: false,
             },
-            (elem_optional, WireShape::UserType) => WireShape::VecUser { elem_optional },
+            (elem_optional, WireShape::UserType) => WireShape::VecUser {
+                container,
+                elem_optional,
+            },
             _ => {
                 return Err(Error::new_spanned(
                     ty,
-                    "denco derive 的 Vec 元素只支持 leaf 或已派生用户类型",
+                    "denco derive 的序列容器元素只支持 leaf 或已派生用户类型",
                 ));
             }
         };
@@ -816,23 +956,21 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                 "denco derive 的 Box/Rc/Arc 只支持切片容器 Box<[T], A> / Rc<[T], A> / Arc<[T], A>",
             ));
         };
-        let kind = if is_u8_(&slice.elem) {
-            LeafKind::Bytes
-        } else {
-            match leaf_kind_(&slice.elem) {
-                Some(kind) => kind,
-                None => {
-                    return Err(Error::new_spanned(
-                        ty,
-                        "denco derive 暂不支持用户类型作为 owned 切片容器元素（P2c 后续）",
-                    ));
-                }
+        let allocator = args.get(1usize).map(|allocator| (*allocator).clone());
+        let wire = if is_u8_(&slice.elem) {
+            WireShape::OwnedSlice {
+                container,
+                kind: LeafKind::Bytes,
             }
+        } else if let Some(kind) = leaf_kind_(&slice.elem) {
+            WireShape::OwnedSlice { container, kind }
+        } else {
+            WireShape::OwnedSliceUser { container }
         };
         return Ok(AnalyzedType {
             optional: false,
-            wire: WireShape::OwnedSlice { container, kind },
-            allocator: args.get(1usize).map(|allocator| (*allocator).clone()),
+            wire,
+            allocator,
         });
     }
     // 标量 / String（`abs_str::String<A>` 也走 leaf，allocator 由 From impl 处理）。
@@ -1137,7 +1275,11 @@ pub(crate) fn sequence_user_ty_(ty: &Type) -> Type {
         let Some(segment) = path.path.segments.last() else {
             break;
         };
-        if segment.ident != "Option" && segment.ident != "Vec" {
+        let is_wrapper = matches!(
+            segment.ident.to_string().as_str(),
+            "Option" | "Vec" | "VecDeque" | "LinkedList" | "BinaryHeap" | "BTreeSet"
+        );
+        if !is_wrapper {
             break;
         }
         let PathArguments::AngleBracketed(args) = &segment.arguments else {
@@ -1149,6 +1291,31 @@ pub(crate) fn sequence_user_ty_(ty: &Type) -> Type {
         current = inner.clone();
     }
     current
+}
+
+/// 取用户类型序列元素的类型（`Vec<Inner>` / `[Inner; N]` / `Box<[Inner], A>` /
+/// `&[Inner]` 都取到 `Inner`）。
+pub(crate) fn seq_user_elem_ty_(ty: &Type) -> Type {
+    match ty {
+        Type::Array(array) => (*array.elem).clone(),
+        Type::Reference(reference) => match &*reference.elem {
+            Type::Slice(slice) => (*slice.elem).clone(),
+            _ => ty.clone(),
+        },
+        Type::Path(path) => {
+            let Some(segment) = path.path.segments.last() else {
+                return ty.clone();
+            };
+            if matches!(segment.ident.to_string().as_str(), "Box" | "Rc" | "Arc")
+                && let PathArguments::AngleBracketed(args) = &segment.arguments
+                && let Some(GenericArgument::Type(Type::Slice(slice))) = args.args.first()
+            {
+                return (*slice.elem).clone();
+            }
+            sequence_user_ty_(ty)
+        }
+        _ => ty.clone(),
+    }
 }
 
 /// 解析 owned 切片容器的类型参数：返回 `(元素类型, allocator 类型)`。

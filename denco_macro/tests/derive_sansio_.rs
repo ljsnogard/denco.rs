@@ -1716,3 +1716,314 @@ fn derive_allocator_vec_user_type_() {
         decode_1byte_::<_, AllocVecUser<TestAlloc>>(decoder, &bytes).expect("解码不应失败");
     assert_eq!(decoded, value);
 }
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// P2：其余序列 / 集合容器（VecDeque / LinkedList / BinaryHeap / BTreeSet）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+use std::collections::{BTreeSet, BinaryHeap, LinkedList, VecDeque};
+
+/// 含其余序列/集合容器的派生结构体。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct SeqContainers {
+    deque: VecDeque<u64>,
+    list: LinkedList<u64>,
+    set: BTreeSet<u64>,
+    opt_deque: VecDeque<Option<u64>>,
+}
+
+/// 可 Ord 的用户类型（`BTreeSet` 元素要求 `Ord`）。
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Encode, Decode)]
+struct SetItem {
+    id: u64,
+    tag: u64,
+}
+
+/// 含用户类型元素的其余容器。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct SeqUserContainers {
+    users: VecDeque<NestedLeaf>,
+    set_users: BTreeSet<SetItem>,
+}
+
+/// 验证 `VecDeque` / `LinkedList` / `BTreeSet`（leaf 元素与 Option 元素）的
+/// JSON/MP 往返与 wire。
+/// Verify leaf/optional-element `VecDeque` / `LinkedList` / `BTreeSet` round-trip.
+///
+/// - 目标 / Goal：这些容器与 `Vec` 共用「未知长度序列」协议；解码按容器
+///   `new()` + `push_back`/`insert` 重建，集合自动去重。
+///   / These containers share the unknown-length sequence protocol with `Vec`;
+///   decoding rebuilds them via `new()` + `push_back`/`insert`, with set dedup.
+/// - 手段 / Method：构造含四类字段的样例，JSON/MP 1 字节窗口编码后解码。
+///   / Build a sample with all four fields, encode and decode with JSON/MP
+///   1-byte windows.
+/// - 判定 / Criteria：JSON 文本与元素顺序一致；两种格式解码结果等于原值
+///   （`BTreeSet` 按有序迭代写出）。
+///   / JSON text matches element order; both formats decode back to the value
+///   (`BTreeSet` is emitted in sorted iteration order).
+#[test]
+fn derive_seq_containers_() {
+    let value = SeqContainers {
+        deque: VecDeque::from([1u64, 2u64, 3u64]),
+        list: LinkedList::from([4u64, 5u64]),
+        set: BTreeSet::from([9u64, 7u64, 8u64]),
+        opt_deque: VecDeque::from([Some(6u64), None, Some(10u64)]),
+    };
+    let json = json_config_();
+    let bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, SeqContainers>(&mut encoder)
+    };
+    assert_eq!(
+        bytes.as_slice(),
+        concat!(
+            r#"{"deque":[1,2,3],"list":[4,5],"set":[7,8,9],"#,
+            r#""opt_deque":[6,null,10]}"#,
+        )
+        .as_bytes()
+    );
+    let parser = SeqContainers::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, SeqContainers>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+
+    let mp = mp_map_tag_config_();
+    let mp_bytes = {
+        let generator = value.denco_encoder(&mp.message);
+        let mut encoder = MpEncoder::new(generator, mp);
+        encode_1byte_::<_, SeqContainers>(&mut encoder)
+    };
+    let parser = SeqContainers::denco_decoder(&mp.message);
+    let decoder = MpDecoder::new(parser, mp);
+    let decoded = decode_1byte_::<_, SeqContainers>(decoder, &mp_bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+}
+
+/// 验证其余容器以用户类型为元素（`VecDeque<Inner>` / `BTreeSet<Inner>`）。
+/// Verify other containers with user-type elements.
+///
+/// - 目标 / Goal：`ElemKind` 子机路径可用于非 `Vec` 序列容器；集合元素要求
+///   用户类型本身实现 `Ord`（测试类型已派生）。
+///   / The `ElemKind` child-machine path works for non-`Vec` sequences; set
+///   elements require the user type to implement `Ord` (derived here).
+/// - 手段 / Method：JSON 编码解码 `SeqUserContainers`。
+///   / Encode/decode `SeqUserContainers` as JSON.
+/// - 判定 / Criteria：JSON 文本一致；解码结果等于原值。
+///   / JSON text matches; decoding returns the value.
+#[test]
+fn derive_seq_user_containers_() {
+    let value = SeqUserContainers {
+        users: VecDeque::from([nested_leaf_()]),
+        set_users: BTreeSet::from([SetItem {
+            id: 2u64,
+            tag: 3u64,
+        }]),
+    };
+    let json = json_config_();
+    let bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, SeqUserContainers>(&mut encoder)
+    };
+    assert_eq!(
+        bytes.as_slice(),
+        concat!(
+            r#"{"users":[{"id":5,"name":"x"}],"#,
+            r#""set_users":[{"id":2,"tag":3}]}"#,
+        )
+        .as_bytes()
+    );
+    let parser = SeqUserContainers::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, SeqUserContainers>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+}
+
+/// 验证 `BinaryHeap` 作为序列容器的编解码（元素顺序按堆内部顺序，不保证还原）。
+/// Verify `BinaryHeap` sequence encoding/decoding (order not preserved).
+///
+/// - 目标 / Goal：`BinaryHeap` 的 wire 是序列、解码按元素重建堆；不要求迭代
+///   顺序相等。
+///   / `BinaryHeap` wire is a sequence and decoding rebuilds the heap; iteration
+///   order is not required to match.
+/// - 手段 / Method：JSON 编码 `BinaryHeap<u64>` 字段后解码，比较排序后的元素。
+///   / Encode a `BinaryHeap<u64>` field as JSON, decode it, compare sorted
+///   elements.
+/// - 判定 / Criteria：编码是长度 3 的数组；解码后排序元素与原始集合一致。
+///   / The wire is a length-3 array; sorted decoded elements equal the original
+///   set.
+#[test]
+fn derive_binary_heap_() {
+    #[derive(Debug, Encode, Decode)]
+    struct HeapHolder {
+        heap: BinaryHeap<u64>,
+        tail: bool,
+    }
+
+    let value = HeapHolder {
+        heap: BinaryHeap::from([3u64, 1u64, 2u64]),
+        tail: true,
+    };
+    let json = json_config_();
+    let bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, HeapHolder>(&mut encoder)
+    };
+    let text = core::str::from_utf8(&bytes).expect("JSON 必须是 UTF-8");
+    assert!(text.contains(r#""heap":[3,1,2]"#) || text.contains(r#""heap":[3,2,1]"#));
+    let parser = HeapHolder::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, HeapHolder>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded.tail, value.tail);
+    let mut original: Vec<u64> = value.heap.into_iter().collect();
+    let mut roundtrip: Vec<u64> = decoded.heap.into_iter().collect();
+    original.sort_unstable();
+    roundtrip.sort_unstable();
+    assert_eq!(original, roundtrip);
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// P2：数组 / 切片 / owned 切片的用户类型元素
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 含定长数组用户类型元素（含 `N = 0`）的派生结构体。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct ArrayUserHolder {
+    items: [NestedLeaf; 2],
+    empty: [NestedLeaf; 0],
+}
+
+/// 含 owned 切片用户类型元素的派生结构体。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct OwnedSliceUserHolder {
+    boxed: Box<[NestedLeaf]>,
+}
+
+/// 含借入切片用户类型元素的派生结构体（只编码）。
+#[derive(Debug, PartialEq, Encode)]
+struct SliceUserEnc<'a> {
+    items: &'a [NestedLeaf],
+}
+
+/// 验证 `[Inner; N]` 的定长数组编解码（含 N = 0）。
+/// Verify fixed-size arrays of user types, including N = 0.
+///
+/// - 目标 / Goal：数组按定长 arity 编解码，每个位置由独立子机解码；空数组
+///   直接 `SeqBegin/SeqEnd`。
+///   / Arrays encode/decode with fixed arity, each position decoded by its own
+///   child machine; empty arrays use `SeqBegin/SeqEnd` directly.
+/// - 手段 / Method：JSON/MP 1 字节窗口编码解码 `ArrayUserHolder`。
+///   / Encode/decode `ArrayUserHolder` with 1-byte JSON/MP windows.
+/// - 判定 / Criteria：JSON 文本一致；两种格式解码结果等于原值。
+///   / JSON text matches; both formats decode back to the value.
+#[test]
+fn derive_array_user_type_() {
+    let value = ArrayUserHolder {
+        items: [nested_leaf_(), nested_leaf_()],
+        empty: [],
+    };
+    let json = json_config_();
+    let bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, ArrayUserHolder>(&mut encoder)
+    };
+    assert_eq!(
+        bytes.as_slice(),
+        concat!(
+            r#"{"items":[{"id":5,"name":"x"},{"id":5,"name":"x"}],"#,
+            r#""empty":[]}"#,
+        )
+        .as_bytes()
+    );
+    let parser = ArrayUserHolder::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, ArrayUserHolder>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+
+    let mp = mp_map_tag_config_();
+    let mp_bytes = {
+        let generator = value.denco_encoder(&mp.message);
+        let mut encoder = MpEncoder::new(generator, mp);
+        encode_1byte_::<_, ArrayUserHolder>(&mut encoder)
+    };
+    let parser = ArrayUserHolder::denco_decoder(&mp.message);
+    let decoder = MpDecoder::new(parser, mp);
+    let decoded = decode_1byte_::<_, ArrayUserHolder>(decoder, &mp_bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+}
+
+/// 验证 `Box<[Inner]>` 的 owned 切片用户类型元素编解码。
+/// Verify owned slices with user-type elements.
+///
+/// - 目标 / Goal：owned 切片容器先累积 `Vec<Inner>` 再转入容器；编码按元素
+///   逐个委托子 generator。
+///   / Owned slice containers accumulate `Vec<Inner>` then convert into the
+///   container; encoding delegates each element to a child generator.
+/// - 手段 / Method：JSON/MP 1 字节窗口编码解码 `OwnedSliceUserHolder`。
+///   / Encode/decode `OwnedSliceUserHolder` with 1-byte JSON/MP windows.
+/// - 判定 / Criteria：JSON 文本一致；两种格式解码结果等于原值。
+///   / JSON text matches; both formats decode back to the value.
+#[test]
+fn derive_owned_slice_user_type_() {
+    let value = OwnedSliceUserHolder {
+        boxed: vec![nested_leaf_()].into_boxed_slice(),
+    };
+    let json = json_config_();
+    let bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, OwnedSliceUserHolder>(&mut encoder)
+    };
+    assert_eq!(bytes.as_slice(), br#"{"boxed":[{"id":5,"name":"x"}]}"#);
+    let parser = OwnedSliceUserHolder::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, OwnedSliceUserHolder>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+
+    let mp = mp_map_tag_config_();
+    let mp_bytes = {
+        let generator = value.denco_encoder(&mp.message);
+        let mut encoder = MpEncoder::new(generator, mp);
+        encode_1byte_::<_, OwnedSliceUserHolder>(&mut encoder)
+    };
+    let parser = OwnedSliceUserHolder::denco_decoder(&mp.message);
+    let decoder = MpDecoder::new(parser, mp);
+    let decoded =
+        decode_1byte_::<_, OwnedSliceUserHolder>(decoder, &mp_bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+}
+
+/// 验证 `&[Inner]` 借入切片的用户类型元素编码（解码属 P3）。
+/// Verify encoding of borrowed slices with user-type elements.
+///
+/// - 目标 / Goal：切片编码按元素逐个委托子 generator，不需要 allocator。
+///   / Slice encoding delegates each element to a child generator and needs no
+///   allocator.
+/// - 手段 / Method：用 JSON/MP encoder 1 字节窗口编码 `SliceUserEnc`。
+///   / Encode `SliceUserEnc` with JSON/MP 1-byte windows.
+/// - 判定 / Criteria：JSON 文本一致；MP 以 map 头开始且包含嵌套 struct 字节。
+///   / JSON text matches; MP starts with a map header and contains nested
+///   struct bytes.
+#[test]
+fn derive_slice_user_encode_() {
+    let items = [nested_leaf_()];
+    let value = SliceUserEnc { items: &items };
+    let json = json_config_();
+    let bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, SliceUserEnc<'_>>(&mut encoder)
+    };
+    assert_eq!(bytes.as_slice(), br#"{"items":[{"id":5,"name":"x"}]}"#);
+    let mp = mp_map_tag_config_();
+    let mp_bytes = {
+        let generator = value.denco_encoder(&mp.message);
+        let mut encoder = MpEncoder::new(generator, mp);
+        encode_1byte_::<_, SliceUserEnc<'_>>(&mut encoder)
+    };
+    assert_eq!(mp_bytes.first(), Some(&0x81u8));
+    assert!(mp_bytes.len() > 4usize);
+}

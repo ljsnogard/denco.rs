@@ -20,7 +20,7 @@ use zyn::{
 
 use crate::schema_::{
     EnumSchema, FieldSchema, LeafKind, Presence, StructSchema, TypeSchema, TypeShape,
-    VariantSchema, VariantShape, WireShape, sequence_user_ty_,
+    VariantSchema, VariantShape, WireShape,
 };
 
 /// 生成编码侧代码（trait impl + inherent 入口）。
@@ -88,20 +88,38 @@ struct StructVecChild {
     field_optional: bool,
     /// 元素类型是 `Option<Inner>`。
     elem_optional: bool,
+    /// 序列访问方式：带 allocator 的标准容器 vs 切片/数组/owned 切片。
+    access: UserSeqAccess,
     /// 元素用户类型（子 generator 的 `Output` 关联类型）。
     user_ty: Type,
+}
+
+/// 用户类型序列字段的编码访问方式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UserSeqAccess {
+    /// 标准容器（`Vec` / `VecDeque` / `BTreeSet` 等）：按下标或迭代访问。
+    Container(crate::schema_::SeqContainerKind),
+    /// 切片 / 数组 / owned 切片：一律 `&value[offset]` 访问。
+    SliceLike,
 }
 
 /// 收集 struct 的 `Vec<用户类型>` / `Vec<Option<用户类型>>` 字段。
 fn struct_vec_children_(fields: &[FieldSchema]) -> Vec<StructVecChild> {
     let mut children = Vec::new();
     for field in fields {
-        let WireShape::VecUser { elem_optional } = field.wire else {
-            continue;
-        };
         if field.presence == Presence::Skipped {
             continue;
         }
+        let (access, elem_optional) = match field.wire {
+            WireShape::VecUser {
+                container,
+                elem_optional,
+            } => (UserSeqAccess::Container(container), elem_optional),
+            WireShape::ArrayUser { .. }
+            | WireShape::OwnedSliceUser { .. }
+            | WireShape::SliceUser => (UserSeqAccess::SliceLike, false),
+            _ => continue,
+        };
         let ordinal = children.len();
         children.push(StructVecChild {
             field_index: field.index,
@@ -112,7 +130,8 @@ fn struct_vec_children_(fields: &[FieldSchema]) -> Vec<StructVecChild> {
             factory_slot: format_ident!("__child_vec_factory_{}_", ordinal),
             field_optional: field.presence == Presence::Optional,
             elem_optional,
-            user_ty: sequence_user_ty_(&field.ty),
+            access,
+            user_ty: crate::schema_::seq_user_elem_ty_(&field.ty),
         });
     }
     children
@@ -680,7 +699,10 @@ fn build_encode_field_arm_(field: &FieldSchema, state_ident: Ident) -> TokenStre
                 }
             }
         }
-        WireShape::VecUser { .. } => {
+        WireShape::VecUser { .. }
+        | WireShape::ArrayUser { .. }
+        | WireShape::OwnedSliceUser { .. }
+        | WireShape::SliceUser => {
             quote! {
                 #index => {
                     self.state_ = #state_ident::VecBegin(#index);
@@ -803,7 +825,11 @@ fn field_kind_tokens_(field: &FieldSchema) -> TokenStream2 {
         WireShape::SliceBytes => quote!(::abs_denco::message::TokenKind::Bytes),
         WireShape::OwnedSlice { kind, .. } => kind.token_kind(),
         WireShape::ArrayLeaf { kind, .. } => kind.token_kind(),
-        WireShape::UserType | WireShape::VecUser { .. } => {
+        WireShape::UserType
+        | WireShape::VecUser { .. }
+        | WireShape::ArrayUser { .. }
+        | WireShape::OwnedSliceUser { .. }
+        | WireShape::SliceUser => {
             quote!(::abs_denco::message::TokenKind::Unit)
         }
     }
@@ -851,19 +877,21 @@ fn leaf_payload_from_ref_(kind: LeafKind, reference: TokenStream2) -> TokenStrea
 /// 生成 `FieldBegin` 状态的动作：序列写 `WriteSeqBegin`，Optional 容器 None
 /// 在 `OptionRepr::Null` 下写 `WriteValue{Null}`。
 fn build_encode_seq_begin_arm_(field: &FieldSchema, state_ident: Ident) -> Option<TokenStream2> {
-    let (kind, elem_optional, deref) = match field.wire {
+    let (container, kind, elem_optional, deref) = match field.wire {
         WireShape::VecLeaf {
+            container,
             kind,
             elem_optional,
-        } => (kind, elem_optional, false),
-        WireShape::SliceLeaf { kind } => (kind, false, false),
+        } => (Some(container), kind, elem_optional, false),
+        WireShape::SliceLeaf { kind } => (None, kind, false, false),
         WireShape::OwnedSlice {
             kind: LeafKind::Bytes,
             ..
         } => return None,
-        WireShape::OwnedSlice { kind, .. } => (kind, false, true),
+        WireShape::OwnedSlice { kind, .. } => (None, kind, false, true),
         _ => return None,
     };
+    let _ = container;
     let index = field.index;
     let field_ident = &field.ident;
     let kind_tokens = kind.token_kind();
@@ -905,17 +933,18 @@ fn build_encode_seq_begin_arm_(field: &FieldSchema, state_ident: Ident) -> Optio
 
 /// 生成 `SeqElem` 状态的动作：写元素或收尾 `WriteSeqEnd`。
 fn build_encode_seq_elem_arm_(field: &FieldSchema, state_ident: Ident) -> Option<TokenStream2> {
-    let (kind, elem_optional, deref) = match field.wire {
+    let (container, kind, elem_optional, deref) = match field.wire {
         WireShape::VecLeaf {
+            container,
             kind,
             elem_optional,
-        } => (kind, elem_optional, false),
-        WireShape::SliceLeaf { kind } => (kind, false, false),
+        } => (Some(container), kind, elem_optional, false),
+        WireShape::SliceLeaf { kind } => (None, kind, false, false),
         WireShape::OwnedSlice {
             kind: LeafKind::Bytes,
             ..
         } => return None,
-        WireShape::OwnedSlice { kind, .. } => (kind, false, true),
+        WireShape::OwnedSlice { kind, .. } => (None, kind, false, true),
         _ => return None,
     };
     let index = field.index;
@@ -948,11 +977,15 @@ fn build_encode_seq_elem_arm_(field: &FieldSchema, state_ident: Ident) -> Option
     } else {
         leaf_payload_from_ref_(kind, quote! { __elem })
     };
+    let elem_ref = match container {
+        Some(container) => container.elem_ref_expr_(quote! { __vec }, quote! { __offset }),
+        None => quote! { &__vec[__offset] },
+    };
     Some(quote! {
         #index => {
             let __vec = #vec_access;
             if __offset < __vec.len() {
-                let __elem = &__vec[__offset];
+                let __elem = #elem_ref;
                 self.state_ = #state_ident::SeqElem(#index, __offset + 1usize);
                 EncodeAction::WriteValue {
                     kind: #kind_tokens,
@@ -972,9 +1005,12 @@ fn build_encode_field_end_arm_(field: &FieldSchema, state_ident: Ident) -> Optio
         field.wire,
         WireShape::VecLeaf { .. }
             | WireShape::SliceLeaf { .. }
+            | WireShape::SliceUser
             | WireShape::VecUser { .. }
             | WireShape::ArrayLeaf { .. }
+            | WireShape::ArrayUser { .. }
             | WireShape::OwnedSlice { .. }
+            | WireShape::OwnedSliceUser { .. }
     ) {
         return None;
     }
@@ -1097,10 +1133,13 @@ fn enum_children_(enum_schema: &EnumSchema) -> Result<Vec<EnumChild>> {
                 WireShape::UserType => {
                     push(EnumChildContext::Newtype(variant_index), false);
                 }
-                WireShape::VecUser { .. } => {
+                WireShape::VecUser { .. }
+                | WireShape::ArrayUser { .. }
+                | WireShape::OwnedSliceUser { .. }
+                | WireShape::SliceUser => {
                     return Err(Error::new_spanned(
                         &element.ty,
-                        "denco derive 暂不支持 enum newtype payload 为 Vec<用户类型>（P2c 后续）",
+                        "denco derive 暂不支持 enum newtype payload 为容器类型（P2c 后续）",
                     ));
                 }
                 WireShape::ArrayLeaf { .. }
@@ -1120,10 +1159,13 @@ fn enum_children_(enum_schema: &EnumSchema) -> Result<Vec<EnumChild>> {
                         WireShape::UserType => {
                             push(EnumChildContext::Tuple(variant_index, element_index), false);
                         }
-                        WireShape::VecUser { .. } => {
+                        WireShape::VecUser { .. }
+                        | WireShape::ArrayUser { .. }
+                        | WireShape::OwnedSliceUser { .. }
+                        | WireShape::SliceUser => {
                             return Err(Error::new_spanned(
                                 &element.ty,
-                                "denco derive 暂不支持 tuple variant 元素为 Vec<用户类型>",
+                                "denco derive 暂不支持 tuple variant 元素为容器类型",
                             ));
                         }
                         WireShape::Leaf(_)
@@ -1299,6 +1341,7 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     });
                 }
                 WireShape::VecLeaf {
+                    container,
                     kind,
                     elem_optional,
                 } => {
@@ -1312,11 +1355,13 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         }
                     });
                     let element = enum_seq_element_expr_(kind, elem_optional, quote! { __elem });
+                    let elem_ref =
+                        container.elem_ref_expr_(quote! { __inner }, quote! { __offset });
                     payload_seq_arms.push(quote! {
                         #variant_index => {
                             #bindings
                             if __offset < __inner.len() {
-                                let __elem = &__inner[__offset];
+                                let __elem = #elem_ref;
                                 self.state_ = #state_ident::PayloadSeq(#variant_index, __offset + 1usize);
                                 return ::abs_denco::message::EncodeAction::WriteValue {
                                     kind: #kind_tokens,
@@ -1328,10 +1373,13 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         }
                     });
                 }
-                WireShape::VecUser { .. } => {
+                WireShape::VecUser { .. }
+                | WireShape::ArrayUser { .. }
+                | WireShape::OwnedSliceUser { .. }
+                | WireShape::SliceUser => {
                     return Err(Error::new_spanned(
                         &element.ty,
-                        "denco derive 暂不支持 enum newtype payload 为 Vec<用户类型>（P2c 后续）",
+                        "denco derive 暂不支持 enum newtype payload 为容器类型（P2c 后续）",
                     ));
                 }
                 WireShape::ArrayLeaf { .. }
@@ -1412,9 +1460,12 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         WireShape::VecLeaf { .. }
                         | WireShape::VecUser { .. }
                         | WireShape::ArrayLeaf { .. }
+                        | WireShape::ArrayUser { .. }
                         | WireShape::SliceLeaf { .. }
                         | WireShape::SliceBytes
-                        | WireShape::OwnedSlice { .. } => {
+                        | WireShape::SliceUser
+                        | WireShape::OwnedSlice { .. }
+                        | WireShape::OwnedSliceUser { .. } => {
                             return Err(Error::new_spanned(
                                 &element.ty,
                                 "denco derive 暂不支持 tuple variant 元素为容器类型",
@@ -1530,10 +1581,13 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     };
                     let binding = format_ident!("__f{}", field_index);
                     match field.wire {
-                        WireShape::VecUser { .. } => {
+                        WireShape::VecUser { .. }
+                        | WireShape::ArrayUser { .. }
+                        | WireShape::OwnedSliceUser { .. }
+                        | WireShape::SliceUser => {
                             return Err(Error::new_spanned(
                                 &field.ty,
-                                "denco derive 暂不支持 struct variant 字段为 Vec<用户类型>（P2c 后续）",
+                                "denco derive 暂不支持 struct variant 字段为容器类型（P2c 后续）",
                             ));
                         }
                         WireShape::ArrayLeaf { .. }
@@ -1560,6 +1614,7 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             });
                         }
                         WireShape::VecLeaf {
+                            container,
                             kind,
                             elem_optional,
                         } => {
@@ -1617,12 +1672,14 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             };
                             let element =
                                 enum_seq_element_expr_(kind, elem_optional, quote! { __elem });
+                            let elem_ref = container
+                                .elem_ref_expr_(quote! { __vec }, quote! { __field_offset });
                             field_seq_arms.push(quote! {
                                 (#variant_index, #field_index) => {
                                     #bindings
                                     let __vec = #vec_access;
                                     if __field_offset < __vec.len() {
-                                        let __elem = &__vec[__field_offset];
+                                        let __elem = #elem_ref;
                                         self.state_ = #state_ident::FieldSeq(
                                             #variant_index,
                                             #field_index,
@@ -2136,11 +2193,17 @@ fn build_vec_start_arms_(
                     );
                 }
             };
+            let elem_ref = match child.access {
+                UserSeqAccess::Container(container) => {
+                    container.elem_ref_expr_(quote! { __vec }, quote! { __offset })
+                }
+                UserSeqAccess::SliceLike => quote! { &__vec[__offset] },
+            };
             quote! {
                 #field_index => {
                     let __vec = #vec_access;
                     if __offset < __vec.len() {
-                        let __elem = &__vec[__offset];
+                        let __elem = #elem_ref;
                         #create_child
                         self.state_ = #state_ident::VecChild(#field_index, __offset);
                         continue;
