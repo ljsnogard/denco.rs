@@ -705,10 +705,9 @@ parser 宽度不一致」的运行时状态。
 ## 7. 待定
 
 1. 原语命名与可见性：`TrMessage*` / `TrToken*` 的最终名字。
-2. `StructBegin { count }` 用 `Option<usize>` 还是拆成两种事件。
-3. `NeedStructEnd` 的具体使用时机：第一版生成物保留该动作但不构造；若后续
-   要用它做「字段已耗尽」的严格校验，需要接受重复/逆序 key 以 token 错误
-   呈现。
+2. `StructBegin/SeqBegin { count: Option<usize> }` 已定（MP `Some`、JSON `None`）。
+3. `NeedStructEnd` 已定：第一版不构造、原语保留，保留理由写入公开 API 文档；
+   若后续用于「字段已耗尽」严格校验，需接受重复/逆序 key 以 token 错误呈现。
 4. 未知字段跳过的 token 层能力（`SkipValue`）：第一版不做，只 `Error`；原语与
    配置位保留。
 5. `OptionRepr::Null` 的槽类型；null 的 kind 已定为字段期望 kind。
@@ -719,5 +718,6 @@ parser 宽度不一致」的运行时状态。
 8. 产品机与 `TrEncoder`/`TrDecoder` 对象/machine 的分工：字节级探针已确认
    「产品机作为 machine、encoder/decoder 持有 parser/state/config」的形状可行；
    剩余是公开类型路径与命名。
-9. `NeedElemOrEnd { kind }` 只覆盖 leaf 元素；`Vec<用户类型>` 与固定 arity 场景
-   （`NeedSeqEnd`）的析取形状待定。
+9. `NeedElemOrEnd { kind }` 只覆盖 leaf 元素；`Vec<用户类型>` 的元素形态扩展用
+   独立 `ElemKind`（`Value`/`Struct`/`Seq`/`Enum`），不往 `TokenKind` 加
+   `Mixed`/`Obj`；固定 arity 仍用 `NeedSeqEnd`。
