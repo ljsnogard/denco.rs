@@ -39,7 +39,7 @@
   默认 wire 不变；
 - 用户提出「把候选表示归纳为正交维度 + 运行时识别」后，spike 验证通过
   （`.tmp/enum-orthogonal/REPORT.md`，临时产物），用户拍板正式落地：
-  - 设计：[`2026-12-05-mp-enum-orthogonal.md`](2026-12-05-mp-enum-orthogonal.md)
+  - 设计：[`2026-12-05-mp-enum-orthogonal.md`](../2026-12-05-mp-enum-orthogonal.md)
     （`e2cdea3`，含结论、三维模型、Auto 规则、支持矩阵、breaking 面、阶段计划）；
   - 阶段 1（`d9d46f1`）：`abs_denco` union 级原语（`EnumWrap`、`TokenEvent::
     EnumBegin/EnumEnd`、`DecodeAction::{NeedEnumHead,NeedEnumHeadOrNull,
