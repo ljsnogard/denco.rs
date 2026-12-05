@@ -145,6 +145,10 @@ SSOT（唯一事实来源）：`src/config.rs` 的 `config_for_`（编码/解码
 | 15 | enum 默认表示差异 | 默认 MP enum 是 `{Array2, Tagged, Null}`（`[u16 tag, nil]`），私有 tag | rmp-serde 默认 H；其它语言整数/字符串 | **UNSUPPORTED**（默认 tag 表示） | 跨语言只用 H（`external_name()`）等显式配置；默认 tag 仅 denco 内部 |
 | 16 | JSON 字段顺序 | 编码按声明顺序 | 多为声明顺序但对象无序；对端解码不依赖顺序（denco `order:Any`） | **SEMANTIC only** | JSON 判据只到语义 |
 
+> **§4 #6 的跟踪**：Go `int64` tag 兼容缺口的方案讨论与定稿见
+> [issue #2](https://github.com/ljsnogard/denco.rs/issues/2)（L1 标识位读宽松 / L2 负 tag /
+> struct 数值字段策略）；本表只记录现状与 demo 的处理方式。
+
 ---
 
 ## 5. 证据与复现

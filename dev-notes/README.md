@@ -1,12 +1,34 @@
 # 开发日志约定
 
-本目录记录 `denco` 项目的设计决策、方案取舍与技术原理；不记录进度汇报或工作日志式内容。
+本目录记录 `denco` 项目的**长期设计摘要、技术原理与 issue 指引**；问题跟踪与设计讨论
+自 2026-12-06 起统一走 **GitHub Issues**（<https://github.com/ljsnogard/denco.rs/issues>）。
+本目录不再作为设计讨论/决策定稿的场所，也不记录进度汇报。
+
+## 问题跟踪与设计讨论（issue-first，2026-12-06 起）
+
+- **所有新问题、缺口、待决设计细节**：先在 GitHub 开 issue，在 issue 内讨论并定稿；
+  issue 是「问题与设计决策」的唯一事实来源。
+- **dev-notes 的职责**：
+  1. 保留长期稳定的架构结论/原理摘要（如 borrow 契约、enum 正交化、驱动层取舍）；
+  2. 告诉 agent「该读哪些 issue」——文档内引用 issue 编号与链接，**不复制可变的
+     方案细节**；
+  3. 交接提示词只列「必读 dev-note + 必须跟进/关闭的 issue」，不内联会过时的设计细节。
+- **回填规则**：issue 定稿后，可把一个稳定、精简的结论摘要回填到对应 dev-note，并标注
+  `定稿于 #<issue>`；两者冲突时以 issue 与最新代码为准。
+- **issue 索引**（新增 issue 时在此登记一行；关闭的保留编号并标注状态）：
+  - [#1](https://github.com/ljsnogard/denco.rs/issues/1) 设计债：容器嵌套只能逐层扩展
+    （derive 扁平 WireShape）→ 递归 schema + 可组合容器子机；技术摘要见
+    [`2026-12-06-recursive-container-schema.md`](2026-12-06-recursive-container-schema.md)
+  - [#2](https://github.com/ljsnogard/denco.rs/issues/2) MP 整数标识/计数字段的跨语言兼容
+    缺口：Go int64 tag（`0xd3`）与 denco 无符号严格性；现状与边界见
+    [`denco_demo/docs/MATRIX.md`](../denco_demo/docs/MATRIX.md) §4 #6
 
 ## 命名规则
 
 - 文件名采用 `YYYY-MM-DD-<topic>.md`，例如 `2026-10-18-gat-and-messagepack.md`。
 - 同一天同一主题的后续讨论直接追加到对应文件，不另起新文件。
-- 每个文件开头用一句话说明当前结论，再按「背景 → 候选方案 → 决策 → 后果」记录因果链。
+- 每个文件开头用一句话说明当前结论，再按「背景 → 候选方案 → 决策 → 后果」记录因果链
+  （设计细节的定稿讨论记在 issue，本目录只留摘要并引用编号）。
 
 ## 归档目录
 
@@ -20,3 +42,5 @@
 - 优先记录**为什么**这样决策，而不是复述代码。
 - 已经过时的方案要标注「已废弃」并说明原因，避免后来者误用。
 - 技术决策发生变化时，更新对应文件，不保留互相矛盾的当前结论。
+- **设计讨论不在本目录进行**：问题与方案取舍在 issue 内讨论定稿；本目录只保留稳定
+  结论摘要、原理与「读哪些 issue」的指引。

@@ -4,6 +4,10 @@
 > 范围：Rust / C++ / Go / C# / Java / TS-JS 主流 JSON 与 MessagePack 库的**默认行为**，以及映射到 denco v0.2 配置空间（`MpStructLayout`、`OptionRepr`、`OrderPolicy`、`UnknownPolicy`、`DuplicatePolicy`、`JsonFormatConfig`）的兼容建议。
 > 状态：§0–§8 为文档/源码调研；§9 为 2026-12-05 多语言实测核对（C++/Go/C#/Java/TS），
 > 其中包含对调研结论的确认、修正与新增缺陷。实测产物为临时目录，见 §9.1。
+>
+> **问题跟踪（2026-12-06 起 issue-first）**：Go `int64` tag（`0xd3`）与 denco 无符号整数
+> 解码的兼容缺口由 [#2](https://github.com/ljsnogard/denco.rs/issues/2) 跟踪，方案讨论与
+> 定稿在 issue 内进行；本文只保留调研结论与映射建议。
 
 **方法**：§0–§8 仅用 web 检索官方文档、官方源码、MessagePack 规范与库 README；denco 侧事实来自只读阅读本仓库源码（`abs_denco/src/message/config_.rs`、`json_denco/src/message/mod.rs`、`mp_denco/src/message/mod.rs`、`denco_macro/src/{schema_,encode_}` 等），因此正文明确区分「文档/源码声明」与「待实测」。§9 为并行的多语言实测核对（临时工程，未进仓库），对 §0–§8 的结论做确认/修正并补充新发现的缺陷。
 
