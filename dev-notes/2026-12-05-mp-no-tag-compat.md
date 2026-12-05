@@ -149,10 +149,55 @@ variant 上特殊化，则同一 enum 内表示不统一，解析方需要靠 wi
   - 是否另加 `variant_*` 单独的构造器取决于拍板。
 - 解码采用**显式配置、不自动探测**（tag/name/index 并存自动探测有歧义风险）。
 
-## 5. 跨语言实测证据
+## 5. 跨语言实测证据（2026-12-05，六语言）
 
-（待 B2 子智能体实测报告回填：候选×语言矩阵、hex 样例、rmp-serde/C#/Go 等的
-默认可消费性。）
+> 完整报告：`denco/.tmp/mp-compat-research/interop-report.md`（临时目录，不入库；
+> 含 35 条 canonical hex、六语言最小工程、`run-all.sh` 复现脚本）。模型为
+> `struct Point{x,y}` + `enum Shape{Unit, Scalar(u32), Point(Point), Bytes(Vec<u8>)}`。
+
+候选族（报告 §2.2）：C1 `["V", payload]`（= 本设计的 `NameArray`）、C2
+`{"V": payload}`、C3 裸最小整数 + payload、C3b `[最小整数, payload]`（= 本设计的
+`IndexMin`）、C4 unit 裸字符串、H = C2+C4（rmp-serde enum 默认形状）。
+
+### 5.1 关键实测结论
+
+1. **通用可产生/可消费不是区分点**：六语言用通用 API 对全部 35 条 canonical
+   样本都能逐字节产生（35/35），默认 `unpack/decode/Unmarshal/Deserialize<object>`
+   也都能消费成通用对象（C3 裸 tag 复合样本需流式两段读）。
+2. **差异在「typed 默认」与 rmp-serde 双向**：
+   - **H 是唯一在某种语言里「默认产生 + 默认消费」都成立的候选**：rmp-serde 1.3.1
+     的 enum 默认 wire 就是 H（unit→`"V"` 字符串，带 payload→`{"V": payload}`，
+     与 `to_vec`/`to_vec_named` 无关，仅 payload 内 struct 布局不同；5/5 双向）。
+   - **C2 `{"V": payload}` 最容易被六语言默认读成 map/对象**（但无库 typed 默认写
+     纯 C2，unit 形态各库不统一）。
+   - **C1 `["V", payload]` 与 C3b `[int, payload]` 在 typed 层没有任何库默认支持**
+     （rmp-serde 报 `invalid type: sequence, expected variant identifier`；
+     C# `[Union]` 只接受 `[int, []]`/其自身 payload 约定，不接受 `[0, nil]`）。
+   - **C3（裸整数 tag，无外层数组）**：C#/Go/C++ 的 enum typed 默认能直接读整数，
+     Rust rmp-serde 仅 unit variant 可；但复合样本不是自定界单对象，对端必须按 schema
+     两段读——与 denco「2 元数组 + payload」形状不同。
+3. **整数宽度**：六语言默认最小编码一致（fixint/uint8/uint16/uint32；Go `int64`
+   需 `UseCompactInts(true)`），`IndexMin` 的整数部分可逐字节对齐；索引值必须显式
+   `#[denco(tag = N)]`（denco 默认 FNV 不是 0..N）。
+4. **rmp-serde 的 payload 总被包成数组/单 entry map**（`{"Scalar": 42}` 等），与 denco
+   derive 的「newtype 标量直接写裸值」差一层；这也是 `NameMap` 无法真正逐字节一致的
+   原因（见 §6 第 4 条）。
+5. **bytes**：rmp-serde 默认把 `Vec<u8>` 写成 u8 数组，需 `serde_bytes` 才是 bin；
+   C++/Go/C#/Java/TS 需各自显式 bin API。denco MP bytes=bin 的目标不变，对端需配置。
+6. 其他风险见报告 §8：unit 形态歧义（各库 `"V"`/`nil`/`[]`/裸整数不同）、payload
+   struct 的 array/map 布局必须与 denco `MpStructLayout` 对齐、Go map 顺序不确定、
+   C# `[Union]` 需显式属性且 payload 形状受限。
+
+### 5.2 对本设计的影响
+
+- 本设计首批 `NameArray`/`IndexMin` 属于「六语言通用 API 可逐字节产生 + 可通用消费」
+  的候选，满足「语义互解」验收（对端需手写 array 首元素分派）；与 JSON 同构的
+  `NameArray` 还能让对端一套适配同时服务 JSON/MP。
+- **若要 rmp-serde 零配置双向，需要 H（C2+C4）**，即 `NameMap` + unit 字符串；该形状
+  需要 union 级动作/事件扩展或产品机延迟写头（L 级、break 或脆弱），本轮不做，留作
+  后续独立设计（`MpVariantRepr::ExternalTagName`）。
+- 索引型 `IndexMin` 的 typed 互通仅 C# `[Union]` 部分成立（unit 需 `[]` 且 payload 受限），
+  因此文档定位为「整数 enum / 手写 schema 分派」场景，而非开箱即用。
 
 ## 6. 决策记录（2026-12-05，用户拍板）
 
