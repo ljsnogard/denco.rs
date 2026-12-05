@@ -3979,9 +3979,7 @@ fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> 
         let user_ty = match site.wire {
             WireShape::UserType => schema_::inner_user_ty_(site.ty),
             WireShape::WrappedUser { .. } => crate::schema_::wrapper_inner_ty_(site.ty),
-            WireShape::ArrayLeaf { .. }
-            | WireShape::ArrayUser { .. }
-            | WireShape::OwnedSlice { .. }
+            WireShape::ArrayUser { .. }
             | WireShape::OwnedSliceUser { .. }
             | WireShape::NestedSeq { .. }
             | WireShape::VecMap { .. }
@@ -4003,6 +4001,8 @@ fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> 
             | WireShape::BorrowedBytes { .. }
             | WireShape::BorrowedSliceLeaf { .. }
             | WireShape::SliceUser { .. }
+            | WireShape::ArrayLeaf { .. }
+            | WireShape::OwnedSlice { .. }
             | WireShape::WrappedLeaf { .. } => continue,
         };
         let ordinal = children.len();
@@ -4316,6 +4316,9 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
     let mut payload_seq_begin_arms: Vec<TokenStream2> = Vec::new();
     let mut payload_seq_value_arms: Vec<TokenStream2> = Vec::new();
     let mut payload_seq_end_arms: Vec<TokenStream2> = Vec::new();
+    let mut payload_array_begin_arms: Vec<TokenStream2> = Vec::new();
+    let mut payload_array_value_arms: Vec<TokenStream2> = Vec::new();
+    let mut payload_array_end_arms: Vec<TokenStream2> = Vec::new();
     let mut tuple_begin_arms: Vec<TokenStream2> = Vec::new();
     let mut tuple_value_arms: Vec<TokenStream2> = Vec::new();
     let mut struct_field_fns: Vec<TokenStream2> = Vec::new();
@@ -4746,16 +4749,301 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             }
                         });
                     }
-                    WireShape::ArrayLeaf { .. }
-                    | WireShape::ArrayUser { .. }
-                    | WireShape::OwnedSlice { .. }
+                    // P3-5c/C3(c-1)：newtype payload 是定长数组（leaf 元素）——
+                    // 复用 struct 字段的「定长槽 + ArrayBegin/Value/End」流程。
+                    WireShape::ArrayLeaf { kind, len } => {
+                        let kind_tokens = kind.token_kind();
+                        let aux = format_ident!("__array_payload_{}_", variant_index);
+                        let elem_ty = crate::schema_::seq_user_elem_ty_(&element.ty);
+                        slot_decls.push(quote! {
+                            #aux: [::core::option::Option<#elem_ty>; #len],
+                        });
+                        slot_inits.push(quote! {
+                            #aux: ::core::array::from_fn(|_| ::core::option::Option::None),
+                        });
+                        payload_begin_arms.push(quote! {
+                            #variant_index => {
+                                self.state_ = #state_ident::PayloadArrayBegin(#variant_index);
+                                ::core::result::Result::Ok(DecodeAction::NeedSeqBegin)
+                            }
+                        });
+                        payload_array_begin_arms.push(quote! {
+                            #variant_index => {
+                                if let ::core::option::Option::Some(__count) = count
+                                    && __count != #len
+                                {
+                                    return ::core::result::Result::Err(
+                                        TrMessageError::CountMismatch,
+                                    );
+                                }
+                                self.#aux =
+                                    ::core::array::from_fn(|_| ::core::option::Option::None);
+                                if #len == 0usize {
+                                    self.state_ =
+                                        #state_ident::PayloadArrayEnd(#variant_index);
+                                    return ::core::result::Result::Ok(
+                                        DecodeAction::NeedSeqEnd,
+                                    );
+                                }
+                                self.state_ = #state_ident::PayloadArrayValue(
+                                    #variant_index,
+                                    0usize,
+                                );
+                                ::core::result::Result::Ok(DecodeAction::NeedValue {
+                                    kind: #kind_tokens,
+                                })
+                            }
+                        });
+                        let value_expr = leaf_value_expr_(
+                            kind,
+                            &crate::schema_::seq_user_elem_ty_(&element.ty),
+                            quote! { __payload },
+                            &alloc_ctx,
+                        );
+                        let variant = kind.value_variant();
+                        for offset in 0usize..len {
+                            let advance = if offset + 1usize < len {
+                                quote! {
+                                    self.state_ = #state_ident::PayloadArrayValue(
+                                        #variant_index,
+                                        #offset + 1usize,
+                                    );
+                                    ::core::result::Result::Ok(DecodeAction::NeedValue {
+                                        kind: #kind_tokens,
+                                    })
+                                }
+                            } else {
+                                quote! {
+                                    self.state_ =
+                                        #state_ident::PayloadArrayEnd(#variant_index);
+                                    ::core::result::Result::Ok(DecodeAction::NeedSeqEnd)
+                                }
+                            };
+                            payload_array_value_arms.push(quote! {
+                                (#variant_index, #offset) => {
+                                    if kind != #kind_tokens {
+                                        return ::core::result::Result::Err(
+                                            TrMessageError::WrongType,
+                                        );
+                                    }
+                                    let __value = match value {
+                                        #variant(__payload) => #value_expr,
+                                        _ => {
+                                            return ::core::result::Result::Err(
+                                                TrMessageError::WrongType,
+                                            );
+                                        }
+                                    };
+                                    match self.#aux.get_mut(#offset) {
+                                        ::core::option::Option::Some(__slot) => {
+                                            *__slot = ::core::option::Option::Some(__value);
+                                        }
+                                        ::core::option::Option::None => {
+                                            return ::core::result::Result::Err(
+                                                TrMessageError::UnexpectedToken,
+                                            );
+                                        }
+                                    }
+                                    #advance
+                                }
+                            });
+                        }
+                        payload_array_end_arms.push(quote! {
+                            #variant_index => {
+                                let mut __slots = ::core::mem::replace(
+                                    &mut self.#aux,
+                                    ::core::array::from_fn(|_| {
+                                        ::core::option::Option::None
+                                    }),
+                                );
+                                let __array = ::core::array::from_fn(|__i| {
+                                    match __slots[__i].take() {
+                                        ::core::option::Option::Some(__value) => __value,
+                                        ::core::option::Option::None => {
+                                            ::core::default::Default::default()
+                                        }
+                                    }
+                                });
+                                self.#slot = ::core::option::Option::Some(__array);
+                                self.output_ = ::core::option::Option::Some(
+                                    #ident::#variant_ident(
+                                        match self.#slot.take() {
+                                            ::core::option::Option::Some(__value) => __value,
+                                            ::core::option::Option::None => {
+                                                return ::core::result::Result::Err(
+                                                    TrMessageError::UnexpectedToken,
+                                                );
+                                            }
+                                        },
+                                    ),
+                                );
+                                self.state_ = #state_ident::UnionEnd;
+                                ::core::result::Result::Ok(DecodeAction::NeedEnumEnd)
+                            }
+                        });
+                    }
+                    // P3-5c/C3(c-1)：newtype payload 是 owned 切片
+                    // （`Box<[T],A>` / `Rc<[T],A>` / `Arc<[T],A>`，leaf 元素）。
+                    WireShape::OwnedSlice { container: _, kind } => {
+                        let alloc_ty = element.allocator.type_tokens_();
+                        let alloc_expr_new = element.allocator.alloc_value_new_();
+                        let alloc_expr_self = element.allocator.alloc_value_self_();
+                        if kind == LeafKind::Bytes {
+                            // `Box<[u8]>` 等映射 Bytes 单值。
+                            payload_begin_arms.push(quote! {
+                                #variant_index => {
+                                    self.state_ =
+                                        #state_ident::PayloadValue(#variant_index);
+                                    ::core::result::Result::Ok(DecodeAction::NeedValue {
+                                        kind: ::abs_denco::message::TokenKind::Bytes,
+                                    })
+                                }
+                            });
+                            payload_value_arms.push(quote! {
+                                #variant_index => {
+                                    if kind != ::abs_denco::message::TokenKind::Bytes {
+                                        return ::core::result::Result::Err(
+                                            TrMessageError::WrongType,
+                                        );
+                                    }
+                                    let __payload = match value {
+                                        ::abs_denco::message::ValueRef::Bytes(__payload) => {
+                                            __payload
+                                        }
+                                        _ => {
+                                            return ::core::result::Result::Err(
+                                                TrMessageError::WrongType,
+                                            );
+                                        }
+                                    };
+                                    let mut __vec: ::abs_denco::allocator::Vec<
+                                        u8,
+                                        #alloc_ty,
+                                    > = ::abs_denco::allocator::Vec::new_in(#alloc_expr_self);
+                                    __vec.extend_from_slice(__payload);
+                                    let __out: #element_ty = __vec.into();
+                                    self.#slot = ::core::option::Option::Some(__out);
+                                    self.output_ = ::core::option::Option::Some(
+                                        #ident::#variant_ident(
+                                            match self.#slot.take() {
+                                                ::core::option::Option::Some(__value) => {
+                                                    __value
+                                                }
+                                                ::core::option::Option::None => {
+                                                    return ::core::result::Result::Err(
+                                                        TrMessageError::UnexpectedToken,
+                                                    );
+                                                }
+                                            },
+                                        ),
+                                    );
+                                    self.state_ = #state_ident::UnionEnd;
+                                    ::core::result::Result::Ok(DecodeAction::NeedEnumEnd)
+                                }
+                            });
+                        } else {
+                            let kind_tokens = kind.token_kind();
+                            let accum = format_ident!("__owned_payload_{}_", variant_index);
+                            let elem_ty = crate::schema_::seq_user_elem_ty_(&element.ty);
+                            slot_decls.push(quote! {
+                                #accum: ::abs_denco::allocator::Vec<#elem_ty, #alloc_ty>,
+                            });
+                            slot_inits.push(quote! {
+                                #accum: ::abs_denco::allocator::Vec::new_in(
+                                    #alloc_expr_new,
+                                ),
+                            });
+                            payload_begin_arms.push(quote! {
+                                #variant_index => {
+                                    self.state_ =
+                                        #state_ident::PayloadSeqBegin(#variant_index);
+                                    ::core::result::Result::Ok(DecodeAction::NeedSeqBegin)
+                                }
+                            });
+                            payload_seq_begin_arms.push(quote! {
+                                #variant_index => {
+                                    self.#accum = ::abs_denco::allocator::Vec::new_in(
+                                        #alloc_expr_self,
+                                    );
+                                    self.state_ =
+                                        #state_ident::PayloadSeqElem(#variant_index);
+                                    ::core::result::Result::Ok(DecodeAction::NeedElemOrEnd {
+                                        elem: ::abs_denco::message::ElemKind::Value(
+                                            #kind_tokens,
+                                        ),
+                                        allow_null: false,
+                                    })
+                                }
+                            });
+                            let value_expr = leaf_value_expr_(
+                                kind,
+                                &crate::schema_::seq_user_elem_ty_(&element.ty),
+                                quote! { __payload },
+                                &alloc_ctx,
+                            );
+                            let variant = kind.value_variant();
+                            payload_seq_value_arms.push(quote! {
+                                #variant_index => {
+                                    if kind != #kind_tokens {
+                                        return ::core::result::Result::Err(
+                                            TrMessageError::WrongType,
+                                        );
+                                    }
+                                    let __element = match value {
+                                        #variant(__payload) => #value_expr,
+                                        _ => {
+                                            return ::core::result::Result::Err(
+                                                TrMessageError::WrongType,
+                                            );
+                                        }
+                                    };
+                                    self.#accum.push(__element);
+                                    ::core::result::Result::Ok(DecodeAction::NeedElemOrEnd {
+                                        elem: ::abs_denco::message::ElemKind::Value(
+                                            #kind_tokens,
+                                        ),
+                                        allow_null: false,
+                                    })
+                                }
+                            });
+                            payload_seq_end_arms.push(quote! {
+                                #variant_index => {
+                                    let __vec = ::core::mem::replace(
+                                        &mut self.#accum,
+                                        ::abs_denco::allocator::Vec::new_in(
+                                            #alloc_expr_self,
+                                        ),
+                                    );
+                                    let __out: #element_ty = __vec.into();
+                                    self.#slot = ::core::option::Option::Some(__out);
+                                    self.output_ = ::core::option::Option::Some(
+                                        #ident::#variant_ident(
+                                            match self.#slot.take() {
+                                                ::core::option::Option::Some(__value) => {
+                                                    __value
+                                                }
+                                                ::core::option::Option::None => {
+                                                    return ::core::result::Result::Err(
+                                                        TrMessageError::UnexpectedToken,
+                                                    );
+                                                }
+                                            },
+                                        ),
+                                    );
+                                    self.state_ = #state_ident::UnionEnd;
+                                    ::core::result::Result::Ok(DecodeAction::NeedEnumEnd)
+                                }
+                            });
+                        }
+                    }
+                    WireShape::ArrayUser { .. }
                     | WireShape::OwnedSliceUser { .. }
                     | WireShape::NestedSeq { .. }
                     | WireShape::VecMap { .. }
                     | WireShape::MapNestedSeq { .. } => {
                         return Err(Error::new_spanned(
                             element_ty,
-                            "denco derive 暂不支持 enum payload 为固定数组/owned 切片/借用容器/嵌套序列/map 序列（当前 payload 支持 Vec/序列容器、自由 map、Box/Rc/Arc 包装与借用 leaf/借用切片）",
+                            "denco derive 暂不支持 enum payload 为固定数组（用户类型元素）/owned 切片（用户类型元素）/借用容器/嵌套序列/map 序列（当前 payload 支持 Vec/序列容器、自由 map、Box/Rc/Arc 包装、借用 leaf/借用切片与 leaf 元素数组/owned 切片）",
                         ));
                     }
                     WireShape::UserType | WireShape::WrappedUser { .. } => {
@@ -5908,6 +6196,9 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
             PayloadValue(usize),
             PayloadSeqBegin(usize),
             PayloadSeqElem(usize),
+            PayloadArrayBegin(usize),
+            PayloadArrayValue(usize, usize),
+            PayloadArrayEnd(usize),
             PayloadSeqStart(usize),
             PayloadSeqLeaf(usize),
             PayloadSeqNext(usize),
@@ -6070,6 +6361,26 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     (#state_ident::PayloadSeqElem(__variant), TokenEvent::SeqEnd) => {
                         match __variant {
                             #(#payload_seq_end_arms)*
+                            _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
+                        }
+                    }
+                    (
+                        #state_ident::PayloadArrayBegin(__variant),
+                        TokenEvent::SeqBegin { count },
+                    ) => match __variant {
+                        #(#payload_array_begin_arms)*
+                        _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
+                    },
+                    (
+                        #state_ident::PayloadArrayValue(__variant, __offset),
+                        TokenEvent::Value { kind, value },
+                    ) => match (__variant, __offset) {
+                        #(#payload_array_value_arms)*
+                        _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
+                    },
+                    (#state_ident::PayloadArrayEnd(__variant), TokenEvent::SeqEnd) => {
+                        match __variant {
+                            #(#payload_array_end_arms)*
                             _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
                         }
                     }

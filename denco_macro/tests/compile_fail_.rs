@@ -5,12 +5,15 @@
 //! its sibling `.stderr` snapshot.
 //!
 //! 覆盖当前**有意不支持**的形状：三层及以上嵌套容器、enum payload 的
-//! `Option` 与固定数组、借用输出字段对 allocator 类型参数个数的约束。这些边界
-//! 与 P3-5 正在放开的借用能力无关，因此快照应保持稳定。
+//! `Option<容器>` 与用户类型元素固定数组（leaf 元素的定长数组 / owned 切片已由
+//! C3(c-1) 支持，不再作为 compile-fail 边界）、借用输出字段对 allocator 类型
+//! 参数个数的约束。这些边界与 P3-5 正在放开的借用能力无关，因此快照应保持稳定。
 //!
 //! Covers shapes that are intentionally unsupported today: three-level nested
-//! containers, `Option`/fixed-array enum payloads, and the allocator type
-//! parameter arity required by borrowed output fields.
+//! containers, `Option<container>` and user-type-element fixed-array enum
+//! payloads (leaf-element arrays / owned slices are supported by C3(c-1) and are
+//! no longer compile-fail boundaries), and the allocator type parameter arity
+//! required by borrowed output fields.
 
 /// 验证 derive 在不支持的类型形状上给出稳定、可读的编译错误。
 /// Verify that derive reports stable, readable compile errors for unsupported

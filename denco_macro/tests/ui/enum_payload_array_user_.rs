@@ -1,8 +1,13 @@
 use denco_macro::Encode;
 
 #[derive(Encode)]
+struct Inner {
+    id: u64,
+}
+
+#[derive(Encode)]
 enum Payload {
-    Fixed([u64; 3]),
+    Fixed([Inner; 2]),
 }
 
 fn main() {}

@@ -2400,9 +2400,7 @@ fn enum_children_(enum_schema: &EnumSchema) -> Result<Vec<EnumChild>> {
     for site in enum_payload_sites_(enum_schema) {
         match site.wire {
             WireShape::UserType | WireShape::WrappedUser { .. } => {}
-            WireShape::ArrayLeaf { .. }
-            | WireShape::ArrayUser { .. }
-            | WireShape::OwnedSlice { .. }
+            WireShape::ArrayUser { .. }
             | WireShape::OwnedSliceUser { .. }
             | WireShape::NestedSeq { .. }
             | WireShape::VecMap { .. }
@@ -2424,6 +2422,8 @@ fn enum_children_(enum_schema: &EnumSchema) -> Result<Vec<EnumChild>> {
             | WireShape::BorrowedBytes { .. }
             | WireShape::BorrowedSliceLeaf { .. }
             | WireShape::SliceUser { .. }
+            | WireShape::ArrayLeaf { .. }
+            | WireShape::OwnedSlice { .. }
             | WireShape::WrappedLeaf { .. } => continue,
         }
         let ordinal = children.len();
@@ -2964,11 +2964,88 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         "denco derive 暂不支持 enum newtype payload 为固定数组/切片/owned 切片/嵌套序列/map 序列（当前 payload 容器支持 Vec/序列容器、自由 map 与 Box/Rc/Arc 包装容器）",
                     ));
                 }
-                WireShape::ArrayLeaf { .. } | WireShape::OwnedSlice { .. } => {
-                    return Err(Error::new_spanned(
-                        &element.ty,
-                        "denco derive 暂不支持 enum payload 为固定数组/owned 切片（当前 payload 支持 Vec/序列容器、自由 map、Box/Rc/Arc 包装与借用 leaf/借用切片）",
-                    ));
+                // P3-5c/C3(c-1)：newtype payload 是定长数组（leaf 元素）。
+                WireShape::ArrayLeaf { kind, len } => {
+                    let kind_tokens = kind.token_kind();
+                    payload_arms.push(quote! {
+                        #variant_index => {
+                            #bindings
+                            self.state_ = #state_ident::PayloadSeq(#variant_index, 0usize);
+                            return ::abs_denco::message::EncodeAction::WriteSeqBegin {
+                                count: #len,
+                            };
+                        }
+                    });
+                    let value_expr = enum_seq_element_expr_(kind, false, quote! { __elem });
+                    payload_seq_arms.push(quote! {
+                        #variant_index => {
+                            #bindings
+                            if __offset < #len {
+                                let __elem = &__inner[__offset];
+                                self.state_ = #state_ident::PayloadSeq(
+                                    #variant_index,
+                                    __offset + 1usize,
+                                );
+                                return ::abs_denco::message::EncodeAction::WriteValue {
+                                    kind: #kind_tokens,
+                                    value: #value_expr,
+                                };
+                            }
+                            self.state_ = #state_ident::UnionEnd;
+                            return ::abs_denco::message::EncodeAction::WriteSeqEnd;
+                        }
+                    });
+                }
+                // P3-5c/C3(c-1)：newtype payload 是 owned 切片
+                // （`Box<[T],A>` / `Rc<[T],A>` / `Arc<[T],A>`，leaf 元素）。
+                WireShape::OwnedSlice { container: _, kind } => {
+                    let kind_tokens = kind.token_kind();
+                    if kind == LeafKind::Bytes {
+                        // `Box<[u8]>` 等映射 Bytes 单值。
+                        payload_arms.push(quote! {
+                            #variant_index => {
+                                #bindings
+                                self.state_ = #state_ident::UnionEnd;
+                                return ::abs_denco::message::EncodeAction::WriteValue {
+                                    kind: ::abs_denco::message::TokenKind::Bytes,
+                                    value: ::abs_denco::message::ValueRef::Bytes(
+                                        &**__inner,
+                                    ),
+                                };
+                            }
+                        });
+                    } else {
+                        payload_arms.push(quote! {
+                            #variant_index => {
+                                #bindings
+                                let __len = __inner.len();
+                                self.state_ =
+                                    #state_ident::PayloadSeq(#variant_index, 0usize);
+                                return ::abs_denco::message::EncodeAction::WriteSeqBegin {
+                                    count: __len,
+                                };
+                            }
+                        });
+                        let value_expr = enum_seq_element_expr_(kind, false, quote! { __elem });
+                        payload_seq_arms.push(quote! {
+                            #variant_index => {
+                                #bindings
+                                if __offset < __inner.len() {
+                                    let __elem = &__inner[__offset];
+                                    self.state_ = #state_ident::PayloadSeq(
+                                        #variant_index,
+                                        __offset + 1usize,
+                                    );
+                                    return ::abs_denco::message::EncodeAction::WriteValue {
+                                        kind: #kind_tokens,
+                                        value: #value_expr,
+                                    };
+                                }
+                                self.state_ = #state_ident::UnionEnd;
+                                return ::abs_denco::message::EncodeAction::WriteSeqEnd;
+                            }
+                        });
+                    }
                 }
                 WireShape::UserType | WireShape::WrappedUser { .. } => {
                     let context = EnumChildContext::Newtype(variant_index);
