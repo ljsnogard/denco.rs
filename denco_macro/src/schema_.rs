@@ -2198,7 +2198,10 @@ fn enum_schema_(
                     // 与借用容器仍留后续阶段。
                     if analyzed.wire.is_borrowed_()
                         && borrowed_leaf_from_wire_(analyzed.wire).is_none()
-                        && !matches!(analyzed.wire, WireShape::BorrowedSliceLeaf { .. })
+                        && !matches!(
+                            analyzed.wire,
+                            WireShape::BorrowedSliceLeaf { .. } | WireShape::SliceUser { .. }
+                        )
                     {
                         return Err(Error::new_spanned(
                             &field.ty,
@@ -2236,7 +2239,10 @@ fn enum_schema_(
                     if field.presence != Presence::Skipped
                         && field.wire.is_borrowed_()
                         && borrowed_leaf_from_wire_(field.wire).is_none()
-                        && !matches!(field.wire, WireShape::BorrowedSliceLeaf { .. })
+                        && !matches!(
+                            field.wire,
+                            WireShape::BorrowedSliceLeaf { .. } | WireShape::SliceUser { .. }
+                        )
                     {
                         return Err(Error::new_spanned(
                             &field.ty,

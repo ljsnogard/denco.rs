@@ -561,3 +561,542 @@ fn borrowed_seq_enum_async_1byte_() {
     }
     assert!(arena.allocated_bytes() > 0usize);
 }
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// P3-5c/c2b：tuple 元素借用切片
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// tuple payload 含借用切片（`V(&'a [u32], u64)` / `V(u64, &'a mut [u16])`）。
+#[derive(Encode, Decode)]
+enum BorrowedTupleSeqEnum<'a, A: Allocator> {
+    /// tuple：借用切片 + 标量。
+    Pair(&'a [u32], u64),
+    /// tuple：标量 + 可变借用切片（解码后可原地修改）。
+    PairMut(u64, &'a mut [u16]),
+    /// 让 `A` 被使用的 owned payload。
+    Owned(Vec<u32, A>),
+}
+
+/// 构造 `Global` 借用的 tuple 借用切片值。
+fn global_tuple_seq_() -> Vec<BorrowedTupleSeqEnum<'static, Global>> {
+    vec![
+        BorrowedTupleSeqEnum::Pair(&[1u32, 2u32, 3u32], 7u64),
+        BorrowedTupleSeqEnum::PairMut(8u64, Box::leak(Box::new([4u16, 5u16])) as &mut [u16]),
+    ]
+}
+
+/// 用 `Global` 借用值编码 JSON（1 字节输出窗口）。
+fn encode_json_tuple_seq_(value: &BorrowedTupleSeqEnum<'_, Global>) -> Vec<u8> {
+    let config = JsonFormatConfig::compact_default();
+    let generator = value.denco_encoder(&config.message);
+    let mut encoder = JsonEncoder::new(generator, config);
+    encode_1byte_::<_, BorrowedTupleSeqEnum<'_, Global>>(&mut encoder)
+}
+
+/// 测试 JSON 1 字节窗口下 tuple 元素借用切片的编解码。
+/// Verify tuple-element borrowed slices under a JSON 1-byte window.
+///
+/// - 目标 / Goal：`V(&'a [u32], u64)` / `V(u64, &'a mut [u16])` 的借用切片
+///   tuple 元素经累积 + `Box::leak` 解出；bool/标量元素不受影响；`&mut`
+///   元素可原地修改；空切片合法。
+///   / The borrowed-slice tuple elements of `V(&'a [u32], u64)` /
+///   `V(u64, &'a mut [u16])` decode via accumulation + `Box::leak`; scalar
+///   elements are unaffected; `&mut` elements are writable; empty slices are
+///   valid.
+/// - 手段 / Method：`Global` 借用值 JSON 1 字节窗口编码并断言文本；1 字节解码
+///   （fresh `Bump`）并断言元素值与 arena 分配。
+///   / 1-byte-window JSON-encode `Global` borrowed values and assert the text;
+///   1-byte decode on fresh `Bump`s and assert elements and arena allocations.
+/// - 判定 / Criteria：JSON 文本符合预期；借用切片元素正确；`&mut` 写入回读；
+///   `Bump::allocated_bytes() > 0`。
+///   / JSON text matches; borrowed-slice elements match; `&mut` writes read
+///   back; `Bump::allocated_bytes() > 0`.
+#[test]
+fn borrowed_tuple_seq_enum_json_1byte_() {
+    let values = global_tuple_seq_();
+    let config = JsonFormatConfig::compact_default();
+    let expected = [r#"["Pair",[[1,2,3],7]]"#, r#"["PairMut",[8,[4,5]]]"#];
+    let bytes: Vec<Vec<u8>> = values
+        .iter()
+        .map(|value| encode_json_tuple_seq_(value))
+        .collect();
+    for (index, (actual, want)) in bytes.iter().zip(expected.iter()).enumerate() {
+        assert_eq!(
+            actual.as_slice(),
+            want.as_bytes(),
+            "第 {index} 个值的 JSON 文本不符合预期"
+        );
+    }
+
+    let arena = Bump::new();
+    let parser = BorrowedTupleSeqEnum::<&Bump>::denco_decoder_in(&arena, &config.message);
+    let decoder = JsonDecoder::new(parser, config);
+    let decoded = decode_1byte_::<_, BorrowedTupleSeqEnum<&Bump>>(decoder, &bytes[0usize])
+        .expect("tuple 借用切片解码不应失败");
+    match decoded {
+        BorrowedTupleSeqEnum::Pair(nums, id) => {
+            assert_eq!(nums, &[1u32, 2u32, 3u32]);
+            assert_eq!(id, 7u64);
+        }
+        _ => panic!("variant 应为 Pair"),
+    }
+    assert!(
+        arena.allocated_bytes() > 0usize,
+        "tuple 借用切片必须分配在传入 arena 上"
+    );
+
+    let arena = Bump::new();
+    let parser = BorrowedTupleSeqEnum::<&Bump>::denco_decoder_in(&arena, &config.message);
+    let decoder = JsonDecoder::new(parser, config);
+    let decoded = decode_1byte_::<_, BorrowedTupleSeqEnum<&Bump>>(decoder, &bytes[1usize])
+        .expect("tuple &mut 借用切片解码不应失败");
+    match decoded {
+        BorrowedTupleSeqEnum::PairMut(id, nums) => {
+            assert_eq!(id, 8u64);
+            assert_eq!(nums, &[4u16, 5u16]);
+            nums[0usize] = 44u16;
+            assert_eq!(nums, &[44u16, 5u16]);
+        }
+        _ => panic!("variant 应为 PairMut"),
+    }
+}
+
+/// 测试 tuple 借用切片在 MP 三种 enum 表示下的编解码与旧入口。
+/// Verify tuple borrowed slices under the three MP enum representations and the legacy entry.
+///
+/// - 目标 / Goal：H / Array2 / Map1 三种表示下 tuple 借用切片都能 1 字节编解码；
+///   旧入口 `denco_decoder`（`A = Global`）同样可用。
+///   / Tuple borrowed slices encode/decode under H, Array2 and Map1 with 1-byte
+///   windows; the legacy `denco_decoder` entry (`A = Global`) works too.
+/// - 手段 / Method：每种表示编码两个值并解码；旧入口 JSON 1 字节解码。
+///   / Encode two values per representation and decode; legacy-entry JSON 1-byte
+///   decode.
+/// - 判定 / Criteria：解码元素正确、arena 有分配；旧入口值正确。
+///   / Decoded elements match, arenas have allocations, and legacy-entry values
+///   match.
+#[test]
+fn borrowed_tuple_seq_enum_mp_reprs_() {
+    let values = global_tuple_seq_();
+    for enum_repr in [
+        MpEnumRepr::external_name(),
+        MpEnumRepr::name_array(),
+        MpEnumRepr::name_map(),
+    ] {
+        let config = MpFormatConfig::map_tag_default().with_enum_repr(enum_repr);
+        for value in &values {
+            let bytes = {
+                let generator = value.denco_encoder(&config.message);
+                let mut encoder = MpEncoder::new(generator, config);
+                encode_1byte_::<_, BorrowedTupleSeqEnum<'_, Global>>(&mut encoder)
+            };
+            let arena = Bump::new();
+            let parser = BorrowedTupleSeqEnum::<&Bump>::denco_decoder_in(&arena, &config.message);
+            let decoded = decode_1byte_::<_, BorrowedTupleSeqEnum<&Bump>>(
+                MpDecoder::new(parser, config),
+                &bytes,
+            )
+            .unwrap_or_else(|_| panic!("MP enum 表示 {enum_repr:?} 的 tuple 借用切片解码不应失败"));
+            match (&decoded, value) {
+                (
+                    BorrowedTupleSeqEnum::Pair(actual, actual_id),
+                    BorrowedTupleSeqEnum::Pair(want, want_id),
+                ) => {
+                    assert_eq!(*actual, *want);
+                    assert_eq!(actual_id, want_id);
+                }
+                (
+                    BorrowedTupleSeqEnum::PairMut(actual_id, actual),
+                    BorrowedTupleSeqEnum::PairMut(want_id, want),
+                ) => {
+                    assert_eq!(actual_id, want_id);
+                    assert_eq!(*actual, *want);
+                }
+                _ => panic!("variant 形态不一致"),
+            }
+            assert!(
+                arena.allocated_bytes() > 0usize,
+                "MP enum 表示 {enum_repr:?} 的 tuple 借用切片分配必须进入 arena"
+            );
+        }
+    }
+
+    // 旧入口（A = Global）。
+    let config = JsonFormatConfig::compact_default();
+    for value in &values {
+        let bytes = encode_json_tuple_seq_(value);
+        let parser = BorrowedTupleSeqEnum::<Global>::denco_decoder(&config.message);
+        let decoded = decode_1byte_::<_, BorrowedTupleSeqEnum<'static, Global>>(
+            JsonDecoder::new(parser, config),
+            &bytes,
+        )
+        .expect("旧入口 tuple 借用切片解码不应失败");
+        match decoded {
+            BorrowedTupleSeqEnum::Pair(nums, _) => assert_eq!(nums, &[1u32, 2u32, 3u32]),
+            BorrowedTupleSeqEnum::PairMut(_, nums) => assert_eq!(nums, &[4u16, 5u16]),
+            BorrowedTupleSeqEnum::Owned(_) => panic!("variant 形态不一致"),
+        }
+    }
+}
+
+/// 测试 1 字节 demand 异步驱动下 tuple 借用切片的解码。
+/// Verify tuple borrowed slices under a 1-byte-demand async driver.
+///
+/// - 目标 / Goal：JSON 异步路径解码 `V(&'a [u32], u64)`；借用输出跨 `await`
+///   后仍指向 arena。
+///   / The JSON async path decodes `V(&'a [u32], u64)`; the borrowed output
+///   still points into the arena after `await`s.
+/// - 手段 / Method：`Global` 借用值同步 1 字节编码；异步逐字节喂入解码。
+///   / Sync-encode a `Global` borrowed value with 1-byte windows; feed it byte by
+///   byte asynchronously.
+/// - 判定 / Criteria：借用切片元素与标量正确、arena 有分配。
+///   / The borrowed-slice elements and scalar match and the arena has
+///   allocations.
+#[test]
+fn borrowed_tuple_seq_enum_async_1byte_() {
+    let config = JsonFormatConfig::compact_default();
+    let value = BorrowedTupleSeqEnum::<Global>::Pair(&[9u32, 10u32], 11u64);
+    let bytes = encode_json_tuple_seq_(&value);
+    let arena = Bump::new();
+    let parser = BorrowedTupleSeqEnum::<&Bump>::denco_decoder_in(&arena, &config.message);
+    let decoded = decode_async_1byte_output_(JsonDecoder::new(parser, config), &bytes);
+    match decoded {
+        BorrowedTupleSeqEnum::Pair(nums, id) => {
+            assert_eq!(nums, &[9u32, 10u32]);
+            assert_eq!(id, 11u64);
+        }
+        _ => panic!("variant 应为 Pair"),
+    }
+    assert!(arena.allocated_bytes() > 0usize);
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// P3-5c/c2c：enum payload 借用切片（用户类型元素 `&'a [Inner]`）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 借用切片元素的用户类型（自身含 `&'a str` 借用字段，验证嵌套借用）。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct BorrowedInner<'a, A: Allocator> {
+    name: &'a str,
+    id: u64,
+    #[denco(skip)]
+    _alloc: core::marker::PhantomData<A>,
+}
+
+/// enum payload 借用切片（用户类型元素）：newtype / tuple / struct variant 字段。
+#[derive(Encode, Decode)]
+enum BorrowedUserSeqEnum<'a, A: Allocator> {
+    /// newtype：`&'a [BorrowedInner<'a, A>]`。
+    Items(&'a [BorrowedInner<'a, A>]),
+    /// newtype：`&'a mut [BorrowedInner<'a, A>]`（解码后可原地修改）。
+    MutItems(&'a mut [BorrowedInner<'a, A>]),
+    /// tuple：借用切片 + 标量。
+    Pair(&'a [BorrowedInner<'a, A>], u64),
+    /// struct variant 字段：借用切片。
+    Named {
+        items: &'a [BorrowedInner<'a, A>],
+        id: u64,
+    },
+    /// 让 `A` 被使用的 owned payload。
+    Owned(Vec<u32, A>),
+}
+
+/// 构造 `Global` 借用的用户类型元素借用切片值。
+fn global_user_seq_() -> Vec<BorrowedUserSeqEnum<'static, Global>> {
+    let mut_items = Box::leak(Box::new([
+        BorrowedInner {
+            name: "m0",
+            id: 10u64,
+            _alloc: core::marker::PhantomData,
+        },
+        BorrowedInner {
+            name: "m1",
+            id: 11u64,
+            _alloc: core::marker::PhantomData,
+        },
+    ])) as &mut [BorrowedInner<'static, Global>];
+    vec![
+        BorrowedUserSeqEnum::Items(&[
+            BorrowedInner {
+                name: "a",
+                id: 1u64,
+                _alloc: core::marker::PhantomData,
+            },
+            BorrowedInner {
+                name: "你好 denco",
+                id: 2u64,
+                _alloc: core::marker::PhantomData,
+            },
+        ]),
+        BorrowedUserSeqEnum::MutItems(mut_items),
+        BorrowedUserSeqEnum::Pair(
+            &[BorrowedInner {
+                name: "p",
+                id: 3u64,
+                _alloc: core::marker::PhantomData,
+            }],
+            9u64,
+        ),
+        BorrowedUserSeqEnum::Named {
+            items: &[BorrowedInner {
+                name: "n",
+                id: 4u64,
+                _alloc: core::marker::PhantomData,
+            }],
+            id: 5u64,
+        },
+    ]
+}
+
+/// 用 `Global` 借用值编码 JSON（1 字节输出窗口）。
+fn encode_json_user_seq_(value: &BorrowedUserSeqEnum<'_, Global>) -> Vec<u8> {
+    let config = JsonFormatConfig::compact_default();
+    let generator = value.denco_encoder(&config.message);
+    let mut encoder = JsonEncoder::new(generator, config);
+    encode_1byte_::<_, BorrowedUserSeqEnum<'_, Global>>(&mut encoder)
+}
+
+/// 测试 JSON 1 字节窗口下 enum payload 用户类型元素借用切片的编解码。
+/// Verify user-type-element borrowed slices in enum payloads under a JSON 1-byte window.
+///
+/// - 目标 / Goal：`N(&'a [Inner])` / `N(&'a mut [Inner])` / tuple 元素与
+///   struct variant 字段的用户类型元素借用切片经「每元素子机 + 累积 +
+///   `Box::leak`」解出；元素自身的 `&'a str` 与外层借用切片落在同一 arena；
+///   `&mut` 切片可原地修改。
+///   / User-type-element borrowed slices in newtype payload, tuple element and
+///   struct variant field decode via per-element child machines + accumulation +
+///   `Box::leak`; the element's own `&'a str` and the outer borrowed slice share
+///   one arena; the `&mut` slice is writable.
+/// - 手段 / Method：4 个 `Global` 借用值 JSON 1 字节窗口编码并断言文本；1 字节
+///   解码（fresh `Bump`）并断言元素值与 arena 分配。
+///   / 1-byte-window JSON-encode four `Global` borrowed values and assert the
+///   text; 1-byte decode on fresh `Bump`s and assert elements and arena
+///   allocations.
+/// - 判定 / Criteria：JSON 文本符合预期；元素字段正确；`&mut` 写入回读；
+///   `Bump::allocated_bytes() > 0`。
+///   / JSON text matches; element fields match; `&mut` writes read back;
+///   `Bump::allocated_bytes() > 0`.
+#[test]
+fn borrowed_user_seq_enum_json_1byte_() {
+    let values = global_user_seq_();
+    let config = JsonFormatConfig::compact_default();
+    let expected = [
+        r#"["Items",[{"name":"a","id":1},{"name":"你好 denco","id":2}]]"#,
+        r#"["MutItems",[{"name":"m0","id":10},{"name":"m1","id":11}]]"#,
+        r#"["Pair",[[{"name":"p","id":3}],9]]"#,
+        r#"["Named",{"items":[{"name":"n","id":4}],"id":5}]"#,
+    ];
+    let bytes: Vec<Vec<u8>> = values
+        .iter()
+        .map(|value| encode_json_user_seq_(value))
+        .collect();
+    for (index, (actual, want)) in bytes.iter().zip(expected.iter()).enumerate() {
+        assert_eq!(
+            actual.as_slice(),
+            want.as_bytes(),
+            "第 {index} 个值的 JSON 文本不符合预期"
+        );
+    }
+
+    let arena = Bump::new();
+    let parser = BorrowedUserSeqEnum::<&Bump>::denco_decoder_in(&arena, &config.message);
+    let decoder = JsonDecoder::new(parser, config);
+    let decoded = decode_1byte_::<_, BorrowedUserSeqEnum<&Bump>>(decoder, &bytes[0usize])
+        .expect("用户类型元素借用切片解码不应失败");
+    match decoded {
+        BorrowedUserSeqEnum::Items(items) => {
+            assert_eq!(items.len(), 2usize);
+            assert_eq!(items[0usize].name, "a");
+            assert_eq!(items[1usize].name, "你好 denco");
+            assert_eq!(items[1usize].id, 2u64);
+        }
+        _ => panic!("variant 应为 Items"),
+    }
+    assert!(
+        arena.allocated_bytes() > 0usize,
+        "外层借用切片与元素内 &str 都必须分配在传入 arena 上"
+    );
+
+    let arena = Bump::new();
+    let parser = BorrowedUserSeqEnum::<&Bump>::denco_decoder_in(&arena, &config.message);
+    let decoder = JsonDecoder::new(parser, config);
+    let decoded = decode_1byte_::<_, BorrowedUserSeqEnum<&Bump>>(decoder, &bytes[2usize])
+        .expect("tuple 用户类型元素借用切片解码不应失败");
+    match decoded {
+        BorrowedUserSeqEnum::Pair(items, id) => {
+            assert_eq!(items.len(), 1usize);
+            assert_eq!(items[0usize].name, "p");
+            assert_eq!(id, 9u64);
+        }
+        _ => panic!("variant 应为 Pair"),
+    }
+
+    let arena = Bump::new();
+    let parser = BorrowedUserSeqEnum::<&Bump>::denco_decoder_in(&arena, &config.message);
+    let decoder = JsonDecoder::new(parser, config);
+    let decoded = decode_1byte_::<_, BorrowedUserSeqEnum<&Bump>>(decoder, &bytes[3usize])
+        .expect("struct variant 用户类型元素借用切片解码不应失败");
+    match decoded {
+        BorrowedUserSeqEnum::Named { items, id } => {
+            assert_eq!(items.len(), 1usize);
+            assert_eq!(items[0usize].name, "n");
+            assert_eq!(id, 5u64);
+        }
+        _ => panic!("variant 应为 Named"),
+    }
+
+    let arena = Bump::new();
+    let parser = BorrowedUserSeqEnum::<&Bump>::denco_decoder_in(&arena, &config.message);
+    let decoder = JsonDecoder::new(parser, config);
+    let decoded = decode_1byte_::<_, BorrowedUserSeqEnum<&Bump>>(decoder, &bytes[1usize])
+        .expect("&mut 用户类型元素借用切片解码不应失败");
+    match decoded {
+        BorrowedUserSeqEnum::MutItems(items) => {
+            assert_eq!(items[0usize].name, "m0");
+            items[0usize].id = 42u64;
+            assert_eq!(items[0usize].id, 42u64);
+        }
+        _ => panic!("variant 应为 MutItems"),
+    }
+}
+
+/// 测试用户类型元素借用切片在 MP 三种表示与旧入口下的编解码。
+/// Verify user-type-element borrowed slices under the MP representations and the legacy entry.
+///
+/// - 目标 / Goal：H / Array2 / Map1 三种表示下 `N(&'a [Inner])` / tuple /
+///   struct variant 字段的用户类型元素借用切片都能 1 字节编解码；旧入口
+///   `denco_decoder`（`A = Global`）同样可用。
+///   / Under H, Array2 and Map1, user-type-element borrowed slices in newtype /
+///   tuple / struct variant decode under 1-byte windows; the legacy
+///   `denco_decoder` entry (`A = Global`) works too.
+/// - 手段 / Method：每种表示编码 4 个值并解码；旧入口 JSON 1 字节解码。
+///   / Encode four values per representation and decode; legacy-entry JSON
+///   1-byte decode.
+/// - 判定 / Criteria：元素字段正确、arena 有分配；旧入口值正确。
+///   / Element fields match, arenas have allocations, and legacy-entry values
+///   match.
+#[test]
+fn borrowed_user_seq_enum_mp_reprs_() {
+    let values = global_user_seq_();
+    for enum_repr in [
+        MpEnumRepr::external_name(),
+        MpEnumRepr::name_array(),
+        MpEnumRepr::name_map(),
+    ] {
+        let config = MpFormatConfig::map_tag_default().with_enum_repr(enum_repr);
+        for value in &values {
+            let bytes = {
+                let generator = value.denco_encoder(&config.message);
+                let mut encoder = MpEncoder::new(generator, config);
+                encode_1byte_::<_, BorrowedUserSeqEnum<'_, Global>>(&mut encoder)
+            };
+            let arena = Bump::new();
+            let parser = BorrowedUserSeqEnum::<&Bump>::denco_decoder_in(&arena, &config.message);
+            let decoded = decode_1byte_::<_, BorrowedUserSeqEnum<&Bump>>(
+                MpDecoder::new(parser, config),
+                &bytes,
+            )
+            .unwrap_or_else(|_| {
+                panic!("MP enum 表示 {enum_repr:?} 的用户类型借用切片解码不应失败")
+            });
+            // 解码值的 allocator 是 `&Bump`、编码值是 `Global`，逐字段比较
+            // （元素本身只含 `&'a str` 与标量，不涉及 allocator 相等性）。
+            fn assert_inners_eq(
+                actual: &[BorrowedInner<'_, &Bump>],
+                want: &[BorrowedInner<'_, Global>],
+            ) {
+                assert_eq!(actual.len(), want.len());
+                for (actual, want) in actual.iter().zip(want.iter()) {
+                    assert_eq!(actual.name, want.name);
+                    assert_eq!(actual.id, want.id);
+                }
+            }
+            match (&decoded, value) {
+                (BorrowedUserSeqEnum::Items(actual), BorrowedUserSeqEnum::Items(want)) => {
+                    assert_inners_eq(actual, want)
+                }
+                (BorrowedUserSeqEnum::MutItems(actual), BorrowedUserSeqEnum::MutItems(want)) => {
+                    assert_inners_eq(actual, want)
+                }
+                (
+                    BorrowedUserSeqEnum::Pair(actual, actual_id),
+                    BorrowedUserSeqEnum::Pair(want, want_id),
+                ) => {
+                    assert_inners_eq(actual, want);
+                    assert_eq!(actual_id, want_id);
+                }
+                (
+                    BorrowedUserSeqEnum::Named {
+                        items: actual,
+                        id: actual_id,
+                    },
+                    BorrowedUserSeqEnum::Named {
+                        items: want,
+                        id: want_id,
+                    },
+                ) => {
+                    assert_inners_eq(actual, want);
+                    assert_eq!(actual_id, want_id);
+                }
+                _ => panic!("variant 形态不一致"),
+            }
+            assert!(
+                arena.allocated_bytes() > 0usize,
+                "MP enum 表示 {enum_repr:?} 的用户类型借用切片分配必须进入 arena"
+            );
+        }
+    }
+
+    // 旧入口（A = Global）。
+    let config = JsonFormatConfig::compact_default();
+    for value in &values {
+        let bytes = encode_json_user_seq_(value);
+        let parser = BorrowedUserSeqEnum::<Global>::denco_decoder(&config.message);
+        let decoded = decode_1byte_::<_, BorrowedUserSeqEnum<'static, Global>>(
+            JsonDecoder::new(parser, config),
+            &bytes,
+        )
+        .expect("旧入口用户类型借用切片解码不应失败");
+        match decoded {
+            BorrowedUserSeqEnum::Items(items) => assert_eq!(items[1usize].name, "你好 denco"),
+            BorrowedUserSeqEnum::MutItems(items) => assert_eq!(items[0usize].name, "m0"),
+            BorrowedUserSeqEnum::Pair(items, _) => assert_eq!(items[0usize].id, 3u64),
+            BorrowedUserSeqEnum::Named { items, .. } => assert_eq!(items[0usize].id, 4u64),
+            BorrowedUserSeqEnum::Owned(_) => panic!("variant 形态不一致"),
+        }
+    }
+}
+
+/// 测试 1 字节 demand 异步驱动下用户类型元素借用切片的解码。
+/// Verify user-type-element borrowed slices under a 1-byte-demand async driver.
+///
+/// - 目标 / Goal：JSON 异步路径解码 `N(&'a [Inner])`；借用输出跨 `await` 后
+///   仍指向 arena。
+///   / The JSON async path decodes `N(&'a [Inner])`; borrowed outputs still
+///   point into the arena after `await`s.
+/// - 手段 / Method：`Global` 借用值同步 1 字节编码；异步逐字节喂入解码。
+///   / Sync-encode a `Global` borrowed value with 1-byte windows; feed it byte by
+///   byte asynchronously.
+/// - 判定 / Criteria：元素字段正确、arena 有分配。
+///   / Element fields match and the arena has allocations.
+#[test]
+fn borrowed_user_seq_enum_async_1byte_() {
+    let config = JsonFormatConfig::compact_default();
+    let value = BorrowedUserSeqEnum::<Global>::Items(&[BorrowedInner {
+        name: "async",
+        id: 6u64,
+        _alloc: core::marker::PhantomData,
+    }]);
+    let bytes = encode_json_user_seq_(&value);
+    let arena = Bump::new();
+    let parser = BorrowedUserSeqEnum::<&Bump>::denco_decoder_in(&arena, &config.message);
+    let decoded = decode_async_1byte_output_(JsonDecoder::new(parser, config), &bytes);
+    match decoded {
+        BorrowedUserSeqEnum::Items(items) => {
+            assert_eq!(items.len(), 1usize);
+            assert_eq!(items[0usize].name, "async");
+            assert_eq!(items[0usize].id, 6u64);
+        }
+        _ => panic!("variant 应为 Items"),
+    }
+    assert!(arena.allocated_bytes() > 0usize);
+}

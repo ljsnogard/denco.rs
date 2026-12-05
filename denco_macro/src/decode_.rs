@@ -3771,6 +3771,17 @@ struct EnumPayloadVecChildDec {
     allocator: AllocatorKind,
     /// 元素是用户类型时的子机（leaf 元素为 `None`）。
     user: Option<EnumPayloadVecUserDec>,
+    /// 借用切片序列（`&'a [T]` / `&'a mut [T]`，P3-5c/c2b）的累积信息；
+    /// 普通 owned 序列为 `None`。
+    borrowed: Option<EnumPayloadBorrowedSeqDec>,
+}
+
+/// enum payload 位置借用切片序列（`&'a [T]` / `&'a mut [T]`）的累积槽信息。
+struct EnumPayloadBorrowedSeqDec {
+    /// 累积缓冲槽（`Vec<T, A>`）。
+    accum: Ident,
+    /// 是否为 `&'a mut [T]`。
+    mutable: bool,
 }
 
 /// 收集 enum payload 位置的序列容器（leaf 元素与用户类型元素）。
@@ -3781,7 +3792,7 @@ struct EnumPayloadVecChildDec {
 fn enum_payload_vec_children_decode_(enum_schema: &EnumSchema) -> Vec<EnumPayloadVecChildDec> {
     let mut children: Vec<EnumPayloadVecChildDec> = Vec::new();
     for site in enum_payload_sites_(enum_schema) {
-        let (container, kind, elem_optional) = match site.wire {
+        let (container, kind, elem_optional, borrowed) = match site.wire {
             WireShape::VecLeaf {
                 container,
                 kind,
@@ -3792,12 +3803,42 @@ fn enum_payload_vec_children_decode_(enum_schema: &EnumSchema) -> Vec<EnumPayloa
                 {
                     continue;
                 }
-                (*container, Some(*kind), *elem_optional)
+                (*container, Some(*kind), *elem_optional, None)
             }
             WireShape::VecUser {
                 container,
                 elem_optional,
-            } => (*container, None, *elem_optional),
+            } => (*container, None, *elem_optional, None),
+            // P3-5c/c2b：tuple 元素是借用切片（leaf 元素）。
+            WireShape::BorrowedSliceLeaf { kind, mutable } => {
+                if !matches!(site.context, EnumChildContext::Tuple(_, _)) {
+                    continue;
+                }
+                let accum = format_ident!("__borrowed_tuple_{}_", children.len());
+                (
+                    crate::schema_::SeqContainerKind::Vec,
+                    Some(*kind),
+                    false,
+                    Some(EnumPayloadBorrowedSeqDec {
+                        accum,
+                        mutable: *mutable,
+                    }),
+                )
+            }
+            // P3-5c/c2c：借用切片（用户类型元素 `&'a [Inner]`，所有位置）——
+            // 走统一序列状态机（每元素一个子机 + 借用累积 + SeqEnd leak）。
+            WireShape::SliceUser { mutable } => {
+                let accum = format_ident!("__borrowed_seq_{}_", children.len());
+                (
+                    crate::schema_::SeqContainerKind::Vec,
+                    None,
+                    false,
+                    Some(EnumPayloadBorrowedSeqDec {
+                        accum,
+                        mutable: *mutable,
+                    }),
+                )
+            }
             _ => continue,
         };
         let ordinal = children.len();
@@ -3809,18 +3850,32 @@ fn enum_payload_vec_children_decode_(enum_schema: &EnumSchema) -> Vec<EnumPayloa
                 factory_generic_ident: format_ident!("__PVF{}", ordinal),
                 user_ty: crate::schema_::sequence_user_ty_(site.ty),
             }),
+            // P3-5c/c2c：借用切片（用户类型元素）同样复用每元素子机槽。
+            WireShape::SliceUser { .. } => Some(EnumPayloadVecUserDec {
+                child_slot: format_ident!("__child_pvec_{}_", ordinal),
+                factory_slot: format_ident!("__child_pvec_factory_{}_", ordinal),
+                generic_ident: format_ident!("__PVC{}", ordinal),
+                factory_generic_ident: format_ident!("__PVF{}", ordinal),
+                user_ty: crate::schema_::borrowed_slice_elem_ty_(site.ty),
+            }),
             _ => None,
+        };
+        let elem_ty = if borrowed.is_some() {
+            crate::schema_::borrowed_slice_elem_ty_(site.ty)
+        } else {
+            crate::schema_::sequence_elem_decl_ty_(site.ty)
         };
         children.push(EnumPayloadVecChildDec {
             context: site.context,
             ordinal,
             container,
             kind,
-            elem_ty: crate::schema_::sequence_elem_decl_ty_(site.ty),
+            elem_ty,
             elem_optional,
             optional: site.optional,
             allocator: site.allocator.clone(),
             user,
+            borrowed,
         });
     }
     children
@@ -3926,7 +3981,6 @@ fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> 
             WireShape::WrappedUser { .. } => crate::schema_::wrapper_inner_ty_(site.ty),
             WireShape::ArrayLeaf { .. }
             | WireShape::ArrayUser { .. }
-            | WireShape::SliceUser { .. }
             | WireShape::OwnedSlice { .. }
             | WireShape::OwnedSliceUser { .. }
             | WireShape::NestedSeq { .. }
@@ -3948,6 +4002,7 @@ fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> 
             | WireShape::BorrowedStr
             | WireShape::BorrowedBytes { .. }
             | WireShape::BorrowedSliceLeaf { .. }
+            | WireShape::SliceUser { .. }
             | WireShape::WrappedLeaf { .. } => continue,
         };
         let ordinal = children.len();
@@ -4276,6 +4331,25 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
     // （`Vec<T, A>`，SeqEnd 后 leak 成 `&'a [T]` / `&'a mut [T]`）。
     let mut borrowed_seq_accum_decls: Vec<TokenStream2> = Vec::new();
     let mut borrowed_seq_accum_inits: Vec<TokenStream2> = Vec::new();
+    // P3-5c/c2b：tuple 元素借用切片（`&'a [T]`）的累积缓冲槽。
+    for child in &vec_children {
+        let Some(borrowed) = &child.borrowed else {
+            continue;
+        };
+        let alloc_kind = alloc_ctx
+            .borrowed_allocator_kind_()
+            .expect("含借用字段的类型必须恰好 1 个 allocator 参数");
+        let alloc_ty = alloc_kind.type_tokens_();
+        let alloc_expr_new = alloc_kind.alloc_value_new_();
+        let accum = &borrowed.accum;
+        let elem_ty = &child.elem_ty;
+        borrowed_seq_accum_decls.push(quote! {
+            #accum: ::abs_denco::allocator::Vec<#elem_ty, #alloc_ty>,
+        });
+        borrowed_seq_accum_inits.push(quote! {
+            #accum: ::abs_denco::allocator::Vec::new_in(#alloc_expr_new),
+        });
+    }
     let mut child_newtype_arms: Vec<TokenStream2> = Vec::new();
     let mut child_tuple_arms: Vec<TokenStream2> = Vec::new();
     let mut child_struct_arms: Vec<TokenStream2> = Vec::new();
@@ -4577,7 +4651,9 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             }
                         });
                     }
-                    WireShape::VecUser { .. } => {
+                    // P3-5c/c2c：借用切片（用户类型元素 `&'a [Inner]`）复用
+                    // 统一序列状态机（每元素子机 + 借用累积 + leak）。
+                    WireShape::VecUser { .. } | WireShape::SliceUser { .. } => {
                         let context = EnumChildContext::Newtype(variant_index);
                         let ordinal = enum_payload_vec_ordinal_(&vec_children, context)
                             .expect("序列容器子机必须存在");
@@ -4672,7 +4748,6 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     }
                     WireShape::ArrayLeaf { .. }
                     | WireShape::ArrayUser { .. }
-                    | WireShape::SliceUser { .. }
                     | WireShape::OwnedSlice { .. }
                     | WireShape::OwnedSliceUser { .. }
                     | WireShape::NestedSeq { .. }
@@ -4802,7 +4877,11 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 });
                             }
                         }
-                        WireShape::VecLeaf { .. } | WireShape::VecUser { .. } => {
+                        // P3-5c/c2b/c2c：tuple 元素是借用切片（leaf/用户类型元素）。
+                        WireShape::BorrowedSliceLeaf { .. }
+                        | WireShape::VecLeaf { .. }
+                        | WireShape::VecUser { .. }
+                        | WireShape::SliceUser { .. } => {
                             let ordinal = enum_payload_vec_ordinal_(&vec_children, context)
                                 .expect("序列容器子机必须存在");
                             quote! {
@@ -4820,8 +4899,6 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         }
                         WireShape::ArrayLeaf { .. }
                         | WireShape::ArrayUser { .. }
-                        | WireShape::BorrowedSliceLeaf { .. }
-                        | WireShape::SliceUser { .. }
                         | WireShape::OwnedSlice { .. }
                         | WireShape::VecBorrowedLeaf { .. }
                         | WireShape::ArrayBorrowedLeaf { .. }
@@ -5009,7 +5086,12 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 }
                             });
                         }
-                        WireShape::VecLeaf { .. } | WireShape::VecUser { .. } => {
+                        // P3-5c/c2b/c2c：tuple 元素是借用切片（leaf/用户类型元素），
+                        // SeqEnd 后由 vec_finish_code（advance）继续下一元素/构造 tuple。
+                        WireShape::BorrowedSliceLeaf { .. }
+                        | WireShape::VecLeaf { .. }
+                        | WireShape::VecUser { .. }
+                        | WireShape::SliceUser { .. } => {
                             let ordinal = enum_payload_vec_ordinal_(
                                 &vec_children,
                                 EnumChildContext::Tuple(variant_index, element_index),
@@ -5027,8 +5109,6 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         }
                         WireShape::ArrayLeaf { .. }
                         | WireShape::ArrayUser { .. }
-                        | WireShape::BorrowedSliceLeaf { .. }
-                        | WireShape::SliceUser { .. }
                         | WireShape::OwnedSlice { .. }
                         | WireShape::OwnedSliceUser { .. }
                         | WireShape::NestedSeq { .. }
@@ -5410,7 +5490,8 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 }
                             });
                         }
-                        WireShape::VecUser { .. } => {
+                        // P3-5c/c2c：借用切片（用户类型元素）复用统一序列状态机。
+                        WireShape::VecUser { .. } | WireShape::SliceUser { .. } => {
                             let context = EnumChildContext::StructField(variant_index, field_index);
                             let ordinal = enum_payload_vec_ordinal_(&vec_children, context)
                                 .expect("序列容器子机必须存在");
@@ -5503,7 +5584,6 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         }
                         WireShape::ArrayLeaf { .. }
                         | WireShape::ArrayUser { .. }
-                        | WireShape::SliceUser { .. }
                         | WireShape::OwnedSlice { .. }
                         | WireShape::OwnedSliceUser { .. }
                         | WireShape::NestedSeq { .. }
@@ -5757,15 +5837,20 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
     }
 
     // payload 容器状态机的分支：序列容器（leaf / 用户类型元素）与自由 map。
-    let payload_seq_start_arms = build_enum_payload_vec_start_arms_(&vec_children, &state_ident);
+    let payload_seq_start_arms =
+        build_enum_payload_vec_start_arms_(&vec_children, &state_ident, &alloc_ctx);
     let payload_seq_null_arms = build_enum_payload_vec_null_arms_(&vec_children, &state_ident);
     let payload_seq_leaf_value_arms =
         build_enum_payload_vec_leaf_value_arms_(&vec_children, &alloc_ctx);
     let payload_seq_leaf_end_arms =
-        build_enum_payload_vec_leaf_end_arms_(&vec_children, &vec_finish_code);
+        build_enum_payload_vec_leaf_end_arms_(&vec_children, &vec_finish_code, &alloc_ctx);
     let payload_seq_user_arms = build_enum_payload_vec_user_arms_(&vec_children, &state_ident);
-    let payload_seq_next_arms =
-        build_enum_payload_vec_next_arms_(&vec_children, &vec_finish_code, &state_ident);
+    let payload_seq_next_arms = build_enum_payload_vec_next_arms_(
+        &vec_children,
+        &vec_finish_code,
+        &state_ident,
+        &alloc_ctx,
+    );
     let payload_map_start_arms = build_enum_payload_map_start_arms_(&map_children, &state_ident);
     let payload_map_null_arms = build_enum_payload_map_null_arms_(&map_children, &state_ident);
     let payload_map_key_arms =
@@ -6306,11 +6391,42 @@ fn build_enum_payload_vec_need_elem_(
 fn build_enum_payload_vec_start_arms_(
     vec_children: &[EnumPayloadVecChildDec],
     state_ident: &Ident,
+    alloc_ctx: &AllocContext,
 ) -> Vec<TokenStream2> {
     let mut arms = Vec::new();
     for child in vec_children {
         let ordinal = child.ordinal;
         let slot = enum_payload_slot_ident_(child.context);
+        // P3-5c/c2b/c2c：借用切片在 SeqBegin 时初始化累积缓冲；元素是 leaf 时
+        // 进入 `PayloadSeqLeaf`，元素是用户类型时创建子机进入 `PayloadSeqUser`。
+        if let Some(borrowed) = &child.borrowed {
+            let accum = &borrowed.accum;
+            let alloc_kind = alloc_ctx
+                .borrowed_allocator_kind_()
+                .expect("含借用字段的类型必须恰好 1 个 allocator 参数");
+            let alloc_expr_self = alloc_kind.alloc_value_self_();
+            let need_elem = match &child.user {
+                None => {
+                    let kind = child.kind.expect("借用切片元素必须是 leaf");
+                    let kind_tokens = kind.token_kind();
+                    quote! {
+                        self.state_ = #state_ident::PayloadSeqLeaf(#ordinal);
+                        ::core::result::Result::Ok(DecodeAction::NeedElemOrEnd {
+                            elem: ::abs_denco::message::ElemKind::Value(#kind_tokens),
+                            allow_null: false,
+                        })
+                    }
+                }
+                Some(_) => build_enum_payload_vec_need_elem_(child, state_ident),
+            };
+            arms.push(quote! {
+                #ordinal => {
+                    self.#accum = ::abs_denco::allocator::Vec::new_in(#alloc_expr_self);
+                    #need_elem
+                }
+            });
+            continue;
+        }
         let new_expr = child.container.new_expr_(&child.allocator);
         let alloc = if child.optional {
             quote! {
@@ -6389,6 +6505,24 @@ fn build_enum_payload_vec_leaf_value_arms_(
         let kind_tokens = kind.token_kind();
         let elem_optional = child.elem_optional;
         let element_expr = build_element_expr_(kind, elem_optional, &child.elem_ty, alloc_ctx);
+        // P3-5c/c2b：借用切片（tuple 元素）把元素 push 到累积缓冲。
+        if let Some(borrowed) = &child.borrowed {
+            let accum = &borrowed.accum;
+            arms.push(quote! {
+                #ordinal => {
+                    if kind != #kind_tokens {
+                        return ::core::result::Result::Err(TrMessageError::WrongType);
+                    }
+                    #element_expr
+                    self.#accum.push(__element);
+                    ::core::result::Result::Ok(DecodeAction::NeedElemOrEnd {
+                        elem: ::abs_denco::message::ElemKind::Value(#kind_tokens),
+                        allow_null: false,
+                    })
+                }
+            });
+            continue;
+        }
         let push_stmt = child
             .container
             .push_stmt_(quote! { __vec }, quote! { __element });
@@ -6425,6 +6559,7 @@ fn build_enum_payload_vec_leaf_value_arms_(
 fn build_enum_payload_vec_leaf_end_arms_(
     vec_children: &[EnumPayloadVecChildDec],
     finish_codes: &[Option<TokenStream2>],
+    alloc_ctx: &AllocContext,
 ) -> Vec<TokenStream2> {
     let mut arms = Vec::new();
     for child in vec_children {
@@ -6435,6 +6570,36 @@ fn build_enum_payload_vec_leaf_end_arms_(
         let finish = finish_codes[ordinal]
             .clone()
             .expect("序列容器收尾代码必须已填充");
+        // P3-5c/c2b：借用切片（tuple 元素）在 SeqEnd 时 leak 并写入元素槽。
+        if let Some(borrowed) = &child.borrowed {
+            let slot = enum_payload_slot_ident_(child.context);
+            let accum = &borrowed.accum;
+            let elem_ty = &child.elem_ty;
+            let alloc_kind = alloc_ctx
+                .borrowed_allocator_kind_()
+                .expect("含借用字段的类型必须恰好 1 个 allocator 参数");
+            let alloc_ty = alloc_kind.type_tokens_();
+            let alloc_expr_self = alloc_kind.alloc_value_self_();
+            let leaked_expr = if borrowed.mutable {
+                quote! { __leaked }
+            } else {
+                quote! { &*__leaked }
+            };
+            arms.push(quote! {
+                #ordinal => {
+                    let __vec = ::core::mem::replace(
+                        &mut self.#accum,
+                        ::abs_denco::allocator::Vec::new_in(#alloc_expr_self),
+                    );
+                    let __boxed: ::abs_denco::allocator::Box<[#elem_ty], #alloc_ty> =
+                        __vec.into_boxed_slice();
+                    let __leaked = ::abs_denco::allocator::Box::leak(__boxed);
+                    self.#slot = ::core::option::Option::Some(#leaked_expr);
+                    #finish
+                }
+            });
+            continue;
+        }
         arms.push(quote! {
             #ordinal => {
                 #finish
@@ -6473,6 +6638,24 @@ fn build_enum_payload_vec_user_arms_(
                 .container
                 .push_stmt_(quote! { __vec }, quote! { __output })
         };
+        // P3-5c/c2c：借用切片（用户类型元素）把元素 push 到累积缓冲，而不是容器槽。
+        let push_block = if let Some(borrowed) = &child.borrowed {
+            let accum = &borrowed.accum;
+            quote! { self.#accum.push(__output); }
+        } else {
+            quote! {
+                match self.#slot.as_mut() {
+                    #push_pattern => {
+                        #push_value
+                    }
+                    _ => {
+                        return ::core::result::Result::Err(
+                            TrMessageError::UnexpectedToken,
+                        );
+                    }
+                }
+            }
+        };
         arms.push(quote! {
             #ordinal => {
                 let __action = match self.#child_slot.as_mut() {
@@ -6497,16 +6680,7 @@ fn build_enum_payload_vec_user_arms_(
                             );
                         }
                     };
-                    match self.#slot.as_mut() {
-                        #push_pattern => {
-                            #push_value
-                        }
-                        _ => {
-                            return ::core::result::Result::Err(
-                                TrMessageError::UnexpectedToken,
-                            );
-                        }
-                    }
+                    #push_block
                     #need_elem
                 }
                 ::core::result::Result::Ok(__action)
@@ -6521,6 +6695,7 @@ fn build_enum_payload_vec_next_arms_(
     vec_children: &[EnumPayloadVecChildDec],
     finish_codes: &[Option<TokenStream2>],
     state_ident: &Ident,
+    alloc_ctx: &AllocContext,
 ) -> Vec<TokenStream2> {
     let mut arms = Vec::new();
     for child in vec_children {
@@ -6533,6 +6708,44 @@ fn build_enum_payload_vec_next_arms_(
         let finish = finish_codes[ordinal]
             .clone()
             .expect("序列容器收尾代码必须已填充");
+        // P3-5c/c2c：借用切片（用户类型元素）在 SeqEnd 时先 leak 写入目标槽，
+        // 再执行收尾代码（构造 variant / 推进 tuple / 回 struct 字段）。
+        let end_action = if let Some(borrowed) = &child.borrowed {
+            let accum = &borrowed.accum;
+            let elem_ty = &child.elem_ty;
+            let alloc_kind = alloc_ctx
+                .borrowed_allocator_kind_()
+                .expect("含借用字段的类型必须恰好 1 个 allocator 参数");
+            let alloc_ty = alloc_kind.type_tokens_();
+            let alloc_expr_self = alloc_kind.alloc_value_self_();
+            let leaked_expr = if borrowed.mutable {
+                quote! { __leaked }
+            } else {
+                quote! { &*__leaked }
+            };
+            let wrapped = if child.optional {
+                quote! {
+                    ::core::option::Option::Some(
+                        ::core::option::Option::Some(#leaked_expr),
+                    )
+                }
+            } else {
+                quote! { ::core::option::Option::Some(#leaked_expr) }
+            };
+            quote! {
+                let __vec = ::core::mem::replace(
+                    &mut self.#accum,
+                    ::abs_denco::allocator::Vec::new_in(#alloc_expr_self),
+                );
+                let __boxed: ::abs_denco::allocator::Box<[#elem_ty], #alloc_ty> =
+                    __vec.into_boxed_slice();
+                let __leaked = ::abs_denco::allocator::Box::leak(__boxed);
+                self.#slot = #wrapped;
+                #finish
+            }
+        } else {
+            finish
+        };
         let need_elem = build_enum_payload_vec_need_elem_(child, state_ident);
         let push_pattern = if child.optional {
             quote! { ::core::option::Option::Some(::core::option::Option::Some(__vec)) }
@@ -6567,7 +6780,7 @@ fn build_enum_payload_vec_next_arms_(
             #ordinal => {
                 if matches!(__event, TokenEvent::SeqEnd) {
                     let _ = self.#child_slot.take();
-                    #finish
+                    #end_action
                 }
                 if matches!(__event, TokenEvent::Null) {
                     #null_arm

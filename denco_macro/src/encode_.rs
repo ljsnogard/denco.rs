@@ -2280,11 +2280,22 @@ fn enum_vec_children_(enum_schema: &EnumSchema) -> Vec<EnumVecChild> {
                 container: _,
                 elem_optional,
             } => (None, *elem_optional),
+            // P3-5c/c2b：tuple 元素是借用切片（leaf 元素）。
+            WireShape::BorrowedSliceLeaf { kind, .. } => {
+                if !matches!(site.context, EnumChildContext::Tuple(_, _)) {
+                    continue;
+                }
+                (Some(*kind), false)
+            }
+            // P3-5c/c2c：借用切片（用户类型元素 `&'a [Inner]`，所有位置）。
+            WireShape::SliceUser { .. } => (None, false),
             _ => continue,
         };
         let ordinal = children.len();
         let user_ty = match site.wire {
             WireShape::VecUser { .. } => Some(crate::schema_::sequence_user_ty_(site.ty)),
+            // P3-5c/c2c：借用切片的元素类型是用户类型。
+            WireShape::SliceUser { .. } => Some(crate::schema_::borrowed_slice_elem_ty_(site.ty)),
             _ => None,
         };
         let _ = (elem_optional, site.optional);
@@ -2391,7 +2402,6 @@ fn enum_children_(enum_schema: &EnumSchema) -> Result<Vec<EnumChild>> {
             WireShape::UserType | WireShape::WrappedUser { .. } => {}
             WireShape::ArrayLeaf { .. }
             | WireShape::ArrayUser { .. }
-            | WireShape::SliceUser { .. }
             | WireShape::OwnedSlice { .. }
             | WireShape::OwnedSliceUser { .. }
             | WireShape::NestedSeq { .. }
@@ -2413,6 +2423,7 @@ fn enum_children_(enum_schema: &EnumSchema) -> Result<Vec<EnumChild>> {
             | WireShape::BorrowedStr
             | WireShape::BorrowedBytes { .. }
             | WireShape::BorrowedSliceLeaf { .. }
+            | WireShape::SliceUser { .. }
             | WireShape::WrappedLeaf { .. } => continue,
         }
         let ordinal = children.len();
@@ -2865,13 +2876,22 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         }
                     });
                 }
-                WireShape::VecUser {
-                    container,
-                    elem_optional,
-                } => {
+                // P3-5c/c2c：借用切片（用户类型元素 `&'a [Inner]`）复用每元素
+                // 子 generator；`&'a [T]` 没有容器 allocator，元素引用用下标取。
+                WireShape::VecUser { .. } | WireShape::SliceUser { .. } => {
                     let context = EnumChildContext::Newtype(variant_index);
                     let ordinal =
                         enum_vec_ordinal_(&vec_children, context).expect("序列容器子机必须存在");
+                    let (elem_ref, elem_optional) = match element.wire {
+                        WireShape::VecUser {
+                            container,
+                            elem_optional,
+                        } => (
+                            container.elem_ref_expr_(quote! { __vec }, quote! { __offset }),
+                            elem_optional,
+                        ),
+                        _ => (quote! { &__vec[__offset] }, false),
+                    };
                     payload_arms.push(quote! {
                         #variant_index => {
                             #bindings
@@ -2885,7 +2905,7 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     vec_arm_data[ordinal] = Some(EnumVecEncodeArm {
                         bindings: bindings.clone(),
                         access: quote! { __inner },
-                        elem_ref: container.elem_ref_expr_(quote! { __vec }, quote! { __offset }),
+                        elem_ref,
                         elem_optional,
                         after: quote! {
                             self.state_ = #state_ident::UnionEnd;
@@ -2936,7 +2956,6 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                 }
                 WireShape::ArrayUser { .. }
                 | WireShape::OwnedSliceUser { .. }
-                | WireShape::SliceUser { .. }
                 | WireShape::NestedSeq { .. }
                 | WireShape::VecMap { .. }
                 | WireShape::MapNestedSeq { .. } => {
@@ -3047,14 +3066,22 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 }
                             });
                         }
-                        WireShape::VecUser {
-                            container,
-                            elem_optional,
-                        } => {
+                        // P3-5c/c2c：借用切片（用户类型元素）复用每元素子 generator。
+                        WireShape::VecUser { .. } | WireShape::SliceUser { .. } => {
                             let context = EnumChildContext::Tuple(variant_index, element_index);
                             let ordinal = enum_vec_ordinal_(&vec_children, context)
                                 .expect("序列容器子机必须存在");
                             let binding = format_ident!("__e{}", element_index);
+                            let (elem_ref, elem_optional) = match element.wire {
+                                WireShape::VecUser {
+                                    container,
+                                    elem_optional,
+                                } => (
+                                    container.elem_ref_expr_(quote! { __vec }, quote! { __offset }),
+                                    elem_optional,
+                                ),
+                                _ => (quote! { &__vec[__offset] }, false),
+                            };
                             element_arms.push(quote! {
                                 #element_index => {
                                     #bindings
@@ -3069,8 +3096,7 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             vec_arm_data[ordinal] = Some(EnumVecEncodeArm {
                                 bindings: bindings.clone(),
                                 access: quote! { #binding },
-                                elem_ref: container
-                                    .elem_ref_expr_(quote! { __vec }, quote! { __offset }),
+                                elem_ref,
                                 elem_optional,
                                 after: quote! {
                                     self.state_ = #state_ident::TupleValue(
@@ -3107,6 +3133,38 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 elem_ref: container
                                     .elem_ref_expr_(quote! { __vec }, quote! { __offset }),
                                 elem_optional,
+                                after: quote! {
+                                    self.state_ = #state_ident::TupleValue(
+                                        #variant_index,
+                                        #element_index + 1usize,
+                                    );
+                                    return ::abs_denco::message::EncodeAction::WriteSeqEnd;
+                                },
+                            });
+                        }
+                        // P3-5c/c2b：tuple 元素是借用切片（leaf 元素）——按
+                        // `&'a [T]` 长度/下标写序列。
+                        WireShape::BorrowedSliceLeaf { .. } => {
+                            let context = EnumChildContext::Tuple(variant_index, element_index);
+                            let ordinal = enum_vec_ordinal_(&vec_children, context)
+                                .expect("序列容器必须存在");
+                            let binding = format_ident!("__e{}", element_index);
+                            element_arms.push(quote! {
+                                #element_index => {
+                                    #bindings
+                                    let __len = #binding.len();
+                                    self.state_ =
+                                        #state_ident::PayloadVecStart(#ordinal, 0usize);
+                                    return ::abs_denco::message::EncodeAction::WriteSeqBegin {
+                                        count: __len,
+                                    };
+                                }
+                            });
+                            vec_arm_data[ordinal] = Some(EnumVecEncodeArm {
+                                bindings: bindings.clone(),
+                                access: quote! { #binding },
+                                elem_ref: quote! { &__vec[__offset] },
+                                elem_optional: false,
                                 after: quote! {
                                     self.state_ = #state_ident::TupleValue(
                                         #variant_index,
@@ -3168,8 +3226,6 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         }
                         WireShape::ArrayLeaf { .. }
                         | WireShape::ArrayUser { .. }
-                        | WireShape::BorrowedSliceLeaf { .. }
-                        | WireShape::SliceUser { .. }
                         | WireShape::OwnedSlice { .. }
                         | WireShape::OwnedSliceUser { .. }
                         | WireShape::NestedSeq { .. }
@@ -3177,7 +3233,7 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         | WireShape::MapNestedSeq { .. } => {
                             return Err(Error::new_spanned(
                                 &element.ty,
-                                "denco derive 暂不支持 tuple variant 元素为固定数组/切片/owned 切片/嵌套序列/map 序列（当前 payload 容器支持 Vec/序列容器、自由 map 与 Box/Rc/Arc 包装容器）",
+                                "denco derive 暂不支持 tuple variant 元素为固定数组/owned 切片/借用容器/嵌套序列/map 序列（当前 payload 支持 Vec/序列容器、自由 map、Box/Rc/Arc 包装与借用 leaf/借用切片）",
                             ));
                         }
                         WireShape::UserType | WireShape::WrappedUser { .. } => {
@@ -3333,13 +3389,21 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 "denco derive 暂不支持 enum struct variant 字段的借用容器（`Vec<&'a str>` 等字段留后续阶段；`&'a str` / `&'a [u8]` 已支持）",
                             ));
                         }
-                        WireShape::VecUser {
-                            container,
-                            elem_optional,
-                        } => {
+                        // P3-5c/c2c：借用切片（用户类型元素）复用每元素子 generator。
+                        WireShape::VecUser { .. } | WireShape::SliceUser { .. } => {
                             let context = EnumChildContext::StructField(variant_index, field_index);
                             let ordinal = enum_vec_ordinal_(&vec_children, context)
                                 .expect("序列容器子机必须存在");
+                            let (elem_ref, elem_optional) = match field.wire {
+                                WireShape::VecUser {
+                                    container,
+                                    elem_optional,
+                                } => (
+                                    container.elem_ref_expr_(quote! { __vec }, quote! { __offset }),
+                                    elem_optional,
+                                ),
+                                _ => (quote! { &__vec[__offset] }, false),
+                            };
                             dispatch_arms.push(quote! {
                                 #field_index => {
                                     self.state_ =
@@ -3407,8 +3471,7 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             vec_arm_data[ordinal] = Some(EnumVecEncodeArm {
                                 bindings: bindings.clone(),
                                 access,
-                                elem_ref: container
-                                    .elem_ref_expr_(quote! { __vec }, quote! { __offset }),
+                                elem_ref,
                                 elem_optional,
                                 after: quote! {
                                     self.state_ = #state_ident::FieldEnd(
@@ -3553,7 +3616,6 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         }
                         WireShape::ArrayLeaf { .. }
                         | WireShape::ArrayUser { .. }
-                        | WireShape::SliceUser { .. }
                         | WireShape::OwnedSlice { .. }
                         | WireShape::OwnedSliceUser { .. }
                         | WireShape::NestedSeq { .. }
