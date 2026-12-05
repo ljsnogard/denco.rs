@@ -2,19 +2,21 @@
 # denco 跨语言 JSON / MessagePack 互操作 demo：一键跑矩阵并落证据。
 #
 # 用法 / usage:
-#   denco_demo/scripts/run-all.sh [--peers rust] [--cases json-null,mp-array,...]
-#                                 [--no-compio] [--all-peers] [--matrix interop-lab]
+#   denco_demo/scripts/run-all.sh [--peers rust,go] [--cases json-null,mp-array,...]
+#                                 [--no-build] [--no-compio] [--all-peers]
+#                                 [--matrix interop-lab]
 #
-# 本脚本（CP1，S1+S2）覆盖：同步驱动 `abs_denco::driver::sync` 的 UDS + stdio 两条
-# 传输路径 × Rust 对端 `serde_json` / `rmp-serde`。CP2 起的 abs_buff / tokio / compio
-# 三个 bin 与 CP3 的 Go 对端会在后续检查点接入同一份脚本。
+# 当前覆盖：
+#   * 同步驱动 `abs_denco::driver::sync`：UDS + stdio 两条传输路径；
+#   * 对端：Rust `serde_json` / `rmp-serde`（demo crate 内的 bin）与 Go
+#     （`scripts/gen-peers.sh` 生成到 `denco/.tmp/demo-peers/go`，不入库）。
+# CP2 的 abs_buff / tokio / compio 三个 bin 会在后续检查点接入同一份脚本。
 #
 # 证据落盘：`denco/.tmp/demo-results/<run-id>/`（每 case 的 request/response 原始
 # 字节、日志、byte-equal.txt）与 `report.txt`。
 #
-# One-shot interoperability matrix for the denco demo. CP1 (S1+S2) covers the sync
-# driver over UDS + stdio with the Rust peers; later checkpoints extend the same
-# script with abs_buff / tokio / compio and the Go peer.
+# One-shot interoperability matrix for the denco demo: sync driver over UDS +
+# stdio with the Rust and Go peers; the other three drivers land in CP2.
 
 set -uo pipefail
 
@@ -23,9 +25,11 @@ REPO="$(cd "$ROOT/.." && pwd)"                           # denco 仓库根
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO/.tmp/target-demo}"
 BINS="$TARGET_DIR/debug"
 RESULTS_ROOT="$REPO/.tmp/demo-results"
+PEERS_DIR="${DEMO_PEERS_DIR:-$REPO/.tmp/demo-peers}"
 
-PEERS="rust"
+PEERS="rust,go"
 CASES=""
+NO_BUILD=0
 NO_COMPIO=0
 ALL_PEERS=0
 MATRIX=""
@@ -36,14 +40,16 @@ usage_() {
   run-all.sh [选项 / options]
 
 选项 / options:
-  --peers <list>    对端语言，逗号分隔；当前只支持 rust（默认）
-                    peer languages, comma separated; only `rust` is supported
+  --peers <list>    对端语言，逗号分隔；支持 rust、go（默认 rust,go）
+                    peer languages, comma separated; `rust` and `go` (default)
   --cases <list>    case 列表，逗号分隔；默认全部
                     comma-separated case list; all cases by default
+  --no-build        跳过 cargo 构建，复用 $CARGO_TARGET_DIR/debug 下已有 bin
+                    skip the cargo build and reuse existing binaries
   --no-compio       显式跳过 compio 驱动（打印 SKIP，不得静默降级）
                     explicitly skip the compio driver (prints SKIP)
-  --all-peers       运行全部可选对端（当前与 --peers rust 等价）
-                    run all optional peers (currently same as --peers rust)
+  --all-peers       运行全部可选对端（当前与默认 rust,go 等价）
+                    run all optional peers (currently same as the default)
   --matrix <name>   可选矩阵，目前仅支持 interop-lab（后续检查点接入）
                     optional matrix; only `interop-lab` (later checkpoint)
   -h, --help        显示本帮助 / show this help
@@ -59,6 +65,10 @@ while [[ $# -gt 0 ]]; do
         --cases)
             CASES="${2:-}"
             shift 2
+            ;;
+        --no-build)
+            NO_BUILD=1
+            shift
             ;;
         --no-compio)
             NO_COMPIO=1
@@ -88,28 +98,35 @@ if [[ -n "$MATRIX" && "$MATRIX" != "interop-lab" ]]; then
     echo "未知矩阵 / unknown matrix: $MATRIX（仅支持 interop-lab）" >&2
     exit 2
 fi
-if [[ "$PEERS" != "rust" ]]; then
-    echo "FAIL 当前脚本（CP1）只支持 --peers rust；Go 对端在 S6 接入" >&2
+
+# 解析/校验对端列表。
+IFS=',' read -r -a PEER_LIST <<<"$PEERS"
+if [[ "${#PEER_LIST[@]}" -eq 0 ]]; then
+    echo "FAIL --peers 不能为空" >&2
     exit 2
 fi
+for lang in "${PEER_LIST[@]}"; do
+    case "$lang" in
+        rust | go) ;;
+        *)
+            echo "FAIL 未知对端 '$lang'（当前支持 rust、go；C++/TS 为后续可选）" >&2
+            exit 2
+            ;;
+    esac
+done
+
+has_peer_() {
+    local wanted="$1" lang
+    for lang in "${PEER_LIST[@]}"; do
+        [[ "$lang" == "$wanted" ]] && return 0
+    done
+    return 1
+}
 
 mkdir -p "$RESULTS_ROOT"
 RUN_ID="$(date +%Y%m%d-%H%M%S)-$$"
 RUN_DIR="$RESULTS_ROOT/$RUN_ID"
 mkdir -p "$RUN_DIR"
-
-# ---- 构建 -------------------------------------------------------------------
-# 注意 `--features driver`：驱动模块与 demo 驱动 bin 是非默认 feature（默认启用
-# 会把 abs_denco/driver 泄漏进 `cargo test --workspace` 的 feature 统一，激活
-# abs_denco 的 4 个 D0 驱动测试 target，改变 workspace 默认 test target 数）。
-echo "==> 构建 denco_demo --features driver（CARGO_TARGET_DIR=$TARGET_DIR）"
-if ! (cd "$REPO" && CARGO_TARGET_DIR="$TARGET_DIR" timeout 300 \
-    cargo build -p denco_demo --bins --features driver --offline) \
-    >"$RUN_DIR/build.log" 2>&1; then
-    echo "FAIL 构建失败，日志：$RUN_DIR/build.log" >&2
-    tail -20 "$RUN_DIR/build.log" >&2
-    exit 1
-fi
 
 # ---- 汇总状态 ---------------------------------------------------------------
 FAILED=0
@@ -132,6 +149,42 @@ skip_() {
     SUMMARY+=("SKIP $*")
     echo "SKIP $*"
 }
+
+# ---- 构建 -------------------------------------------------------------------
+# 注意 `--features driver`：驱动模块与 demo 驱动 bin 是非默认 feature（默认启用
+# 会把 abs_denco/driver 泄漏进 `cargo test --workspace` 的 feature 统一，激活
+# abs_denco 的 4 个 D0 驱动测试 target，改变 workspace 默认 test target 数）。
+echo "==> 构建 denco_demo --features driver（CARGO_TARGET_DIR=$TARGET_DIR）"
+if [[ "$NO_BUILD" -eq 1 ]]; then
+    echo "SKIP cargo build（--no-build：复用已有二进制）"
+    for bin in demo_sync peer_serde_json peer_rmp_serde; do
+        if [[ ! -x "$BINS/$bin" ]]; then
+            echo "FAIL --no-build 但缺少已有二进制：$BINS/$bin" >&2
+            exit 1
+        fi
+    done
+elif ! (cd "$REPO" && CARGO_TARGET_DIR="$TARGET_DIR" timeout 300 \
+    cargo build -p denco_demo --bins --features driver --offline) \
+    >"$RUN_DIR/build.log" 2>&1; then
+    echo "FAIL 构建失败，日志：$RUN_DIR/build.log" >&2
+    tail -20 "$RUN_DIR/build.log" >&2
+    exit 1
+fi
+
+# ---- 生成并构建 Go 对端 -----------------------------------------------------
+GO_PEER_BIN="$PEERS_DIR/go/peer_go"
+GO_READY=0
+if has_peer_ go; then
+    if ! command -v go >/dev/null 2>&1; then
+        skip_ "peer=go（未找到 go 工具链；默认矩阵要求 Rust+Go，验收第 4 条不通过）"
+    elif ! (DEMO_PEERS_DIR="$PEERS_DIR" timeout 180 "$ROOT/scripts/gen-peers.sh") \
+        >"$RUN_DIR/gen-peers.log" 2>&1; then
+        fail_ "peer=go（gen-peers.sh 生成/构建失败，日志：$RUN_DIR/gen-peers.log）"
+    else
+        GO_READY=1
+        echo "==> Go 对端就绪：$GO_PEER_BIN"
+    fi
+fi
 
 # ---- case / peer 元数据 -----------------------------------------------------
 peer_for_case_() {
@@ -217,9 +270,9 @@ verdict_() {
     fi
 }
 
-# ---- 同步驱动：UDS 路径 -----------------------------------------------------
+# ---- 同步驱动：UDS 路径（Rust 对端与 Go 对端共用） ---------------------------
 run_sync_uds_() {
-    local case_id="$1" peer="$2"
+    local case_id="$1" peer="$2" peer_bin="$3"
     local dir="$RUN_DIR/$case_id/uds-$peer"
     local tmp
     tmp="$(mktemp -d /tmp/denco-demo-XXXXXX)" || {
@@ -241,7 +294,7 @@ run_sync_uds_() {
         return
     fi
 
-    timeout 30 "$BINS/$(peer_bin_ "$peer")" --role client --transport uds \
+    timeout 30 "$peer_bin" --role client --transport uds \
         --path "$sock" --case "$case_id" --evidence "$dir" >"$dir/peer.log" 2>&1
     local rc_peer=$?
     wait "$demo_pid"
@@ -250,7 +303,7 @@ run_sync_uds_() {
     verdict_ "$case_id" "$peer" "uds" "$dir" "$rc_demo" "$rc_peer"
 }
 
-# ---- 同步驱动：stdio 对照路径（双 FIFO） ------------------------------------
+# ---- 同步驱动：stdio 对照路径（双 FIFO；仅 Rust 对端） ----------------------
 run_sync_stdio_() {
     local case_id="$1" peer="$2"
     local dir="$RUN_DIR/$case_id/stdio-$peer"
@@ -287,29 +340,36 @@ else
 fi
 
 for case_id in "${CASE_LIST[@]}"; do
-    peer="$(peer_for_case_ "$case_id")"
-    if [[ -z "$(peer_bin_ "$peer")" ]]; then
-        skip_ "case=$case_id（未知 case，未找到对端）"
-        continue
+    if has_peer_ rust; then
+        peer="$(peer_for_case_ "$case_id")"
+        if [[ -z "$(peer_bin_ "$peer")" ]]; then
+            skip_ "case=$case_id peer=rust（未知 case，未找到对端）"
+        else
+            run_sync_uds_ "$case_id" "$peer" "$BINS/$(peer_bin_ "$peer")"
+        fi
     fi
-    run_sync_uds_ "$case_id" "$peer"
+    if has_peer_ go && [[ "$GO_READY" -eq 1 ]]; then
+        run_sync_uds_ "$case_id" "go" "$GO_PEER_BIN"
+    fi
 done
 
 # stdio 对照路径：JSON 与 MP 各一条（验收要求「也可保留 stdin/stdout 管道作为对照」）。
-for case_id in "json-null" "mp-array"; do
-    # 只跑用户显式选择过的 case（默认全跑）。
-    if [[ -n "$CASES" && ",${CASES}," != *",${case_id},"* ]]; then
-        continue
-    fi
-    peer="$(peer_for_case_ "$case_id")"
-    run_sync_stdio_ "$case_id" "$peer"
-done
+if has_peer_ rust; then
+    for case_id in "json-null" "mp-array"; do
+        # 只跑用户显式选择过的 case（默认全跑）。
+        if [[ -n "$CASES" && ",${CASES}," != *",${case_id},"* ]]; then
+            continue
+        fi
+        peer="$(peer_for_case_ "$case_id")"
+        run_sync_stdio_ "$case_id" "$peer"
+    done
+fi
 
 # ---- 未接入驱动/对端说明（不得静默降级） ------------------------------------
 if [[ "$NO_COMPIO" -eq 1 ]]; then
     skip_ "driver=compio（--no-compio：验收第 3 条 compio 项不通过）"
 fi
-skip_ "driver=buffex/tokio/compio（CP1 尚未接入，S3-S5 在 CP2 接入；验收第 3 条当前未满足）"
+skip_ "driver=buffex/tokio/compio（CP2 尚未接入，S3-S5 在 CP2 接入；验收第 3 条当前未满足）"
 if [[ -n "$MATRIX" ]]; then
     skip_ "matrix=$MATRIX（.tmp/interop-lab 文件矩阵在 S7 接入；当前未运行）"
 fi
@@ -323,6 +383,7 @@ REPORT="$RUN_DIR/report.txt"
     echo "repo: $REPO"
     echo "cargo target dir: $TARGET_DIR"
     echo "peers: $PEERS"
+    echo "build: $([[ "$NO_BUILD" -eq 1 ]] && echo "reused (--no-build)" || echo "cargo build --features driver")"
     echo
     echo "== 结果 / results =="
     printf '%s\n' "${SUMMARY[@]}"

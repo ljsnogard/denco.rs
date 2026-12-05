@@ -14,11 +14,18 @@
 //! 详细说明见 `denco_demo/README.md`、`denco_demo/docs/PEER_PROTOCOL.md` 与
 //! `denco_demo/docs/MATRIX.md`。
 //!
-//! 构建/运行：
+//! 构建/运行（两种构建方式，见 `README.md` §3）：
 //!
 //! ```bash
-//! cargo build -p denco_demo --offline          # 构建 lib 与全部 bin
-//! denco_demo/scripts/run-all.sh                # 一键跑互操作矩阵并落证据
+//! # ① 默认构建：只构建 demo lib 与两个 Rust 对端 bin，不引入 D0 驱动依赖；
+//! #    workspace 的 `cargo build/test --workspace` 走这一模式（默认测试基线不变）。
+//! cargo build -p denco_demo --offline
+//!
+//! # ② demo 可执行构建：打开非默认的 `driver` feature，构建 `demo_sync` 等驱动 bin。
+//! cargo build -p denco_demo --bins --features driver --offline
+//!
+//! # 一键跑互操作矩阵（内部用 ②，并用 gen-peers.sh 生成 Go 对端；证据落 .tmp）：
+//! denco_demo/scripts/run-all.sh
 //! ```
 //!
 //! Cross-language JSON / MessagePack interoperability demo for denco v0.2. All

@@ -64,13 +64,13 @@ pub struct Cli {
     pub evidence: Option<PathBuf>,
 }
 
-/// 解析命令行参数（已跳过 argv[0]）。
+/// 解析命令行参数（已跳过 `argv[0]`）。
 ///
 /// # Errors
 ///
 /// 参数缺失、取值非法或出现未知选项时返回可读的错误字符串。
 ///
-/// Parse CLI arguments (with argv[0] already skipped).
+/// Parse CLI arguments (with `argv[0]` already skipped).
 pub fn parse<I>(args: I) -> Result<Cli, String>
 where
     I: IntoIterator<Item = String>,
