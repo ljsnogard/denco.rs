@@ -2508,34 +2508,34 @@ fn nested_object_roundtrip_() {
     assert_eq!(async_decoded, sample);
 }
 
-// -- 不支持的转义 ------------------------------------------------------------
+// -- Unicode 转义 ------------------------------------------------------------
 
-/// 验证字符串值中的 `\u0041` 转义按 json_denco codec 语义报 `UnsupportedEscape`。
-/// Verify `\u0041` in a string value reports `UnsupportedEscape` per the codec.
+/// 验证字符串值中的 `\u0041` 转义被解码为 `A`。
+/// Verify `\u0041` in a string value decodes to `A`.
 ///
-/// - 目标 / Goal：json_denco `StrDecoder` 只支持 `\"`/`\\`/`\n`/`\t`，`\uXXXX`
-///   返回 `Token(UnsupportedEscape)`；本测试如实固定错误类别与偏移。
-///   / json_denco `StrDecoder` supports only `\"`/`\\`/`\n`/`\t`; `\uXXXX`
-///   returns `Token(UnsupportedEscape)`. This test pins the kind and offset.
+/// - 目标 / Goal：json_denco `StrDecoder` 的 sink 路径支持 `\uXXXX`；字符串值
+///   `"\u0041"` 解出 `"A"`，不再报 `UnsupportedEscape`。
+///   / The json_denco `StrDecoder` sink path supports `\uXXXX`; the value
+///   `"\u0041"` decodes to `"A"` instead of reporting `UnsupportedEscape`.
 /// - 手段 / Method：wire 为 `{"id":1,"title":"\u0041",...}`，1 字节 sync 解码。
 ///   / Decode `{"id":1,"title":"\u0041",...}` through a 1-byte window.
-/// - 判定 / Criteria：错误种类为 `Token(UnsupportedEscape)`，`sum() == 18`
-///   （`{"id":1,"title":"` 之后 `u` 的位置，由 codec 的 read 定位）。
-///   / The kind is `Token(UnsupportedEscape)` and `sum() == 18` (the `u` position
-///   after `{"id":1,"title":"`, as located by the codec).
+/// - 判定 / Criteria：解码成功且 `title == "A"`，其余字段与样本一致。
+///   / Decoding succeeds with `title == "A"` and the other fields equal to the
+///   sample.
 #[test]
-fn unsupported_unicode_escape_() {
+fn unicode_escape_decodes_() {
     let bytes = br#"{"id":1,"title":"\u0041","tags":[],"kind":["Unit",null]}"#;
-    match decode_sync_bytes_(bytes, &compact_config_()) {
-        Err(DecodeFailure::Machine(error)) => {
-            assert_eq!(
-                error.kind(),
-                JsonMessageDecodeKind::Token(JsonDecodeKind::UnsupportedEscape)
-            );
-            assert_eq!(error.sum(), 18usize);
-        }
-        other => panic!("期望 UnsupportedEscape，实际 {other:?}"),
-    }
+    let config = compact_config_();
+    let decoded = decode_sync_generic_(MessageParser::new_(&config), bytes, &config)
+        .expect("\\u0041 应能解出 A");
+    let expected = Message {
+        id_: 1u64,
+        title_: AbsString::from("A"),
+        tags_: Vec::new(),
+        kind_: Kind::Unit,
+        opt_: None,
+    };
+    assert_eq!(decoded, expected);
 }
 
 // -- 异步错误路径 ------------------------------------------------------------
@@ -5143,6 +5143,120 @@ fn map_str_u64_roundtrip_and_wire_() {
         (AbsString::from("b\"c"), 2u64),
     ];
     assert_eq!(decoded, expected);
+}
+
+/// `Map<String, String>` 解码 parser：用于验证「key/value 都带 `\uXXXX` 转义」
+/// 的 JSON 对象（System.Text.Json 默认输出风格）。
+/// `Map<String, String>` decode parser: validates JSON objects whose keys and
+/// values both carry `\uXXXX` escapes (System.Text.Json default style).
+#[derive(Debug)]
+struct MapStrStrParser {
+    count_: Option<usize>,
+    key_: Option<AbsString<Global>>,
+    entries_: Vec<(AbsString<Global>, AbsString<Global>)>,
+    output_: Option<Vec<(AbsString<Global>, AbsString<Global>)>>,
+}
+
+impl MapStrStrParser {
+    fn new_() -> Self {
+        MapStrStrParser {
+            count_: None,
+            key_: None,
+            entries_: Vec::new(),
+            output_: None,
+        }
+    }
+}
+
+impl TrMessageDecoder for MapStrStrParser {
+    type Output = Vec<(AbsString<Global>, AbsString<Global>)>;
+
+    const TAG_WIDTH: TagWidth = TagWidth::U16;
+
+    fn start(&self) -> DecodeAction {
+        DecodeAction::NeedMapBegin
+    }
+
+    fn on_event(&mut self, event: TokenEvent<'_>) -> Result<DecodeAction, TrMessageError> {
+        match event {
+            TokenEvent::MapBegin { count } => {
+                self.count_ = count;
+                Ok(DecodeAction::NeedEntryOrEnd {
+                    key: TokenKind::String,
+                })
+            }
+            TokenEvent::Value {
+                kind: TokenKind::String,
+                value: ValueRef::String(text),
+            } => match self.key_.take() {
+                None => {
+                    self.key_ = Some(AbsString::from(text));
+                    Ok(DecodeAction::NeedValue {
+                        kind: TokenKind::String,
+                    })
+                }
+                Some(key) => {
+                    self.entries_.push((key, AbsString::from(text)));
+                    Ok(DecodeAction::NeedEntryOrEnd {
+                        key: TokenKind::String,
+                    })
+                }
+            },
+            TokenEvent::MapEnd => {
+                if let Some(count) = self.count_
+                    && count != self.entries_.len()
+                {
+                    return Err(TrMessageError::CountMismatch);
+                }
+                self.output_ = Some(core::mem::take(&mut self.entries_));
+                Ok(DecodeAction::Done)
+            }
+            _ => Err(TrMessageError::UnexpectedToken),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn finish(mut self) -> Result<Self::Output, Self> {
+        match self.output_.take() {
+            Some(output) => Ok(output),
+            None => Err(self),
+        }
+    }
+}
+
+/// 验证 System.Text.Json 默认输出风格（中文/控制字符全部 `\uXXXX`）的 JSON
+/// 对象可被 denco 解码。
+/// Verify a System.Text.Json-style JSON object (non-ASCII and control characters
+/// all written as `\uXXXX`) decodes with denco.
+///
+/// - 目标 / Goal：STJ 默认把中文和 `< 0x20` 控制字符转义成 `\uXXXX`（emoji 还会
+///   用代理对）；这类 wire 必须可解，且 key/value 都正确反转义。
+///   / STJ by default escapes CJK and `< 0x20` control characters as `\uXXXX`
+///   (emoji additionally uses surrogate pairs); such wire must decode with keys
+///   and values correctly unescaped.
+/// - 手段 / Method：手工构造 `{"\u4e2d\u6587":"\u4e2d\u6587","ctrl":"\u0001"}`
+///   与含 emoji 的等价 wire，用 1 字节 sync 窗口解码为 `Map<String, String>`。
+///   / Hand-build `{"\u4e2d\u6587":"\u4e2d\u6587","ctrl":"\u0001"}` plus an
+///   emoji-equivalent wire and decode into `Map<String, String>` through a
+///   1-byte sync window.
+/// - 判定 / Criteria：key/value 分别为 `中文`、`中文`、`ctrl`、`U+0001`、
+///   `emoji`、`😀`，无错误。
+///   / Keys/values are `中文`, `中文`, `ctrl`, U+0001, `emoji`, `😀` with no error.
+#[test]
+fn system_text_json_style_escapes_() {
+    let config = compact_config_();
+    let wire = br#"{"\u4e2d\u6587":"\u4e2d\u6587","ctrl":"\u0001","emoji":"\ud83d\ude00"}"#;
+    let decoded = decode_sync_generic_(MapStrStrParser::new_(), wire, &config)
+        .expect("STJ 默认风格转义应可解");
+    let expected = vec![
+        (AbsString::from("中文"), AbsString::from("中文")),
+        (AbsString::from("ctrl"), AbsString::from("\u{1}")),
+        (AbsString::from("emoji"), AbsString::from("😀")),
+    ];
+    assert_eq!(decoded, expected);
+    let async_decoded = decode_async_generic_output_(MapStrStrParser::new_(), wire, &config)
+        .expect("STJ 默认风格转义在异步驱动下也应可解");
+    assert_eq!(async_decoded, expected);
 }
 
 /// 验证 `Map<u64, Vec<u64>>`（容器 value）的往返与 JSON 文本。

@@ -798,9 +798,8 @@ fn wire_exact_bytes_() {
 
 /// 构造覆盖逐类型与边界值的标量样本。
 ///
-/// 注意：`char` 的控制字符（如 `\u{1}`）编码成 `\u00XX`，但解码 `\uXXXX` 属
-/// P4 转义扩展（当前报既有 `UnsupportedEscape`），因此往返样本只包含走短转义
-/// 或直写 UTF-8 的字符；控制字符的编码文本在 `wire_exact_bytes_` 里单独断言。
+/// 说明：`char` 的控制字符（如 `\u{1}`）编码成 `\u00XX`，解码侧支持
+/// `\uXXXX`（含代理对），因此控制字符也可以进入往返样本。
 fn scalar_samples_() -> Vec<Scalar> {
     vec![
         Scalar::U8(0u8),
@@ -831,10 +830,16 @@ fn scalar_samples_() -> Vec<Scalar> {
         Scalar::Bool(false),
         Scalar::Char('a'),
         Scalar::Char('é'),
+        Scalar::Char('中'),
+        Scalar::Char('😀'),
         Scalar::Char('"'),
         Scalar::Char('\\'),
         Scalar::Char('\n'),
         Scalar::Char('\t'),
+        Scalar::Char('\r'),
+        Scalar::Char('\u{8}'),
+        Scalar::Char('\u{c}'),
+        Scalar::Char('\u{1}'),
         Scalar::Unit,
     ]
 }

@@ -7,8 +7,8 @@ use abs_denco::{de::TrDecodeError, en::TrEncodeError};
 /// JSON 编码错误种类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JsonEncodeKind {
-    /// 字符串里出现了没有预定义转义的控制字符（`< 0x20`）；`"`、`\`、`\n`、
-    /// `\t` 已由 format-layer 转义。
+    /// 字符串里出现了没有标准短转义的控制字符（`< 0x20` 且不是 `\n`/`\r`/
+    /// `\t`/`\b`/`\f`）；这些标准短转义与 `"`、`\` 已由 format-layer 转义。
     InvalidString,
     /// 浮点值不是有限数（NaN / ±Inf）；JSON 没有对应字面量，无法编码。
     UnsupportedFloat,
