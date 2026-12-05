@@ -4,6 +4,9 @@ members = [
     "denco_macro",
     "mp_denco",
     "json_denco",
+    # 跨语言 JSON / MessagePack 互操作 demo（publish = false；全部 target 关闭
+    # 默认测试，因此不改变 `cargo test --workspace` 的默认可执行 target 数）。
+    "denco_demo",
 ]
 resolver = "3"
 

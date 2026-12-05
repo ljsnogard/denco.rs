@@ -1,0 +1,43 @@
+//! denco v0.2 跨语言 JSON / MessagePack 兼容 demo（`publish = false`）。
+//!
+//! 本 crate 演示「用 denco v0.2 的入口 + 配置与其它语言的 JSON/MP 框架互操作」：
+//!
+//! * **驱动**：只调用 D0 在 `abs_denco::driver` 提供的现成 API，demo 内不复制
+//!   驱动循环、不手写 `feed`、不使用 `unsafe`；
+//! * **入口**：`T::denco_decoder` / `t.denco_encoder` + `JsonDecoder`/`JsonEncoder`、
+//!   `MpDecoder`/`MpEncoder` 的格式 wrapper，不绕过 token 层；
+//! * **协议**：UDS（或 stdio 对照）上「每连接一条消息 × 双向各一条」，JSON/MP 都是
+//!   自定界格式，因此没有长度前缀，响应以 EOF 结束；
+//! * **对端**：Rust `serde_json` / `rmp-serde`（本 crate 的 bin）；Go 等其它语言
+//!   对端由 `scripts/gen-peers.sh` 生成到 `denco/.tmp/demo-peers/`（不入库）。
+//!
+//! 详细说明见 `denco_demo/README.md`、`denco_demo/docs/PEER_PROTOCOL.md` 与
+//! `denco_demo/docs/MATRIX.md`。
+//!
+//! 构建/运行：
+//!
+//! ```bash
+//! cargo build -p denco_demo --offline          # 构建 lib 与全部 bin
+//! denco_demo/scripts/run-all.sh                # 一键跑互操作矩阵并落证据
+//! ```
+//!
+//! Cross-language JSON / MessagePack interoperability demo for denco v0.2. All
+//! IO progress is delegated to the D0 driver layer (`abs_denco::driver`); no
+//! hand-written feed loops and no `unsafe` live in this crate.
+
+mod config;
+mod peers;
+mod transport;
+
+#[cfg(feature = "driver")]
+mod model;
+#[cfg(feature = "driver")]
+mod protocol;
+
+pub mod cli;
+
+pub use cli::{Cli, Role, TransportKind};
+pub use config::Case;
+pub use peers::{run_rmp_serde, run_serde_json};
+#[cfg(feature = "driver")]
+pub use protocol::serve_sync;

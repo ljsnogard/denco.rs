@@ -1,0 +1,16 @@
+{
+  "id": 42,
+  "name": "denco 互操作",
+  "active": true,
+  "score": 3.5,
+  "tags": [
+    "rust",
+    "json",
+    "msgpack"
+  ],
+  "meta": {
+    "lang": "zh",
+    "weight": 7
+  },
+  "note": null
+}
