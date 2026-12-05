@@ -10,6 +10,11 @@
 > 双向逐字节互操作。用户已确认接受 `abs_denco` 封闭公共枚举的 breaking 变更，
 > 分两阶段落地。本设计取代 `2026-12-05-mp-no-tag-compat.md` §5.2/§6 中「NameMap/H
 > 留后续独立设计」的结论。
+>
+> **落地状态（2026-12-05 同日）**：阶段 1 已提交 `d9d46f1`（默认 wire 不变的
+> union 级原语 + derive/JSON/MP 适配），阶段 2 已提交 `4593c2e`（`MpEnumRepr`
+> 三维配置 + `Map1`/`Bare`/`Auto` + rmp H preset）；全量 28 target / 310 用例、
+> `mp_denco --features serde-interop`、clippy/doc/rustfmt/导入检查全绿。
 
 ---
 
@@ -205,6 +210,14 @@ spike（独立 worktree，未入库）实测：
 - 代价：生产代码 `+953/-167`（纯逻辑约 680 行）；MP 解码产品机 +328 为主要成本，
   新增 2 个私有状态字段 + 1 个 `ContainerFrame` 变体；derive 生成器净 -73 行。
   证据与实验 patch 见 `.tmp/enum-orthogonal/`（临时目录，不入库）。
+- **正式实现验证（阶段 1+2）**：workspace `28 target / 310 passed`（JSON/derive
+  既有测试零改动）；`mp_denco --features serde-interop` 全绿（含
+  `rmp_h_zero_config_interop_`：`{Map1, Name, Bare}` + Array 布局与
+  `rmp_serde::to_vec`、+ MapName 与 `to_vec_named` 的四形态**逐字节一致**，
+  双向解码通过）；Auto 解 NameArray/IndexMin/Tagged/NameMap/IndexMap/H，被 pin
+  排除的格式报 `Token(InvalidTag)`；24 组合（Array2/Map1 × Name/IndexMin/Tagged
+  × unit 四形状）精确 wire + 整块/1 字节往返；默认 `Tagged` wire 逐字节不变；
+  Auto 编码报 `MpEncodeKind::UnsupportedEnumAuto`（写 0 字节）。
 
 ## 5. 兼容性与 breaking 面（用户已确认）
 
@@ -212,25 +225,25 @@ spike（独立 worktree，未入库）实测：
   2 个 const helper = **breaking**（0.x 接受；外部手写产品机/协议机需补 match，
   仓库内仅 1 个测试文件补 2 条 arm）；
 - `MpFormatConfig` 的 `variant` 字段改为 `enum_repr`（本轮 B 阶段刚引入、未发布，
-  直接替换；结构体字面量构造者仍受影响，0.x 接受）；
+  直接替换；结构体字面量构造者仍受影响，0.x 接受）；`with_variant_repr` /
+  `array_compat` / `map_name_compat` 保留为兼容 preset；
 - 默认 wire 全部不变；`MpVariantRepr` 三态保留为 preset；
 - `MpEncodeKind` 新增 `UnsupportedEnumAuto`（additive）。
 
 ## 6. 实施阶段
 
-1. **阶段 1（默认 wire 不变的重构）**：`abs_denco` union 级原语 + `EnumWrap` +
-   helper；derive enum 生成物重构；JSON 产品机适配；MP 产品机在既有
-   `Tagged`/`NameArray`/`IndexMin`（均 Array2）下适配；全量测试全绿、默认 wire
-   逐字节不变（含 27→28 target 的既有用例）。
-2. **阶段 2（配置与全表示）**：`MpEnumRepr` 三维配置（单字段 `enum_repr`）+
-   `Map1`/`Bare`/`Auto` 实现 + unit 四形状 + `MpVariantRepr` preset 映射 +
-   Auto 编码报错 + rmp H preset 与互操作测试 + 新增
-   `mp_denco/tests/enum_orthogonal_.rs`；JSON 行为不变。
-3. **阶段 3（文档与收尾）**：回填本文 §4 实测结论、更新
-   `2026-12-05-mp-no-tag-compat.md` §0/§5.2/§6/§7 与
-   `2026-12-05-cross-language-json-msgpack-interop.md` 推荐配置；必要时更新
-   `2026-12-05-next-session-p3-5-mp-namemap.md` 的 B 部分（NameMap/H 从「后续
-   独立设计」改为「已由正交配置覆盖」）；全量验收（测试/clippy/doc/fmt/导入）。
+1. **阶段 1（默认 wire 不变的重构）——已完成 `d9d46f1`**：`abs_denco` union 级
+   原语 + `EnumWrap` + helper；derive enum 生成物重构；JSON 产品机适配；MP 产品机
+   在既有 `Tagged`/`NameArray`/`IndexMin`（均 Array2）下适配；全量测试全绿、默认
+   wire 逐字节不变。
+2. **阶段 2（配置与全表示）——已完成 `4593c2e`**：`MpEnumRepr` 三维配置（单字段
+   `enum_repr` 取代阶段 1 临时的 `variant`）+ `Map1`/`Bare`/`Auto` 实现 + unit 四
+   形状 + `MpVariantRepr` preset 映射 + Auto 编码报错
+   （`MpEncodeKind::UnsupportedEnumAuto`）+ rmp H preset 与互操作测试 +
+   `mp_denco/tests/enum_orthogonal_.rs`（12 用例）；JSON 行为不变。
+3. **阶段 3（文档与收尾）——本文档会话内完成**：回填 §4 实测/实现结论、更新
+   `2026-12-05-mp-no-tag-compat.md`、`2026-12-05-cross-language-json-msgpack-interop.md`
+   推荐配置与 `2026-12-05-next-session-p3-5-mp-namemap.md` 交接；全量验收。
 
 ## 7. 后果与开放问题
 

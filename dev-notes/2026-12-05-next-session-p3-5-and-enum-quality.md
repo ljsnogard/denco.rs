@@ -1,0 +1,175 @@
+# 下一会话提示词：P3-5 借用收尾、enum 正交化后续与质量收口
+
+> **当前结论**：2026-12-05 会话已完成：① 修复 3 个已知缺陷（JSON `\uXXXX`/短转义
+> 解码、JSON 流式末尾转义、MP `array_default` 的 `OptionRepr`）；② MessagePack
+> 无 Tag variant 表示（先 opt-in `MpVariantRepr`，后按用户拍板升级为 **enum 表示
+> 正交化**：union 级原语 + 三维配置 `MpEnumRepr` + 运行时识别，覆盖全部候选表示，
+> rmp-serde H 零配置双向逐字节一致）；③ 修复新发现的「父 struct 内嵌 enum 容器
+> payload」解码缺陷；④ P3-0～P3-4（allocator provider、公开 `denco_decoder_in`、
+> arena 借用输出）。下一会话：**P3-5 借用收尾、enum 正交化后续增强、质量收口
+> （trybuild/基准）**。本文件是交接提示词，不是设计文档。
+
+## 0. 仓库与基线
+
+- 仓库：`/root/projects/me.noli/old-cantare/denco`
+- 分支：`feat/packer-reformer`；基线 HEAD：见 §5 提交列表最新一条
+  （本会话末 HEAD；以 `git log` 为准）
+- 工作区应干净；`cargo test --workspace --offline` 全绿（**28 个 test target /
+  310 passed**）。`denco_macro`/`mp_denco` 测试需要 nightly `allocator_api`；
+  bumpalo 仅 `denco_macro` dev-dependency。
+- 条件互操作测试（默认不跑）：
+  `cargo test -p json_denco --features serde-interop --test serde_interop_ --offline`
+  （13 通过）、`cargo test -p mp_denco --features serde-interop --offline`
+  （全绿，含 enum 正交化 12 用例与 rmp H 零配置互操作）。
+
+## 1. 本轮已落地状态
+
+### A. 三个已知缺陷（已修复）
+
+- `96e4e70`：JSON 解码支持 `\r \b \f \/ \uXXXX`（含代理对，流式安全），编码侧补
+  `\r\b\f` 短转义；System.Text.Json 默认输出可解；未新增公开错误变体。
+- `e03ac00`：JSON 流式编码进入 `Close` 前冲刷 pending 转义；1 字节窗口回归。
+- `cd2e66f`：`MpFormatConfig::array_default()` 的 `OptionRepr` 改为 `Null`。
+
+### B. MP enum 表示：从 opt-in 两态升级为正交化（已完成）
+
+- 先落地 opt-in `MpVariantRepr::{Tagged,NameArray,IndexMin}`（`d0e3cb2`），
+  默认 wire 不变；
+- 用户提出「把候选表示归纳为正交维度 + 运行时识别」后，spike 验证通过
+  （`.tmp/enum-orthogonal/REPORT.md`，临时产物），用户拍板正式落地：
+  - 设计：[`2026-12-05-mp-enum-orthogonal.md`](2026-12-05-mp-enum-orthogonal.md)
+    （`e2cdea3`，含结论、三维模型、Auto 规则、支持矩阵、breaking 面、阶段计划）；
+  - 阶段 1（`d9d46f1`）：`abs_denco` union 级原语（`EnumWrap`、`TokenEvent::
+    EnumBegin/EnumEnd`、`DecodeAction::{NeedEnumHead,NeedEnumHeadOrNull,
+    NeedEnumEnd}`、`EncodeAction::{WriteEnumHead,WriteEnumEnd}`、
+    `ElemKind::Enum`、`DecodeAction::{elem_kind,or_null}`）+ derive enum 生成物
+    重构 + JSON/MP 适配；默认 JSON/MP wire 逐字节不变，既有测试零回归；
+  - 阶段 2（`4593c2e`）：`MpEnumRepr` 三维配置（`wrap=Array2/Map1/Bare/Auto` ×
+    `identity=Tagged/Name/IndexMin/Auto` × `unit=Null/EmptyArray/EmptyMap/Bare`），
+    单一 `MpFormatConfig.enum_repr` 字段（取代临时的 `variant` 字段），
+    `MpVariantRepr`/`with_variant_repr`/`array_compat()`/`map_name_compat()`
+    保留为兼容 preset；`Auto` 仅解码（编码报
+    `MpEncodeKind::UnsupportedEnumAuto`）；
+  - 实测：24 组合精确 wire + 往返 + 1 字节窗口、Auto 解全部候选、被 pin 排除报
+    `InvalidTag`、嵌套/1 字节/同步异步；**rmp-serde H 零配置双向逐字节一致**
+    （`{Map1,Name,Bare}` + Array 布局 == `to_vec`、+ MapName == `to_vec_named`，
+    unit/newtype/tuple/struct 四形态）。
+- 同批修正：旧文档「rmp payload 总被数组包裹」的说法（实际不包数组，故 H 可逐
+  字节一致），`2026-12-05-mp-no-tag-compat.md` 已回填。
+
+### C. 新发现缺陷 D（已修复）
+
+- `8dda0ed`：父 struct/容器内嵌 enum 的 tuple/容器 payload 解码在末尾报
+  `UnexpectedToken`。根因：tuple variant 最后一个元素后直接进 `UnionEnd`，把
+  payload 自己的 `SeqEnd` 误当 union 结束。修复：`TupleEnd` 状态先消费 payload
+  `SeqEnd`。回归 `denco_macro/tests/nested_enum_payload_.rs`。
+
+### D. P3（arena/借用与 allocator 上下文，P3-0～P3-4 已落地）
+
+- `a07da32` P3-0：`abs_denco::message::__alloc` provider + `copy_*_in` 安全 arena
+  拷贝 helper（`Vec→Box<[T]>→Box::leak`，无 unsafe）。
+- `6ce5b1f` P3-1：生成物去 `A::default()`（10 显式 + 15 隐含），旧入口签名/约束
+  不变；隐藏入口 `__denco_decoder_in_`。
+- `a823430` P3-2：公开 `denco_decoder_in(alloc, config)`（仅「恰 1 个 allocator
+  类型参数」；`A: Allocator + Clone`，不要求 Default）；arena-owned 容器。
+- `9cd7dc7` P3-3/P3-4：`&'a str` / `&'a [u8]` / `&'a [T]` / `&'a mut [T]`
+  （含 `Option`）encode+decode；命名生命周期 + 恰 1 个 allocator 参数 + `A: 'l`；
+  `#[denco(skip)] PhantomData<A>` witness。
+- 文档回填：`2026-12-01-v0.2-sans-io-and-allocator.md` §8.6、
+  `2026-12-05-p2-containers-and-allocator.md` §4.5。
+- 明确仍不做：`Output = &'a mut T` placement（需 unsafe，实施前确认）、sink 路径、
+  零拷贝输入借用、`&'a [Inner]`、enum/容器元素位置的借用解码、内层容器显式
+  allocator。
+
+## 2. 下一会话任务
+
+### A. P3-5（借用输出收尾，优先级最高，接 P3-3/4）
+
+- `&'a [Inner]`（用户类型元素）借用切片解码：复用 `Vec<Inner, A>` 子机 + SeqEnd 后
+  `into_boxed_slice()→Box::leak`；注意 `#[denco(default)]` 与 `Option<&'a [Inner]>`。
+- 把借用类型支持从「仅顶层 struct 字段」放开到：容器元素位置、数组元素、
+  `Box/Rc/Arc` 包装内部、enum payload；同步 schema 门禁与 encode/decode 生成物，
+  注意内层 allocator 传递。
+- 内层容器显式 allocator（`Vec<Vec<T, A>>`）——P2 §3.2 残留；需决定内层 A 是否
+  与外层同一 arena handle。
+- （可选，需用户确认）`Output = &'a mut T` 原地构造：unsafe placement slot +
+  drop guard，属独立优化阶段；sink/零拷贝输入借用留后续。
+
+### B. enum 正交化后续（能力已齐，以下为增强/收口）
+
+- **Auto 宽容策略文档化**：wrapped unit 同时接受 `nil`/`[]`/`{}`（unit 维度不做
+  严格 pin）；若需要严格校验，考虑新增按 unit 形状 pin 的解码配置。
+- **unit 维度的边界**：`unit=Bare` 只对 `VariantShape::Unit` 生效；newtype payload
+  为 `()` 的 variant 仍视为带 payload，文档已写，测试可补。
+- **`Bare` 包裹的 SkipValue**：`UnknownPolicy::Skip` 本就未实现；若实现 Skip，需
+  处理非自定界 enum（建议：Bare payload variant 仅在显式配置下使用，Skip 拒绝）。
+- **可选 API 收敛**：是否把 `WriteVariantTag` 合并进 `WriteEnumHead`（少一个动作）；
+  是否提供 `Auto` 的常用「部分 pin」preset（如 wrap 固定、identity Auto）；
+  是否为 H 提供整体 preset（如 `MpFormatConfig::rmp_default()`）——均需按 AGENTS #1
+  确认后再动公开 API。
+- **跨语言 typed 消费补测**：C++/Go/C#/TS 对 `Map1`/`Bare`/H 的默认消费（本轮只
+  实测 rmp-serde，其余沿用 B2 语义结论）；可复用 `.tmp/interop-lab`。
+- **JSON enum 表示配置**：建议不做（保持 JSON `["V", payload]` 约定，避免与
+  `NameArray` 同构性丢失）；若要做需先拍板。
+
+### C. 质量与收口
+
+- **compile-fail 测试**：借用类型边界、enum `Auto` 编码报错、0/≥2 allocator 参数
+  等目前靠手工探针，建议引入 trybuild 写 ui 测试。
+- **基准**：1 字节窗口大对象、enum Auto 探测开销、`--no-run` 编译时间对比。
+- P2 残余：三层及以上嵌套容器、`HashMap`/`HashSet` no_std 等价物、enum payload
+  的数组/借用/owned 切片与 payload 位置 `Option<容器>`。
+- 收口检查命令：
+
+```bash
+cd /root/projects/me.noli/old-cantare/denco
+timeout 500 cargo test --workspace --offline          # 28 targets / 310 passed
+timeout 300 cargo clippy --workspace --all-targets --offline
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --offline
+timeout 200 cargo test -p json_denco --features serde-interop --test serde_interop_ --offline
+timeout 300 cargo test -p mp_denco --features serde-interop --offline
+rustfmt --check --edition 2024 <改动文件>
+cd .. && python3 format_use_imports.py --check denco
+```
+
+## 3. 注意事项
+
+- **MP enum 配置已换代**：用 `MpFormatConfig.enum_repr: MpEnumRepr`（三维），旧的
+  `MpVariantRepr`/`with_variant_repr`/`array_compat()`/`map_name_compat()` 是兼容
+  preset；`Auto` 只能用于解码（编码报 `MpEncodeKind::UnsupportedEnumAuto`）。
+- 默认 wire 不变：JSON enum `["V", null]`；MP 默认 `Tagged` `92 cd <u16> ...`；
+  `array_default()` 的 `OptionRepr` 已是 `Null`（不要再作为必需步骤）。
+- `abs_denco` 封闭公共枚举本轮新增 10 个变体 + `EnumWrap`（breaking，用户已确认
+  0.x 接受）；外部手写产品机需补 `match`。
+- 环境：`.tmp` 下临时产物（interop-lab、mp-compat-research、enum-orthogonal、
+  p3-plan）均被 `.gitignore` 忽略；跨语言环境
+  `cd .tmp/interop-lab && ./run-all.sh`（Go/Dotnet cache 需重定向到工作区）。
+- 旧交接提示词已归档于 `dev-notes/v0.2-archived/`（本文件在会话开始后也应移入）。
+
+## 4. 关键文档索引
+
+- enum 正交化（本次核心设计）：`2026-12-05-mp-enum-orthogonal.md`
+- MP 无 Tag 早期设计与拍板（部分结论已被上者取代）：`2026-12-05-mp-no-tag-compat.md`
+- 跨语言 JSON/MP 默认行为与配置映射：`2026-12-05-cross-language-json-msgpack-interop.md`
+- P3 allocator/借用契约与落地回填：`2026-12-01-v0.2-sans-io-and-allocator.md` §8
+- P2 容器/allocator 与 P3 入口拍板：`2026-12-05-p2-containers-and-allocator.md` §4
+- serde 条件互操作矩阵：`2026-12-05-serde-interop-conditional-tests.md`
+- 复合层 API：`2026-12-05-message-layer-public-api.md`
+- derive 用户入口：`2026-12-05-derive-user-entry.md`
+
+## 5. 本会话提交（新→旧，`87c7849..` 本文件提交前）
+
+- `4593c2e` F2：enum 正交化阶段 2（MpEnumRepr 三维配置 + Map1/Bare/Auto + rmp H）
+- `d9d46f1` F1：enum 正交化阶段 1（union 级原语 + derive/JSON/MP 适配）
+- `13c931b` 文档：B 设计回填 enum 正交化拍板
+- `e2cdea3` 文档：MP enum 表示正交化设计（用户拍板 A）
+- `8b6200f` 文档：下一会话交接提示词（P3-5 + MP NameMap + 质量收口）
+- `568fd5d` 文档：回填 P3 落地状态
+- `9cd7dc7` P3-3/P3-4：arena 借用输出
+- `a823430` P3-2：公开 `denco_decoder_in`
+- `8dda0ed` 修复：父 struct 内嵌 enum 容器 payload 解码收尾
+- `6ce5b1f` P3-1：生成物去 `A::default()`
+- `a07da32` P3-0：provider + arena helper
+- `ced802f` / `fa43642` / `18c13bb` / `d0e3cb2` / `771a159` / `d07baac`：
+  B 阶段实现与文档（opt-in `MpVariantRepr`、六语言实测、设计拍板）
+- `8c4fe9c` / `cd2e66f` / `e03ac00` / `96e4e70`：A 三缺陷修复与文档回填

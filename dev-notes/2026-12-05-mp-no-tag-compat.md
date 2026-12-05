@@ -222,7 +222,10 @@ variant 上特殊化，则同一 enum 内表示不统一，解析方需要靠 wi
    显式给出；未显式给出时仍是 FNV 值、仅适用于 denco 自身）。
 3. 新增公开 API（additive）：`MpVariantRepr` 枚举、`MpFormatConfig.variant` 字段、
    `with_variant_repr`、兼容 preset `array_compat()` / `map_name_compat()`；`new()`
-   保持原签名（内部默认 `Tagged`）。
+   保持原签名（内部默认 `Tagged`）。**2026-12-05 更新**：正交化阶段 2（`4593c2e`）
+   已把 `MpFormatConfig.variant` 合并为单一 `enum_repr: MpEnumRepr` 三维配置；
+   `MpVariantRepr`/`with_variant_repr`/`array_compat`/`map_name_compat` 保留为
+   兼容 preset（见 `2026-12-05-mp-enum-orthogonal.md`）。
 4. `NameMap`（rmp-serde 风格 `{"Variant": payload}`）在本文拍板时**本轮不做**；
    **2026-12-05 更新**：后续 spike 证明可通过 union 级原语 + 正交配置实现（含 H
    零配置双向），归属 `2026-12-05-mp-enum-orthogonal.md` 阶段 2。
@@ -243,6 +246,8 @@ variant 上特殊化，则同一 enum 内表示不统一，解析方需要靠 wi
 1. 配置层：`MpVariantRepr{Tagged, NameArray, IndexMin}` + `MpFormatConfig.variant`
    字段（`new()` 签名不变、默认 `Tagged`）+ `with_variant_repr` +
    `array_compat()` / `map_name_compat()`；`with_option_repr` 不再重置 variant；
+   **2026-12-05 后续**：已被 `MpEnumRepr` 三维配置取代（字段名 `enum_repr`），
+   上述类型/方法作为兼容 preset 保留（见 `2026-12-05-mp-enum-orthogonal.md`）；
 2. MP 产品机：编码 `WriteVariantTag` 三分支（定宽 tag / MP str / 最小整数）；
    解码 `NeedVariantTag` 三分支（`TagDec` / `StrDecoder`+`VariantName` /
    `LeafDecoder`+`VariantTag`），新增私有 `NameTarget` 区分字段名与 variant 名；
