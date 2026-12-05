@@ -2,10 +2,12 @@
 
 extern crate alloc;
 
-#[cfg(test)]
+// 测试与 `std` 类 feature（如 `driver-std`）需要标准库在作用域内可用。
+#[cfg(any(feature = "std", test))]
 extern crate std;
 
 pub mod de;
+pub mod driver;
 pub mod en;
 pub mod message;
 
