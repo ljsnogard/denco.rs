@@ -1306,6 +1306,21 @@ fn feed_impl_<P: TrMessageDecoder>(
                 });
                 emit_(parser_, state_, TokenEvent::SeqBegin { count: None }, read)?;
             }
+            DecodeAction::NeedMapBeginOrNull => {
+                // 容器型 Option<map>：先探测 JSON `null`（跨 feed 匹配）。
+                if take_seq_comma_(state_, rx, &mut read)? {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                if skip_ws_(rx, &mut read) {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                if rx[read] == b'n' {
+                    start_container_null_(state_);
+                    continue;
+                }
+                state_.action_ = Some(DecodeAction::NeedMapBegin);
+                continue;
+            }
             DecodeAction::NeedMapBegin => {
                 // 自由 map：JSON 对象 `{`。父帧是序列（union payload）时先消费逗号。
                 if take_seq_comma_(state_, rx, &mut read)? {

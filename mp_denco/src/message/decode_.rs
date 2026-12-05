@@ -1143,6 +1143,22 @@ fn feed_impl_<P: TrMessageDecoder>(
                     }
                 }
             }
+            DecodeAction::NeedMapBeginOrNull => {
+                // 容器型 Option<map>：先探测显式 null（MP nil 0xc0）。
+                let Some(&tag) = rx.get(read) else {
+                    return Ok(progress_(state_, read, 1usize));
+                };
+                if tag == 0xc0u8 {
+                    read += 1usize;
+                    if parent_is_seq_(state_) {
+                        consume_element_(state_);
+                    }
+                    emit_(parser_, state_, TokenEvent::Null, read)?;
+                    continue;
+                }
+                state_.action_ = Some(DecodeAction::NeedMapBegin);
+                continue;
+            }
             DecodeAction::NeedMapBegin => {
                 // 自由 map 永远是普通 MP map 头（fixmap/map16/map32），与
                 // `MpStructLayout` 无关。

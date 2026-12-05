@@ -15,9 +15,11 @@
 //!
 //! - leaf `Option<T>`：发 [`TokenEvent::Value`] 且 `value = ValueRef::Null`，
 //!   `kind` 仍携带 `T` 的类型信息；
-//! - 容器型 `Option<struct>` / `Option<seq>`：发 [`TokenEvent::Null`]（无 kind）。
-//!   token 层在 [`DecodeAction::NeedStructBeginOrNull`] /
-//!   [`DecodeAction::NeedSeqBeginOrNull`] 下探测到格式显式 null 时发出，否则按
+//! - 容器型 `Option<struct>` / `Option<seq>` / `Option<map>`：发
+//!   [`TokenEvent::Null`]（无 kind）。token 层在
+//!   [`DecodeAction::NeedStructBeginOrNull`] /
+//!   [`DecodeAction::NeedSeqBeginOrNull`] /
+//!   [`DecodeAction::NeedMapBeginOrNull`] 下探测到格式显式 null 时发出，否则按
 //!   普通 begin 动作继续；
 //! - 序列元素位置的容器 null（`Vec<Option<Inner>>`）：由
 //!   [`DecodeAction::NeedElemOrEnd`] 的 `allow_null` + [`ElemKind`] 决定，也发

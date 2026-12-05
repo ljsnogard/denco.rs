@@ -5460,3 +5460,161 @@ fn async_map_matches_sync_() {
     let decoded = parser.finish().expect("异步 map 协议应完成");
     assert_eq!(decoded, entries);
 }
+
+// == 容器型 Option<map>（NeedMapBeginOrNull） ================================
+
+/// `Option<Map<String, u64>>` 的解码结果（避免重复书写嵌套泛型）。
+type OptStringMap = Option<Vec<(AbsString<Global>, u64)>>;
+
+/// 把「自由 JSON 对象或显式 `null`」解码为 `Option<Map<String, u64>>` 的
+/// 手写 parser。
+///
+/// `start()` 直接返回 `DecodeAction::NeedMapBeginOrNull`：`null` 走
+/// `TokenEvent::Null`（`None`），对象头回退 `NeedMapBegin` 后按
+/// `NeedEntryOrEnd` / `NeedValue` 交替推进（`Some`）。
+#[derive(Debug)]
+struct OptionMapParser {
+    state_: OptionMapPhase,
+    count_: Option<usize>,
+    key_: Option<AbsString<Global>>,
+    entries_: Vec<(AbsString<Global>, u64)>,
+    output_: Option<OptStringMap>,
+}
+
+/// `OptionMapParser` 的阶段。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OptionMapPhase {
+    Start,
+    Entries,
+    Done,
+}
+
+impl OptionMapParser {
+    fn new_() -> Self {
+        OptionMapParser {
+            state_: OptionMapPhase::Start,
+            count_: None,
+            key_: None,
+            entries_: Vec::new(),
+            output_: None,
+        }
+    }
+}
+
+impl TrMessageDecoder for OptionMapParser {
+    type Output = OptStringMap;
+
+    const TAG_WIDTH: TagWidth = JSON_TAG_WIDTH;
+
+    fn start(&self) -> DecodeAction {
+        DecodeAction::NeedMapBeginOrNull
+    }
+
+    fn on_event(&mut self, event: TokenEvent<'_>) -> Result<DecodeAction, TrMessageError> {
+        match (self.state_, event) {
+            (OptionMapPhase::Start, TokenEvent::Null) => {
+                self.output_ = Some(None);
+                self.state_ = OptionMapPhase::Done;
+                Ok(DecodeAction::Done)
+            }
+            (OptionMapPhase::Start, TokenEvent::MapBegin { count }) => {
+                self.count_ = count;
+                self.state_ = OptionMapPhase::Entries;
+                Ok(DecodeAction::NeedEntryOrEnd {
+                    key: TokenKind::String,
+                })
+            }
+            (
+                OptionMapPhase::Entries,
+                TokenEvent::Value {
+                    kind: TokenKind::String,
+                    value: ValueRef::String(text),
+                },
+            ) => {
+                self.key_ = Some(AbsString::from(text));
+                Ok(DecodeAction::NeedValue {
+                    kind: TokenKind::U64,
+                })
+            }
+            (
+                OptionMapPhase::Entries,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(value),
+                },
+            ) => {
+                let key = self.key_.take().ok_or(TrMessageError::UnexpectedToken)?;
+                self.entries_.push((key, value));
+                Ok(DecodeAction::NeedEntryOrEnd {
+                    key: TokenKind::String,
+                })
+            }
+            (OptionMapPhase::Entries, TokenEvent::MapEnd) => {
+                if let Some(count) = self.count_
+                    && count != self.entries_.len()
+                {
+                    return Err(TrMessageError::CountMismatch);
+                }
+                self.output_ = Some(Some(core::mem::take(&mut self.entries_)));
+                self.state_ = OptionMapPhase::Done;
+                Ok(DecodeAction::Done)
+            }
+            _ => Err(TrMessageError::UnexpectedToken),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn finish(mut self) -> Result<Self::Output, Self> {
+        match self.output_.take() {
+            Some(output) => Ok(output),
+            None => Err(self),
+        }
+    }
+}
+
+/// 对单组「期望值 + JSON 文本」做 1 字节 sync 与真实 async 解码断言。
+fn assert_option_map_case_(wire: &[u8], expected: OptStringMap, config: &JsonFormatConfig) {
+    let decoded = decode_sync_generic_(OptionMapParser::new_(), wire, config)
+        .expect("NeedMapBeginOrNull 同步解码不应失败");
+    assert_eq!(decoded, expected);
+    let async_decoded = decode_async_generic_output_(OptionMapParser::new_(), wire, config)
+        .expect("NeedMapBeginOrNull 异步解码不应失败");
+    assert_eq!(async_decoded, expected);
+}
+
+/// 验证 `NeedMapBeginOrNull` 的 `null` / 对象双路径（JSON 产品机）。
+/// Verify both the `null` and object paths of `NeedMapBeginOrNull` (JSON
+/// machine).
+///
+/// - 目标 / Goal：`start()` 返回 `NeedMapBeginOrNull` 时，`null` 由
+///   `start_container_null_` 跨 feed 匹配并发出 `TokenEvent::Null`（解出
+///   `None`）；对象头回退 `NeedMapBegin` 并发 `MapBegin`/entry/`MapEnd`
+///   （解出 `Some`）。
+///   / With `start()` returning `NeedMapBeginOrNull`, `null` is matched across
+///   feeds by `start_container_null_` and emitted as `TokenEvent::Null`
+///   (yielding `None`), while an object header falls back to `NeedMapBegin` and
+///   emits `MapBegin`/entry/`MapEnd` (yielding `Some`).
+/// - 手段 / Method：手写最小 parser `OptionMapParser`，用 1 字节 sync 窗口
+///   （`null` 的 4 个字节必然跨 4 次 feed）与真实 async 驱动分别解码
+///   `"null"`、`"{}"`、`{"a":1}`。
+///   / Hand-written minimal `OptionMapParser`; `"null"`, `"{}"` and `{"a":1}`
+///   are decoded through a one-byte sync window (the four bytes of `null`
+///   necessarily cross four feeds) and through real async.
+/// - 判定 / Criteria：三组分别解出 `None`、`Some(vec![])`、
+///   `Some(vec![("a", 1)])`，且 sync 与 async 结果一致、`finish()` 成功。
+///   / They decode to `None`, `Some(vec![])` and `Some(vec![("a", 1)])`
+///   respectively; sync and async agree and `finish()` succeeds.
+#[test]
+fn option_map_begin_or_null_decode_() {
+    let config = compact_config_();
+    // `null`：4 个字节跨 4 次 feed 匹配，完成后发 `TokenEvent::Null`。
+    assert_option_map_case_(b"null", None, &config);
+    // 空对象：回退 `NeedMapBegin`，`MapBegin` 后立即合成 `MapEnd`。
+    assert_option_map_case_(b"{}", Some(Vec::new()), &config);
+    // 1 个 entry：JSON key `"a"` 保持字符串，value 为 1。
+    assert_option_map_case_(
+        br#"{"a":1}"#,
+        Some(vec![(AbsString::from("a"), 1u64)]),
+        &config,
+    );
+}

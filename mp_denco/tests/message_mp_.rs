@@ -5924,3 +5924,154 @@ fn error_map_key_invalid_tag_() {
         other => panic!("应报 Token(InvalidTag)，实际：{other:?}"),
     }
 }
+
+// == 容器型 Option<map>（NeedMapBeginOrNull） ================================
+
+/// 把「自由 map 或显式 null」解码为 `Option<Map<u64, u64>>` 的手写 parser。
+///
+/// `start()` 直接返回 `DecodeAction::NeedMapBeginOrNull`：nil 走
+/// `TokenEvent::Null`（`None`），map 头回退 `NeedMapBegin` 后按
+/// `NeedEntryOrEnd` / `NeedValue` 交替推进（`Some`）。
+#[derive(Debug)]
+struct OptionMapParser {
+    state_: OptionMapPhase,
+    count_: usize,
+    key_: Option<u64>,
+    entries_: Vec<(u64, u64)>,
+    output_: Option<Option<Vec<(u64, u64)>>>,
+}
+
+/// `OptionMapParser` 的阶段。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OptionMapPhase {
+    Start,
+    Entries,
+    Done,
+}
+
+impl OptionMapParser {
+    fn new_() -> Self {
+        OptionMapParser {
+            state_: OptionMapPhase::Start,
+            count_: 0usize,
+            key_: None,
+            entries_: Vec::new(),
+            output_: None,
+        }
+    }
+}
+
+impl TrMessageDecoder for OptionMapParser {
+    type Output = Option<Vec<(u64, u64)>>;
+
+    const TAG_WIDTH: TagWidth = TagWidth::U16;
+
+    fn start(&self) -> DecodeAction {
+        DecodeAction::NeedMapBeginOrNull
+    }
+
+    fn on_event(&mut self, event: TokenEvent<'_>) -> Result<DecodeAction, TrMessageError> {
+        match (self.state_, event) {
+            (OptionMapPhase::Start, TokenEvent::Null) => {
+                self.output_ = Some(None);
+                self.state_ = OptionMapPhase::Done;
+                Ok(DecodeAction::Done)
+            }
+            (OptionMapPhase::Start, TokenEvent::MapBegin { count }) => {
+                self.count_ = count.ok_or(TrMessageError::UnexpectedToken)?;
+                self.state_ = OptionMapPhase::Entries;
+                Ok(DecodeAction::NeedEntryOrEnd {
+                    key: TokenKind::U64,
+                })
+            }
+            (
+                OptionMapPhase::Entries,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(value),
+                },
+            ) => match self.key_.take() {
+                None => {
+                    self.key_ = Some(value);
+                    Ok(DecodeAction::NeedValue {
+                        kind: TokenKind::U64,
+                    })
+                }
+                Some(key) => {
+                    self.entries_.push((key, value));
+                    Ok(DecodeAction::NeedEntryOrEnd {
+                        key: TokenKind::U64,
+                    })
+                }
+            },
+            (OptionMapPhase::Entries, TokenEvent::MapEnd) => {
+                if self.count_ != self.entries_.len() {
+                    return Err(TrMessageError::CountMismatch);
+                }
+                self.output_ = Some(Some(core::mem::take(&mut self.entries_)));
+                self.state_ = OptionMapPhase::Done;
+                Ok(DecodeAction::Done)
+            }
+            _ => Err(TrMessageError::UnexpectedToken),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn finish(mut self) -> Result<Self::Output, Self> {
+        match self.output_.take() {
+            Some(output) => Ok(output),
+            None => Err(self),
+        }
+    }
+}
+
+/// 对单组「期望值 + wire」做 1 字节 sync 与真实 async 解码断言。
+fn assert_option_map_case_(
+    wire: &[u8],
+    expected: Option<Vec<(u64, u64)>>,
+    config: &MpFormatConfig,
+) {
+    let decoded = decode_sync_generic_(OptionMapParser::new_(), wire, config)
+        .expect("NeedMapBeginOrNull 同步解码不应失败");
+    assert_eq!(decoded, expected);
+    let async_decoded = decode_async_generic_output_(OptionMapParser::new_(), wire, config)
+        .expect("NeedMapBeginOrNull 异步解码不应失败");
+    assert_eq!(async_decoded, expected);
+}
+
+/// 验证 `NeedMapBeginOrNull` 的 nil / map 双路径（MP 产品机）。
+/// Verify both the nil and map paths of `NeedMapBeginOrNull` (MP machine).
+///
+/// - 目标 / Goal：`start()` 返回 `NeedMapBeginOrNull` 时，nil（`0xc0`）被消费并
+///   以 `TokenEvent::Null` 送达 parser（解出 `None`）；普通 map 头回退
+///   `NeedMapBegin` 并发 `MapBegin`/entry/`MapEnd`（解出 `Some`）。
+///   / With `start()` returning `NeedMapBeginOrNull`, nil (`0xc0`) is consumed
+///   and delivered as `TokenEvent::Null` (yielding `None`), while a plain map
+///   header falls back to `NeedMapBegin` and emits `MapBegin`/entry/`MapEnd`
+///   (yielding `Some`).
+/// - 手段 / Method：手写最小 parser `OptionMapParser`，用 1 字节 sync 窗口与
+///   真实 async 驱动分别解码三组字节：`[0xc0]`（nil）、`[0x80]`（空 fixmap）、
+///   `[0x81, 0x01, 0xcc, 0xc8]`（fixmap(1)，entry 1 → 200）。
+///   / Hand-written minimal `OptionMapParser`; three byte inputs are decoded
+///   through a one-byte sync window and through real async: `[0xc0]` (nil),
+///   `[0x80]` (empty fixmap) and `[0x81, 0x01, 0xcc, 0xc8]` (fixmap(1), entry
+///   1 → 200).
+/// - 判定 / Criteria：三组分别解出 `None`、`Some(vec![])`、
+///   `Some(vec![(1, 200)])`，且 sync 与 async 结果一致、`finish()` 成功。
+///   / They decode to `None`, `Some(vec![])` and `Some(vec![(1, 200)])`
+///   respectively; sync and async agree and `finish()` succeeds.
+#[test]
+fn option_map_begin_or_null_decode_() {
+    let config = map_tag_config_();
+    // nil：`NeedMapBeginOrNull` 探测到 `0xc0`，消费后发 `TokenEvent::Null`。
+    assert_option_map_case_(&[0xc0u8], None, &config);
+    // 空 map：回退 `NeedMapBegin`，`MapBegin` 后立即由 `NeedEntryOrEnd` 合成
+    // `MapEnd`。
+    assert_option_map_case_(&[0x80u8], Some(Vec::new()), &config);
+    // 1 个 entry：key 1 → value 200（uint8）。
+    assert_option_map_case_(
+        &[0x81u8, 0x01u8, 0xccu8, 0xc8u8],
+        Some(vec![(1u64, 200u64)]),
+        &config,
+    );
+}

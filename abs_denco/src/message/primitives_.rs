@@ -231,13 +231,14 @@ pub enum TokenEvent<'k> {
         value: ValueRef<'k>,
     },
     /// 容器位置的显式 null（容器型 `Option`，如 `Option<Inner>` /
-    /// `Option<Vec<T>>`）。
+    /// `Option<Vec<T>>` / `Option<Map<K, V>>`）。
     ///
     /// 与 [`TokenEvent::Value`] 携带 `ValueRef::Null` 的区别：leaf 的
     /// `Option<T>` 仍发 `Value { kind, value: Null }`（`kind` 是 `T` 的类型
     /// 信息）；本事件**没有 kind**，仅表示「此容器位置是显式 null」。token 层
     /// 在 [`DecodeAction::NeedStructBeginOrNull`] /
-    /// [`DecodeAction::NeedSeqBeginOrNull`] 下探测到 null 时发出。
+    /// [`DecodeAction::NeedSeqBeginOrNull`] /
+    /// [`DecodeAction::NeedMapBeginOrNull`] 下探测到 null 时发出。
     Null,
 }
 
@@ -336,6 +337,13 @@ pub enum DecodeAction {
     /// [`TokenEvent::MapBegin`]；空 map 的 `MapEnd` 由随后的
     /// [`DecodeAction::NeedEntryOrEnd`] 立即合成。
     NeedMapBegin,
+    /// 读一个自由 map 头，**或**该位置是显式 null（容器型 `Option<map>`）。
+    ///
+    /// token 层先探测下一个 token 是否为格式的显式 null（MP nil `0xc0`、
+    /// JSON `null`）：是则消费并发出 [`TokenEvent::Null`]；否则按
+    /// [`DecodeAction::NeedMapBegin`] 继续读自由 map 头。与
+    /// [`DecodeAction::NeedEntryOrEnd`] 同属「命名析取」，不引入动作集合。
+    NeedMapBeginOrNull,
     /// 自由 map 的 entry 位置：下一个 token 可能是 map 结束，也可能是下一个
     /// entry 的 key。
     ///
