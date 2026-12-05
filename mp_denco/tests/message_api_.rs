@@ -571,6 +571,9 @@ fn ack_for_(action: &EncodeAction<'_>) -> EncodeAck {
         EncodeAction::WriteEntryEnd => EncodeAck::EntryEnd,
         EncodeAction::WriteEntry { .. } => EncodeAck::Entry,
         EncodeAction::WriteVariantTag { .. } => EncodeAck::VariantTag,
+        // enum 级动作（阶段 1 新增原语）：手写协议机也须补齐 ack 映射。
+        EncodeAction::WriteEnumHead { .. } => EncodeAck::EnumHead,
+        EncodeAction::WriteEnumEnd => EncodeAck::EnumEnd,
         EncodeAction::WriteFieldBegin { .. } => EncodeAck::FieldBegin,
         EncodeAction::WriteFieldEnd => EncodeAck::FieldEnd,
         EncodeAction::WriteField { .. } => EncodeAck::Field,

@@ -514,6 +514,38 @@ fn make_writer_<'v>(
                 EncodeAck::SeqEnd,
             ))
         }
+        // enum 头/尾在 JSON 上与 seq 头/尾完全同形（JSON wire 保持
+        // `["Variant", payload]`），只是 ack 不同。
+        EncodeAction::WriteEnumHead { .. } => {
+            let comma = leading_comma_(state_);
+            bump_parent_seq_(state_);
+            state_.stack_.push(EncodeFrame::Seq { entries_: 0usize });
+            Some((
+                ChainWriter::new_([
+                    comma_part_(comma),
+                    Some(Part::Bytes(ByteWriter::new_(b'['))),
+                    None,
+                    None,
+                    None,
+                    None,
+                ]),
+                EncodeAck::EnumHead,
+            ))
+        }
+        EncodeAction::WriteEnumEnd => {
+            state_.stack_.pop();
+            Some((
+                ChainWriter::new_([
+                    Some(Part::Bytes(ByteWriter::new_(b']'))),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ]),
+                EncodeAck::EnumEnd,
+            ))
+        }
         EncodeAction::WriteMapBegin { .. } => {
             let comma = leading_comma_(state_);
             bump_parent_seq_(state_);

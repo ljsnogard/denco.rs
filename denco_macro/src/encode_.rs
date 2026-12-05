@@ -2626,6 +2626,7 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         (0usize..map_children.len()).map(|_| None).collect();
 
     let mut variant_index_arms: Vec<TokenStream2> = Vec::new();
+    let mut variant_head_arms: Vec<TokenStream2> = Vec::new();
     let mut variant_tag_arms: Vec<TokenStream2> = Vec::new();
     let mut payload_arms: Vec<TokenStream2> = Vec::new();
     let mut payload_seq_arms: Vec<TokenStream2> = Vec::new();
@@ -2664,6 +2665,12 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         });
         let variant_tag = variant.tag;
         let variant_name = variant.name.as_str();
+        let has_payload = !matches!(&variant.shape, VariantShape::Unit);
+        variant_head_arms.push(quote! {
+            #variant_index => ::abs_denco::message::EncodeAction::WriteEnumHead {
+                has_payload: #has_payload,
+            },
+        });
         variant_tag_arms.push(quote! {
             #variant_index => {
                 self.state_ = #state_ident::Payload(#variant_index);
@@ -3661,7 +3668,10 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     match self.state_ {
                         #state_ident::Start => {
                             self.state_ = #state_ident::VariantTag(self.variant_);
-                            return EncodeAction::WriteSeqBegin { count: 2usize };
+                            return match self.variant_ {
+                                #(#variant_head_arms)*
+                                _ => EncodeAction::Done,
+                            };
                         }
                         #state_ident::VariantTag(__variant) => match __variant {
                             #(#variant_tag_arms)*
@@ -3750,7 +3760,7 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         }
                         #state_ident::UnionEnd => {
                             self.state_ = #state_ident::Done;
-                            return EncodeAction::WriteSeqEnd;
+                            return EncodeAction::WriteEnumEnd;
                         }
                         #state_ident::Done => return EncodeAction::Done,
                     }

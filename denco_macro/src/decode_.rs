@@ -2703,17 +2703,7 @@ fn build_field_dispatch_arms_(
                                     match self.#child_slot.as_ref() {
                                         ::core::option::Option::Some(__child) => {
                                             ::core::result::Result::Ok(
-                                                match __child.start() {
-                                                    DecodeAction::NeedStructBegin { key_width } => {
-                                                        DecodeAction::NeedStructBeginOrNull {
-                                                            key_width,
-                                                        }
-                                                    }
-                                                    DecodeAction::NeedSeqBegin => {
-                                                        DecodeAction::NeedSeqBeginOrNull
-                                                    }
-                                                    __other => __other,
-                                                },
+                                                __child.start().or_null(),
                                             )
                                         }
                                         ::core::option::Option::None => {
@@ -3944,7 +3934,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         }
                         self.output_ = ::core::option::Option::Some(#ident::#variant_ident);
                         self.state_ = #state_ident::UnionEnd;
-                        ::core::result::Result::Ok(DecodeAction::NeedSeqEnd)
+                        ::core::result::Result::Ok(DecodeAction::NeedEnumEnd)
                     }
                 });
             }
@@ -4001,7 +3991,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                     ),
                                 );
                                 self.state_ = #state_ident::UnionEnd;
-                                ::core::result::Result::Ok(DecodeAction::NeedSeqEnd)
+                                ::core::result::Result::Ok(DecodeAction::NeedEnumEnd)
                             }
                         });
                     }
@@ -4073,7 +4063,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                     ),
                                 );
                                 self.state_ = #state_ident::UnionEnd;
-                                ::core::result::Result::Ok(DecodeAction::NeedSeqEnd)
+                                ::core::result::Result::Ok(DecodeAction::NeedEnumEnd)
                             }
                         });
                     }
@@ -4100,7 +4090,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 #ident::#variant_ident(__value),
                             );
                             self.state_ = #state_ident::UnionEnd;
-                            return ::core::result::Result::Ok(DecodeAction::NeedSeqEnd);
+                            return ::core::result::Result::Ok(DecodeAction::NeedEnumEnd);
                         });
                     }
                     WireShape::MapLeaf { .. } | WireShape::MapUser { .. } => {
@@ -4126,7 +4116,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 #ident::#variant_ident(__value),
                             );
                             self.state_ = #state_ident::UnionEnd;
-                            return ::core::result::Result::Ok(DecodeAction::NeedSeqEnd);
+                            return ::core::result::Result::Ok(DecodeAction::NeedEnumEnd);
                         });
                     }
                     WireShape::WrappedLeaf { container, kind } => {
@@ -4166,7 +4156,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                     #ident::#variant_ident(__value),
                                 );
                                 self.state_ = #state_ident::UnionEnd;
-                                ::core::result::Result::Ok(DecodeAction::NeedSeqEnd)
+                                ::core::result::Result::Ok(DecodeAction::NeedEnumEnd)
                             }
                         });
                     }
@@ -4239,7 +4229,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                         #ident::#variant_ident(#wrap_output),
                                     );
                                     self.state_ = #state_ident::UnionEnd;
-                                    ::core::result::Result::Ok(DecodeAction::NeedSeqEnd)
+                                    ::core::result::Result::Ok(DecodeAction::NeedEnumEnd)
                                 } else {
                                     ::core::result::Result::Ok(__action)
                                 }
@@ -4849,17 +4839,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                         match self.#child_slot.as_ref() {
                                             ::core::option::Option::Some(__child) => {
                                                 ::core::result::Result::Ok(
-                                                    match __child.start() {
-                                                        DecodeAction::NeedStructBegin { key_width } => {
-                                                            DecodeAction::NeedStructBeginOrNull {
-                                                                key_width,
-                                                            }
-                                                        }
-                                                        DecodeAction::NeedSeqBegin => {
-                                                            DecodeAction::NeedSeqBeginOrNull
-                                                        }
-                                                        __other => __other,
-                                                    },
+                                                    __child.start().or_null(),
                                                 )
                                             }
                                             ::core::option::Option::None => {
@@ -5075,7 +5055,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             },
                         );
                         self.state_ = #state_ident::UnionEnd;
-                        ::core::result::Result::Ok(DecodeAction::NeedSeqEnd)
+                        ::core::result::Result::Ok(DecodeAction::NeedEnumEnd)
                     }
                 });
             }
@@ -5231,7 +5211,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
             const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
 
             fn start(&self) -> ::abs_denco::message::DecodeAction {
-                ::abs_denco::message::DecodeAction::NeedSeqBegin
+                ::abs_denco::message::DecodeAction::NeedEnumHead
             }
 
             fn on_event(
@@ -5246,12 +5226,9 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     TrMessageError, UnknownPolicy,
                 };
                 match (self.state_, __event) {
-                    (#state_ident::Start, TokenEvent::SeqBegin { count }) => {
-                        if let ::core::option::Option::Some(__count) = count
-                            && __count != 2usize
-                        {
-                            return ::core::result::Result::Err(TrMessageError::CountMismatch);
-                        }
+                    (#state_ident::Start, TokenEvent::EnumBegin { .. }) => {
+                        // enum 外层包裹形状由 token 层按配置/探测吸收；parser 只
+                        // 关心「这里是一个 enum」，随后请求 variant 标识。
                         self.state_ = #state_ident::Variant;
                         ::core::result::Result::Ok(DecodeAction::NeedVariantTag {
                             tag_width: #tag_width,
@@ -5399,10 +5376,10 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
                     },
                     (#state_ident::TupleEnd(_), TokenEvent::SeqEnd) => {
-                        // payload tuple 的 `SeqEnd` 已消费；接下来请求 union 的
-                        // `SeqEnd`（由 `UnionEnd` 臂处理并结束本子机）。
+                        // payload tuple 的 `SeqEnd` 已消费；接下来请求 enum 的
+                        // `EnumEnd`（由 `UnionEnd` 臂处理并结束本子机）。
                         self.state_ = #state_ident::UnionEnd;
-                        ::core::result::Result::Ok(DecodeAction::NeedSeqEnd)
+                        ::core::result::Result::Ok(DecodeAction::NeedEnumEnd)
                     }
                     (#state_ident::StructBegin(__variant), TokenEvent::StructBegin { .. }) => {
                         match __variant {
@@ -5483,7 +5460,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         #(#child_struct_opt_arms)*
                         _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
                     },
-                    (#state_ident::UnionEnd, TokenEvent::SeqEnd) => {
+                    (#state_ident::UnionEnd, TokenEvent::EnumEnd) => {
                         self.state_ = #state_ident::Done;
                         ::core::result::Result::Ok(DecodeAction::Done)
                     }
@@ -5615,14 +5592,10 @@ fn build_enum_payload_vec_need_elem_(
         let Some(__child) = self.#child_slot.as_ref() else {
             return ::core::result::Result::Err(TrMessageError::UnexpectedToken);
         };
-        let __elem = match __child.start() {
-            DecodeAction::NeedStructBegin { key_width } => {
-                ::abs_denco::message::ElemKind::Struct { key_width }
-            }
-            DecodeAction::NeedSeqBegin => ::abs_denco::message::ElemKind::Seq,
-            _ => {
-                return ::core::result::Result::Err(TrMessageError::UnexpectedToken);
-            }
+        let Some(__elem) = __child.start().elem_kind() else {
+            return ::core::result::Result::Err(
+                ::abs_denco::message::TrMessageError::UnexpectedToken,
+            );
         };
         self.state_ = #state_ident::PayloadSeqNext(#ordinal);
         return ::core::result::Result::Ok(DecodeAction::NeedElemOrEnd {
@@ -6305,18 +6278,10 @@ fn build_vec_elem_helper_(_child: &StructVecChildDec, _state_ident: &Ident) -> T
                     ::abs_denco::message::TrMessageError::UnexpectedToken,
                 );
             };
-            let __elem = match __child.start() {
-                ::abs_denco::message::DecodeAction::NeedStructBegin { key_width } => {
-                    ::abs_denco::message::ElemKind::Struct { key_width }
-                }
-                ::abs_denco::message::DecodeAction::NeedSeqBegin => {
-                    ::abs_denco::message::ElemKind::Seq
-                }
-                _ => {
-                    return ::core::result::Result::Err(
-                        ::abs_denco::message::TrMessageError::UnexpectedToken,
-                    );
-                }
+            let Some(__elem) = __child.start().elem_kind() else {
+                return ::core::result::Result::Err(
+                    ::abs_denco::message::TrMessageError::UnexpectedToken,
+                );
             };
             ::core::result::Result::Ok(
                 ::abs_denco::message::DecodeAction::NeedElemOrEnd {
@@ -7174,16 +7139,10 @@ fn build_owned_user_begin_arms_(
                                 TrMessageError::UnexpectedToken,
                             );
                         };
-                        let __elem = match __child.start() {
-                            DecodeAction::NeedStructBegin { key_width } => {
-                                ::abs_denco::message::ElemKind::Struct { key_width }
-                            }
-                            DecodeAction::NeedSeqBegin => ::abs_denco::message::ElemKind::Seq,
-                            _ => {
-                                return ::core::result::Result::Err(
-                                    TrMessageError::UnexpectedToken,
-                                );
-                            }
+                        let Some(__elem) = __child.start().elem_kind() else {
+                            return ::core::result::Result::Err(
+                                ::abs_denco::message::TrMessageError::UnexpectedToken,
+                            );
                         };
                         self.state_ = #state_ident::SeqUserAwaitNext(#field_index);
                         ::core::result::Result::Ok(
@@ -7248,18 +7207,10 @@ fn build_owned_user_event_arms_(
                                     TrMessageError::UnexpectedToken,
                                 );
                             };
-                            let __elem = match __child.start() {
-                                DecodeAction::NeedStructBegin { key_width } => {
-                                    ::abs_denco::message::ElemKind::Struct { key_width }
-                                }
-                                DecodeAction::NeedSeqBegin => {
-                                    ::abs_denco::message::ElemKind::Seq
-                                }
-                                _ => {
-                                    return ::core::result::Result::Err(
-                                        TrMessageError::UnexpectedToken,
-                                    );
-                                }
+                            let Some(__elem) = __child.start().elem_kind() else {
+                                return ::core::result::Result::Err(
+                                    ::abs_denco::message::TrMessageError::UnexpectedToken,
+                                );
                             };
                             self.state_ =
                                 #state_ident::SeqUserAwaitNext(#field_index);
@@ -8144,18 +8095,10 @@ fn build_nested_elem_helper_(
                     ::abs_denco::message::TrMessageError::UnexpectedToken,
                 );
             };
-            let __elem = match __child.start() {
-                ::abs_denco::message::DecodeAction::NeedStructBegin { key_width } => {
-                    ::abs_denco::message::ElemKind::Struct { key_width }
-                }
-                ::abs_denco::message::DecodeAction::NeedSeqBegin => {
-                    ::abs_denco::message::ElemKind::Seq
-                }
-                _ => {
-                    return ::core::result::Result::Err(
-                        ::abs_denco::message::TrMessageError::UnexpectedToken,
-                    );
-                }
+            let Some(__elem) = __child.start().elem_kind() else {
+                return ::core::result::Result::Err(
+                    ::abs_denco::message::TrMessageError::UnexpectedToken,
+                );
             };
             ::core::result::Result::Ok(
                 ::abs_denco::message::DecodeAction::NeedElemOrEnd {
@@ -8306,18 +8249,10 @@ fn build_nested_outer_arms_(
                                 ::abs_denco::message::TrMessageError::UnexpectedToken,
                             );
                         };
-                        let __elem = match __child.start() {
-                            ::abs_denco::message::DecodeAction::NeedStructBegin {
-                                key_width,
-                            } => ::abs_denco::message::ElemKind::Struct { key_width },
-                            ::abs_denco::message::DecodeAction::NeedSeqBegin => {
-                                ::abs_denco::message::ElemKind::Seq
-                            }
-                            _ => {
-                                return ::core::result::Result::Err(
-                                    ::abs_denco::message::TrMessageError::UnexpectedToken,
-                                );
-                            }
+                        let Some(__elem) = __child.start().elem_kind() else {
+                            return ::core::result::Result::Err(
+                                ::abs_denco::message::TrMessageError::UnexpectedToken,
+                            );
                         };
                         self.#active_slot = false;
                         self.state_ = #state_ident::NestedInnerUser(#field_index);
@@ -8620,18 +8555,10 @@ fn build_map_nested_begin_arms_(
                                 ::abs_denco::message::TrMessageError::UnexpectedToken,
                             );
                         };
-                        let __elem = match __child.start() {
-                            ::abs_denco::message::DecodeAction::NeedStructBegin {
-                                key_width,
-                            } => ::abs_denco::message::ElemKind::Struct { key_width },
-                            ::abs_denco::message::DecodeAction::NeedSeqBegin => {
-                                ::abs_denco::message::ElemKind::Seq
-                            }
-                            _ => {
-                                return ::core::result::Result::Err(
-                                    ::abs_denco::message::TrMessageError::UnexpectedToken,
-                                );
-                            }
+                        let Some(__elem) = __child.start().elem_kind() else {
+                            return ::core::result::Result::Err(
+                                ::abs_denco::message::TrMessageError::UnexpectedToken,
+                            );
                         };
                         self.#active_slot = false;
                         self.state_ = #state_ident::MapNestedUser(#field_index);

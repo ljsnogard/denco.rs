@@ -29,7 +29,7 @@ use alloc::{alloc::Global, vec::Vec};
 use abs_denco::{
     de::{DecodeMachineStatus, TrDecodeError, TrDecodeMachine, TrDecoder},
     message::{
-        DecodeAction, ElemKind, FieldKey, OptionRepr, TagWidth, TokenEvent, TokenKind,
+        DecodeAction, ElemKind, EnumWrap, FieldKey, OptionRepr, TagWidth, TokenEvent, TokenKind,
         TrMessageDecoder, TrMessageError, ValueRef,
     },
 };
@@ -232,6 +232,16 @@ enum ContainerFrame {
         count_: usize,
         entries_: usize,
         pending_: bool,
+    },
+    /// enum union 帧：吸收 variant 标识与 payload 的元素计数，`NeedEnumEnd`
+    /// 时按 `count_` 结账。
+    ///
+    /// 阶段 1 的 MP enum 恒为 `array2`（`[variant, payload]`），因此 `count_`
+    /// 恒为 2；帧字段与 `Seq` 同形是为了让标识/payload 的既有事件路径复用
+    /// `consume_element_`，无需为 enum 单独实现计数。
+    Enum {
+        count_: usize,
+        entries_: usize,
     },
 }
 
@@ -689,13 +699,22 @@ fn progress_(state_: &mut MpDecodeState, read: usize, needed: usize) -> DecodeMa
     DecodeMachineStatus::Progress { read, needed }
 }
 
+/// 当前位置的父容器是否按「元素」计数（序列或 enum union）。
+///
+/// enum 包裹内读 identifier / payload 容器头时也要计入 union 帧，因此与普通
+/// 序列同样处理。
 fn parent_is_seq_(state_: &MpDecodeState) -> bool {
-    matches!(state_.stack_.last(), Some(ContainerFrame::Seq { .. }))
+    matches!(
+        state_.stack_.last(),
+        Some(ContainerFrame::Seq { .. }) | Some(ContainerFrame::Enum { .. })
+    )
 }
 
 fn consume_element_(state_: &mut MpDecodeState) {
-    if let Some(ContainerFrame::Seq { entries_, .. }) = state_.stack_.last_mut() {
-        *entries_ += 1usize;
+    match state_.stack_.last_mut() {
+        Some(ContainerFrame::Seq { entries_, .. }) => *entries_ += 1usize,
+        Some(ContainerFrame::Enum { entries_, .. }) => *entries_ += 1usize,
+        _ => {}
     }
 }
 
@@ -1195,6 +1214,72 @@ fn feed_impl_<P: TrMessageDecoder>(
                     }
                 }
             }
+            DecodeAction::NeedEnumHeadOrNull => {
+                // 容器型 Option<enum>：先探测显式 null（MP nil 0xc0）。
+                let Some(&tag) = rx.get(read) else {
+                    return Ok(progress_(state_, read, 1usize));
+                };
+                if tag == 0xc0u8 {
+                    read += 1usize;
+                    if parent_is_seq_(state_) {
+                        consume_element_(state_);
+                    }
+                    emit_(parser_, state_, TokenEvent::Null, read)?;
+                    continue;
+                }
+                state_.action_ = Some(DecodeAction::NeedEnumHead);
+                continue;
+            }
+            DecodeAction::NeedEnumHead => {
+                // 阶段 1 的 MP enum 恒为 array2：先按 array 头读取，校验 count == 2
+                // 后发 `EnumBegin { wrap: Array2 }`。多字节头跨 feed 状态复用
+                // `active_header_`（与 `NeedSeqBegin` 相同）。
+                let mut decoder = match state_.active_header_.take() {
+                    Some(decoder) => decoder,
+                    None => ContainerHeaderDec::new_(ContainerKind::Array),
+                };
+                match decoder.feed_(&rx[read..]) {
+                    Ok(HeaderStatus::Progress {
+                        read_: header_read,
+                        needed_: needed,
+                    }) => {
+                        state_.active_header_ = Some(decoder);
+                        read += header_read;
+                        return Ok(progress_(state_, read, needed));
+                    }
+                    Ok(HeaderStatus::Done {
+                        read_: header_read,
+                        count_: count,
+                    }) => {
+                        read += header_read;
+                        if count != 2usize {
+                            return Err(message_error_(
+                                state_,
+                                TrMessageError::CountMismatch,
+                                read,
+                            ));
+                        }
+                        if parent_is_seq_(state_) {
+                            consume_element_(state_);
+                        }
+                        state_.stack_.push(ContainerFrame::Enum {
+                            count_: 2usize,
+                            entries_: 0usize,
+                        });
+                        emit_(
+                            parser_,
+                            state_,
+                            TokenEvent::EnumBegin {
+                                wrap: EnumWrap::Array2,
+                            },
+                            read,
+                        )?;
+                    }
+                    Err(error) => {
+                        return Err(token_error_(state_, error, read));
+                    }
+                }
+            }
             DecodeAction::NeedMapBeginOrNull => {
                 // 容器型 Option<map>：先探测显式 null（MP nil 0xc0）。
                 let Some(&tag) = rx.get(read) else {
@@ -1438,13 +1523,23 @@ fn feed_impl_<P: TrMessageDecoder>(
                             },
                             read,
                         )?,
-                        ElemKind::Struct { .. } | ElemKind::Seq | ElemKind::Map => {
+                        ElemKind::Struct { .. }
+                        | ElemKind::Seq
+                        | ElemKind::Map
+                        | ElemKind::Enum => {
                             emit_(parser_, state_, TokenEvent::Null, read)?;
                         }
                     }
                     continue;
                 }
                 match elem {
+                    // enum 元素：转入统一的 enum 头读取（`NeedEnumHead` 会消费
+                    // 父序列元素计数并压入 union 帧），避免在元素分支重复实现
+                    // 头读取与计数校验。
+                    ElemKind::Enum => {
+                        state_.action_ = Some(DecodeAction::NeedEnumHead);
+                        continue;
+                    }
                     ElemKind::Value(TokenKind::Unit) => {
                         // `Vec<Unit>` 不在当前子集；防御路径与 `NeedValue{Unit}`
                         // 相同。
@@ -1664,6 +1759,26 @@ fn feed_impl_<P: TrMessageDecoder>(
                     return Err(message_error_(state_, TrMessageError::CountMismatch, read));
                 }
                 emit_(parser_, state_, TokenEvent::StructEnd, read)?;
+            }
+            DecodeAction::NeedEnumEnd => {
+                let Some(frame) = state_.stack_.pop() else {
+                    return Err(message_error_(
+                        state_,
+                        TrMessageError::UnexpectedToken,
+                        read,
+                    ));
+                };
+                let ContainerFrame::Enum { count_, entries_ } = frame else {
+                    return Err(message_error_(
+                        state_,
+                        TrMessageError::UnexpectedToken,
+                        read,
+                    ));
+                };
+                if count_ != entries_ {
+                    return Err(message_error_(state_, TrMessageError::CountMismatch, read));
+                }
+                emit_(parser_, state_, TokenEvent::EnumEnd, read)?;
             }
             DecodeAction::NeedSeqEnd => {
                 let Some(frame) = state_.stack_.pop() else {

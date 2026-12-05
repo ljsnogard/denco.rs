@@ -50,8 +50,8 @@ pub use decoder_::TrMessageDecoder;
 pub use encoder_::TrMessageEncoder;
 pub use error_::TrMessageError;
 pub use primitives_::{
-    DecodeAction, ElemKind, EncodeAck, EncodeAction, FieldKey, FieldRef, TagWidth, TokenEvent,
-    TokenKind, ValueRef,
+    DecodeAction, ElemKind, EncodeAck, EncodeAction, EnumWrap, FieldKey, FieldRef, TagWidth,
+    TokenEvent, TokenKind, ValueRef,
 };
 
 #[doc(hidden)]

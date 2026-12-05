@@ -376,6 +376,19 @@ fn make_writer_<'v>(
             };
             Some((writer, EncodeAck::VariantTag))
         }
+        EncodeAction::WriteEnumHead { .. } => {
+            // 阶段 1 的 MP enum 恒为 array2：`[variant, payload]`，与既有
+            // `Tagged`/`NameArray`/`IndexMin` wire 逐字节一致。`has_payload`
+            // 在本阶段不参与写法（unit payload 仍由随后的
+            // `WriteValue { Unit, Null }` 写 nil）。
+            let (bytes, len) = array_header_(2usize);
+            Some((
+                ActionWriter::Bytes(BytesWriter::new_(bytes, len)),
+                EncodeAck::EnumHead,
+            ))
+        }
+        // MP 无 enum 结束标记：只有 ack 推进。
+        EncodeAction::WriteEnumEnd => Some((ActionWriter::Noop, EncodeAck::EnumEnd)),
         EncodeAction::WriteFieldBegin { field, key_width } => {
             let head = make_field_head_(config_.layout, field, key_width);
             Some((ActionWriter::Head(head), EncodeAck::FieldBegin))

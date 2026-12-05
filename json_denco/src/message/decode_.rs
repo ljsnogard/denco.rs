@@ -904,7 +904,7 @@ fn start_seq_elem_<P: TrMessageDecoder>(
     if allow_null && rx[*read] == b'n' {
         match elem {
             ElemKind::Value(kind) => start_null_(state_, kind),
-            ElemKind::Struct { .. } | ElemKind::Seq | ElemKind::Map => {
+            ElemKind::Struct { .. } | ElemKind::Seq | ElemKind::Map | ElemKind::Enum => {
                 start_container_null_(state_);
             }
         }
@@ -958,6 +958,28 @@ fn start_seq_elem_<P: TrMessageDecoder>(
                 pending_: false,
             });
             emit_(parser_, state_, TokenEvent::MapBegin { count: None }, *read)?;
+            Ok(())
+        }
+        ElemKind::Enum => {
+            // JSON enum 元素：无法从字节层与普通数组区分，但 JSON 的 enum wire
+            // 恒为 array2，因此按 `[` 读头并发 `EnumBegin { wrap: Array2 }`。
+            if rx[*read] != b'[' {
+                return Err(syntax_error_(state_, *read));
+            }
+            *read += 1usize;
+            consume_element_(state_);
+            state_.stack_.push(ContainerFrame::Seq {
+                entries_: 0usize,
+                comma_: CommaState::Start,
+            });
+            emit_(
+                parser_,
+                state_,
+                TokenEvent::EnumBegin {
+                    wrap: ::abs_denco::message::EnumWrap::Array2,
+                },
+                *read,
+            )?;
             Ok(())
         }
     }
@@ -1324,6 +1346,68 @@ fn feed_impl_<P: TrMessageDecoder>(
                     comma_: CommaState::Start,
                 });
                 emit_(parser_, state_, TokenEvent::SeqBegin { count: None }, read)?;
+            }
+            DecodeAction::NeedEnumHeadOrNull => {
+                // 容器型 `Option<Enum>`：先探测 JSON `null`（跨 feed 匹配）。
+                if take_seq_comma_(state_, rx, &mut read)? {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                if skip_ws_(rx, &mut read) {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                if rx[read] == b'n' {
+                    start_container_null_(state_);
+                    continue;
+                }
+                state_.action_ = Some(DecodeAction::NeedEnumHead);
+                continue;
+            }
+            DecodeAction::NeedEnumHead => {
+                // JSON enum 外层恒为 array2（`["Variant", payload]`）。
+                if take_seq_comma_(state_, rx, &mut read)? {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                if skip_ws_(rx, &mut read) {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                if rx[read] != b'[' {
+                    return Err(syntax_error_(state_, read));
+                }
+                read += 1usize;
+                consume_element_(state_);
+                state_.stack_.push(ContainerFrame::Seq {
+                    entries_: 0usize,
+                    comma_: CommaState::Start,
+                });
+                emit_(
+                    parser_,
+                    state_,
+                    TokenEvent::EnumBegin {
+                        wrap: ::abs_denco::message::EnumWrap::Array2,
+                    },
+                    read,
+                )?;
+            }
+            DecodeAction::NeedEnumEnd => {
+                if skip_ws_(rx, &mut read) {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                if rx[read] == b',' {
+                    // 逗号后还有元素：固定 arity 的 union 元素超量。
+                    return Err(syntax_error_(state_, read));
+                }
+                if rx[read] != b']' {
+                    return Err(syntax_error_(state_, read));
+                }
+                read += 1usize;
+                let Some(ContainerFrame::Seq { .. }) = state_.stack_.pop() else {
+                    return Err(message_error_(
+                        state_,
+                        TrMessageError::UnexpectedToken,
+                        read,
+                    ));
+                };
+                emit_(parser_, state_, TokenEvent::EnumEnd, read)?;
             }
             DecodeAction::NeedMapBeginOrNull => {
                 // 容器型 Option<map>：先探测 JSON `null`（跨 feed 匹配）。
