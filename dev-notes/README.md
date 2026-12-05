@@ -6,6 +6,9 @@
 
 ## 问题跟踪与设计讨论（issue-first，2026-12-06 起）
 
+本项目管理约定与工作区 `old-cantare/AGENTS.md` §0/§11 一致。
+
+
 - **所有新问题、缺口、待决设计细节**：先在 GitHub 开 issue，在 issue 内讨论并定稿；
   issue 是「问题与设计决策」的唯一事实来源。
 - **dev-notes 的职责**：
