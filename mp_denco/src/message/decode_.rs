@@ -14,6 +14,12 @@
 //! `FieldKey::Index`；`OptionRepr::Null` 时 `NeedValue` 位置的 `0xc0` 直接发
 //! `ValueRef::Null`。
 //!
+//! enum 的 variant 标识同样按 [`MpFormatConfig::variant`]（[`MpVariantRepr`]）
+//! 选择：`Tagged` 读固定宽度整数并发 `TokenEvent::VariantTag`；`NameArray` 读
+//! MP `str` 并发 `TokenEvent::VariantName`（与 JSON 同构）；`IndexMin` 读任意
+//! 宽度整数（u32 范围检查）并发 `TokenEvent::VariantTag`。后两种表示不使用
+//! `TagWidth`。
+//!
 //! [`DecodeAction::SkipValue`]（未知字段 / 重复字段策略）由本模块的跨 feed
 //! `SkipState` 实现：跳过恰好一个完整 MP 值（含嵌套数组/map/ext），完成后把动作
 //! 回到 `NeedFieldOrEnd`。
@@ -32,7 +38,7 @@ use abs_str::String;
 use crate::{MpDecodeError, MpDecodeKind, de::StrDecoder};
 
 use super::{
-    config_::{MpFormatConfig, MpStructLayout},
+    config_::{MpFormatConfig, MpStructLayout, MpVariantRepr},
     error_::{MpMessageDecodeError, MpMessageDecodeKind},
     leaf_::{LeafDecoder, LeafOutput},
 };
@@ -234,6 +240,21 @@ enum ScratchValue {
     Empty,
     Str(String<Global>),
     Bytes(Vec<u8>),
+}
+
+/// 活跃 MP str 名的语义目标。
+///
+/// 名字解码器（[`StrDecoder`]）同时服务 `MapName` 字段名与 `NameArray` variant
+/// 名：两者完成后的 wire 位置不同（字段 key 计入 struct 帧、variant 名计入
+/// union 序列元素），`TokenEvent` 也不同（`FieldKey::Name` vs `VariantName`），
+/// 因此必须用显式目标区分，不能串用。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NameTarget {
+    /// `MapName` 布局的字段名：完成时计入 struct 帧并 `consume_key_`。
+    Field,
+    /// `NameArray` variant 表示的名字：完成时计入 union 序列元素并
+    /// `consume_element_`。
+    Variant,
 }
 
 /// `SkipValue` 的推进结果（`read_` 相对本次 `feed`）。
@@ -543,8 +564,13 @@ pub struct MpDecodeState {
     active_value_: Option<LeafDecoder>,
     /// 活跃叶子是否是自由 map 的 key（完成时记 pending，而不是计入父序列）。
     active_value_is_key_: bool,
-    /// 活跃 MapName 字段名解码器（MP str，跨 feed）。
+    /// 活跃叶子是否是 `IndexMin` variant 索引（完成时发 `VariantTag`，而不是
+    /// `Value`）。
+    active_value_is_variant_: bool,
+    /// 活跃 MP str 名解码器（`MapName` 字段名或 `NameArray` variant 名，跨 feed）。
     active_key_: Option<StrDecoder<Global>>,
+    /// 活跃 MP str 名的语义目标（字段 key 还是 variant 名）。
+    name_target_: NameTarget,
     /// `ValueRef` 借用的临时槽（owned 输出；只在本次 `on_event` 内借出）。
     scratch_: ScratchValue,
     /// 活跃 `SkipValue` 状态机（未知/重复字段跳过，可能跨 feed）。
@@ -565,7 +591,9 @@ impl MpDecodeState {
             tag_is_field_: false,
             active_value_: None,
             active_value_is_key_: false,
+            active_value_is_variant_: false,
             active_key_: None,
+            name_target_: NameTarget::Field,
             scratch_: ScratchValue::Empty,
             skip_: None,
             total_: 0usize,
@@ -595,7 +623,8 @@ impl<'a, P: TrMessageDecoder> MpMessageDecoder<'a, P> {
     /// 用 parser、解码状态与 MP 格式配置构造产品机。
     ///
     /// 构造时会把 `parser.start()` 记入状态作为首个动作；`config.layout` 决定
-    /// struct 的 wire 布局，`config.message.option_repr` 决定 `Option` 的 nil
+    /// struct 的 wire 布局，`config.variant`（[`MpVariantRepr`]）决定 enum
+    /// variant 标识的读法，`config.message.option_repr` 决定 `Option` 的 nil
     /// 表示。
     pub fn new(
         parser: &'a mut P,
@@ -835,8 +864,23 @@ fn feed_impl_<P: TrMessageDecoder>(
                         Ok(output) => output,
                         Err(kind) => return Err(synthetic_token_error_(state_, kind, read)),
                     };
+                    let is_variant = state_.active_value_is_variant_;
+                    state_.active_value_is_variant_ = false;
                     consume_value_(state_);
                     let total_before = state_.total_;
+                    if is_variant {
+                        // `IndexMin`：叶子整数是 variant 索引，完成时改发
+                        // `VariantTag`（不再发 `Value`，否则 parser 会当成普通值）。
+                        let LeafOutput::U32(tag) = output else {
+                            return Err(synthetic_token_error_(
+                                state_,
+                                MpDecodeKind::InvalidTag,
+                                read,
+                            ));
+                        };
+                        emit_(parser_, state_, TokenEvent::VariantTag(tag), read)?;
+                        continue;
+                    }
                     let event = match output {
                         LeafOutput::U8(value) => TokenEvent::Value {
                             kind: TokenKind::U8,
@@ -928,7 +972,8 @@ fn feed_impl_<P: TrMessageDecoder>(
                 }
             }
         }
-        // 2) 活跃 MapName 字段名：MP str 跨 feed 解码，完成时发 FieldKey::Name。
+        // 2) 活跃 MP str 名：`MapName` 字段 key 或 `NameArray` variant 名，跨 feed
+        //    解码，完成时按 `name_target_` 发 `FieldKey::Name` / `VariantName`。
         if state_.active_key_.is_some() {
             let status = match state_.active_key_.as_mut() {
                 Some(decoder) => decoder.machine().feed(&rx[read..]),
@@ -954,14 +999,21 @@ fn feed_impl_<P: TrMessageDecoder>(
                             read,
                         ));
                     };
-                    consume_key_(state_);
+                    let target = state_.name_target_;
+                    match target {
+                        NameTarget::Field => consume_key_(state_),
+                        NameTarget::Variant => consume_element_(state_),
+                    }
                     state_.scratch_ = ScratchValue::Str(text);
                     let total_before = state_.total_;
-                    let outcome = match &state_.scratch_ {
-                        ScratchValue::Str(text) => {
+                    let outcome = match (&state_.scratch_, target) {
+                        (ScratchValue::Str(text), NameTarget::Field) => {
                             parser_.on_event(TokenEvent::FieldKey(FieldKey::Name(text)))
                         }
-                        ScratchValue::Bytes(_) | ScratchValue::Empty => {
+                        (ScratchValue::Str(text), NameTarget::Variant) => {
+                            parser_.on_event(TokenEvent::VariantName(text))
+                        }
+                        (ScratchValue::Bytes(_) | ScratchValue::Empty, _) => {
                             return Err(synthetic_token_error_(
                                 state_,
                                 MpDecodeKind::InvalidTag,
@@ -1240,12 +1292,30 @@ fn feed_impl_<P: TrMessageDecoder>(
                 state_.active_value_is_key_ = true;
                 start_leaf_(state_, key, read)?;
             }
-            DecodeAction::NeedVariantTag { tag_width } => {
-                if state_.active_tag_.is_none() {
-                    state_.tag_is_field_ = false;
-                    state_.active_tag_ = Some(TagDec::new_(tag_width));
+            DecodeAction::NeedVariantTag { tag_width } => match config_.variant {
+                // 默认：读固定宽度整数 tag（0xcd/0xce + 2/4 字节大端）。
+                MpVariantRepr::Tagged => {
+                    if state_.active_tag_.is_none() {
+                        state_.tag_is_field_ = false;
+                        state_.active_tag_ = Some(TagDec::new_(tag_width));
+                    }
                 }
-            }
+                // `NameArray`：读 MP str variant 名，完成时发 `VariantName`。
+                MpVariantRepr::NameArray => {
+                    if state_.active_key_.is_none() {
+                        state_.name_target_ = NameTarget::Variant;
+                        state_.active_key_ = Some(StrDecoder::new());
+                    }
+                }
+                // `IndexMin`：读任意宽度整数（u32 范围检查），完成时发
+                // `VariantTag`。此时 `tag_width` 不参与 wire 宽度。
+                MpVariantRepr::IndexMin => {
+                    if state_.active_value_.is_none() {
+                        start_leaf_(state_, TokenKind::U32, read)?;
+                        state_.active_value_is_variant_ = true;
+                    }
+                }
+            },
             DecodeAction::NeedFieldOrEnd => {
                 if state_.active_tag_.is_none() && state_.active_key_.is_none() {
                     // MP 无 end tag：当前 struct 的 count 已用尽时合成 StructEnd。
@@ -1291,6 +1361,7 @@ fn feed_impl_<P: TrMessageDecoder>(
                             state_.active_tag_ = Some(TagDec::new_(key_width));
                         }
                         MpStructLayout::MapName => {
+                            state_.name_target_ = NameTarget::Field;
                             state_.active_key_ = Some(StrDecoder::new());
                         }
                         MpStructLayout::Array => {

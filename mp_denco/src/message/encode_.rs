@@ -12,6 +12,10 @@
 //!
 //! struct 布局由 [`MpFormatConfig`] 选择：`MapTag`/`MapName` 写 map 头并分别写
 //! 固定宽度 tag / MP str 字段名 key，`Array` 写 array 头且不写 key 字节。
+//!
+//! enum 的 variant 标识由 [`MpFormatConfig::variant`]（[`MpVariantRepr`]）选择：
+//! `Tagged` 写固定宽度整数 tag（既有 wire）；`NameArray` 写 MP `str` variant 名；
+//! `IndexMin` 写最小宽度整数索引。后两种表示不使用 `TagWidth`。
 
 use abs_denco::{
     en::{EncodeMachineStatus, TrEncodeError, TrEncodeMachine, TrEncoder},
@@ -21,7 +25,7 @@ use abs_denco::{
 use crate::{MpEncodeError, en::StrEncoder};
 
 use super::{
-    config_::{MpFormatConfig, MpStructLayout},
+    config_::{MpFormatConfig, MpStructLayout, MpVariantRepr},
     leaf_::LeafEncoder,
 };
 
@@ -352,13 +356,25 @@ fn make_writer_<'v>(
                 EncodeAck::Entry,
             ))
         }
-        EncodeAction::WriteVariantTag { tag, width, .. } => {
-            // MP 只使用 tag/width；`name` 供 JSON 等文本格式使用。
-            let (bytes, len) = tag_bytes_(tag, width);
-            Some((
-                ActionWriter::Bytes(BytesWriter::new_(bytes, len)),
-                EncodeAck::VariantTag,
-            ))
+        EncodeAction::WriteVariantTag { tag, width, name } => {
+            // 三种 variant 表示共用同一个动作：MP 按 `config_.variant` 选择把
+            // 「标识」写成固定宽度 tag / MP str 名 / 最小编码整数索引。
+            let writer = match config_.variant {
+                MpVariantRepr::Tagged => {
+                    let (bytes, len) = tag_bytes_(tag, width);
+                    ActionWriter::Bytes(BytesWriter::new_(bytes, len))
+                }
+                // 复用 MapName 字段名的 MP str writer；名字来自动作的
+                // `name: &'static str`（可 coerce 到窗口借用的 `'v`）。
+                MpVariantRepr::NameArray => {
+                    ActionWriter::Head(FieldHead::Name(StrEncoder::new(name)))
+                }
+                // 复用叶子整数编码的最小表示（fixint/uint8/16/32/64 选择）。
+                MpVariantRepr::IndexMin => {
+                    ActionWriter::Leaf(LeafEncoder::new_(ValueRef::U32(tag)))
+                }
+            };
+            Some((writer, EncodeAck::VariantTag))
         }
         EncodeAction::WriteFieldBegin { field, key_width } => {
             let head = make_field_head_(config_.layout, field, key_width);
@@ -431,7 +447,8 @@ pub struct MpMessageEncoder<'a, 'v, G: TrMessageEncoder<'v>> {
 impl<'a, 'v, G: TrMessageEncoder<'v>> MpMessageEncoder<'a, 'v, G> {
     /// 用 generator、编码状态与 MP 格式配置构造产品机。
     ///
-    /// `config.layout` 决定 struct 头与字段 key 的写法。
+    /// `config.layout` 决定 struct 头与字段 key 的写法，`config.variant`
+    /// （[`MpVariantRepr`]）决定 enum variant 标识的写法。
     pub fn new(
         generator: &'a mut G,
         state: &'a mut MpEncodeState<'v>,

@@ -39,7 +39,7 @@ use abs_denco::{
     message::OptionRepr,
 };
 use denco_macro::{Decode, Encode};
-use mp_denco::message::{MpDecoder, MpEncoder, MpFormatConfig, MpMessageDecodeKind};
+use mp_denco::message::{MpDecoder, MpEncoder, MpFormatConfig, MpMessageDecodeKind, MpVariantRepr};
 use serde::{Deserialize, Serialize};
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
@@ -1107,4 +1107,257 @@ fn mp_field_order_and_unknown_() {
         error.kind(),
         MpMessageDecodeKind::Message(abs_denco::message::TrMessageError::UnknownField)
     );
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// MP 无 Tag variant 兼容表示（MpVariantRepr）与 rmp-serde 的语义互解
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// `Named` variant 的 payload（serde 侧对照类型，字段顺序与 denco 一致）。
+/// The `Named` variant payload (serde-side counterpart with the same field
+/// order as denco).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct NamedPayload {
+    id: u64,
+    tags: Vec<u64>,
+}
+
+/// 带显式整数索引的 enum（`IndexMin` 互操作测试用）。
+/// An enum with explicit integer indices (for the `IndexMin` interop tests).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Encode, Decode)]
+enum IndexedKind {
+    #[denco(tag = 0)]
+    Unit,
+    #[denco(tag = 1)]
+    Num(u64),
+    #[denco(tag = 2)]
+    Pair(u64, bool),
+    #[denco(tag = 3)]
+    Named { id: u64, tags: Vec<u64> },
+}
+
+fn indexed_named_() -> IndexedKind {
+    IndexedKind::Named {
+        id: 7u64,
+        tags: vec![1u64, 2u64],
+    }
+}
+
+fn named_payload_() -> NamedPayload {
+    NamedPayload {
+        id: 7u64,
+        tags: vec![1u64, 2u64],
+    }
+}
+
+/// 验证 `array_compat()`（Array + Null + NameArray）与 rmp 元组表示双向互解。
+/// Verify `array_compat()` (Array + Null + NameArray) interoperates with rmp
+/// tuple representations in both directions.
+///
+/// - 目标 / Goal：`NameArray` 的 enum wire 就是 `(String, payload)` 元组；rmp
+///   对同名元组的编码逐字节一致，双向解码得到等价值。这是「语义互解」的最低
+///   成本路径（rmp 原生 enum 是 `{name: [payload]}`，形状不同）。
+///   / The `NameArray` enum wire is exactly a `(String, payload)` tuple; rmp's
+///   encoding of the same tuple is byte-identical and both directions decode to
+///   equal values. This is the cheapest "semantic interop" path (rmp's native
+///   enum is `{name: [payload]}`, a different shape).
+/// - 手段 / Method：用派生 enum `Kind` 的四个 variant，分别与 rmp 的同类元组
+///   （unit 用 `()`、tuple variant 用嵌套元组）比较字节并交叉解码。
+///   / For all four variants of the derived `Kind`, compare bytes with the
+///   matching rmp tuple (unit uses `()`, tuple variants use nested tuples) and
+///   cross-decode.
+/// - 判定 / Criteria：denco 字节 == rmp 元组字节；denco 解 rmp 字节、rmp 解
+///   denco 字节都得到等价值。
+///   / denco bytes == rmp tuple bytes; denco decodes rmp bytes and rmp decodes
+///   denco bytes to equal values.
+#[test]
+fn mp_name_array_compat_rmp_tuple_() {
+    let config = MpFormatConfig::array_compat();
+    let cases: Vec<(Kind, Vec<u8>)> = vec![
+        (
+            Kind::Unit,
+            rmp_serde::to_vec(&("Unit", ())).expect("rmp 编码"),
+        ),
+        (
+            Kind::Num(42u64),
+            rmp_serde::to_vec(&("Num", 42u64)).expect("rmp 编码"),
+        ),
+        (
+            Kind::Pair(1u64, true),
+            rmp_serde::to_vec(&("Pair", (1u64, true))).expect("rmp 编码"),
+        ),
+        (
+            Kind::Named {
+                id: 7u64,
+                tags: vec![1u64, 2u64],
+            },
+            rmp_serde::to_vec(&("Named", (7u64, vec![1u64, 2u64]))).expect("rmp 编码"),
+        ),
+    ];
+    for (value, rmp_bytes) in cases {
+        let denco_bytes = {
+            let generator = value.denco_encoder(&config.message);
+            let mut encoder = MpEncoder::new(generator, config);
+            encode_full_::<_, Kind>(&mut encoder)
+        };
+        println!(
+            "NAMEARRAY {:?}: {} / rmp {}",
+            value,
+            hex_(&denco_bytes),
+            hex_(&rmp_bytes)
+        );
+        assert_eq!(
+            denco_bytes, rmp_bytes,
+            "NameArray 必须与 rmp 元组逐字节一致"
+        );
+
+        let decoded = decode_1byte_::<_, Kind>(
+            MpDecoder::new(Kind::denco_decoder(&config.message), config),
+            &rmp_bytes,
+        )
+        .expect("denco 必须能解 rmp 元组");
+        assert_eq!(decoded, value);
+    }
+
+    // rmp 侧按语义把 denco 字节解成元组。
+    // rmp decodes denco bytes into tuples semantically.
+    let unit_bytes = {
+        let generator = Kind::Unit.denco_encoder(&config.message);
+        let mut encoder = MpEncoder::new(generator, config);
+        encode_full_::<_, Kind>(&mut encoder)
+    };
+    let unit: (String, ()) = rmp_serde::from_slice(&unit_bytes).expect("rmp 解 unit 元组");
+    assert_eq!(unit, (String::from("Unit"), ()));
+
+    let num_bytes = {
+        let generator = Kind::Num(42u64).denco_encoder(&config.message);
+        let mut encoder = MpEncoder::new(generator, config);
+        encode_full_::<_, Kind>(&mut encoder)
+    };
+    let num: (String, u64) = rmp_serde::from_slice(&num_bytes).expect("rmp 解 newtype 元组");
+    assert_eq!(num, (String::from("Num"), 42u64));
+}
+
+/// 验证 `map_name_compat()`（MapName + Null + NameArray）与 rmp `to_vec_named`
+/// 的 struct-variant payload 互解。
+/// Verify `map_name_compat()` (MapName + Null + NameArray) interoperates with
+/// rmp `to_vec_named` for a struct-variant payload.
+///
+/// - 目标 / Goal：`MapName` 布局下 struct variant 的 payload 是名字 map
+///   `{"id":7,"tags":[1,2]}`，与 rmp `to_vec_named` 对同名 serde struct 的编码
+///   逐字节一致。
+///   / Under the `MapName` layout a struct variant's payload is a name map
+///   `{"id":7,"tags":[1,2]}`, byte-identical to rmp `to_vec_named` of a serde
+///   struct with the same fields.
+/// - 手段 / Method：分别用 denco `map_name_compat()` 与 rmp
+///   `to_vec_named(&("Named", NamedPayload))` 编码同一个值并双向解码。
+///   / Encode the same value with denco `map_name_compat()` and rmp
+///   `to_vec_named(&("Named", NamedPayload))`, then cross-decode.
+/// - 判定 / Criteria：字节一致；双向解码得到等价值。
+///   / Bytes are equal; both directions decode to equal values.
+#[test]
+fn mp_map_name_compat_rmp_named_() {
+    let config = MpFormatConfig::map_name_compat();
+    let value = Kind::Named {
+        id: 7u64,
+        tags: vec![1u64, 2u64],
+    };
+    let denco_bytes = {
+        let generator = value.denco_encoder(&config.message);
+        let mut encoder = MpEncoder::new(generator, config);
+        encode_full_::<_, Kind>(&mut encoder)
+    };
+    let rmp_bytes = rmp_serde::to_vec_named(&("Named", named_payload_())).expect("rmp 命名编码");
+    println!(
+        "MAPNAME-COMPAT Named: {} / rmp {}",
+        hex_(&denco_bytes),
+        hex_(&rmp_bytes)
+    );
+    assert_eq!(
+        denco_bytes, rmp_bytes,
+        "MapName + NameArray 必须与 rmp to_vec_named 逐字节一致"
+    );
+
+    let rmp_value: (String, NamedPayload) =
+        rmp_serde::from_slice(&denco_bytes).expect("rmp 解名字 map payload");
+    assert_eq!(rmp_value, (String::from("Named"), named_payload_()));
+
+    let decoded = decode_1byte_::<_, Kind>(
+        MpDecoder::new(Kind::denco_decoder(&config.message), config),
+        &rmp_bytes,
+    )
+    .expect("denco 必须能解 rmp 命名字节");
+    assert_eq!(decoded, value);
+}
+
+/// 验证 `IndexMin` 与 rmp 的「整数索引 + payload」元组双向互解。
+/// Verify `IndexMin` interoperates with rmp "integer index + payload" tuples in
+/// both directions.
+///
+/// - 目标 / Goal：`IndexMin` 的 enum wire 是 `(u32 索引, payload)` 元组（索引用
+///   显式 `#[denco(tag = N)]`），与 rmp 对 `(index, payload)` 元组的编码逐字节
+///   一致；对端按整数 enum 处理即可。
+///   / The `IndexMin` enum wire is an `(u32 index, payload)` tuple (index from
+///   explicit `#[denco(tag = N)]`), byte-identical to rmp's encoding of
+///   `(index, payload)` tuples; peers can treat it as an integer enum.
+/// - 手段 / Method：对 `IndexedKind` 的四个 variant 分别与 rmp 同类元组比较字节
+///   并交叉解码。
+///   / For all four `IndexedKind` variants compare bytes with the matching rmp
+///   tuple and cross-decode.
+/// - 判定 / Criteria：denco 字节 == rmp 元组字节；双向解码得到等价值。
+///   / denco bytes == rmp tuple bytes; both directions decode to equal values.
+#[test]
+fn mp_index_min_compat_rmp_tuple_() {
+    let config = MpFormatConfig::array_default().with_variant_repr(MpVariantRepr::IndexMin);
+    let cases: Vec<(IndexedKind, Vec<u8>)> = vec![
+        (
+            IndexedKind::Unit,
+            rmp_serde::to_vec(&(0u32, ())).expect("rmp 编码"),
+        ),
+        (
+            IndexedKind::Num(42u64),
+            rmp_serde::to_vec(&(1u32, 42u64)).expect("rmp 编码"),
+        ),
+        (
+            IndexedKind::Pair(1u64, true),
+            rmp_serde::to_vec(&(2u32, (1u64, true))).expect("rmp 编码"),
+        ),
+        (
+            indexed_named_(),
+            rmp_serde::to_vec(&(3u32, (7u64, vec![1u64, 2u64]))).expect("rmp 编码"),
+        ),
+    ];
+    for (value, rmp_bytes) in cases {
+        let denco_bytes = {
+            let generator = value.denco_encoder(&config.message);
+            let mut encoder = MpEncoder::new(generator, config);
+            encode_full_::<_, IndexedKind>(&mut encoder)
+        };
+        println!(
+            "INDEXMIN {:?}: {} / rmp {}",
+            value,
+            hex_(&denco_bytes),
+            hex_(&rmp_bytes)
+        );
+        assert_eq!(denco_bytes, rmp_bytes, "IndexMin 必须与 rmp 元组逐字节一致");
+
+        let decoded = decode_1byte_::<_, IndexedKind>(
+            MpDecoder::new(IndexedKind::denco_decoder(&config.message), config),
+            &rmp_bytes,
+        )
+        .expect("denco 必须能解 rmp 索引元组");
+        assert_eq!(decoded, value);
+    }
+
+    // rmp 侧按语义把 denco 字节解成 `(u32, payload)` 元组。
+    // rmp decodes denco bytes into `(u32, payload)` tuples semantically.
+    let named_value = indexed_named_();
+    let named_bytes = {
+        let generator = named_value.denco_encoder(&config.message);
+        let mut encoder = MpEncoder::new(generator, config);
+        encode_full_::<_, IndexedKind>(&mut encoder)
+    };
+    let named: (u32, (u64, Vec<u64>)) =
+        rmp_serde::from_slice(&named_bytes).expect("rmp 解索引元组");
+    assert_eq!(named, (3u32, (7u64, vec![1u64, 2u64])));
 }
