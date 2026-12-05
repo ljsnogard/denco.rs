@@ -48,7 +48,10 @@ use zyn::{
 
 use crate::{
     decode_::build_leaf_store_,
-    schema_::{self, AllocContext, AllocatorKind, LeafKind, SeqContainerKind, strip_option_ty_},
+    schema_::{
+        self, AllocContext, AllocatorKind, LeafKind, MapContainerKind, SeqContainerKind,
+        strip_option_ty_,
+    },
     wire_::{Node, Wire},
 };
 
@@ -104,6 +107,11 @@ pub(crate) struct DecMachineTokens {
     provider_index_: Option<usize>,
     /// 用户元素工厂的 child provider 索引（`None` 表示子类型没有 allocator 实参）。
     child_provider_index_: Option<usize>,
+    /// 递归子机 trait impl 需要的额外 where 谓词（集合元素的 `Ord`/`Eq`、具体
+    /// allocator 的 `Default` 等）。父机把这些谓词并入自己的 impl where 子句，
+    /// 否则 `Vec<BTreeSet<..>>` / `Vec<Vec<T, Global>>` 这类嵌套组合在父机里
+    /// 无法证明子机 impl 的约束。
+    predicates_: Vec<TokenStream2>,
 }
 
 impl DecMachineTokens {
@@ -240,9 +248,13 @@ pub(crate) fn emit_dec_machines_(
         Wire::Slice { mutable, elem } => {
             emit_dec_slice_machine_(*mutable, node, elem, &decl_ty, ordinal, ctx)
         }
+        Wire::Map {
+            container,
+            key,
+            value,
+        } => emit_dec_map_machine_(*container, node, key, value, &decl_ty, ordinal, ctx),
         Wire::Str
         | Wire::Array { .. }
-        | Wire::Map { .. }
         | Wire::Wrapper { .. }
         | Wire::OwnedSlice { .. }
         | Wire::User => Err(Error::new_spanned(
@@ -380,6 +392,7 @@ fn emit_dec_leaf_machine_(
         factory_ty_: None,
         provider_index_: provider.index_,
         child_provider_index_: None,
+        predicates_: Vec::new(),
     })
 }
 
@@ -419,6 +432,7 @@ fn emit_dec_seq_machine_(
         ctor_: TokenStream2,
         user_: bool,
     }
+    let mut child_predicates: Vec<TokenStream2> = Vec::new();
     let child = if matches!(elem.wire_, Wire::User) {
         let pair_ordinal = *ordinal;
         *ordinal += 1usize;
@@ -469,6 +483,7 @@ fn emit_dec_seq_machine_(
         for decl in child.generics_.iter() {
             generics.push(decl.clone());
         }
+        child_predicates.extend(child.predicates_.iter().cloned());
         let child_ty = child.machine_ty_tokens_();
         let child_provider_expr = if child.needs_provider_() {
             let field = provider_field
@@ -508,7 +523,7 @@ fn emit_dec_seq_machine_(
             ty_: child_ty,
             factory_ty_: child.factory_ty_.clone(),
             child_provider_ty_: child.child_provider_ty_.clone(),
-            child_provider_index_: None,
+            child_provider_index_: child.child_provider_index_,
             ctor_: ctor,
             user_: false,
         }
@@ -633,6 +648,7 @@ fn emit_dec_seq_machine_(
         let alloc_ty = allocator.type_tokens_();
         predicates.push(quote! { #alloc_ty: ::core::default::Default });
     }
+    predicates.extend(child_predicates.iter().cloned());
     let where_tokens = if predicates.is_empty() {
         quote! {}
     } else {
@@ -800,6 +816,7 @@ fn emit_dec_seq_machine_(
         factory_ty_: child_factory_ty,
         provider_index_: provider.index_,
         child_provider_index_: child_provider_index,
+        predicates_: predicates,
     })
 }
 
@@ -865,9 +882,11 @@ fn emit_dec_slice_machine_(
         output_ty_: TokenStream2,
         factory_ty_: Option<TokenStream2>,
         child_provider_ty_: Option<TokenStream2>,
+        child_provider_index_: Option<usize>,
         ctor_: TokenStream2,
         user_: bool,
     }
+    let mut child_predicates: Vec<TokenStream2> = Vec::new();
     let child = if matches!(elem.wire_, Wire::User) {
         let pair_ordinal = *ordinal;
         *ordinal += 1usize;
@@ -896,6 +915,7 @@ fn emit_dec_slice_machine_(
             ty_: quote! { #child_ident },
             factory_ty_: Some(quote! { #factory_ident }),
             child_provider_ty_: user_child_provider_option_(&child_provider_ty),
+            child_provider_index_: child_provider_index_(&elem_decl_ty, ctx)?,
             ctor_: quote! {},
             user_: true,
         }
@@ -905,6 +925,7 @@ fn emit_dec_slice_machine_(
         for decl in child.generics_.iter() {
             generics.push(decl.clone());
         }
+        child_predicates.extend(child.predicates_.iter().cloned());
         let child_ty = child.machine_ty_tokens_();
         let child_provider_expr = if child.needs_provider_() {
             let field = provider_field
@@ -944,6 +965,7 @@ fn emit_dec_slice_machine_(
             ty_: child_ty,
             factory_ty_: child.factory_ty_.clone(),
             child_provider_ty_: child.child_provider_ty_.clone(),
+            child_provider_index_: child.child_provider_index_,
             ctor_: ctor,
             user_: false,
         }
@@ -953,11 +975,7 @@ fn emit_dec_slice_machine_(
     let child_factory_ty = child.factory_ty_.clone();
     let child_child_provider_ty = child.child_provider_ty_.clone();
     let child_is_user = child.user_;
-    let child_provider_index = if child_is_user {
-        child_provider_index_(&elem_decl_ty, ctx)?
-    } else {
-        None
-    };
+    let child_provider_index = child.child_provider_index_;
     let generics = dedupe_generics_(&generics);
     let args = generic_args_(&generics);
     let buffer_ty = quote! { ::abs_denco::allocator::Vec<#child_output_ty, #alloc_ty> };
@@ -1002,12 +1020,14 @@ fn emit_dec_slice_machine_(
         }
     };
     // `Box::leak` 要求 `A: 'l`，`Box<[E::Output], A>: 'l` 还要求
-    // `E::Output: 'l`（与旧扁平路径的 `borrowed_elem_bounds` 等价）。
-    let where_tokens = quote! {
-        where
-            #alloc_ty: #slice_lifetime,
-            #elem_decl_ty: #slice_lifetime
-    };
+    // `E::Output: 'l`（与旧扁平路径的 `borrowed_elem_bounds` 等价）；再加上
+    // 递归子机 impl 需要的额外谓词（集合元素 `Ord` 等）。
+    let mut predicates: Vec<TokenStream2> = vec![
+        quote! { #alloc_ty: #slice_lifetime },
+        quote! { #elem_decl_ty: #slice_lifetime },
+    ];
+    predicates.extend(child_predicates.iter().cloned());
+    let where_tokens = quote! { where #(#predicates),* };
     let factory_field = child_factory_ty
         .as_ref()
         .map(|ty| quote! { __factory_: #ty, });
@@ -1196,7 +1216,346 @@ fn emit_dec_slice_machine_(
         factory_ty_: child_factory_ty,
         provider_index_: provider.index_,
         child_provider_index_: child_provider_index,
+        predicates_: predicates,
     })
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 自由 map 容器子机（batch 4 公共前置；value 可以是任意子容器）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 生成自由 map 解码子机（`BTreeMap<K, V>` / `HashMap<K, V>`）。
+///
+/// 状态机：`NeedMapBegin` → 分配 map + `NeedEntryOrEnd{key}`；key 事件
+/// （`Value{kind == key}`）落 key 槽并把 `value` 位置的子机 `start()` 动作原样
+/// 交给 token 层（leaf value 是 `NeedValue`，内联序列 value 是 `NeedSeqBegin`）；
+/// value 子机 `Done` 后插入 entry 并回到 `NeedEntryOrEnd`；`MapEnd` 收尾。
+/// value 位置的 `Option` 由 schema 拒绝（batch 4/5 范围内不出现），故不生成
+/// null 分支（字段位置 `Option<map>` 由父机 `or_null()` 处理）。
+fn emit_dec_map_machine_(
+    container: MapContainerKind,
+    node: &Node,
+    key: &Node,
+    value: &Node,
+    decl_ty: &Type,
+    ordinal: &mut usize,
+    ctx: &DecMachineCtx<'_>,
+) -> Result<DecMachineTokens> {
+    let key_kind = match &key.wire_ {
+        Wire::Leaf(kind) => *kind,
+        _ => {
+            return Err(Error::new_spanned(
+                decl_ty,
+                "自由 map 的 key 必须是叶子类型（schema 应已拒绝）",
+            ));
+        }
+    };
+    if value.site_.optional_ {
+        return Err(Error::new_spanned(
+            decl_ty,
+            "解码子机暂未覆盖 map value 位置的 Option（schema 在当前批次仍拒绝）",
+        ));
+    }
+    let key_ty = schema_::map_key_ty_(decl_ty);
+    let value_ty = schema_::map_value_ty_(decl_ty);
+    let provider = ProviderSpec::collect_(node, decl_ty, ctx)?;
+    let provider_ty = provider.type_tokens_();
+    let provider_field = provider.field_tokens_(ctx)?;
+    let mut definitions: Vec<TokenStream2> = Vec::new();
+    let mut generics: Vec<TokenStream2> = Vec::new();
+    for decl in provider.generic_decls_(ctx)? {
+        generics.push(decl);
+    }
+    let child = emit_dec_machines_(value, &value_ty, ordinal, ctx)?;
+    definitions.extend(child.definitions_.iter().cloned());
+    for decl in child.generics_.iter() {
+        generics.push(decl.clone());
+    }
+    let child_ty = child.machine_ty_tokens_();
+    let child_output_ty = quote! {
+        <#child_ty as ::abs_denco::message::TrMessageDecoder>::Output
+    };
+    let child_ctor = {
+        let child_provider_expr = if child.needs_provider_() {
+            let field = provider_field
+                .as_ref()
+                .map(|(field, _)| field)
+                .ok_or_else(|| {
+                    Error::new(
+                        zyn::proc_macro2::Span::call_site(),
+                        "内部错误：map value 子机需要 provider 但父机未收集到 provider",
+                    )
+                })?
+                .clone();
+            quote! { self.#field.clone() }
+        } else {
+            quote! { () }
+        };
+        let child_child_provider_expr = if child.needs_child_provider_() {
+            quote! { self.__child_provider_.clone() }
+        } else {
+            quote! { () }
+        };
+        let child_factory_expr = if child.needs_factory_() {
+            quote! { self.__factory_ }
+        } else {
+            quote! { () }
+        };
+        child.ctor_call_(
+            &quote! { self.config_.clone() },
+            &child_provider_expr,
+            &child_child_provider_expr,
+            &child_factory_expr,
+        )
+    };
+    let child_factory_ty = child.factory_ty_.clone();
+    let child_child_provider_ty = child.child_provider_ty_.clone();
+    let child_provider_index = child_provider_index_for_machine_(&child);
+    let child_predicates = child.predicates_.clone();
+    let generics = dedupe_generics_(&generics);
+    let args = generic_args_(&generics);
+    let path = container.path_tokens_();
+    let map_ty = quote! { #path<#key_ty, #child_output_ty> };
+    let map_new = container.new_expr_();
+    let insert = container.insert_stmt_(quote! { __map }, quote! { __key }, quote! { __value });
+    let key_slot = format_ident!("key_");
+    let key_store = build_leaf_store_(
+        key_kind,
+        &key_slot,
+        false,
+        &AllocatorKind::None,
+        &key_ty,
+        ctx.alloc_ctx_,
+    );
+    let key_tokens = key_kind.token_kind();
+    let mut predicates: Vec<TokenStream2> = Vec::new();
+    match container {
+        MapContainerKind::BTreeMap => {
+            predicates.push(quote! { #key_ty: ::core::cmp::Ord });
+        }
+        MapContainerKind::HashMap => {
+            predicates.push(quote! { #key_ty: ::core::cmp::Eq + ::core::hash::Hash });
+        }
+    }
+    predicates.extend(child_predicates.iter().cloned());
+    let where_tokens = if predicates.is_empty() {
+        quote! {}
+    } else {
+        quote! { where #(#predicates),* }
+    };
+    let tag_width = &ctx.tag_width_;
+    let factory_field = child_factory_ty
+        .as_ref()
+        .map(|ty| quote! { __factory_: #ty, });
+    let factory_param = match &child_factory_ty {
+        Some(ty) => quote! { factory: #ty, },
+        None => quote! { _factory: (), },
+    };
+    let factory_init = child_factory_ty
+        .as_ref()
+        .map(|_| quote! { __factory_: factory, });
+    let child_provider_field = child_child_provider_ty
+        .as_ref()
+        .map(|ty| quote! { __child_provider_: #ty, });
+    let child_provider_param = match &child_child_provider_ty {
+        Some(ty) => quote! { child_provider: #ty, },
+        None => quote! { _child_provider: (), },
+    };
+    let child_provider_init = child_child_provider_ty
+        .as_ref()
+        .map(|_| quote! { __child_provider_: child_provider, });
+    let provider_field_decl = provider_field
+        .as_ref()
+        .map(|(field, ty)| quote! { #field: #ty, });
+    let provider_param = match &provider_field {
+        Some((_, ty)) => quote! { provider: #ty, },
+        None => quote! { _provider: (), },
+    };
+    let provider_init = provider_field
+        .as_ref()
+        .map(|(field, _)| quote! { #field: provider, });
+    let ordinal_value = *ordinal;
+    *ordinal += 1usize;
+    let name = dec_machine_name_(ctx, ordinal_value, "_Map");
+    let definition = quote! {
+        /// denco 内部：自由 map 解码子机（S2 可组合容器子机）。
+        #[allow(non_camel_case_types)]
+        struct #name<#(#generics),*> {
+            config_: ::abs_denco::message::MessageConfig,
+            #factory_field
+            #child_provider_field
+            #provider_field_decl
+            key_: ::core::option::Option<#key_ty>,
+            child_: ::core::option::Option<#child_ty>,
+            buffer_: ::core::option::Option<#map_ty>,
+            done_: ::core::option::Option<#map_ty>,
+        }
+
+        impl<#(#generics),*> #name<#(#args),*>
+        #where_tokens
+        {
+            /// 构造自由 map 子机。
+            fn new_(
+                config: ::abs_denco::message::MessageConfig,
+                #provider_param
+                #child_provider_param
+                #factory_param
+            ) -> Self {
+                Self {
+                    config_: config,
+                    #factory_init
+                    #child_provider_init
+                    #provider_init
+                    key_: ::core::option::Option::None,
+                    child_: ::core::option::Option::None,
+                    buffer_: ::core::option::Option::None,
+                    done_: ::core::option::Option::None,
+                }
+            }
+
+            /// entry 位置动作：请求下一个 key 或结束。
+            fn __denco_entry_or_end_(
+            ) -> ::abs_denco::message::DecodeAction {
+                ::abs_denco::message::DecodeAction::NeedEntryOrEnd { key: #key_tokens }
+            }
+        }
+
+        impl<#(#generics),*> ::abs_denco::message::TrMessageDecoder for #name<#(#args),*>
+        #where_tokens
+        {
+            type Output = #map_ty;
+
+            const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
+
+            fn start(&self) -> ::abs_denco::message::DecodeAction {
+                ::abs_denco::message::DecodeAction::NeedMapBegin
+            }
+
+            fn on_event(
+                &mut self,
+                event: ::abs_denco::message::TokenEvent<'_>,
+            ) -> ::core::result::Result<
+                ::abs_denco::message::DecodeAction,
+                ::abs_denco::message::TrMessageError,
+            > {
+                use ::abs_denco::message::TrMessageError;
+                if self.done_.is_some() {
+                    return ::core::result::Result::Err(TrMessageError::UnexpectedToken);
+                }
+                if self.buffer_.is_none() {
+                    let ::abs_denco::message::TokenEvent::MapBegin { .. } = event else {
+                        return ::core::result::Result::Err(
+                            TrMessageError::UnexpectedToken,
+                        );
+                    };
+                    self.buffer_ = ::core::option::Option::Some(#map_new);
+                    return ::core::result::Result::Ok(Self::__denco_entry_or_end_());
+                }
+                if self.child_.is_none() {
+                    if matches!(event, ::abs_denco::message::TokenEvent::MapEnd) {
+                        let ::core::option::Option::Some(__buffer) = self.buffer_.take()
+                        else {
+                            return ::core::result::Result::Err(
+                                TrMessageError::UnexpectedToken,
+                            );
+                        };
+                        self.done_ = ::core::option::Option::Some(__buffer);
+                        return ::core::result::Result::Ok(
+                            ::abs_denco::message::DecodeAction::Done,
+                        );
+                    }
+                    let ::abs_denco::message::TokenEvent::Value { kind, value } = event
+                    else {
+                        return ::core::result::Result::Err(
+                            TrMessageError::UnexpectedToken,
+                        );
+                    };
+                    if kind != #key_tokens {
+                        return ::core::result::Result::Err(TrMessageError::WrongType);
+                    }
+                    #key_store
+                    let __child = #child_ctor;
+                    let __action =
+                        ::abs_denco::message::TrMessageDecoder::start(&__child);
+                    self.child_ = ::core::option::Option::Some(__child);
+                    return ::core::result::Result::Ok(__action);
+                }
+                let __action = match self.child_.as_mut() {
+                    ::core::option::Option::Some(__child) => {
+                        ::abs_denco::message::TrMessageDecoder::on_event(__child, event)?
+                    }
+                    ::core::option::Option::None => {
+                        return ::core::result::Result::Err(
+                            TrMessageError::UnexpectedToken,
+                        );
+                    }
+                };
+                if !matches!(__action, ::abs_denco::message::DecodeAction::Done) {
+                    return ::core::result::Result::Ok(__action);
+                }
+                let __value = match self.child_.take() {
+                    ::core::option::Option::Some(__child) => {
+                        match ::abs_denco::message::TrMessageDecoder::finish(__child) {
+                            ::core::result::Result::Ok(__output) => __output,
+                            ::core::result::Result::Err(_) => {
+                                return ::core::result::Result::Err(
+                                    TrMessageError::UnexpectedToken,
+                                );
+                            }
+                        }
+                    }
+                    ::core::option::Option::None => {
+                        return ::core::result::Result::Err(
+                            TrMessageError::UnexpectedToken,
+                        );
+                    }
+                };
+                let ::core::option::Option::Some(__key) = self.key_.take() else {
+                    return ::core::result::Result::Err(TrMessageError::UnexpectedToken);
+                };
+                let ::core::option::Option::Some(__map) = self.buffer_.as_mut() else {
+                    return ::core::result::Result::Err(TrMessageError::UnexpectedToken);
+                };
+                #insert
+                ::core::result::Result::Ok(Self::__denco_entry_or_end_())
+            }
+
+            fn finish(self) -> ::core::result::Result<Self::Output, Self> {
+                match self.done_ {
+                    ::core::option::Option::Some(__done) => {
+                        ::core::result::Result::Ok(__done)
+                    }
+                    ::core::option::Option::None => ::core::result::Result::Err(self),
+                }
+            }
+        }
+    };
+    definitions.push(definition);
+    Ok(DecMachineTokens {
+        definitions_: definitions,
+        ident_: name,
+        args_: args,
+        generics_: generics,
+        provider_ty_: provider_field.as_ref().map(|_| provider_ty),
+        child_provider_ty_: child_child_provider_ty,
+        factory_ty_: child_factory_ty,
+        provider_index_: provider.index_,
+        child_provider_index_: child_provider_index,
+        predicates_: predicates,
+    })
+}
+
+/// 子机在父机 ctor 里 `child_provider` 实参对应的 provider 索引。
+///
+/// `DecMachineTokens::child_provider_index_()` 只覆盖「本机 + 一个用户元素」的
+/// 单层形态；嵌套容器（seq/map 的 child 本身是容器机）需要把**最内层**用户
+/// 元素的 provider 索引透传给父机，因此这里读取子机已归约好的索引。
+fn child_provider_index_for_machine_(child: &DecMachineTokens) -> Option<usize> {
+    if child.needs_child_provider_() {
+        child.child_provider_index_()
+    } else {
+        None
+    }
 }
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
@@ -1401,6 +1760,7 @@ pub(crate) fn emit_dec_option_field_machine_(
         factory_ty_: None,
         provider_index_: None,
         child_provider_index_: None,
+        predicates_: inner.predicates_.clone(),
     })
 }
 
@@ -1479,6 +1839,12 @@ impl ProviderSpec {
                     self.merge_(index)?;
                 }
                 Ok(())
+            }
+            Wire::Map { key, value, .. } => {
+                let key_ty = schema_::map_key_ty_(decl_ty);
+                let value_ty = schema_::map_value_ty_(decl_ty);
+                self.collect_into_(key, &key_ty, ctx)?;
+                self.collect_into_(value, &value_ty, ctx)
             }
             _ => Ok(()),
         }

@@ -203,6 +203,11 @@ pub(crate) struct GenFlags {
 /// - 批次 3 `borrowed_slice_`：**已翻转（S2b CP1）**，`&'l [T]` / `&'l mut [T]` /
 ///   `&'l [Inner]` / `&'l mut [Inner]` 字段走切片容器子机（累积 + `Box::leak`），
 ///   解码复用父 parser 的 `__BU{n}` / `__BUF{n}` 用户子机族。
+/// - 批次 4 `nested_`：**已翻转（S2b CP2）**，内联嵌套序列
+///   （`Vec<Vec<..>>` / `Vec<Option<Vec<..>>>`）与 map 内联序列
+///   （`BTreeMap<K, Vec<T>>`）走容器子机；外层序列机递归组合内层序列机，
+///   解码复用父 parser 的 `__NU{n}` / `__NUF{n}` / `__MNU{n}` / `__MNUF{n}`
+///   用户子机族；`Wire::Map` 子机为本批公共前置（batch 5 继续扩展 map 形态）。
 /// - 其余批次：仍为 `false`（S2 后续检查点逐个翻转）。
 ///
 /// 每个批次翻转后必须全量回归（`cargo test --workspace --offline`）并写
@@ -212,7 +217,7 @@ pub(crate) const GEN_FLAGS: GenFlags = GenFlags {
     leaf_seq_: true,
     user_seq_: true,
     borrowed_slice_: true,
-    nested_: false,
+    nested_: true,
     map_: false,
     array_wrapper_: false,
     enum_payload_: false,

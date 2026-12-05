@@ -860,6 +860,10 @@ struct SeqMachineDec {
     definitions_: Vec<TokenStream2>,
     /// 机器构造表达式（可在 parser 的 `&mut self` 方法内使用）。
     ctor_: TokenStream2,
+    /// 字段是否是「可选自由 map」：此类字段的 parser 槽直接存内层 map
+    /// （`Option<map>`），与 `Option<Option<map>>` 的槽约定不同
+    /// （见 `optional_map_slot_`），机器填槽 / null arm 需按此适配。
+    map_slot_: bool,
 }
 
 /// 生成 `Vec<leaf>` / `Vec<User>` / 借用切片字段的解码容器子机。
@@ -875,6 +879,8 @@ fn collect_seq_machines_(
     alloc_ctx: &AllocContext,
     vec_children: &[StructVecChildDec],
     borrowed_user_slices: &[BorrowedUserSliceDec],
+    nested_children: &[StructNestedChildDec],
+    map_nested_children: &[StructMapNestedChildDec],
 ) -> Result<Vec<SeqMachineDec>> {
     let mut ordinal = 0usize;
     let mut machines: Vec<SeqMachineDec> = Vec::new();
@@ -885,6 +891,7 @@ fn collect_seq_machines_(
         // 批次 1：`Vec<leaf>` / `Vec<Option<leaf>>`（元素是具体叶子子机）。
         // 批次 2：`Vec<User>` / `Vec<Option<User>>`（复用父 parser 的用户子机族）。
         // 批次 3：借用切片（leaf / user 元素，累积后 leak）。
+        // 批次 4：内联嵌套序列 / map 内联序列（外层容器机递归组合内层容器机）。
         let is_leaf =
             matches!(field.wire, WireShape::VecLeaf { .. }) && crate::wire_::GEN_FLAGS.leaf_seq_;
         let is_user =
@@ -893,13 +900,21 @@ fn collect_seq_machines_(
             && crate::wire_::GEN_FLAGS.borrowed_slice_;
         let is_borrowed_user = matches!(field.wire, WireShape::SliceUser { .. })
             && crate::wire_::GEN_FLAGS.borrowed_slice_;
-        if !is_leaf && !is_user && !is_borrowed_leaf && !is_borrowed_user {
+        let is_nested =
+            matches!(field.wire, WireShape::NestedSeq { .. }) && crate::wire_::GEN_FLAGS.nested_;
+        let is_map_nested =
+            matches!(field.wire, WireShape::MapNestedSeq { .. }) && crate::wire_::GEN_FLAGS.nested_;
+        if !is_leaf
+            && !is_user
+            && !is_borrowed_leaf
+            && !is_borrowed_user
+            && !is_nested
+            && !is_map_nested
+        {
             continue;
         }
-        let mut ctor_provider = quote! { () };
-        let mut ctor_child_provider = quote! { () };
-        let mut ctor_factory = quote! { () };
-        let tokens = if is_user {
+        // 解析该字段复用的父 parser 用户子机泛型对与工厂槽（内层用户元素）。
+        let (pair, factory_slot) = if is_user {
             let child = vec_children
                 .iter()
                 .find(|child| child.field_index == field.index)
@@ -909,31 +924,13 @@ fn collect_seq_machines_(
                         "内部错误：Vec<User> 字段缺少既有用户子机槽信息（CP3 接线不一致）",
                     )
                 })?;
-            let ctx = crate::dec_machine_::DecMachineCtx {
-                owner_ident_: &schema.ident,
-                tag_width_: schema.tag_width.tokens(),
-                alloc_ctx_: alloc_ctx,
-                user_pair_names_: Some((&child.generic_ident, &child.factory_generic_ident)),
-            };
-            let tokens = crate::dec_machine_::emit_dec_machines_(
-                &field.node,
-                &field.ty,
-                &mut ordinal,
-                &ctx,
-            )?;
-            if let Some(index) = tokens.provider_index_() {
-                let field_ident = schema_::provider_field_ident_(index);
-                ctor_provider = quote! { self.#field_ident.clone() };
-            }
-            if let Some(index) = tokens.child_provider_index_() {
-                // 机器字段存 child provider 的**值**（工厂签名是 `Fn(&P, ..)`，
-                // 机器内部再借出 `&self.__child_provider_`）。
-                let field_ident = schema_::provider_field_ident_(index);
-                ctor_child_provider = quote! { self.#field_ident.clone() };
-            }
-            let factory_slot = &child.factory_slot;
-            ctor_factory = quote! { self.#factory_slot };
-            tokens
+            (
+                Some((
+                    child.generic_ident.clone(),
+                    child.factory_generic_ident.clone(),
+                )),
+                Some(child.factory_slot.clone()),
+            )
         } else if is_borrowed_user {
             let child = borrowed_user_slices
                 .iter()
@@ -944,50 +941,77 @@ fn collect_seq_machines_(
                         "内部错误：借用用户切片字段缺少既有用户子机槽信息（batch 3 接线不一致）",
                     )
                 })?;
-            let ctx = crate::dec_machine_::DecMachineCtx {
-                owner_ident_: &schema.ident,
-                tag_width_: schema.tag_width.tokens(),
-                alloc_ctx_: alloc_ctx,
-                user_pair_names_: Some((&child.child_generic, &child.factory_generic)),
-            };
-            let tokens = crate::dec_machine_::emit_dec_machines_(
-                &field.node,
-                &field.ty,
-                &mut ordinal,
-                &ctx,
-            )?;
-            if let Some(index) = tokens.provider_index_() {
-                let field_ident = schema_::provider_field_ident_(index);
-                ctor_provider = quote! { self.#field_ident.clone() };
+            (
+                Some((child.child_generic.clone(), child.factory_generic.clone())),
+                Some(child.factory_slot.clone()),
+            )
+        } else if is_nested {
+            let child = nested_children
+                .iter()
+                .find(|child| child.field_index == field.index)
+                .ok_or_else(|| {
+                    Error::new_spanned(
+                        &field.ty,
+                        "内部错误：嵌套内联序列字段缺少既有用户子机槽信息（batch 4 接线不一致）",
+                    )
+                })?;
+            match child.user.as_ref() {
+                Some(user) => (
+                    Some((
+                        user.generic_ident.clone(),
+                        user.factory_generic_ident.clone(),
+                    )),
+                    Some(user.factory_slot.clone()),
+                ),
+                None => (None, None),
             }
-            if let Some(index) = tokens.child_provider_index_() {
-                let field_ident = schema_::provider_field_ident_(index);
-                ctor_child_provider = quote! { self.#field_ident.clone() };
+        } else if is_map_nested {
+            let child = map_nested_children
+                .iter()
+                .find(|child| child.field_index == field.index)
+                .ok_or_else(|| {
+                    Error::new_spanned(
+                        &field.ty,
+                        "内部错误：map 内联序列字段缺少既有用户子机槽信息（batch 4 接线不一致）",
+                    )
+                })?;
+            match child.user.as_ref() {
+                Some(user) => (
+                    Some((
+                        user.generic_ident.clone(),
+                        user.factory_generic_ident.clone(),
+                    )),
+                    Some(user.factory_slot.clone()),
+                ),
+                None => (None, None),
             }
-            let factory_slot = &child.factory_slot;
-            ctor_factory = quote! { self.#factory_slot };
-            tokens
         } else {
-            // 批次 1 `VecLeaf` 与批次 3 `BorrowedSliceLeaf`：元素都是具体叶子
-            // 子机，不需要复用父 parser 的用户子机泛型。
-            let ctx = crate::dec_machine_::DecMachineCtx {
-                owner_ident_: &schema.ident,
-                tag_width_: schema.tag_width.tokens(),
-                alloc_ctx_: alloc_ctx,
-                user_pair_names_: None,
-            };
-            let tokens = crate::dec_machine_::emit_dec_machines_(
-                &field.node,
-                &field.ty,
-                &mut ordinal,
-                &ctx,
-            )?;
-            if let Some(index) = tokens.provider_index_() {
-                let field_ident = schema_::provider_field_ident_(index);
-                ctor_provider = quote! { self.#field_ident.clone() };
-            }
-            tokens
+            (None, None)
         };
+        let ctx = crate::dec_machine_::DecMachineCtx {
+            owner_ident_: &schema.ident,
+            tag_width_: schema.tag_width.tokens(),
+            alloc_ctx_: alloc_ctx,
+            user_pair_names_: pair.as_ref().map(|(child, factory)| (child, factory)),
+        };
+        let tokens =
+            crate::dec_machine_::emit_dec_machines_(&field.node, &field.ty, &mut ordinal, &ctx)?;
+        let mut ctor_provider = quote! { () };
+        let mut ctor_child_provider = quote! { () };
+        let mut ctor_factory = quote! { () };
+        if let Some(index) = tokens.provider_index_() {
+            let field_ident = schema_::provider_field_ident_(index);
+            ctor_provider = quote! { self.#field_ident.clone() };
+        }
+        if let Some(index) = tokens.child_provider_index_() {
+            // 机器字段存 child provider 的**值**（工厂签名是 `Fn(&P, ..)`，
+            // 机器内部再借出 `&self.__child_provider_`）。
+            let field_ident = schema_::provider_field_ident_(index);
+            ctor_child_provider = quote! { self.#field_ident.clone() };
+        }
+        if let Some(factory_slot) = factory_slot {
+            ctor_factory = quote! { self.#factory_slot };
+        }
         let ctor = tokens.machine_ctor_expr_(&crate::dec_machine_::DecMachineCtorArgs {
             config_: quote! { self.config_ },
             provider_: ctor_provider,
@@ -997,6 +1021,7 @@ fn collect_seq_machines_(
         machines.push(SeqMachineDec {
             field_index_: field.index,
             field_optional_: field.presence == Presence::Optional,
+            map_slot_: optional_map_slot_(field),
             machine_ty_: tokens.machine_ty_tokens_(),
             definitions_: tokens.definitions_().to_vec(),
             ctor_: ctor,
@@ -1054,11 +1079,17 @@ fn build_seq_machine_null_arms_(
             let field_index = machine.field_index_;
             let machine_slot = format_ident!("__machine_{}_", field_index);
             let slot = &slot_idents[field_index];
+            let null_value = if machine.map_slot_ {
+                quote! { ::core::option::Option::None }
+            } else {
+                quote! {
+                    ::core::option::Option::Some(::core::option::Option::None)
+                }
+            };
             quote! {
                 #field_index => {
                     let _ = self.#machine_slot.take();
-                    self.#slot =
-                        ::core::option::Option::Some(::core::option::Option::None);
+                    self.#slot = #null_value;
                     self.state_ = #state_ident::Fields;
                     ::core::result::Result::Ok(DecodeAction::NeedFieldOrEnd)
                 }
@@ -1079,7 +1110,7 @@ fn build_seq_machine_event_arms_(
             let field_index = machine.field_index_;
             let machine_slot = format_ident!("__machine_{}_", field_index);
             let slot = &slot_idents[field_index];
-            let wrap = if machine.field_optional_ {
+            let wrap = if machine.field_optional_ && !machine.map_slot_ {
                 quote! { ::core::option::Option::Some(::core::option::Option::Some(__output)) }
             } else {
                 quote! { ::core::option::Option::Some(__output) }
@@ -1161,14 +1192,18 @@ fn expand_struct_decode_(
     let vec_children = struct_vec_children_decode_(fields);
     let borrowed_slices = struct_borrowed_slices_decode_(fields);
     let borrowed_user_slices = struct_borrowed_user_slices_decode_(fields);
-    // CP2 batch 1 + CP3 batch 2 + S2b batch 3：`Vec<leaf>` / `Vec<User>` / 借用切片
-    // （含元素位置 Option）走可组合容器子机；旧扁平 arm 保留在对应 flag 关闭分支。
+    let nested_children = struct_nested_children_decode_(fields);
+    let map_nested_children = struct_map_nested_children_decode_(fields);
+    // 批次 1/2/3/4：`Vec<leaf>` / `Vec<User>` / 借用切片 / 内联嵌套序列 /
+    // map 内联序列走可组合容器子机；旧扁平 arm 保留在对应 flag 关闭分支。
     let seq_machines = collect_seq_machines_(
         fields,
         schema,
         &alloc_ctx,
         &vec_children,
         &borrowed_user_slices,
+        &nested_children,
+        &map_nested_children,
     )?;
     let seq_machine_definitions: Vec<TokenStream2> = seq_machines
         .iter()
@@ -1190,8 +1225,6 @@ fn expand_struct_decode_(
         })
         .collect();
     let map_children = struct_map_children_decode_(fields);
-    let nested_children = struct_nested_children_decode_(fields);
-    let map_nested_children = struct_map_nested_children_decode_(fields);
     let vec_map_children = struct_vec_map_children_decode_(fields);
     for field in fields {
         // `&mut [T]` 没有 `Default` 值（`&[T]` / `&str` 有），因此

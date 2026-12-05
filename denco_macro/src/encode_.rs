@@ -429,6 +429,8 @@ fn collect_seq_enc_machines_(
     fields: &[FieldSchema],
     schema: &TypeSchema,
     vec_children: &[StructVecChild],
+    nested_children: &[StructNestedChild],
+    map_nested_children: &[StructMapNestedChild],
 ) -> Result<Vec<SeqMachineEnc>> {
     let alloc_ctx = crate::schema_::AllocContext::new_(schema);
     let mut ordinal = 0usize;
@@ -445,28 +447,25 @@ fn collect_seq_enc_machines_(
             && crate::wire_::GEN_FLAGS.borrowed_slice_;
         let is_borrowed_user = matches!(field.wire, WireShape::SliceUser { .. })
             && crate::wire_::GEN_FLAGS.borrowed_slice_;
-        if !is_leaf && !is_user && !is_borrowed_leaf && !is_borrowed_user {
+        let is_nested =
+            matches!(field.wire, WireShape::NestedSeq { .. }) && crate::wire_::GEN_FLAGS.nested_;
+        let is_map_nested =
+            matches!(field.wire, WireShape::MapNestedSeq { .. }) && crate::wire_::GEN_FLAGS.nested_;
+        if !is_leaf
+            && !is_user
+            && !is_borrowed_leaf
+            && !is_borrowed_user
+            && !is_nested
+            && !is_map_nested
+        {
             continue;
         }
-        let mut factory_expr = quote! { () };
+        // 元素 kind：借用 leaf 切片与 `VecLeaf` 用元素 kind（旧扁平 `None`
+        // 分支写 `WriteValue{kind, Null}`），其余（用户 / 嵌套）用 Unit
+        // （与旧扁平 `VecSeq` / `NestedOuter` / map begin 的 None 分支一致）。
         let mut kind = crate::schema_::LeafKind::Unit;
-        let ctx = if is_leaf || is_borrowed_leaf {
-            match field.wire {
-                WireShape::VecLeaf {
-                    kind: field_kind, ..
-                } => kind = field_kind,
-                WireShape::BorrowedSliceLeaf {
-                    kind: field_kind, ..
-                } => kind = field_kind,
-                _ => {}
-            }
-            crate::enc_machine_::EncMachineCtx {
-                owner_ident_: &schema.ident,
-                tag_width_: schema.tag_width.tokens(),
-                alloc_ctx_: &alloc_ctx,
-                user_pair_names_: None,
-            }
-        } else {
+        // 解析复用父 generator 的用户子机泛型对与工厂槽（用户元素 / 内层用户元素）。
+        let (pair, factory_slot) = if is_user || is_borrowed_user {
             let child = vec_children
                 .iter()
                 .find(|child| child.field_index == field.index)
@@ -476,17 +475,79 @@ fn collect_seq_enc_machines_(
                         "内部错误：Vec<User> / 借用用户切片字段缺少既有用户 generator 槽信息（接线不一致）",
                     )
                 })?;
-            let factory_slot = &child.factory_slot;
-            factory_expr = quote! { self.#factory_slot };
-            crate::enc_machine_::EncMachineCtx {
-                owner_ident_: &schema.ident,
-                tag_width_: schema.tag_width.tokens(),
-                alloc_ctx_: &alloc_ctx,
-                user_pair_names_: Some((&child.generic_ident, &child.factory_generic_ident)),
+            (
+                Some((
+                    child.generic_ident.clone(),
+                    child.factory_generic_ident.clone(),
+                )),
+                Some(child.factory_slot.clone()),
+            )
+        } else if is_nested {
+            let child = nested_children
+                .iter()
+                .find(|child| child.field_index == field.index)
+                .ok_or_else(|| {
+                    Error::new_spanned(
+                        &field.ty,
+                        "内部错误：嵌套内联序列字段缺少既有用户 generator 槽信息（batch 4 接线不一致）",
+                    )
+                })?;
+            match child.user.as_ref() {
+                Some(user) => (
+                    Some((
+                        user.generic_ident.clone(),
+                        user.factory_generic_ident.clone(),
+                    )),
+                    Some(user.factory_slot.clone()),
+                ),
+                None => (None, None),
             }
+        } else if is_map_nested {
+            let child = map_nested_children
+                .iter()
+                .find(|child| child.field_index == field.index)
+                .ok_or_else(|| {
+                    Error::new_spanned(
+                        &field.ty,
+                        "内部错误：map 内联序列字段缺少既有用户 generator 槽信息（batch 4 接线不一致）",
+                    )
+                })?;
+            match child.user.as_ref() {
+                Some(user) => (
+                    Some((
+                        user.generic_ident.clone(),
+                        user.factory_generic_ident.clone(),
+                    )),
+                    Some(user.factory_slot.clone()),
+                ),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+        if is_leaf || is_borrowed_leaf {
+            match field.wire {
+                WireShape::VecLeaf {
+                    kind: field_kind, ..
+                } => kind = field_kind,
+                WireShape::BorrowedSliceLeaf {
+                    kind: field_kind, ..
+                } => kind = field_kind,
+                _ => {}
+            }
+        }
+        let ctx = crate::enc_machine_::EncMachineCtx {
+            owner_ident_: &schema.ident,
+            tag_width_: schema.tag_width.tokens(),
+            alloc_ctx_: &alloc_ctx,
+            user_pair_names_: pair.as_ref().map(|(child, factory)| (child, factory)),
         };
         let tokens =
             crate::enc_machine_::emit_enc_machines_(&field.node, &field.ty, &mut ordinal, &ctx)?;
+        let mut factory_expr = quote! { () };
+        if let Some(factory_slot) = factory_slot {
+            factory_expr = quote! { self.#factory_slot };
+        }
         let field_ident = &field.ident;
         let ctor = tokens.machine_ctor_expr_(&crate::enc_machine_::EncMachineCtorArgs {
             data_: quote! { (&__value.#field_ident) },
@@ -634,8 +695,17 @@ fn expand_struct_encode_(
     let field_count = fields.len();
     let children = struct_children_(fields)?;
     let vec_children = struct_vec_children_(fields);
-    // CP2 batch 1 + CP3 batch 2：`Vec<leaf>` / `Vec<User>` 走编码容器子机。
-    let seq_machines = collect_seq_enc_machines_(fields, schema, &vec_children)?;
+    let nested_children = struct_nested_children_(fields);
+    let map_nested_children = struct_map_nested_children_(fields);
+    // 批次 1/2/3/4：`Vec<leaf>` / `Vec<User>` / 借用切片 / 内联嵌套序列 /
+    // map 内联序列走编码容器子机。
+    let seq_machines = collect_seq_enc_machines_(
+        fields,
+        schema,
+        &vec_children,
+        &nested_children,
+        &map_nested_children,
+    )?;
     let seq_machine_definitions: Vec<TokenStream2> = seq_machines
         .iter()
         .flat_map(|machine| machine.definitions_.iter().cloned())
@@ -659,8 +729,6 @@ fn expand_struct_encode_(
     let seq_machine_active_arms = build_seq_machine_active_arms_(&seq_machines, &state_ident);
     let seq_machine_ack_arms = build_seq_machine_ack_arms_(&seq_machines);
     let map_children = struct_map_children_(fields);
-    let nested_children = struct_nested_children_(fields);
-    let map_nested_children = struct_map_nested_children_(fields);
     let vec_map_children = struct_vec_map_children_(fields);
     let array_children: Vec<(usize, Ident, usize, LeafKind, bool)> = fields
         .iter()
@@ -1727,6 +1795,24 @@ fn build_encode_field_arm_(
             tag: #tag,
         }
     };
+    // S2 encode 分发统一入口：只要该字段已收集编码容器子机（批次 1/2/3/4 的
+    // `VecLeaf` / `VecUser` / 借用切片 / 嵌套内联序列 / map 内联序列），就先
+    // `WriteFieldBegin` 再交给 `MachineBegin` 构造子 generator，**不走**旧扁平
+    // 状态。旧路径仅在对应 flag 关闭（`seq_machines` 无该字段）时保留。
+    if seq_machines
+        .iter()
+        .any(|machine| machine.field_index_ == index)
+    {
+        return quote! {
+            #index => {
+                self.state_ = #state_ident::MachineBegin(#index);
+                EncodeAction::WriteFieldBegin {
+                    field: #field_ref,
+                    key_width: __tag_width,
+                }
+            }
+        };
+    }
     match field.wire {
         WireShape::Leaf(kind) => {
             let value_expr = leaf_field_value_expr_(field, kind);
@@ -1758,19 +1844,10 @@ fn build_encode_field_arm_(
         }
         WireShape::VecLeaf { .. } => {
             let _ = field_ident;
-            // CP2 batch 1：走可组合容器子机（旧扁平 arm 由 `GEN_FLAGS.leaf_seq_`
-            // 关闭时的 `FieldBegin` / `SeqElem` 路径保留）。
-            let next_state = if seq_machines
-                .iter()
-                .any(|machine| machine.field_index_ == index)
-            {
-                quote! { #state_ident::MachineBegin(#index) }
-            } else {
-                quote! { #state_ident::FieldBegin(#index) }
-            };
+            // 旧扁平路径（机器字段在函数开头已提前分流到 `MachineBegin`）。
             quote! {
                 #index => {
-                    self.state_ = #next_state;
+                    self.state_ = #state_ident::FieldBegin(#index);
                     EncodeAction::WriteFieldBegin {
                         field: #field_ref,
                         key_width: __tag_width,
@@ -1804,19 +1881,10 @@ fn build_encode_field_arm_(
             }
         }
         WireShape::SliceUser { .. } => {
-            // S2b batch 3：借用用户切片改走编码容器子机（`SliceLike` 数据源）；
-            // 旧扁平 `VecBegin` 路径在 `GEN_FLAGS.borrowed_slice_` 关闭时保留。
-            let next_state = if seq_machines
-                .iter()
-                .any(|machine| machine.field_index_ == index)
-            {
-                quote! { #state_ident::MachineBegin(#index) }
-            } else {
-                quote! { #state_ident::VecBegin(#index) }
-            };
+            // 旧扁平路径（机器字段在函数开头已提前分流到 `MachineBegin`）。
             quote! {
                 #index => {
-                    self.state_ = #next_state;
+                    self.state_ = #state_ident::VecBegin(#index);
                     EncodeAction::WriteFieldBegin {
                         field: #field_ref,
                         key_width: __tag_width,
@@ -1862,19 +1930,10 @@ fn build_encode_field_arm_(
             }
         }
         WireShape::BorrowedSliceLeaf { .. } => {
-            // S2b batch 3：借用 leaf 切片改走编码容器子机；旧扁平
-            // `FieldBegin` / `SeqElem` 路径在 flag 关闭时保留。
-            let next_state = if seq_machines
-                .iter()
-                .any(|machine| machine.field_index_ == index)
-            {
-                quote! { #state_ident::MachineBegin(#index) }
-            } else {
-                quote! { #state_ident::FieldBegin(#index) }
-            };
+            // 旧扁平路径（机器字段在函数开头已提前分流到 `MachineBegin`）。
             quote! {
                 #index => {
-                    self.state_ = #next_state;
+                    self.state_ = #state_ident::FieldBegin(#index);
                     EncodeAction::WriteFieldBegin {
                         field: #field_ref,
                         key_width: __tag_width,

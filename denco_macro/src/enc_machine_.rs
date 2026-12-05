@@ -34,7 +34,10 @@ use zyn::{
 
 use crate::{
     encode_::leaf_payload_from_ref_,
-    schema_::{self, AllocContext, AllocatorKind, LeafKind, SeqContainerKind, strip_option_ty_},
+    schema_::{
+        self, AllocContext, AllocatorKind, LeafKind, MapContainerKind, SeqContainerKind,
+        strip_option_ty_,
+    },
     wire_::{Node, Wire},
 };
 
@@ -183,9 +186,13 @@ pub(crate) fn emit_enc_machines_(
         Wire::Slice { mutable, elem } => {
             emit_enc_slice_machine_(*mutable, node, elem, &decl_ty, ordinal, ctx)
         }
+        Wire::Map {
+            container,
+            key,
+            value,
+        } => emit_enc_map_machine_(*container, node, key, value, &decl_ty, ordinal, ctx),
         Wire::Str
         | Wire::Array { .. }
-        | Wire::Map { .. }
         | Wire::Wrapper { .. }
         | Wire::OwnedSlice { .. }
         | Wire::User => Err(Error::new_spanned(
@@ -797,6 +804,228 @@ fn emit_enc_slice_machine_(
 }
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 自由 map generator（batch 4 公共前置；value 可以是任意子容器）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 生成自由 map 编码 generator（`BTreeMap<K, V>` / `HashMap<K, V>`）。
+///
+/// 动作序列与旧扁平路径逐字节一致：`WriteMapBegin{count}` → 每个 entry
+/// `WriteEntryBegin{key}` + value 子 generator 动作 + `WriteEntryEnd` →
+/// `WriteMapEnd`。value 允许任意子容器（`map value 内联序列` 由子 generator
+/// 组合）。
+fn emit_enc_map_machine_(
+    _container: MapContainerKind,
+    node: &Node,
+    key: &Node,
+    value: &Node,
+    decl_ty: &Type,
+    ordinal: &mut usize,
+    ctx: &EncMachineCtx<'_>,
+) -> Result<EncMachineTokens> {
+    let key_kind = match &key.wire_ {
+        Wire::Leaf(kind) => *kind,
+        _ => {
+            return Err(Error::new_spanned(
+                decl_ty,
+                "自由 map 的 key 必须是叶子类型（schema 应已拒绝）",
+            ));
+        }
+    };
+    let value_ty = schema_::map_value_ty_(decl_ty);
+    let mut definitions: Vec<TokenStream2> = Vec::new();
+    let mut generics: Vec<TokenStream2> = vec![quote! { 'v }];
+    for lifetime in lifetimes_of_ty_(decl_ty) {
+        generics.push(lifetime);
+    }
+    for decl in allocator_generic_decls_(&collect_allocator_params_(node, decl_ty, ctx), ctx) {
+        generics.push(decl);
+    }
+    let child = emit_enc_machines_(value, &value_ty, ordinal, ctx)?;
+    definitions.extend(child.definitions_.iter().cloned());
+    for decl in child.generics_.iter() {
+        generics.push(decl.clone());
+    }
+    let child_ty = child.machine_ty_tokens_();
+    let child_factory_ty = child.factory_ty_.clone();
+    let child_ctor = {
+        let factory_expr = if child.needs_factory_() {
+            quote! { self.__factory_ }
+        } else {
+            quote! { () }
+        };
+        child.ctor_call_(
+            &quote! { __value },
+            &quote! { self.config_.clone() },
+            &factory_expr,
+        )
+    };
+    let generics = dedupe_generics_(&generics);
+    let args = generic_args_(&generics);
+    let data_ty = quote! { &'v #decl_ty };
+    let state_name = enc_state_name_(ctx, *ordinal);
+    let key_tokens = key_kind.token_kind();
+    let key_payload = leaf_payload_from_ref_(key_kind, quote! { __key });
+    let factory_field = child_factory_ty
+        .as_ref()
+        .map(|ty| quote! { __factory_: #ty, });
+    let factory_param = match &child_factory_ty {
+        Some(ty) => quote! { factory: #ty, },
+        None => quote! { _factory: (), },
+    };
+    let factory_init = child_factory_ty
+        .as_ref()
+        .map(|_| quote! { __factory_: factory, });
+    let tag_width = &ctx.tag_width_;
+    let ordinal_value = *ordinal;
+    *ordinal += 1usize;
+    let name = enc_machine_name_(ctx, ordinal_value, "_Map");
+    let definition = quote! {
+        /// denco 内部：自由 map 编码 generator 的状态机状态。
+        #[allow(non_camel_case_types)]
+        enum #state_name<__DencoEncChild> {
+            /// 尚未发 `WriteMapBegin`。
+            Start,
+            /// entry 位置：下一个 entry 或 `WriteMapEnd`。
+            Entry,
+            /// 当前 entry 的 value 子 generator 已激活。
+            Value(__DencoEncChild),
+            /// 已发 `WriteEntryEnd`，等待 ack 后推进。
+            AfterEntry,
+            /// 已发 `WriteMapEnd`。
+            End,
+        }
+
+        /// denco 内部：自由 map 编码 generator（S2 可组合容器子机）。
+        #[allow(non_camel_case_types)]
+        struct #name<#(#generics),*>
+        where
+            #decl_ty: 'v,
+        {
+            data_: #data_ty,
+            config_: ::abs_denco::message::MessageConfig,
+            #factory_field
+            state_: #state_name<#child_ty>,
+            offset_: usize,
+            done_: bool,
+        }
+
+        impl<#(#generics),*> #name<#(#args),*>
+        where
+            #decl_ty: 'v,
+        {
+            /// 构造自由 map generator。
+            fn new_(
+                data: #data_ty,
+                config: ::abs_denco::message::MessageConfig,
+                #factory_param
+            ) -> Self {
+                Self {
+                    data_: data,
+                    config_: config,
+                    #factory_init
+                    state_: #state_name::Start,
+                    offset_: 0usize,
+                    done_: false,
+                }
+            }
+
+            /// 取当前 entry 的 value 子 generator 的可变引用。
+            fn __denco_child_mut_(
+                &mut self,
+            ) -> ::core::option::Option<&mut #child_ty> {
+                match &mut self.state_ {
+                    #state_name::Value(__child) => ::core::option::Option::Some(__child),
+                    _ => ::core::option::Option::None,
+                }
+            }
+        }
+
+        impl<#(#generics),*> ::abs_denco::message::TrMessageEncoder<'v> for #name<#(#args),*>
+        where
+            #decl_ty: 'v,
+        {
+            const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
+
+            fn next(&mut self) -> ::abs_denco::message::EncodeAction<'v> {
+                loop {
+                    match &mut self.state_ {
+                        #state_name::Start => {
+                            self.state_ = #state_name::Entry;
+                            let __data: #data_ty = self.data_;
+                            return ::abs_denco::message::EncodeAction::WriteMapBegin {
+                                count: __data.len(),
+                            };
+                        }
+                        #state_name::Entry => {
+                            let __data: #data_ty = self.data_;
+                            let __offset = self.offset_;
+                            if __offset >= __data.len() {
+                                self.state_ = #state_name::End;
+                                return ::abs_denco::message::EncodeAction::WriteMapEnd;
+                            }
+                            let Some((__key, __value)) = __data.iter().nth(__offset) else {
+                                self.state_ = #state_name::End;
+                                return ::abs_denco::message::EncodeAction::WriteMapEnd;
+                            };
+                            let __child = #child_ctor;
+                            self.state_ = #state_name::Value(__child);
+                            return ::abs_denco::message::EncodeAction::WriteEntryBegin {
+                                kind: #key_tokens,
+                                value: #key_payload,
+                            };
+                        }
+                        #state_name::Value(_) => {
+                            let __action = match self.__denco_child_mut_() {
+                                ::core::option::Option::Some(__child) => {
+                                    ::abs_denco::message::TrMessageEncoder::next(__child)
+                                }
+                                ::core::option::Option::None => {
+                                    self.done_ = true;
+                                    return ::abs_denco::message::EncodeAction::Done;
+                                }
+                            };
+                            if !matches!(
+                                __action,
+                                ::abs_denco::message::EncodeAction::Done
+                            ) {
+                                return __action;
+                            }
+                            self.state_ = #state_name::AfterEntry;
+                        }
+                        #state_name::AfterEntry => {
+                            self.offset_ += 1usize;
+                            self.state_ = #state_name::Entry;
+                            return ::abs_denco::message::EncodeAction::WriteEntryEnd;
+                        }
+                        #state_name::End => {
+                            self.done_ = true;
+                            return ::abs_denco::message::EncodeAction::Done;
+                        }
+                    }
+                }
+            }
+
+            fn ack(&mut self, ack: ::abs_denco::message::EncodeAck) {
+                if matches!(&self.state_, #state_name::Value(_)) {
+                    if let ::core::option::Option::Some(__child) = self.__denco_child_mut_() {
+                        ::abs_denco::message::TrMessageEncoder::ack(__child, ack);
+                    }
+                }
+            }
+        }
+    };
+    definitions.push(definition);
+    Ok(EncMachineTokens {
+        definitions_: definitions,
+        ident_: name,
+        args_: args,
+        generics_: generics,
+        data_ty_: data_ty,
+        factory_ty_: child_factory_ty,
+    })
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 // allocator 参数泛型收集
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
@@ -839,6 +1068,12 @@ fn collect_allocator_params_into_(
         Wire::Slice { elem, .. } => {
             let elem_ty = schema_::borrowed_slice_elem_ty_(decl_ty);
             collect_allocator_params_into_(elem, &elem_ty, ctx, out);
+        }
+        Wire::Map { key, value, .. } => {
+            let key_ty = schema_::map_key_ty_(decl_ty);
+            let value_ty = schema_::map_value_ty_(decl_ty);
+            collect_allocator_params_into_(key, &key_ty, ctx, out);
+            collect_allocator_params_into_(value, &value_ty, ctx, out);
         }
         Wire::User => {
             for index in ctx.alloc_ctx_.child_provider_indices_(decl_ty) {

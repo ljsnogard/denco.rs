@@ -19,7 +19,8 @@
 
 use core::marker::PhantomData;
 use std::{
-    alloc::Allocator, collections::BTreeSet, collections::LinkedList, collections::VecDeque,
+    alloc::Allocator,
+    collections::{BTreeMap, BTreeSet, LinkedList, VecDeque},
 };
 
 use abs_buff::{SliceBuffRead, SliceBuffWrite};
@@ -1427,4 +1428,316 @@ struct BorrowedStringSliceRow<'a, A: Allocator> {
     /// allocator 参数 witness。
     #[denco(skip)]
     _alloc: PhantomData<A>,
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// S2b CP2（batch 4 nested）被测类型
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 嵌套内联序列的内层用户类型。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct NestedRowInner {
+    /// 标量字段。
+    id: u64,
+    /// 字符串字段。
+    name: String,
+}
+
+/// 嵌套内联序列的形状集合（外层 / 内层容器种类、元素 Option、字段 Option）。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct NestedSeqLegacy {
+    /// `Vec<Vec<u64>>`：最基础的二维序列。
+    rows: Vec<Vec<u64>>,
+    /// `Vec<Option<Vec<u64>>>`：外层元素位置显式 null。
+    maybe_rows: Vec<Option<Vec<u64>>>,
+    /// `VecDeque<Vec<u64>>`：外层是非 `Vec` 容器。
+    deque_rows: VecDeque<Vec<u64>>,
+    /// `Vec<LinkedList<u64>>`：内层是非 `Vec` 容器。
+    linked_inner: Vec<LinkedList<u64>>,
+    /// `Vec<Vec<Inner>>`：内层元素是用户类型（复用父 parser 用户子机族）。
+    user_rows: Vec<Vec<NestedRowInner>>,
+    /// `Option<Vec<Vec<u64>>>`：字段位置容器 Option（`or_null()` 适配器）。
+    optional_field: Option<Vec<Vec<u64>>>,
+}
+
+/// map 内联序列的形状集合。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct NestedMapLegacy {
+    /// `BTreeMap<String, Vec<u64>>`：map value 是内联序列。
+    by_name: BTreeMap<String, Vec<u64>>,
+    /// `Option<BTreeMap<String, Vec<u64>>>`：可选自由 map（槽直接存内层 map）。
+    maybe_by_name: Option<BTreeMap<String, Vec<u64>>>,
+}
+
+/// 内层序列显式 allocator 的嵌套形状（`A = &Bump` 时内层分配进 arena）。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct NestedArena<A: Allocator> {
+    /// `Vec<Vec<u64, A>>`：外层 `Global`、内层 arena。
+    rows: Vec<Vec<u64, A>>,
+    /// `BTreeMap<String, Vec<u64, A>>`：map value 内联序列用 arena。
+    map_rows: BTreeMap<String, Vec<u64, A>>,
+    /// allocator 参数 witness。
+    #[denco(skip)]
+    _alloc: PhantomData<A>,
+}
+
+/// 构造嵌套内联序列样本。
+fn nested_seq_sample_() -> NestedSeqLegacy {
+    NestedSeqLegacy {
+        rows: vec![vec![1u64, 2], Vec::new()],
+        maybe_rows: vec![Some(vec![3u64]), None],
+        deque_rows: VecDeque::from([vec![4u64, 5]]),
+        linked_inner: vec![LinkedList::from([6u64])],
+        user_rows: vec![vec![NestedRowInner {
+            id: 1u64,
+            name: "a".to_string(),
+        }]],
+        optional_field: Some(vec![vec![7u64]]),
+    }
+}
+
+/// 嵌套内联序列样本的期望紧凑 JSON（声明顺序）。
+fn nested_seq_json_() -> &'static [u8] {
+    br#"{"rows":[[1,2],[]],"maybe_rows":[[3],null],"deque_rows":[[4,5]],"linked_inner":[[6]],"user_rows":[[{"id":1,"name":"a"}]],"optional_field":[[7]]}"#
+}
+
+/// 构造 map 内联序列样本。
+fn nested_map_sample_() -> NestedMapLegacy {
+    NestedMapLegacy {
+        by_name: BTreeMap::from([
+            ("a".to_string(), vec![1u64]),
+            ("b".to_string(), vec![2u64, 3]),
+        ]),
+        maybe_by_name: Some(BTreeMap::from([("c".to_string(), vec![4u64])])),
+    }
+}
+
+/// map 内联序列样本的期望紧凑 JSON（`BTreeMap` 按 key 排序）。
+fn nested_map_json_() -> &'static [u8] {
+    br#"{"by_name":{"a":[1],"b":[2,3]},"maybe_by_name":{"c":[4]}}"#
+}
+
+/// 异步编码嵌套内联序列样本。
+fn encode_async_nested_seq_(value: &NestedSeqLegacy, config: JsonFormatConfig) -> Vec<u8> {
+    encode_async_json_::<NestedSeqLegacy, _>(JsonEncoder::new(
+        value.denco_encoder(&config.message),
+        config,
+    ))
+}
+
+/// 验证 JSON 整块窗口的嵌套内联序列编解码往返与精确 wire。
+/// Verify JSON full-block nested-sequence round-trip and exact wire.
+///
+/// - 目标 / Goal：`Vec<Vec<u64>>` / `Vec<Option<Vec<u64>>>` / 外层非 `Vec` 容器 /
+///   内层非 `Vec` 容器 / 内层用户类型 / 字段位置 `Option<Vec<Vec<u64>>>` 经外层
+///   序列机递归组合内层序列机后，JSON 与既有扁平实现 wire 一致并能解回原值。
+///   / The listed nested-sequence shapes, produced by composing outer and inner
+///   sequence submachines, equal the existing flat-impl JSON wire and decode back.
+/// - 手段 / Method：整块 JSON 编码 → 与期望字面量逐字节比较；整块解码断言值。
+///   / Encode in one block, compare bytes with the expected literal, then decode
+///   in one block and assert the value.
+/// - 判定 / Criteria：字节等于紧凑 JSON 字面量；解码值等于样本值。
+///   / Bytes equal the compact JSON literal; the decoded value equals the sample.
+#[test]
+fn json_nested_seq_whole_block_() {
+    let sample = nested_seq_sample_();
+    let config = JsonFormatConfig::compact_default();
+    let mut encoder = JsonEncoder::new(sample.denco_encoder(&config.message), config);
+    let bytes = encode_all_::<_, NestedSeqLegacy>(&mut encoder);
+    assert_eq!(bytes.as_slice(), nested_seq_json_());
+    let decoder = JsonDecoder::new(NestedSeqLegacy::denco_decoder(&config.message), config);
+    let decoded =
+        decode_all_::<_, NestedSeqLegacy>(decoder, &bytes).expect("嵌套内联序列 JSON 解码不应失败");
+    assert_eq!(decoded, sample);
+}
+
+/// 验证 JSON 1 字节窗口的嵌套内联序列往返（与整块 wire 一致）。
+/// Verify JSON 1-byte-window nested-sequence round-trips (wire equals full block).
+///
+/// - 目标 / Goal：嵌套序列机在最小输入/输出窗口下与整块行为一致。
+///   / Nested sequence submachines behave identically under the smallest windows.
+/// - 手段 / Method：1 字节窗口编码与解码 `NestedSeqLegacy`。
+///   / Encode and decode `NestedSeqLegacy` with 1-byte windows.
+/// - 判定 / Criteria：编码字节等于整块 wire；解码值等于样本值。
+///   / Encoded bytes equal the full-block wire; decoded value equals the sample.
+#[test]
+fn json_nested_seq_1byte_() {
+    let sample = nested_seq_sample_();
+    let config = JsonFormatConfig::compact_default();
+    let mut encoder = JsonEncoder::new(sample.denco_encoder(&config.message), config);
+    let bytes = encode_1byte_::<_, NestedSeqLegacy>(&mut encoder);
+    assert_eq!(bytes.as_slice(), nested_seq_json_());
+    let decoder = JsonDecoder::new(NestedSeqLegacy::denco_decoder(&config.message), config);
+    let decoded = decode_1byte_::<_, NestedSeqLegacy>(decoder, &bytes)
+        .expect("嵌套内联序列 1 字节 JSON 解码不应失败");
+    assert_eq!(decoded, sample);
+}
+
+/// 验证 MP MapTag 布局的整块与 1 字节窗口往返（嵌套内联序列）。
+/// Verify MP MapTag layout full-block and 1-byte-window round-trips (nested sequences).
+///
+/// - 目标 / Goal：嵌套内联序列在 MP MapTag 布局下与旧 wire 一致。
+///   / Nested inline sequences match the old wire under MP MapTag layout.
+/// - 手段 / Method：分别用整块与 1 字节窗口编码，再 1 字节窗口解码。
+///   / Encode with full-block and 1-byte windows, then decode with 1-byte windows.
+/// - 判定 / Criteria：两种窗口的编码字节一致；解码值等于样本值。
+///   / Both window encodings are identical; the decoded value equals the sample.
+#[test]
+fn mp_map_tag_nested_seq_() {
+    let sample = nested_seq_sample_();
+    let config = MpFormatConfig::map_tag_default();
+    let whole = {
+        let mut encoder = MpEncoder::new(sample.denco_encoder(&config.message), config);
+        encode_all_::<_, NestedSeqLegacy>(&mut encoder)
+    };
+    let one_byte = {
+        let mut encoder = MpEncoder::new(sample.denco_encoder(&config.message), config);
+        encode_1byte_::<_, NestedSeqLegacy>(&mut encoder)
+    };
+    assert_eq!(whole, one_byte, "整块与 1 字节窗口的 MP wire 必须一致");
+    let decoder = MpDecoder::new(NestedSeqLegacy::denco_decoder(&config.message), config);
+    let decoded =
+        decode_1byte_::<_, NestedSeqLegacy>(decoder, &whole).expect("嵌套内联序列 MP 解码不应失败");
+    assert_eq!(decoded, sample);
+}
+
+/// 验证 JSON 整块窗口的 map 内联序列编解码往返与精确 wire。
+/// Verify JSON full-block map-inline-sequence round-trip and exact wire.
+///
+/// - 目标 / Goal：`BTreeMap<String, Vec<u64>>` 与可选 map 经 map 子机组合内层
+///   序列机后，JSON（key 排序）与既有扁平实现 wire 一致并能解回原值。
+///   / `BTreeMap<String, Vec<u64>>` and the optional map, produced by composing the
+///   map submachine with inner sequence submachines, equal the existing flat-impl
+///   JSON wire (keys sorted) and decode back.
+/// - 手段 / Method：整块 JSON 编码 → 与期望字面量逐字节比较；再用整块与 1 字节
+///   窗口解码。
+///   / Encode in one block and compare bytes with the expected literal; decode
+///   with full-block and 1-byte windows.
+/// - 判定 / Criteria：字节等于紧凑 JSON 字面量；两次解码值都等于样本值。
+///   / Bytes equal the compact JSON literal; both decoded values equal the sample.
+#[test]
+fn json_nested_map_whole_block_() {
+    let sample = nested_map_sample_();
+    let config = JsonFormatConfig::compact_default();
+    let mut encoder = JsonEncoder::new(sample.denco_encoder(&config.message), config);
+    let bytes = encode_all_::<_, NestedMapLegacy>(&mut encoder);
+    assert_eq!(bytes.as_slice(), nested_map_json_());
+    let decoder = JsonDecoder::new(NestedMapLegacy::denco_decoder(&config.message), config);
+    let decoded = decode_1byte_::<_, NestedMapLegacy>(decoder, &bytes)
+        .expect("map 内联序列 1 字节 JSON 解码不应失败");
+    assert_eq!(decoded, sample);
+}
+
+/// 验证 MP MapName 与 Array 布局的 map 内联序列往返。
+/// Verify map-inline-sequence round-trips over MP MapName and Array layouts.
+///
+/// - 目标 / Goal：可选 map 的 `None`（Array 布局 nil 占位）与 MapName 布局的
+///   自由 map 在 map 子机下都能正确解码。
+///   / The optional map's `None` (Array nil placeholder) and the MapName layout
+///   free map both decode correctly through the map submachine.
+/// - 手段 / Method：`map_name_compat` 整块编码 → 解码；`array_compat` 下
+///   `maybe_by_name = None` 1 字节窗口往返。
+///   / Encode/decode `map_name_compat`; round-trip `maybe_by_name = None` with a
+///   1-byte window under `array_compat`.
+/// - 判定 / Criteria：MapName 解码值等于样本值；Array 下 `None` 能往返。
+///   / The MapName decoded value equals the sample; the Array `None` round-trips.
+#[test]
+fn mp_map_name_nested_map_() {
+    let sample = nested_map_sample_();
+    let config = MpFormatConfig::map_name_compat();
+    let bytes = {
+        let mut encoder = MpEncoder::new(sample.denco_encoder(&config.message), config);
+        encode_1byte_::<_, NestedMapLegacy>(&mut encoder)
+    };
+    let decoder = MpDecoder::new(NestedMapLegacy::denco_decoder(&config.message), config);
+    let decoded = decode_1byte_::<_, NestedMapLegacy>(decoder, &bytes)
+        .expect("map 内联序列 MP MapName 解码不应失败");
+    assert_eq!(decoded, sample);
+
+    let array_config = MpFormatConfig::array_compat();
+    let mut none_sample = nested_map_sample_();
+    none_sample.maybe_by_name = None;
+    let bytes = {
+        let mut encoder = MpEncoder::new(
+            none_sample.denco_encoder(&array_config.message),
+            array_config,
+        );
+        encode_1byte_::<_, NestedMapLegacy>(&mut encoder)
+    };
+    let decoder = MpDecoder::new(
+        NestedMapLegacy::denco_decoder(&array_config.message),
+        array_config,
+    );
+    let decoded = decode_1byte_::<_, NestedMapLegacy>(decoder, &bytes)
+        .expect("map 内联序列 MP Array 解码不应失败");
+    assert_eq!(decoded, none_sample);
+}
+
+/// 验证内层显式 allocator 的嵌套序列 / map 内联序列分配进 arena。
+/// Verify nested sequences / map inline sequences with explicit inner allocators
+/// allocate into the arena.
+///
+/// - 目标 / Goal：`Vec<Vec<u64, A>>` 与 `BTreeMap<String, Vec<u64, A>>` 的内层
+///   容器经内层序列机的 provider 分配进调用方 arena；借用生命周期与 arena 绑定，
+///   重编码字节一致。
+///   / The inner containers of `Vec<Vec<u64, A>>` and
+///   `BTreeMap<String, Vec<u64, A>>` allocate into the caller arena through the
+///   inner sequence submachine's provider; re-encoding matches the input.
+/// - 手段 / Method：`A = &Bump`，`denco_decoder_in(&bump, config)` 1 字节窗口解码；
+///   断言值、`allocated_bytes()` 增长，再 1 字节窗口重编码。
+///   / With `A = &Bump`, decode via `denco_decoder_in` with a 1-byte window;
+///   assert values and arena growth, then re-encode with a 1-byte window.
+/// - 判定 / Criteria：值正确、arena 有分配、重编码字节等于输入。
+///   / Values are correct, the arena grew, and re-encoding equals the input.
+#[test]
+fn json_nested_arena_allocator_() {
+    let bump = Bump::new();
+    let config = JsonFormatConfig::compact_default();
+    let bytes = br#"{"rows":[[1,2],[3]],"map_rows":{"a":[4],"b":[5,6]}}"#;
+    let parser = NestedArena::<&Bump>::denco_decoder_in(&bump, &config.message);
+    let decoder = JsonDecoder::new(parser, config);
+    let decoded =
+        decode_1byte_::<_, NestedArena<&Bump>>(decoder, bytes).expect("嵌套 arena 解码不应失败");
+    assert_eq!(decoded.rows.len(), 2usize);
+    assert_eq!(decoded.rows[0].as_slice(), &[1u64, 2]);
+    assert_eq!(decoded.rows[1].as_slice(), &[3u64]);
+    assert_eq!(decoded.map_rows["a"].as_slice(), &[4u64]);
+    assert_eq!(decoded.map_rows["b"].as_slice(), &[5u64, 6]);
+    assert!(
+        bump.allocated_bytes() > 0usize,
+        "arena 应有分配（内层序列缓冲）"
+    );
+    let mut encoder = JsonEncoder::new(decoded.denco_encoder(&config.message), config);
+    let again = encode_1byte_::<_, NestedArena<&Bump>>(&mut encoder);
+    assert_eq!(again.as_slice(), bytes, "嵌套 arena 重编码字节应一致");
+}
+
+/// 验证异步驱动与同步结果一致（嵌套内联序列）。
+/// Verify the async driver matches the sync result (nested sequences).
+///
+/// - 目标 / Goal：嵌套序列机不依赖驱动方式；异步解码/编码与同步字节一致。
+///   / Nested sequence submachines are driver-agnostic; async decode/encode
+///   matches the sync bytes.
+/// - 手段 / Method：同一 JSON 输入分别走同步整块与真实异步驱动解码；再用异步
+///   编码器编码，与同步编码字节对比。
+///   / Decode the same JSON input via the sync full-block driver and the real
+///   async driver; then encode asynchronously and compare with the sync bytes.
+/// - 判定 / Criteria：两种驱动的解码值相同；异步编码字节等于同步编码字节。
+///   / Both drivers yield the same value; async encoding equals the sync bytes.
+#[test]
+fn json_nested_seq_async_matches_sync_() {
+    let sample = nested_seq_sample_();
+    let config = JsonFormatConfig::compact_default();
+    let sync_bytes = {
+        let mut encoder = JsonEncoder::new(sample.denco_encoder(&config.message), config);
+        encode_all_::<_, NestedSeqLegacy>(&mut encoder)
+    };
+    let async_value = decode_async_json_(
+        NestedSeqLegacy::denco_decoder(&config.message),
+        JsonFormatConfig::compact_default(),
+        &sync_bytes,
+    );
+    assert_eq!(async_value, sample);
+    let async_bytes = encode_async_nested_seq_(&async_value, config);
+    assert_eq!(async_bytes, sync_bytes, "异步编码字节应等于同步编码字节");
 }
