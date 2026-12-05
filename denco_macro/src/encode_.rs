@@ -405,7 +405,7 @@ fn struct_vec_children_(fields: &[FieldSchema]) -> Vec<StructVecChild> {
 ///
 /// 仅在 `wire_::GEN_FLAGS.leaf_seq_` 打开时收集；关闭时为空，字段仍走 S1 的扁平
 /// `FieldBegin` / `SeqElem` arm（旧路径可回退）。
-struct LeafSeqMachineEnc {
+struct SeqMachineEnc {
     /// 字段下标。
     field_index_: usize,
     /// 字段标识符（可选字段 `None` 分支取 `__value.field.as_ref()`）。
@@ -424,43 +424,74 @@ struct LeafSeqMachineEnc {
     kind_tokens_: TokenStream2,
 }
 
-/// 生成 `Vec<leaf>` 字段的编码容器子机（CP2 batch 1）。
-fn collect_leaf_seq_enc_machines_(
+/// 生成 `Vec<leaf>` / `Vec<User>` 字段的编码容器子机（CP2/CP3 批次）。
+fn collect_seq_enc_machines_(
     fields: &[FieldSchema],
     schema: &TypeSchema,
-) -> Result<Vec<LeafSeqMachineEnc>> {
-    if !crate::wire_::GEN_FLAGS.leaf_seq_ {
-        return Ok(Vec::new());
-    }
+    vec_children: &[StructVecChild],
+) -> Result<Vec<SeqMachineEnc>> {
     let alloc_ctx = crate::schema_::AllocContext::new_(schema);
-    let ctx = crate::enc_machine_::EncMachineCtx {
-        owner_ident_: &schema.ident,
-        tag_width_: schema.tag_width.tokens(),
-        alloc_ctx_: &alloc_ctx,
-    };
     let mut ordinal = 0usize;
-    let mut machines: Vec<LeafSeqMachineEnc> = Vec::new();
+    let mut machines: Vec<SeqMachineEnc> = Vec::new();
     for field in fields {
-        let WireShape::VecLeaf { kind, .. } = field.wire else {
-            continue;
-        };
         if field.presence == Presence::Skipped {
             continue;
         }
+        let is_leaf =
+            matches!(field.wire, WireShape::VecLeaf { .. }) && crate::wire_::GEN_FLAGS.leaf_seq_;
+        let is_user =
+            matches!(field.wire, WireShape::VecUser { .. }) && crate::wire_::GEN_FLAGS.user_seq_;
+        if !is_leaf && !is_user {
+            continue;
+        }
+        let mut factory_expr = quote! { () };
+        let mut kind = crate::schema_::LeafKind::Unit;
+        let ctx = if is_leaf {
+            if let WireShape::VecLeaf {
+                kind: field_kind, ..
+            } = field.wire
+            {
+                kind = field_kind;
+            }
+            crate::enc_machine_::EncMachineCtx {
+                owner_ident_: &schema.ident,
+                tag_width_: schema.tag_width.tokens(),
+                alloc_ctx_: &alloc_ctx,
+                user_pair_names_: None,
+            }
+        } else {
+            let child = vec_children
+                .iter()
+                .find(|child| child.field_index == field.index)
+                .ok_or_else(|| {
+                    Error::new_spanned(
+                        &field.ty,
+                        "内部错误：Vec<User> 字段缺少既有用户 generator 槽信息（CP3 接线不一致）",
+                    )
+                })?;
+            let factory_slot = &child.factory_slot;
+            factory_expr = quote! { self.#factory_slot };
+            crate::enc_machine_::EncMachineCtx {
+                owner_ident_: &schema.ident,
+                tag_width_: schema.tag_width.tokens(),
+                alloc_ctx_: &alloc_ctx,
+                user_pair_names_: Some((&child.generic_ident, &child.factory_generic_ident)),
+            }
+        };
         let tokens =
             crate::enc_machine_::emit_enc_machines_(&field.node, &field.ty, &mut ordinal, &ctx)?;
         let field_ident = &field.ident;
         let ctor = tokens.machine_ctor_expr_(&crate::enc_machine_::EncMachineCtorArgs {
             data_: quote! { (&__value.#field_ident) },
             config_: quote! { self.config_.clone() },
-            factory_: quote! { () },
+            factory_: factory_expr.clone(),
         });
         let ctor_optional = tokens.machine_ctor_expr_(&crate::enc_machine_::EncMachineCtorArgs {
             data_: quote! { __vec },
             config_: quote! { self.config_.clone() },
-            factory_: quote! { () },
+            factory_: factory_expr,
         });
-        machines.push(LeafSeqMachineEnc {
+        machines.push(SeqMachineEnc {
             field_index_: field.index,
             field_ident_: field.ident.clone(),
             field_optional_: field.presence == Presence::Optional,
@@ -475,8 +506,8 @@ fn collect_leaf_seq_enc_machines_(
 }
 
 /// 生成机器字段在 `next()` 中 `MachineBegin` 状态的动作（构造 generator 并取首个动作）。
-fn build_leaf_seq_machine_begin_arms_(
-    machines: &[LeafSeqMachineEnc],
+fn build_seq_machine_begin_arms_(
+    machines: &[SeqMachineEnc],
     state_ident: &Ident,
 ) -> Vec<TokenStream2> {
     machines
@@ -526,8 +557,8 @@ fn build_leaf_seq_machine_begin_arms_(
 }
 
 /// 生成机器字段在 `next()` 中 `MachineActive` 状态的动作（推进子 generator）。
-fn build_leaf_seq_machine_active_arms_(
-    machines: &[LeafSeqMachineEnc],
+fn build_seq_machine_active_arms_(
+    machines: &[SeqMachineEnc],
     state_ident: &Ident,
 ) -> Vec<TokenStream2> {
     machines
@@ -557,7 +588,7 @@ fn build_leaf_seq_machine_active_arms_(
 }
 
 /// 生成机器字段的 ack 转发 arm（子 generator 的动作回报）。
-fn build_leaf_seq_machine_ack_arms_(machines: &[LeafSeqMachineEnc]) -> Vec<TokenStream2> {
+fn build_seq_machine_ack_arms_(machines: &[SeqMachineEnc]) -> Vec<TokenStream2> {
     machines
         .iter()
         .map(|machine| {
@@ -594,13 +625,15 @@ fn expand_struct_encode_(
     };
     let fields = &struct_schema.fields;
     let field_count = fields.len();
-    // CP2 batch 1：`Vec<leaf>` / `Vec<Option<leaf>>` 走可组合容器子机。
-    let leaf_seq_machines = collect_leaf_seq_enc_machines_(fields, schema)?;
-    let leaf_seq_machine_definitions: Vec<TokenStream2> = leaf_seq_machines
+    let children = struct_children_(fields)?;
+    let vec_children = struct_vec_children_(fields);
+    // CP2 batch 1 + CP3 batch 2：`Vec<leaf>` / `Vec<User>` 走编码容器子机。
+    let seq_machines = collect_seq_enc_machines_(fields, schema, &vec_children)?;
+    let seq_machine_definitions: Vec<TokenStream2> = seq_machines
         .iter()
         .flat_map(|machine| machine.definitions_.iter().cloned())
         .collect();
-    let leaf_seq_machine_slot_decls: Vec<TokenStream2> = leaf_seq_machines
+    let seq_machine_slot_decls: Vec<TokenStream2> = seq_machines
         .iter()
         .map(|machine| {
             let slot = format_ident!("__machine_{}_", machine.field_index_);
@@ -608,20 +641,16 @@ fn expand_struct_encode_(
             quote! { #slot: ::core::option::Option<#ty>, }
         })
         .collect();
-    let leaf_seq_machine_slot_inits: Vec<TokenStream2> = leaf_seq_machines
+    let seq_machine_slot_inits: Vec<TokenStream2> = seq_machines
         .iter()
         .map(|machine| {
             let slot = format_ident!("__machine_{}_", machine.field_index_);
             quote! { #slot: ::core::option::Option::None, }
         })
         .collect();
-    let leaf_seq_machine_begin_arms =
-        build_leaf_seq_machine_begin_arms_(&leaf_seq_machines, &state_ident);
-    let leaf_seq_machine_active_arms =
-        build_leaf_seq_machine_active_arms_(&leaf_seq_machines, &state_ident);
-    let leaf_seq_machine_ack_arms = build_leaf_seq_machine_ack_arms_(&leaf_seq_machines);
-    let children = struct_children_(fields)?;
-    let vec_children = struct_vec_children_(fields);
+    let seq_machine_begin_arms = build_seq_machine_begin_arms_(&seq_machines, &state_ident);
+    let seq_machine_active_arms = build_seq_machine_active_arms_(&seq_machines, &state_ident);
+    let seq_machine_ack_arms = build_seq_machine_ack_arms_(&seq_machines);
     let map_children = struct_map_children_(fields);
     let nested_children = struct_nested_children_(fields);
     let map_nested_children = struct_map_nested_children_(fields);
@@ -723,6 +752,7 @@ fn expand_struct_encode_(
                     &'v #user_ty,
                     &::abs_denco::message::MessageConfig,
                 ) -> #generic
+                    + ::core::marker::Copy
             }
         })
         .collect();
@@ -795,6 +825,7 @@ fn expand_struct_encode_(
                     &'v #user_ty,
                     &::abs_denco::message::MessageConfig,
                 ) -> #generic
+                    + ::core::marker::Copy
             }
         })
         .collect();
@@ -870,6 +901,7 @@ fn expand_struct_encode_(
                     &'v #user_ty,
                     &::abs_denco::message::MessageConfig,
                 ) -> #generic
+                    + ::core::marker::Copy
             }
         })
         .collect();
@@ -950,6 +982,7 @@ fn expand_struct_encode_(
                     &'v #user_ty,
                     &::abs_denco::message::MessageConfig,
                 ) -> #generic
+                    + ::core::marker::Copy
             }
         })
         .collect();
@@ -1031,6 +1064,7 @@ fn expand_struct_encode_(
                     &'v #user_ty,
                     &::abs_denco::message::MessageConfig,
                 ) -> #generic
+                    + ::core::marker::Copy
             }
         })
         .collect();
@@ -1248,7 +1282,7 @@ fn expand_struct_encode_(
     let dispatch_arms: Vec<TokenStream2> = fields
         .iter()
         .filter(|field| field.presence != Presence::Skipped)
-        .map(|field| build_encode_field_arm_(field, state_ident.clone(), &leaf_seq_machines))
+        .map(|field| build_encode_field_arm_(field, state_ident.clone(), &seq_machines))
         .collect();
     let seq_begin_arms: Vec<TokenStream2> = fields
         .iter()
@@ -1325,7 +1359,7 @@ fn expand_struct_encode_(
         .collect();
 
     Ok(quote! {
-        #(#leaf_seq_machine_definitions)*
+        #(#seq_machine_definitions)*
 
         #[allow(non_camel_case_types)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1375,7 +1409,7 @@ fn expand_struct_encode_(
             state_: #state_ident,
             count_: usize,
             #(#all_child_slot_decls)*
-            #(#leaf_seq_machine_slot_decls)*
+            #(#seq_machine_slot_decls)*
         }
 
         impl<'v, #(#encode_generic_params),*> #encoder_ident<'v, #(#encode_generic_args),*> {
@@ -1392,7 +1426,7 @@ fn expand_struct_encode_(
                     state_: #state_ident::Start,
                     count_: __count,
                     #(#all_child_inits)*
-                    #(#leaf_seq_machine_slot_inits)*
+                    #(#seq_machine_slot_inits)*
                 }
             }
         }
@@ -1454,14 +1488,14 @@ fn expand_struct_encode_(
                             };
                         }
                         #state_ident::MachineBegin(__index) => match __index {
-                            #(#leaf_seq_machine_begin_arms)*
+                            #(#seq_machine_begin_arms)*
                             _ => {
                                 self.state_ = #state_ident::Done;
                                 return EncodeAction::Done;
                             }
                         },
                         #state_ident::MachineActive(__index) => match __index {
-                            #(#leaf_seq_machine_active_arms)*
+                            #(#seq_machine_active_arms)*
                             _ => {
                                 self.state_ = #state_ident::Done;
                                 return EncodeAction::Done;
@@ -1603,7 +1637,7 @@ fn expand_struct_encode_(
                 use ::abs_denco::message::TrMessageEncoder;
                 match self.state_ {
                     #state_ident::MachineActive(__index) => match __index {
-                        #(#leaf_seq_machine_ack_arms)*
+                        #(#seq_machine_ack_arms)*
                         _ => {}
                     },
                     #state_ident::ChildBegin(__index) => match __index {
@@ -1672,7 +1706,7 @@ fn expand_struct_encode_(
 fn build_encode_field_arm_(
     field: &FieldSchema,
     state_ident: Ident,
-    leaf_seq_machines: &[LeafSeqMachineEnc],
+    seq_machines: &[SeqMachineEnc],
 ) -> TokenStream2 {
     let index = field.index;
     let field_ident = &field.ident;
@@ -1719,7 +1753,7 @@ fn build_encode_field_arm_(
             let _ = field_ident;
             // CP2 batch 1：走可组合容器子机（旧扁平 arm 由 `GEN_FLAGS.leaf_seq_`
             // 关闭时的 `FieldBegin` / `SeqElem` 路径保留）。
-            let next_state = if leaf_seq_machines
+            let next_state = if seq_machines
                 .iter()
                 .any(|machine| machine.field_index_ == index)
             {
@@ -2761,6 +2795,7 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     &'v #user_ty,
                     &::abs_denco::message::MessageConfig,
                 ) -> #generic
+                    + ::core::marker::Copy
             }
         })
         .collect();
@@ -2829,6 +2864,7 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     &'v #user_ty,
                     &::abs_denco::message::MessageConfig,
                 ) -> #generic
+                    + ::core::marker::Copy
             }
         })
         .collect();

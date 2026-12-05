@@ -198,6 +198,8 @@ pub(crate) struct GenFlags {
 /// - 批次 1 `leaf_seq_`：**已翻转（S2a CP2）**，`Vec<leaf>` / `Vec<Option<leaf>>`
 ///   字段走 `dec_machine_` / `enc_machine_` 生成的容器子机；旧扁平 arm 保留
 ///   在关闭分支，可整批回退。
+/// - 批次 2 `user_seq_`：**已翻转（S2a CP3）**，`Vec<User>` / `Vec<Option<User>>`
+///   字段走容器子机（复用父 parser 的用户子机族 `__CV{n}` / `__CVF{n}`）。
 /// - 其余批次：仍为 `false`（S2 后续检查点逐个翻转）。
 ///
 /// 每个批次翻转后必须全量回归（`cargo test --workspace --offline`）并写
@@ -205,7 +207,7 @@ pub(crate) struct GenFlags {
 #[allow(dead_code)]
 pub(crate) const GEN_FLAGS: GenFlags = GenFlags {
     leaf_seq_: true,
-    user_seq_: false,
+    user_seq_: true,
     borrowed_slice_: false,
     nested_: false,
     map_: false,

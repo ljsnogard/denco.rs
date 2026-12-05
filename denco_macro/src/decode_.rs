@@ -348,7 +348,7 @@ fn child_factory_expr_(user_ty: &Type, alloc_ctx: &AllocContext) -> TokenStream2
         let provider = schema_::provider_generic_ident_(indices[0usize]);
         return quote! {
             |__provider: &#provider, __config: &::abs_denco::message::MessageConfig| {
-                <#user_ty>::__denco_decoder_in_(__provider.clone(), __config)
+                <#user_ty>::__denco_decoder_in_((*__provider).clone(), __config)
             }
         };
     }
@@ -849,7 +849,7 @@ fn struct_map_nested_children_decode_(fields: &[FieldSchema]) -> Vec<StructMapNe
 ///
 /// 仅在 `wire_::GEN_FLAGS.leaf_seq_` 打开时收集；关闭时为空，字段仍走 S1 的扁平
 /// `SeqBegin` / `SeqElem` / `SeqEnd` arm（旧路径可回退）。
-struct LeafSeqMachineDec {
+struct SeqMachineDec {
     /// 字段下标。
     field_index_: usize,
     /// 字段是否为 `Option<Vec<...>>`（字段位置显式 null 用 `or_null()`）。
@@ -867,41 +867,91 @@ struct LeafSeqMachineDec {
 /// `WireShape::VecLeaf` 覆盖 `Vec` / `VecDeque` / `LinkedList` / `BinaryHeap` /
 /// `BTreeSet` / `HashSet` × `Global` / allocator 参数 / 具体 allocator；
 /// `Vec<u8>` 属 Bytes 单值（`WireShape::Leaf(Bytes)`），不在此列。
-fn collect_leaf_seq_machines_(
+fn collect_seq_machines_(
     fields: &[FieldSchema],
     schema: &TypeSchema,
     alloc_ctx: &AllocContext,
-) -> Result<Vec<LeafSeqMachineDec>> {
-    if !crate::wire_::GEN_FLAGS.leaf_seq_ {
-        return Ok(Vec::new());
-    }
-    let ctx = crate::dec_machine_::DecMachineCtx {
-        owner_ident_: &schema.ident,
-        tag_width_: schema.tag_width.tokens(),
-        alloc_ctx_: alloc_ctx,
-    };
+    vec_children: &[StructVecChildDec],
+) -> Result<Vec<SeqMachineDec>> {
     let mut ordinal = 0usize;
-    let mut machines: Vec<LeafSeqMachineDec> = Vec::new();
+    let mut machines: Vec<SeqMachineDec> = Vec::new();
     for field in fields {
-        if field.presence == Presence::Skipped || !matches!(field.wire, WireShape::VecLeaf { .. }) {
+        if field.presence == Presence::Skipped {
             continue;
         }
-        let tokens =
-            crate::dec_machine_::emit_dec_machines_(&field.node, &field.ty, &mut ordinal, &ctx)?;
-        let provider = match tokens.provider_index_() {
-            Some(index) => {
+        // 批次 1：`Vec<leaf>` / `Vec<Option<leaf>>`（元素是具体叶子子机）。
+        // 批次 2：`Vec<User>` / `Vec<Option<User>>`（复用父 parser 的用户子机族）。
+        let is_leaf =
+            matches!(field.wire, WireShape::VecLeaf { .. }) && crate::wire_::GEN_FLAGS.leaf_seq_;
+        let is_user =
+            matches!(field.wire, WireShape::VecUser { .. }) && crate::wire_::GEN_FLAGS.user_seq_;
+        if !is_leaf && !is_user {
+            continue;
+        }
+        let mut ctor_provider = quote! { () };
+        let mut ctor_child_provider = quote! { () };
+        let mut ctor_factory = quote! { () };
+        let tokens = if is_leaf {
+            let ctx = crate::dec_machine_::DecMachineCtx {
+                owner_ident_: &schema.ident,
+                tag_width_: schema.tag_width.tokens(),
+                alloc_ctx_: alloc_ctx,
+                user_pair_names_: None,
+            };
+            let tokens = crate::dec_machine_::emit_dec_machines_(
+                &field.node,
+                &field.ty,
+                &mut ordinal,
+                &ctx,
+            )?;
+            if let Some(index) = tokens.provider_index_() {
                 let field_ident = schema_::provider_field_ident_(index);
-                quote! { self.#field_ident.clone() }
+                ctor_provider = quote! { self.#field_ident.clone() };
             }
-            None => quote! { () },
+            tokens
+        } else {
+            let child = vec_children
+                .iter()
+                .find(|child| child.field_index == field.index)
+                .ok_or_else(|| {
+                    Error::new_spanned(
+                        &field.ty,
+                        "内部错误：Vec<User> 字段缺少既有用户子机槽信息（CP3 接线不一致）",
+                    )
+                })?;
+            let ctx = crate::dec_machine_::DecMachineCtx {
+                owner_ident_: &schema.ident,
+                tag_width_: schema.tag_width.tokens(),
+                alloc_ctx_: alloc_ctx,
+                user_pair_names_: Some((&child.generic_ident, &child.factory_generic_ident)),
+            };
+            let tokens = crate::dec_machine_::emit_dec_machines_(
+                &field.node,
+                &field.ty,
+                &mut ordinal,
+                &ctx,
+            )?;
+            if let Some(index) = tokens.provider_index_() {
+                let field_ident = schema_::provider_field_ident_(index);
+                ctor_provider = quote! { self.#field_ident.clone() };
+            }
+            if let Some(index) = tokens.child_provider_index_() {
+                // 机器字段存 child provider 的**值**（工厂签名是 `Fn(&P, ..)`，
+                // 机器内部再借出 `&self.__child_provider_`）。
+                let field_ident = schema_::provider_field_ident_(index);
+                ctor_child_provider = quote! { self.#field_ident.clone() };
+            }
+            let factory_slot = &child.factory_slot;
+            ctor_factory = quote! { self.#factory_slot };
+            tokens
         };
         let ctor = tokens.machine_ctor_expr_(&crate::dec_machine_::DecMachineCtorArgs {
             config_: quote! { self.config_ },
-            provider_: provider,
-            child_provider_: quote! { () },
-            factory_: quote! { () },
+            provider_: ctor_provider,
+            child_provider_: ctor_child_provider,
+            factory_: ctor_factory,
         });
-        machines.push(LeafSeqMachineDec {
+        machines.push(SeqMachineDec {
             field_index_: field.index,
             field_optional_: field.presence == Presence::Optional,
             machine_ty_: tokens.machine_ty_tokens_(),
@@ -913,10 +963,7 @@ fn collect_leaf_seq_machines_(
 }
 
 /// 生成机器字段在 `Fields + FieldKey` 的分发 arm（构造机器并返回其 `start()`）。
-fn build_leaf_seq_machine_dispatch_arm_(
-    machine: &LeafSeqMachineDec,
-    state_ident: &Ident,
-) -> TokenStream2 {
+fn build_seq_machine_dispatch_arm_(machine: &SeqMachineDec, state_ident: &Ident) -> TokenStream2 {
     let field_index = machine.field_index_;
     let machine_slot = format_ident!("__machine_{}_", field_index);
     let ctor = &machine.ctor_;
@@ -952,8 +999,8 @@ fn build_leaf_seq_machine_dispatch_arm_(
 }
 
 /// 生成机器字段的「字段位置显式 null」arm（仅 `Option<Vec<...>>` 字段）。
-fn build_leaf_seq_machine_null_arms_(
-    machines: &[LeafSeqMachineDec],
+fn build_seq_machine_null_arms_(
+    machines: &[SeqMachineDec],
     slot_idents: &[Ident],
     state_ident: &Ident,
 ) -> Vec<TokenStream2> {
@@ -978,8 +1025,8 @@ fn build_leaf_seq_machine_null_arms_(
 }
 
 /// 生成机器字段的事件转发 arm：子机 `Done` 后 `finish()` 填槽并回到字段循环。
-fn build_leaf_seq_machine_event_arms_(
-    machines: &[LeafSeqMachineDec],
+fn build_seq_machine_event_arms_(
+    machines: &[SeqMachineDec],
     slot_idents: &[Ident],
     state_ident: &Ident,
 ) -> Vec<TokenStream2> {
@@ -1067,13 +1114,16 @@ fn expand_struct_decode_(
             "denco derive 目前最多支持 64 个字段（seen 位图）",
         ));
     }
-    // CP2 batch 1：`Vec<leaf>` / `Vec<Option<leaf>>` 走可组合容器子机。
-    let leaf_seq_machines = collect_leaf_seq_machines_(fields, schema, &alloc_ctx)?;
-    let leaf_seq_machine_definitions: Vec<TokenStream2> = leaf_seq_machines
+    let children = struct_children_decode_(fields)?;
+    let vec_children = struct_vec_children_decode_(fields);
+    // CP2 batch 1 + CP3 batch 2：`Vec<leaf>` / `Vec<User>`（含元素位置 Option）
+    // 走可组合容器子机；旧扁平 arm 保留在对应 flag 关闭分支。
+    let seq_machines = collect_seq_machines_(fields, schema, &alloc_ctx, &vec_children)?;
+    let seq_machine_definitions: Vec<TokenStream2> = seq_machines
         .iter()
         .flat_map(|machine| machine.definitions_.iter().cloned())
         .collect();
-    let leaf_seq_machine_slot_decls: Vec<TokenStream2> = leaf_seq_machines
+    let seq_machine_slot_decls: Vec<TokenStream2> = seq_machines
         .iter()
         .map(|machine| {
             let slot = format_ident!("__machine_{}_", machine.field_index_);
@@ -1081,15 +1131,13 @@ fn expand_struct_decode_(
             quote! { #slot: ::core::option::Option<#ty>, }
         })
         .collect();
-    let leaf_seq_machine_slot_inits: Vec<TokenStream2> = leaf_seq_machines
+    let seq_machine_slot_inits: Vec<TokenStream2> = seq_machines
         .iter()
         .map(|machine| {
             let slot = format_ident!("__machine_{}_", machine.field_index_);
             quote! { #slot: ::core::option::Option::None, }
         })
         .collect();
-    let children = struct_children_decode_(fields)?;
-    let vec_children = struct_vec_children_decode_(fields);
     let map_children = struct_map_children_decode_(fields);
     let nested_children = struct_nested_children_decode_(fields);
     let map_nested_children = struct_map_nested_children_decode_(fields);
@@ -2293,17 +2341,17 @@ fn expand_struct_decode_(
         &vec_children,
         &array_field_slots,
         &owned_children,
-        &leaf_seq_machines,
+        &seq_machines,
     );
     let value_arms = build_value_arms_(fields, &slot_idents, &state_ident, &alloc_ctx);
     let mut seq_begin_arms = build_seq_begin_arms_(fields, &slot_idents, &state_ident);
     let mut seq_null_arms = build_seq_null_arms_(fields, &slot_idents, &state_ident);
     let seq_value_arms = build_seq_value_arms_(fields, &slot_idents, &alloc_ctx);
     let seq_end_arms = build_seq_end_arms_(fields, &state_ident);
-    let leaf_seq_machine_null_arms =
-        build_leaf_seq_machine_null_arms_(&leaf_seq_machines, &slot_idents, &state_ident);
-    let leaf_seq_machine_event_arms =
-        build_leaf_seq_machine_event_arms_(&leaf_seq_machines, &slot_idents, &state_ident);
+    let seq_machine_null_arms =
+        build_seq_machine_null_arms_(&seq_machines, &slot_idents, &state_ident);
+    let seq_machine_event_arms =
+        build_seq_machine_event_arms_(&seq_machines, &slot_idents, &state_ident);
     seq_begin_arms.extend(build_vec_seq_begin_arms_(&vec_children, &state_ident));
     seq_null_arms.extend(build_vec_seq_null_arms_(&vec_children, &state_ident));
     seq_begin_arms.extend(build_vec_map_seq_begin_arms_(
@@ -2556,7 +2604,7 @@ fn expand_struct_decode_(
         .collect();
 
     Ok(quote! {
-        #(#leaf_seq_machine_definitions)*
+        #(#seq_machine_definitions)*
 
         #[allow(non_camel_case_types)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2629,7 +2677,7 @@ fn expand_struct_decode_(
             output_: ::core::option::Option<#self_ty>,
             #(#provider_field_decls)*
             #(#slot_decls)*
-            #(#leaf_seq_machine_slot_decls)*
+            #(#seq_machine_slot_decls)*
             #(#array_slot_decls)*
             #(#array_user_slot_decls)*
             #(#owned_slot_decls)*
@@ -2656,7 +2704,7 @@ fn expand_struct_decode_(
                     last_index_: ::core::option::Option::None,
                     output_: ::core::option::Option::None,
                     #(#slot_inits)*
-                    #(#leaf_seq_machine_slot_inits)*
+                    #(#seq_machine_slot_inits)*
                     #(#array_slot_inits)*
                     #(#array_user_slot_inits)*
                     #(#owned_slot_inits)*
@@ -2775,7 +2823,7 @@ fn expand_struct_decode_(
                     },
                     (#state_ident::MachineSeqStart(__index), TokenEvent::Null) => {
                         match __index {
-                            #(#leaf_seq_machine_null_arms)*
+                            #(#seq_machine_null_arms)*
                             _ => ::core::result::Result::Err(
                                 TrMessageError::UnexpectedToken,
                             ),
@@ -2786,7 +2834,7 @@ fn expand_struct_decode_(
                         | #state_ident::MachineSeq(__index),
                         __event,
                     ) => match __index {
-                        #(#leaf_seq_machine_event_arms)*
+                        #(#seq_machine_event_arms)*
                         _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
                     },
                     (
@@ -3035,7 +3083,7 @@ fn build_field_dispatch_arms_(
         LeafKind,
         Type,
     )],
-    leaf_seq_machines: &[LeafSeqMachineDec],
+    seq_machines: &[SeqMachineDec],
 ) -> Vec<TokenStream2> {
     let mut arms = Vec::new();
     for field in fields {
@@ -3045,11 +3093,11 @@ fn build_field_dispatch_arms_(
         let field_index = field.index;
         // CP2 batch 1：`Vec<leaf>` 字段改走可组合容器子机（旧扁平 arm 在
         // `GEN_FLAGS.leaf_seq_` 关闭时继续生效）。
-        if let Some(machine) = leaf_seq_machines
+        if let Some(machine) = seq_machines
             .iter()
             .find(|machine| machine.field_index_ == field_index)
         {
-            arms.push(build_leaf_seq_machine_dispatch_arm_(machine, state_ident));
+            arms.push(build_seq_machine_dispatch_arm_(machine, state_ident));
             continue;
         }
         let arm = match field.wire {

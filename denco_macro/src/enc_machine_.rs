@@ -48,6 +48,10 @@ pub(crate) struct EncMachineCtx<'a> {
     /// 声明类型解析上下文（收集机器需要声明的 allocator 参数泛型，例如
     /// `Vec<u64, A>` 的 `A`：generator 的 `data_: &'v Vec<u64, A>` 引用它）。
     pub(crate) alloc_ctx_: &'a AllocContext,
+    /// 用户类型元素 generator 复用父 generator 既有泛型的 ident 对
+    /// （`__GV{n}` / `__GVF{n}`）。批次 2 起使用；`None` 时机器按自身遍历序号
+    /// 生成 `__EC{n}` / `__EF{n}`。
+    pub(crate) user_pair_names_: Option<(&'a Ident, &'a Ident)>,
 }
 
 /// 构造子 generator 时的实参表达式（CP2 由父 parser 上下文填写）。
@@ -208,6 +212,9 @@ fn emit_enc_leaf_machine_(
     let allocator_decls =
         allocator_generic_decls_(&collect_allocator_params_(node, decl_ty, ctx), ctx);
     let mut generics: Vec<TokenStream2> = vec![quote! { 'v }];
+    for lifetime in lifetimes_of_ty_(out_ty) {
+        generics.push(lifetime);
+    }
     for decl in allocator_decls {
         generics.push(decl);
     }
@@ -297,6 +304,9 @@ fn emit_enc_seq_machine_(
     }
     let mut definitions: Vec<TokenStream2> = Vec::new();
     let mut generics: Vec<TokenStream2> = vec![quote! { 'v }];
+    for lifetime in extra_lifetimes_(&elem_decl_ty, decl_ty) {
+        generics.push(lifetime);
+    }
     for decl in allocator_generic_decls_(&collect_allocator_params_(node, decl_ty, ctx), ctx) {
         generics.push(decl);
     }
@@ -309,8 +319,13 @@ fn emit_enc_seq_machine_(
     let child = if matches!(elem.wire_, Wire::User) {
         let pair_ordinal = *ordinal;
         *ordinal += 1usize;
-        let child_ident = format_ident!("__EC{}", pair_ordinal);
-        let factory_ident = format_ident!("__EF{}", pair_ordinal);
+        let (child_ident, factory_ident) = match ctx.user_pair_names_ {
+            Some((child_ident, factory_ident)) => (child_ident.clone(), factory_ident.clone()),
+            None => (
+                format_ident!("__EC{}", pair_ordinal),
+                format_ident!("__EF{}", pair_ordinal),
+            ),
+        };
         generics.push(quote! {
             #child_ident: ::abs_denco::message::TrMessageEncoder<'v>
         });
@@ -614,6 +629,56 @@ fn enc_state_name_(ctx: &EncMachineCtx<'_>, ordinal: usize) -> Ident {
     format_ident!("__DencoEncState_{}_{}", owner, ordinal)
 }
 
+/// 取两个类型里出现具名生命周期（去重保序；`'v` 由调用方另加）。
+fn extra_lifetimes_(left: &Type, right: &Type) -> Vec<TokenStream2> {
+    let mut out = lifetimes_of_ty_(left);
+    for lifetime in lifetimes_of_ty_(right) {
+        if !out
+            .iter()
+            .any(|existing| existing.to_string() == lifetime.to_string())
+        {
+            out.push(lifetime);
+        }
+    }
+    out
+}
+
+/// 扫描类型 tokens 里出现的具名生命周期（`'a` 等；跳过 `'static` / `'_`）。
+///
+/// 借用字段用户类型（`Inner<'a, A>`）作为元素时，generator 的
+/// `data_: &'v Vec<Inner<'a, A>>` 与工厂签名都需要机器把 `'a` 声明为自己的
+/// 泛型参数。类型 tokens 来自 `syn::Type`，生命周期只会以 `'ident` 形式出现。
+fn lifetimes_of_ty_(ty: &Type) -> Vec<TokenStream2> {
+    let text = quote! { #ty }.to_string();
+    let mut out: Vec<TokenStream2> = Vec::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index] != '\'' {
+            index += 1usize;
+            continue;
+        }
+        let mut end = index + 1usize;
+        while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_') {
+            end += 1usize;
+        }
+        let name: String = chars[index + 1usize..end].iter().collect();
+        if !name.is_empty() && name != "static" && name != "_" && name != "v" {
+            let lifetime =
+                zyn::syn::Lifetime::new(&format!("'{name}"), zyn::proc_macro2::Span::call_site());
+            let tokens = quote! { #lifetime };
+            if !out
+                .iter()
+                .any(|existing| existing.to_string() == tokens.to_string())
+            {
+                out.push(tokens);
+            }
+        }
+        index = end;
+    }
+    out
+}
+
 /// 从泛型声明 tokens 提取泛型实参（ident / 生命周期）。
 fn generic_args_(generics: &[TokenStream2]) -> Vec<TokenStream2> {
     generics
@@ -758,6 +823,7 @@ mod tests_ {
             owner_ident_: owner,
             tag_width_: zyn::quote::quote! { ::abs_denco::message::TagWidth::U16 },
             alloc_ctx_: alloc_ctx,
+            user_pair_names_: None,
         }
     }
 

@@ -61,6 +61,13 @@ pub(crate) struct DecMachineCtx<'a> {
     pub(crate) tag_width_: TokenStream2,
     /// 声明类型解析上下文（叶子 allocator / 子用户类型 provider 索引）。
     pub(crate) alloc_ctx_: &'a AllocContext,
+    /// 用户类型元素子机复用父 parser 既有泛型的 ident 对（`__CV{n}` / `__CVF{n}`）。
+    ///
+    /// 批次 2（`user_seq`）起使用：机器定义内部以这两个 ident 声明 C/F 泛型，
+    /// 从而直接复用父 parser 已生成的用户子机族（因此**无需**再向 parser 注入
+    /// 机器泛型）；为 `None` 时机器按自身遍历序号生成 `__MC{n}` / `__MF{n}`
+    /// （供未接线的后续批次自检使用）。
+    pub(crate) user_pair_names_: Option<(&'a Ident, &'a Ident)>,
 }
 
 /// 构造子机时的 4 个实参表达式（CP2 由父 parser 上下文填写）。
@@ -95,6 +102,8 @@ pub(crate) struct DecMachineTokens {
     factory_ty_: Option<TokenStream2>,
     /// 本机自身 allocator 的 provider 索引（CP1 单 provider；`None` 表示不需要）。
     provider_index_: Option<usize>,
+    /// 用户元素工厂的 child provider 索引（`None` 表示子类型没有 allocator 实参）。
+    child_provider_index_: Option<usize>,
 }
 
 impl DecMachineTokens {
@@ -145,6 +154,11 @@ impl DecMachineTokens {
     /// 本机自身 allocator 的 provider 索引（CP1 单 provider；`None` 表示不需要）。
     pub(crate) fn provider_index_(&self) -> Option<usize> {
         self.provider_index_
+    }
+
+    /// 用户元素工厂的 child provider 索引（`None` 表示子类型没有 allocator 实参）。
+    pub(crate) fn child_provider_index_(&self) -> Option<usize> {
+        self.child_provider_index_
     }
 
     /// 本机是否需要 provider 实参。
@@ -363,6 +377,7 @@ fn emit_dec_leaf_machine_(
         child_provider_ty_: None,
         factory_ty_: None,
         provider_index_: provider.index_,
+        child_provider_index_: None,
     })
 }
 
@@ -391,22 +406,37 @@ fn emit_dec_seq_machine_(
     let provider_ty = provider.type_tokens_();
     let provider_field = provider.field_tokens_(ctx)?;
     let mut definitions: Vec<TokenStream2> = Vec::new();
-    let mut generics: Vec<TokenStream2> = provider.generic_decls_(ctx)?;
+    let mut generics: Vec<TokenStream2> = Vec::new();
     // 元素子机：用户类型复用父 parser 泛型；其它形态递归生成具体机器。
     struct ChildPlan {
         ty_: TokenStream2,
         output_ty_: TokenStream2,
         factory_ty_: Option<TokenStream2>,
         child_provider_ty_: Option<TokenStream2>,
+        child_provider_index_: Option<usize>,
         ctor_: TokenStream2,
         user_: bool,
     }
     let child = if matches!(elem.wire_, Wire::User) {
         let pair_ordinal = *ordinal;
         *ordinal += 1usize;
-        let child_ident = format_ident!("__MC{}", pair_ordinal);
-        let factory_ident = format_ident!("__MF{}", pair_ordinal);
+        // 批次 2：复用父 parser 的用户子机泛型 ident（无 injection）；其余批次
+        // 走自增命名（`__MC{n}` / `__MF{n}`），与 CP1 的探针形状一致。
+        let (child_ident, factory_ident) = match ctx.user_pair_names_ {
+            Some((child_ident, factory_ident)) => (child_ident.clone(), factory_ident.clone()),
+            None => (
+                format_ident!("__MC{}", pair_ordinal),
+                format_ident!("__MF{}", pair_ordinal),
+            ),
+        };
         let child_provider_ty = user_child_provider_ty_(&elem_decl_ty, ctx)?;
+        // 借用字段用户类型（`Inner<'a, A>`）的 lifetime 作为机器泛型声明。
+        for lifetime in lifetimes_of_ty_(&elem_decl_ty) {
+            generics.push(lifetime);
+        }
+        for decl in provider.generic_decls_(ctx)? {
+            generics.push(decl);
+        }
         generics.push(quote! {
             #child_ident: ::abs_denco::message::TrMessageDecoder<Output = #elem_decl_ty>
         });
@@ -424,10 +454,14 @@ fn emit_dec_seq_machine_(
             ty_: quote! { #child_ident },
             factory_ty_: Some(quote! { #factory_ident }),
             child_provider_ty_: user_child_provider_option_(&child_provider_ty),
+            child_provider_index_: child_provider_index_(&elem_decl_ty, ctx)?,
             ctor_: quote! {},
             user_: true,
         }
     } else {
+        for decl in provider.generic_decls_(ctx)? {
+            generics.push(decl);
+        }
         let child = emit_dec_machines_(elem, &elem_decl_ty, ordinal, ctx)?;
         definitions.extend(child.definitions_.iter().cloned());
         for decl in child.generics_.iter() {
@@ -472,6 +506,7 @@ fn emit_dec_seq_machine_(
             ty_: child_ty,
             factory_ty_: child.factory_ty_.clone(),
             child_provider_ty_: child.child_provider_ty_.clone(),
+            child_provider_index_: None,
             ctor_: ctor,
             user_: false,
         }
@@ -481,6 +516,7 @@ fn emit_dec_seq_machine_(
     let child_factory_ty = child.factory_ty_.clone();
     let child_child_provider_ty = child.child_provider_ty_.clone();
     let child_is_user = child.user_;
+    let child_provider_index = child.child_provider_index_;
     let generics = dedupe_generics_(&generics);
     let args = generic_args_(&generics);
     let slot_ty = if elem_optional {
@@ -761,6 +797,7 @@ fn emit_dec_seq_machine_(
         child_provider_ty_: child_child_provider_ty,
         factory_ty_: child_factory_ty,
         provider_index_: provider.index_,
+        child_provider_index_: child_provider_index,
     })
 }
 
@@ -965,6 +1002,7 @@ pub(crate) fn emit_dec_option_field_machine_(
         child_provider_ty_: None,
         factory_ty_: None,
         provider_index_: None,
+        child_provider_index_: None,
     })
 }
 
@@ -1148,15 +1186,76 @@ fn allocator_param_ident_(index: usize, ctx: &DecMachineCtx<'_>) -> Result<Ident
         })
 }
 
-/// 从泛型声明 tokens 提取泛型实参（ident 部分）。
+/// 从泛型声明 tokens 提取泛型实参（ident / 生命周期）。
 fn generic_args_(generics: &[TokenStream2]) -> Vec<TokenStream2> {
     generics
         .iter()
         .map(|generic| {
-            let ident = generic_ident_of_(generic);
-            quote! { #ident }
+            let text = generic.to_string();
+            let head = text
+                .split(':')
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if head.starts_with('\'') {
+                let lifetime = zyn::syn::Lifetime::new(&head, zyn::proc_macro2::Span::call_site());
+                quote! { #lifetime }
+            } else {
+                let ident = generic_ident_of_(generic);
+                quote! { #ident }
+            }
         })
         .collect()
+}
+
+/// 扫描类型 tokens 里出现的具名生命周期（`'a` 等；跳过 `'static` / `'_`）。
+///
+/// 借用字段用户类型（`Inner<'a, A>`）作为元素时，机器定义需要把 `'a` 声明成
+/// 自己的泛型参数，否则 `C: TrMessageDecoder<Output = Inner<'a, A>>` 里的 `'a`
+/// 越界。类型 tokens 来自 `syn::Type`，生命周期只会以 `'ident` 形式出现，
+/// 因此这里做一次只读扫描（不改变类型语义）。
+fn lifetimes_of_ty_(ty: &Type) -> Vec<TokenStream2> {
+    let text = quote! { #ty }.to_string();
+    let mut out: Vec<TokenStream2> = Vec::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut index = 0usize;
+    while index < chars.len() {
+        if chars[index] != '\'' {
+            index += 1usize;
+            continue;
+        }
+        let mut end = index + 1usize;
+        while end < chars.len() && (chars[end].is_ascii_alphanumeric() || chars[end] == '_') {
+            end += 1usize;
+        }
+        let name: String = chars[index + 1usize..end].iter().collect();
+        if !name.is_empty() && name != "static" && name != "_" {
+            let lifetime =
+                zyn::syn::Lifetime::new(&format!("'{name}"), zyn::proc_macro2::Span::call_site());
+            let tokens = quote! { #lifetime };
+            if !out
+                .iter()
+                .any(|existing| existing.to_string() == tokens.to_string())
+            {
+                out.push(tokens);
+            }
+        }
+        index = end;
+    }
+    out
+}
+
+/// 用户元素类型的 child provider 索引（`Inner<A>` → `Some(0)`；`Inner` → `None`）。
+fn child_provider_index_(user_ty: &Type, ctx: &DecMachineCtx<'_>) -> Result<Option<usize>> {
+    let indices = ctx.alloc_ctx_.child_provider_indices_(user_ty);
+    if indices.len() > 1usize {
+        return Err(Error::new_spanned(
+            user_ty,
+            "S2 解码子机暂不支持多 allocator 实参的子用户类型（CP1 单 provider 限制）",
+        ));
+    }
+    Ok(indices.first().copied())
 }
 
 /// 从泛型声明 tokens 提取 ident（`__P_0: ...` → `__P_0`）。
@@ -1171,16 +1270,22 @@ fn generic_ident_of_(generic: &TokenStream2) -> Ident {
     Ident::new(&ident, zyn::proc_macro2::Span::call_site())
 }
 
-/// 泛型声明去重（按 ident；provider 声明可能同时来自本机与递归子机）。
+/// 泛型声明去重（按 ident / 生命周期；provider 声明可能同时来自本机与递归子机）。
 fn dedupe_generics_(generics: &[TokenStream2]) -> Vec<TokenStream2> {
     let mut seen: Vec<String> = Vec::new();
     let mut out = Vec::new();
     for generic in generics {
-        let ident = generic_ident_of_(generic).to_string();
-        if seen.contains(&ident) {
+        let head = generic
+            .to_string()
+            .split(':')
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        if seen.contains(&head) {
             continue;
         }
-        seen.push(ident);
+        seen.push(head);
         out.push(generic.clone());
     }
     out
@@ -1362,6 +1467,7 @@ mod tests_ {
             owner_ident_: &owner,
             tag_width_: tag_width,
             alloc_ctx_: &alloc_ctx,
+            user_pair_names_: None,
         };
         let mut ordinal = 0usize;
         let decl_ty: Type = parse_str("u64").expect("类型应可解析");
@@ -1411,6 +1517,7 @@ mod tests_ {
             owner_ident_: &owner,
             tag_width_: tag_width,
             alloc_ctx_: &alloc_ctx,
+            user_pair_names_: None,
         };
         let mut ordinal = 0usize;
         let decl_ty: Type = parse_str("Vec<u64>").expect("类型应可解析");
@@ -1464,6 +1571,7 @@ mod tests_ {
             owner_ident_: &owner,
             tag_width_: tag_width,
             alloc_ctx_: &alloc_ctx,
+            user_pair_names_: None,
         };
         let mut ordinal = 0usize;
         let decl_ty: Type = parse_str("Vec<Option<u64>>").expect("类型应可解析");
@@ -1508,6 +1616,7 @@ mod tests_ {
             owner_ident_: &owner,
             tag_width_: tag_width,
             alloc_ctx_: &alloc_ctx,
+            user_pair_names_: None,
         };
         let mut ordinal = 0usize;
         let decl_ty: Type = parse_str("Vec<Option<Inner>>").expect("类型应可解析");
@@ -1550,6 +1659,7 @@ mod tests_ {
             owner_ident_: &owner,
             tag_width_: tag_width,
             alloc_ctx_: &alloc_ctx,
+            user_pair_names_: None,
         };
         let mut ordinal = 0usize;
         let decl_ty: Type = parse_str("Vec<abs_str::String<A>>").expect("类型应可解析");
@@ -1610,6 +1720,7 @@ mod tests_ {
             owner_ident_: &owner,
             tag_width_: tag_width,
             alloc_ctx_: &alloc_ctx,
+            user_pair_names_: None,
         };
         let mut ordinal = 0usize;
         let decl_ty: Type = parse_str("Vec<Inner>").expect("类型应可解析");
@@ -1663,6 +1774,7 @@ mod tests_ {
             owner_ident_: &owner,
             tag_width_: tag_width,
             alloc_ctx_: &alloc_ctx,
+            user_pair_names_: None,
         };
         let mut ordinal = 0usize;
         let decl_ty: Type = parse_str("Vec<Vec<u64>>").expect("类型应可解析");
@@ -1704,6 +1816,7 @@ mod tests_ {
             owner_ident_: &owner,
             tag_width_: tag_width,
             alloc_ctx_: &alloc_ctx,
+            user_pair_names_: None,
         };
         let mut ordinal = 0usize;
         let decl_ty: Type = parse_str("Option<Vec<u64>>").expect("类型应可解析");
