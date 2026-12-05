@@ -407,10 +407,7 @@ fn expand_struct_decode_(
         .iter()
         .filter_map(|field| match field.wire {
             WireShape::OwnedSliceUser { .. } => {
-                let Some((elem_ty, allocator)) = crate::schema_::owned_slice_parts_(&field.ty)
-                else {
-                    return None;
-                };
+                let (elem_ty, allocator) = crate::schema_::owned_slice_parts_(&field.ty)?;
                 let alloc_tokens = match allocator {
                     Some(alloc) => quote! { #alloc },
                     None => quote! { ::abs_denco::allocator::Global },
@@ -440,10 +437,7 @@ fn expand_struct_decode_(
         .iter()
         .filter_map(|field| match field.wire {
             WireShape::OwnedSlice { kind, .. } => {
-                let Some((elem_ty, allocator)) = crate::schema_::owned_slice_parts_(&field.ty)
-                else {
-                    return None;
-                };
+                let (elem_ty, allocator) = crate::schema_::owned_slice_parts_(&field.ty)?;
                 let aux = format_ident!("__owned_{}_", field.index);
                 let alloc_tokens = match allocator {
                     Some(alloc) => quote! { #alloc },
