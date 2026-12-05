@@ -18,8 +18,8 @@ use zyn::{
 };
 
 use crate::schema_::{
-    self, EnumSchema, FieldSchema, LeafKind, Presence, StructSchema, TypeSchema, TypeShape,
-    VariantShape, WireShape,
+    self, AllocContext, AllocatorKind, EnumSchema, FieldSchema, LeafKind, Presence, StructSchema,
+    TypeSchema, TypeShape, VariantShape, WireShape,
 };
 
 /// 生成解码侧代码（trait impl + inherent 入口）。
@@ -27,6 +27,172 @@ pub(crate) fn expand_decode_(schema: &TypeSchema) -> Result<TokenStream2> {
     match &schema.shape {
         TypeShape::Struct(struct_schema) => expand_struct_decode_(schema, struct_schema),
         TypeShape::Enum(enum_schema) => expand_enum_decode_(schema, enum_schema),
+    }
+}
+
+/// 解码入口生成物：旧公开入口方法、隐藏 provider 入口方法与 trait impl 约束。
+struct DecodeEntryTokens {
+    /// 旧入口方法的 `where` 子句（`A: Default` + 保守生命周期约束）。
+    old_where: TokenStream2,
+    /// 旧入口方法体。
+    old_body: TokenStream2,
+    /// 隐藏入口方法 tokens（0 个 allocator 参数时为空）。
+    hidden_entry: TokenStream2,
+    /// trait impl 的 `where` 子句（保守生命周期约束）。
+    trait_impl_where: TokenStream2,
+}
+
+/// 生成解码入口与约束（struct / enum 共用）。
+///
+/// - 旧入口 `denco_decoder(config)`：签名与**有效约束**不变（内部用
+///   [`DefaultProvider`]）；inherent impl 已放宽为 `A: Allocator`，`A: Default`
+///   下放到本方法的 `where`；
+/// - 隐藏入口 `__denco_decoder_in_(provider, config)`：每个 allocator 参数一个
+///   `P: AllocProvider<A> + Clone` 泛型，供跨 crate 子机组合与 P3-2 的新公开入口
+///   使用；0 个 allocator 参数的类型不生成它。
+///
+/// [`DefaultProvider`]: ::abs_denco::message::__alloc::DefaultProvider
+fn build_decode_entry_tokens_(
+    schema: &TypeSchema,
+    decoder_ident: &Ident,
+    all_child_ctor_args: &[TokenStream2],
+) -> DecodeEntryTokens {
+    let provider_allocators: Vec<&Ident> = schema.allocator_params_();
+    let provider_generic_idents: Vec<Ident> = schema.decode_provider_args_();
+    let provider_param_idents: Vec<Ident> = (0usize..provider_allocators.len())
+        .map(schema_::provider_param_ident_)
+        .collect();
+    let outlives_bounds = schema.allocator_outlives_bounds_();
+    let trait_impl_where = if outlives_bounds.is_empty() {
+        quote! {}
+    } else {
+        quote! { where #(#outlives_bounds),* }
+    };
+    if provider_allocators.is_empty() {
+        return DecodeEntryTokens {
+            old_where: trait_impl_where.clone(),
+            old_body: quote! {
+                #decoder_ident::new_(*config, #(#all_child_ctor_args),*)
+            },
+            hidden_entry: quote! {},
+            trait_impl_where,
+        };
+    }
+    let mut old_bounds = schema.allocator_default_bounds_();
+    old_bounds.extend(outlives_bounds.iter().cloned());
+    let old_where = quote! { where #(#old_bounds),* };
+    let hidden_where = if outlives_bounds.is_empty() {
+        quote! {}
+    } else {
+        quote! { where #(#outlives_bounds),* }
+    };
+    let default_providers: Vec<TokenStream2> = provider_allocators
+        .iter()
+        .map(|_| quote! { ::abs_denco::message::__alloc::DefaultProvider })
+        .collect();
+    let old_body = quote! {
+        Self::__denco_decoder_in_(#(#default_providers,)* config)
+    };
+    let hidden_generic_params = schema.decode_provider_params_();
+    let hidden_params: Vec<TokenStream2> = provider_generic_idents
+        .iter()
+        .zip(&provider_param_idents)
+        .map(|(generic, param)| quote! { #param: #generic })
+        .collect();
+    let mut hidden_use_args: Vec<TokenStream2> = schema.generic_args_();
+    hidden_use_args.extend(
+        provider_generic_idents
+            .iter()
+            .map(|ident| quote! { #ident }),
+    );
+    let hidden_entry = quote! {
+        /// 构造格式无关的解码 parser（显式 allocator 实例；derive 生成物内部使用）。
+        #[doc(hidden)]
+        #[automatically_derived]
+        pub fn __denco_decoder_in_<#(#hidden_generic_params),*>(
+            #(#hidden_params,)*
+            config: &::abs_denco::message::MessageConfig,
+        ) -> impl ::abs_denco::message::TrMessageDecoder<Output = Self>
+            + use<#(#hidden_use_args),*>
+        #hidden_where
+        {
+            // 注意求值顺序：子机 ctor 实参会克隆 provider，因此必须先于「把
+            // provider 值移动进 `new_` 的形参」求值（形参顺序见 `new_` 定义）。
+            #decoder_ident::new_(
+                *config,
+                #(#all_child_ctor_args,)*
+                #(#provider_param_idents,)*
+            )
+        }
+    };
+    DecodeEntryTokens {
+        old_where,
+        old_body,
+        hidden_entry,
+        trait_impl_where,
+    }
+}
+
+/// 生成「单值子机」的构造实参。
+///
+/// 子类型没有 allocator 实参（`Inner`）时继续走旧入口 `denco_decoder`；有
+/// allocator 实参（`Inner<A>`）时走隐藏入口并把父类型对应 provider 的克隆传给
+/// 子机（子机 parser 与父 parser 共享同一个 provider 类型）。
+fn child_ctor_expr_(user_ty: &Type, alloc_ctx: &AllocContext) -> TokenStream2 {
+    let provider_params: Vec<Ident> = alloc_ctx
+        .child_provider_indices_(user_ty)
+        .into_iter()
+        .map(schema_::provider_param_ident_)
+        .collect();
+    if provider_params.is_empty() {
+        return quote! { <#user_ty>::denco_decoder(config) };
+    }
+    let provider_clones: Vec<TokenStream2> = provider_params
+        .iter()
+        .map(|param| quote! { #param.clone() })
+        .collect();
+    quote! {
+        <#user_ty>::__denco_decoder_in_(#(#provider_clones,)* config)
+    }
+}
+
+/// 生成「子机工厂闭包」的构造实参（`Fn(&MessageConfig) -> 子机`）。
+///
+/// 工厂会在解析过程中多次调用，因此闭包捕获 provider 的副本，每次调用再克隆
+/// 一份交给子机；`P: Clone` 保证闭包是 `Fn`。
+fn child_factory_expr_(user_ty: &Type, alloc_ctx: &AllocContext) -> TokenStream2 {
+    let indices = alloc_ctx.child_provider_indices_(user_ty);
+    if indices.is_empty() {
+        return quote! {
+            |__config: &::abs_denco::message::MessageConfig| {
+                <#user_ty>::denco_decoder(__config)
+            }
+        };
+    }
+    let provider_params: Vec<Ident> = indices
+        .iter()
+        .map(|index| schema_::provider_param_ident_(*index))
+        .collect();
+    let local_idents: Vec<Ident> = indices
+        .iter()
+        .map(|index| format_ident!("__factory_provider_{}", index))
+        .collect();
+    let local_inits: Vec<TokenStream2> = local_idents
+        .iter()
+        .zip(&provider_params)
+        .map(|(local, param)| quote! { let #local = #param.clone(); })
+        .collect();
+    let provider_clones: Vec<TokenStream2> = local_idents
+        .iter()
+        .map(|local| quote! { #local.clone() })
+        .collect();
+    quote! {
+        {
+            #(#local_inits)*
+            move |__config: &::abs_denco::message::MessageConfig| {
+                <#user_ty>::__denco_decoder_in_(#(#provider_clones,)* __config)
+            }
+        }
     }
 }
 
@@ -41,7 +207,7 @@ struct StructChildDec {
     /// 单值包装容器种类（`Box<T>` / `Rc<T>` / `Arc<T>`）；`None` 表示裸用户类型。
     wrapper: Option<crate::schema_::WrapperKind>,
     /// 包装容器的 allocator（`Box<T, A>` 的 `A`）。
-    allocator: Option<Type>,
+    allocator: AllocatorKind,
 }
 
 /// 收集 struct 的嵌套用户类型字段（Required / Default / `Option<用户类型>`）。
@@ -88,7 +254,7 @@ struct StructVecChildDec {
     /// 容器种类（`Vec` / `VecDeque` / `BTreeSet` 等）。
     container: crate::schema_::SeqContainerKind,
     /// 容器 allocator 类型（`Vec<Inner, A>` 的第二个实参）。
-    allocator: Option<Type>,
+    allocator: AllocatorKind,
 }
 
 /// 收集 struct 的 `Vec<用户类型>` / `Vec<Option<用户类型>>` 字段。
@@ -197,7 +363,7 @@ struct StructVecMapChildDec {
     /// 用户类型 value 子机（leaf value 为 `None`）。
     user: Option<StructVecMapUserDec>,
     /// 外层容器 allocator 类型。
-    allocator: Option<Type>,
+    allocator: AllocatorKind,
 }
 
 /// `Vec<map>` 字段的用户类型 value 子机槽信息。
@@ -290,7 +456,7 @@ struct StructNestedChildDec {
     /// 内层元素的 Rust 类型 `T`。
     inner_elem_ty: Type,
     /// 外层容器的 allocator 类型。
-    allocator: Option<Type>,
+    allocator: AllocatorKind,
     /// 内层用户类型元素的子机槽（内层为 leaf 时为 `None`）。
     user: Option<StructNestedUserDec>,
 }
@@ -415,8 +581,16 @@ fn expand_struct_decode_(
     let tag_width = schema.tag_width.tokens();
     let decoder_name = &schema.decoder_name;
     let self_ty = schema.self_ty_tokens_();
-    let user_decode_params = schema.decode_impl_params_();
     let user_generic_args = schema.generic_args_();
+    let alloc_ctx = AllocContext::new_(schema);
+    let provider_allocators: Vec<&Ident> = schema.allocator_params_();
+    let provider_generic_idents: Vec<Ident> = schema.decode_provider_args_();
+    let provider_field_idents: Vec<Ident> = (0usize..provider_allocators.len())
+        .map(schema_::provider_field_ident_)
+        .collect();
+    let provider_param_idents: Vec<Ident> = (0usize..provider_allocators.len())
+        .map(schema_::provider_param_ident_)
+        .collect();
     let fields = &struct_schema.fields;
     let field_count = fields.len();
     if field_count > 64usize {
@@ -473,21 +647,18 @@ fn expand_struct_decode_(
         })
         .collect();
     // owned 切片容器 + 用户类型元素：先累积到 `Vec<Inner, A>`，SeqEnd 转入容器。
-    let owned_user_children: Vec<(usize, Ident, Type, TokenStream2, Type, Type)> = fields
+    let owned_user_children: Vec<(usize, Ident, Type, AllocatorKind, Type, Type)> = fields
         .iter()
         .filter_map(|field| match field.wire {
             WireShape::OwnedSliceUser { .. } => {
-                let (elem_ty, allocator) = crate::schema_::owned_slice_parts_(&field.ty)?;
-                let alloc_tokens = match allocator {
-                    Some(alloc) => quote! { #alloc },
-                    None => quote! { ::abs_denco::allocator::Global },
-                };
+                let (elem_ty, _allocator) = crate::schema_::owned_slice_parts_(&field.ty)?;
+                let alloc_kind = field.allocator.clone();
                 let accum = format_ident!("__owned_user_{}_", field.index);
                 Some((
                     field.index,
                     accum,
                     elem_ty.clone(),
-                    alloc_tokens,
+                    alloc_kind,
                     crate::schema_::strip_option_ty_(&field.ty).clone(),
                     elem_ty,
                 ))
@@ -499,7 +670,7 @@ fn expand_struct_decode_(
         usize,
         Ident,
         Type,
-        TokenStream2,
+        AllocatorKind,
         TokenStream2,
         LeafKind,
         Type,
@@ -507,17 +678,14 @@ fn expand_struct_decode_(
         .iter()
         .filter_map(|field| match field.wire {
             WireShape::OwnedSlice { kind, .. } => {
-                let (elem_ty, allocator) = crate::schema_::owned_slice_parts_(&field.ty)?;
+                let (elem_ty, _allocator) = crate::schema_::owned_slice_parts_(&field.ty)?;
                 let aux = format_ident!("__owned_{}_", field.index);
-                let alloc_tokens = match allocator {
-                    Some(alloc) => quote! { #alloc },
-                    None => quote! { ::abs_denco::allocator::Global },
-                };
+                let alloc_kind = field.allocator.clone();
                 Some((
                     field.index,
                     aux,
                     elem_ty,
-                    alloc_tokens,
+                    alloc_kind,
                     kind.token_kind(),
                     kind,
                     crate::schema_::strip_option_ty_(&field.ty).clone(),
@@ -564,7 +732,7 @@ fn expand_struct_decode_(
         .iter()
         .map(|child| {
             let user_ty = &child.user_ty;
-            quote! { <#user_ty>::denco_decoder(config) }
+            child_ctor_expr_(user_ty, &alloc_ctx)
         })
         .collect();
     let vec_generic_params: Vec<TokenStream2> = vec_children
@@ -633,11 +801,7 @@ fn expand_struct_decode_(
         .iter()
         .map(|child| {
             let user_ty = &child.user_ty;
-            quote! {
-                |__config: &::abs_denco::message::MessageConfig| {
-                    <#user_ty>::denco_decoder(__config)
-                }
-            }
+            child_factory_expr_(user_ty, &alloc_ctx)
         })
         .collect();
     let vec_elem_helpers: Vec<TokenStream2> = vec_children
@@ -711,13 +875,7 @@ fn expand_struct_decode_(
         .collect();
     let array_user_child_ctor_args: Vec<TokenStream2> = array_user_children
         .iter()
-        .map(|(_, _, elem_ty, _)| {
-            quote! {
-                |__config: &::abs_denco::message::MessageConfig| {
-                    <#elem_ty>::denco_decoder(__config)
-                }
-            }
-        })
+        .map(|(_, _, elem_ty, _)| child_factory_expr_(elem_ty, &alloc_ctx))
         .collect();
     // owned 切片容器 + 用户类型元素：累积缓冲 `Vec<Inner, A>` 与子机。
     let owned_user_generic_params: Vec<TokenStream2> = owned_user_children
@@ -786,13 +944,7 @@ fn expand_struct_decode_(
         .collect();
     let owned_user_child_ctor_args: Vec<TokenStream2> = owned_user_children
         .iter()
-        .map(|(_, _, elem_ty, _, _, _)| {
-            quote! {
-                |__config: &::abs_denco::message::MessageConfig| {
-                    <#elem_ty>::denco_decoder(__config)
-                }
-            }
-        })
+        .map(|(_, _, elem_ty, _, _, _)| child_factory_expr_(elem_ty, &alloc_ctx))
         .collect();
     let array_user_slot_decls: Vec<TokenStream2> = array_user_children
         .iter()
@@ -812,19 +964,19 @@ fn expand_struct_decode_(
         .collect();
     let owned_user_accum_decls: Vec<TokenStream2> = owned_user_children
         .iter()
-        .map(|(_, accum, elem_ty, alloc_tokens, _, _)| {
+        .map(|(_, accum, elem_ty, alloc_kind, _, _)| {
+            let alloc_ty = alloc_kind.type_tokens_();
             quote! {
-                #accum: ::abs_denco::allocator::Vec<#elem_ty, #alloc_tokens>,
+                #accum: ::abs_denco::allocator::Vec<#elem_ty, #alloc_ty>,
             }
         })
         .collect();
     let owned_user_accum_inits: Vec<TokenStream2> = owned_user_children
         .iter()
-        .map(|(_, accum, _, alloc_tokens, _, _)| {
+        .map(|(_, accum, _, alloc_kind, _, _)| {
+            let alloc_expr = alloc_kind.alloc_value_new_();
             quote! {
-                #accum: ::abs_denco::allocator::Vec::new_in(
-                    <#alloc_tokens as ::core::default::Default>::default(),
-                ),
+                #accum: ::abs_denco::allocator::Vec::new_in(#alloc_expr),
             }
         })
         .collect();
@@ -922,11 +1074,7 @@ fn expand_struct_decode_(
         .iter()
         .map(|child| {
             let user_ty = &child.user_ty;
-            quote! {
-                |__config: &::abs_denco::message::MessageConfig| {
-                    <#user_ty>::denco_decoder(__config)
-                }
-            }
+            child_factory_expr_(user_ty, &alloc_ctx)
         })
         .collect();
     // 嵌套内联序列与 map 内联序列：内层用户类型元素的子机泛型/槽/工厂。
@@ -1008,11 +1156,7 @@ fn expand_struct_decode_(
         .filter_map(|child| child.user.as_ref())
         .map(|user| {
             let user_ty = &user.user_ty;
-            quote! {
-                |__config: &::abs_denco::message::MessageConfig| {
-                    <#user_ty>::denco_decoder(__config)
-                }
-            }
+            child_factory_expr_(user_ty, &alloc_ctx)
         })
         .collect();
     let map_nested_user_generic_params: Vec<TokenStream2> = map_nested_children
@@ -1093,11 +1237,7 @@ fn expand_struct_decode_(
         .filter_map(|child| child.user.as_ref())
         .map(|user| {
             let user_ty = &user.user_ty;
-            quote! {
-                |__config: &::abs_denco::message::MessageConfig| {
-                    <#user_ty>::denco_decoder(__config)
-                }
-            }
+            child_factory_expr_(user_ty, &alloc_ctx)
         })
         .collect();
     // 内层累积缓冲槽：按内层容器种类投影，每次内层序列头重置、内层结束时取走。
@@ -1143,7 +1283,7 @@ fn expand_struct_decode_(
         .iter()
         .map(|(field_index, inner_container, _, _)| {
             let accum = format_ident!("__nested_inner_{}_", field_index);
-            let new_expr = inner_container.new_expr_(None);
+            let new_expr = inner_container.new_expr_(&AllocatorKind::None);
             quote! {
                 #accum: #new_expr,
             }
@@ -1244,11 +1384,7 @@ fn expand_struct_decode_(
         .filter_map(|child| child.user.as_ref())
         .map(|user| {
             let user_ty = &user.user_ty;
-            quote! {
-                |__config: &::abs_denco::message::MessageConfig| {
-                    <#user_ty>::denco_decoder(__config)
-                }
-            }
+            child_factory_expr_(user_ty, &alloc_ctx)
         })
         .collect();
     let vec_map_slot_decls: Vec<TokenStream2> = vec_map_children
@@ -1346,19 +1482,19 @@ fn expand_struct_decode_(
         .collect();
     let owned_slot_decls: Vec<TokenStream2> = owned_children
         .iter()
-        .map(|(_, aux, elem_ty, alloc_tokens, _, _, _)| {
+        .map(|(_, aux, elem_ty, alloc_kind, _, _, _)| {
+            let alloc_ty = alloc_kind.type_tokens_();
             quote! {
-                #aux: ::abs_denco::allocator::Vec<#elem_ty, #alloc_tokens>,
+                #aux: ::abs_denco::allocator::Vec<#elem_ty, #alloc_ty>,
             }
         })
         .collect();
     let owned_slot_inits: Vec<TokenStream2> = owned_children
         .iter()
-        .map(|(_, aux, _, alloc_tokens, _, _, _)| {
+        .map(|(_, aux, _, alloc_kind, _, _, _)| {
+            let alloc_expr = alloc_kind.alloc_value_new_();
             quote! {
-                #aux: ::abs_denco::allocator::Vec::new_in(
-                    <#alloc_tokens as ::core::default::Default>::default(),
-                ),
+                #aux: ::abs_denco::allocator::Vec::new_in(#alloc_expr),
             }
         })
         .collect();
@@ -1393,6 +1529,31 @@ fn expand_struct_decode_(
         .iter()
         .map(|child| (child.field_index, child.slot_ident.clone(), child.optional))
         .collect();
+    let provider_field_decls: Vec<TokenStream2> = provider_field_idents
+        .iter()
+        .zip(&provider_generic_idents)
+        .map(|(field, generic)| {
+            // provider 字段在「有 allocator 参数但所有分配点都是具体 allocator」
+            // 的极端形状下可能不被读取；显式 allow，避免把 lint 泄漏到用户 crate。
+            quote! { #[allow(dead_code)] #field: #generic, }
+        })
+        .collect();
+    let provider_new_params: Vec<TokenStream2> = provider_param_idents
+        .iter()
+        .zip(&provider_generic_idents)
+        .map(|(param, generic)| quote! { #param: #generic, })
+        .collect();
+    let provider_field_inits: Vec<TokenStream2> = provider_field_idents
+        .iter()
+        .zip(&provider_param_idents)
+        .map(|(field, param)| quote! { #field: #param, })
+        .collect();
+    let entry_impl_params = schema.decode_entry_impl_params_();
+    let entry_tokens = build_decode_entry_tokens_(schema, &decoder_ident, &all_child_ctor_args);
+    let old_entry_where = &entry_tokens.old_where;
+    let old_entry_body = &entry_tokens.old_body;
+    let hidden_entry = &entry_tokens.hidden_entry;
+    let trait_impl_where = &entry_tokens.trait_impl_where;
 
     let slot_idents: Vec<_> = (0usize..field_count)
         .map(|index| format_ident!("__slot_{}_", index))
@@ -1426,14 +1587,14 @@ fn expand_struct_decode_(
         })
         .collect();
 
-    let struct_generic_params: Vec<TokenStream2> = user_decode_params
-        .iter()
-        .cloned()
+    let struct_generic_params: Vec<TokenStream2> = schema
+        .decode_machine_params_()
+        .into_iter()
         .chain(all_generic_params.iter().cloned())
         .collect();
-    let struct_generic_args: Vec<TokenStream2> = user_generic_args
-        .iter()
-        .cloned()
+    let struct_generic_args: Vec<TokenStream2> = schema
+        .decode_machine_args_()
+        .into_iter()
         .chain(all_generic_idents.iter().map(|ident| quote! { #ident }))
         .collect();
     let MatchArms {
@@ -1449,10 +1610,10 @@ fn expand_struct_decode_(
         &array_field_slots,
         &owned_children,
     );
-    let value_arms = build_value_arms_(fields, &slot_idents, &state_ident);
+    let value_arms = build_value_arms_(fields, &slot_idents, &state_ident, &alloc_ctx);
     let mut seq_begin_arms = build_seq_begin_arms_(fields, &slot_idents, &state_ident);
     let mut seq_null_arms = build_seq_null_arms_(fields, &slot_idents, &state_ident);
-    let seq_value_arms = build_seq_value_arms_(fields, &slot_idents);
+    let seq_value_arms = build_seq_value_arms_(fields, &slot_idents, &alloc_ctx);
     let seq_end_arms = build_seq_end_arms_(fields, &state_ident);
     seq_begin_arms.extend(build_vec_seq_begin_arms_(&vec_children, &state_ident));
     seq_null_arms.extend(build_vec_seq_null_arms_(&vec_children, &state_ident));
@@ -1465,8 +1626,9 @@ fn expand_struct_decode_(
         &state_ident,
     ));
     let vec_map_elem_arms = build_vec_map_elem_arms_(&vec_map_children, &state_ident);
-    let vec_map_key_arms = build_vec_map_key_arms_(&vec_map_children, &state_ident);
-    let vec_map_leaf_value_arms = build_vec_map_leaf_value_arms_(&vec_map_children, &state_ident);
+    let vec_map_key_arms = build_vec_map_key_arms_(&vec_map_children, &state_ident, &alloc_ctx);
+    let vec_map_leaf_value_arms =
+        build_vec_map_leaf_value_arms_(&vec_map_children, &state_ident, &alloc_ctx);
     let vec_map_end_arms = build_vec_map_end_arms_(&vec_map_children, &state_ident);
     let vec_map_child_arms = build_vec_map_child_arms_(&vec_map_children, &state_ident);
     let mut seq_user_arms = build_vec_seq_user_arms_(&vec_children, &state_ident);
@@ -1494,8 +1656,8 @@ fn expand_struct_decode_(
     let map_begin_arms =
         build_map_begin_event_arms_(fields, &slot_idents, &map_children, &state_ident);
     let map_null_arms = build_map_null_arms_(fields, &state_ident);
-    let map_key_arms = build_map_key_arms_(fields, &map_children, &state_ident);
-    let map_leaf_value_arms = build_map_leaf_value_arms_(fields, &state_ident);
+    let map_key_arms = build_map_key_arms_(fields, &map_children, &state_ident, &alloc_ctx);
+    let map_leaf_value_arms = build_map_leaf_value_arms_(fields, &state_ident, &alloc_ctx);
     let map_child_arms = build_map_child_arms_(fields, &map_children, &state_ident);
     let map_end_arms = build_map_end_arms_(fields, &state_ident);
     // 嵌套内联序列 / map 内联序列的状态机分支。
@@ -1503,11 +1665,11 @@ fn expand_struct_decode_(
     seq_null_arms.extend(build_nested_seq_null_arms_(&nested_children, &state_ident));
     let nested_outer_arms = build_nested_outer_arms_(&nested_children, &state_ident, &slot_idents);
     let nested_inner_arms =
-        build_nested_inner_leaf_arms_(&nested_children, &state_ident, &slot_idents);
+        build_nested_inner_leaf_arms_(&nested_children, &state_ident, &slot_idents, &alloc_ctx);
     let nested_inner_user_arms = build_nested_inner_user_arms_(&nested_children, &state_ident);
     let map_nested_begin_arms = build_map_nested_begin_arms_(&map_nested_children, &state_ident);
     let map_nested_elem_arms =
-        build_map_nested_elem_arms_(&map_nested_children, &state_ident, &slot_idents);
+        build_map_nested_elem_arms_(&map_nested_children, &state_ident, &slot_idents, &alloc_ctx);
     let map_nested_user_arms = build_map_nested_user_arms_(&map_nested_children, &state_ident);
     let array_user_value_arms = build_array_user_value_arms_(
         &array_user_children,
@@ -1518,7 +1680,7 @@ fn expand_struct_decode_(
     let array_user_end_arms =
         build_array_user_end_arms_(&array_user_children, fields, &state_ident);
     let (owned_seq_begin_arms, owned_bytes_arms, owned_seq_value_arms, owned_seq_end_arms) =
-        build_owned_arms_(&owned_children, fields, &state_ident);
+        build_owned_arms_(&owned_children, fields, &state_ident, &alloc_ctx);
     seq_begin_arms.extend(owned_seq_begin_arms);
     seq_begin_arms.extend(build_owned_user_begin_arms_(
         &owned_user_children,
@@ -1526,7 +1688,7 @@ fn expand_struct_decode_(
         &owned_user_factory_slots,
         &state_ident,
     ));
-    let array_value_arms = build_array_value_arms_(&array_field_slots, &state_ident);
+    let array_value_arms = build_array_value_arms_(&array_field_slots, &state_ident, &alloc_ctx);
     let array_end_arms = build_array_end_arms_(&array_field_slots, fields, &state_ident);
     let child_event_arms: Vec<TokenStream2> = children
         .iter()
@@ -1536,9 +1698,7 @@ fn expand_struct_decode_(
             let child_slot = &child.slot_ident;
             let value_slot = format_ident!("__slot_{}_", field_index);
             let wrap_output = match child.wrapper {
-                Some(container) => {
-                    container.wrap_expr_(quote! { __output }, child.allocator.as_ref())
-                }
+                Some(container) => container.wrap_expr_(quote! { __output }, &child.allocator),
                 None => quote! { __output },
             };
             quote! {
@@ -1585,9 +1745,7 @@ fn expand_struct_decode_(
             let child_slot = &child.slot_ident;
             let value_slot = format_ident!("__slot_{}_", field_index);
             let wrap_output = match child.wrapper {
-                Some(container) => {
-                    container.wrap_expr_(quote! { __output }, child.allocator.as_ref())
-                }
+                Some(container) => container.wrap_expr_(quote! { __output }, &child.allocator),
                 None => quote! { __output },
             };
             quote! {
@@ -1733,6 +1891,7 @@ fn expand_struct_decode_(
             seen_: u64,
             last_index_: ::core::option::Option<usize>,
             output_: ::core::option::Option<#self_ty>,
+            #(#provider_field_decls)*
             #(#slot_decls)*
             #(#array_slot_decls)*
             #(#array_user_slot_decls)*
@@ -1745,9 +1904,11 @@ fn expand_struct_decode_(
         }
 
         impl<#(#struct_generic_params),*> #decoder_ident<#(#struct_generic_args),*> {
+            #[allow(clippy::too_many_arguments)]
             fn new_(
                 config: ::abs_denco::message::MessageConfig,
-                #(#all_child_params),*
+                #(#all_child_params,)*
+                #(#provider_new_params)*
             ) -> Self {
                 #decoder_ident {
                     config_: config,
@@ -1764,6 +1925,7 @@ fn expand_struct_decode_(
                     #(#vec_map_slot_inits)*
                     #(#nested_inner_slot_inits)*
                     #(#all_child_inits)*
+                    #(#provider_field_inits)*
                 }
             }
 
@@ -1775,6 +1937,7 @@ fn expand_struct_decode_(
         #[automatically_derived]
         impl<#(#struct_generic_params),*> ::abs_denco::message::TrMessageDecoder
             for #decoder_ident<#(#struct_generic_args),*>
+        #trait_impl_where
         {
             type Output = #self_ty;
 
@@ -2038,7 +2201,7 @@ fn expand_struct_decode_(
             }
         }
 
-        impl<#(#user_decode_params),*> #self_ty {
+        impl<#(#entry_impl_params),*> #self_ty {
             /// 构造格式无关的解码 parser。
             ///
             /// `config` 为复合层消息策略（顺序/未知/重复/Option 表示）。
@@ -2046,9 +2209,13 @@ fn expand_struct_decode_(
             pub fn #decoder_name(
                 config: &::abs_denco::message::MessageConfig,
             ) -> impl ::abs_denco::message::TrMessageDecoder<Output = Self>
-                + use<#(#user_generic_args),*> {
-                #decoder_ident::new_(*config, #(#all_child_ctor_args),*)
+                + use<#(#user_generic_args),*>
+            #old_entry_where
+            {
+                #old_entry_body
             }
+
+            #hidden_entry
         }
     })
 }
@@ -2105,7 +2272,7 @@ fn build_field_dispatch_arms_(
         usize,
         Ident,
         Type,
-        TokenStream2,
+        AllocatorKind,
         TokenStream2,
         LeafKind,
         Type,
@@ -2356,6 +2523,7 @@ fn build_value_arms_(
     fields: &[FieldSchema],
     slot_idents: &[zyn::proc_macro2::Ident],
     state_ident: &zyn::proc_macro2::Ident,
+    alloc_ctx: &AllocContext,
 ) -> Vec<TokenStream2> {
     let mut arms = Vec::new();
     for (field, slot) in fields.iter().zip(slot_idents) {
@@ -2370,13 +2538,17 @@ fn build_value_arms_(
         let field_index = field.index;
         let kind_tokens = kind.token_kind();
         let optional = field.presence == Presence::Optional;
-        let leaf_store = build_leaf_store_(kind, slot, optional, field.allocator.as_ref());
+        let leaf_ty = crate::schema_::strip_option_ty_(&field.ty);
+        let leaf_store =
+            build_leaf_store_(kind, slot, optional, &field.allocator, leaf_ty, alloc_ctx);
         let store = match wrapper {
             None => leaf_store,
             Some(container) => {
                 // 包装容器的 allocator 是包装自身的（`Box<T, A>` 的 `A`）；
                 // 内层 leaf 的 wire 表示由 `convert` 先转成目标类型。
-                let wrap_expr = container.wrap_expr_(quote! { __value }, field.allocator.as_ref());
+                let wrap_expr = container.wrap_expr_(quote! { __value }, &field.allocator);
+                let inner_ty = crate::schema_::wrapper_inner_ty_(&field.ty);
+                let value_expr = leaf_value_expr_(kind, &inner_ty, quote! { __payload }, alloc_ctx);
                 let convert = if kind == LeafKind::Unit {
                     quote! {
                         match value {
@@ -2393,7 +2565,7 @@ fn build_value_arms_(
                     quote! {
                         match value {
                             #variant(__payload) => {
-                                ::core::convert::Into::into(__payload)
+                                #value_expr
                             }
                             _ => {
                                 return ::core::result::Result::Err(
@@ -2413,8 +2585,7 @@ fn build_value_arms_(
                                 )
                             }
                             #variant(__payload) => {
-                                let __value =
-                                    ::core::convert::Into::into(__payload);
+                                let __value = #value_expr;
                                 ::core::option::Option::Some(
                                     ::core::option::Option::Some(#wrap_expr),
                                 )
@@ -2465,32 +2636,46 @@ fn build_value_arms_(
     arms
 }
 
-/// 生成容器 allocator 的构造表达式。
+/// 生成叶子值构造表达式：`ValueRef` 载荷 → 字段/元素声明类型。
 ///
-/// `None`（类型没有显式 allocator 实参）用 `Global`；`Some(A)` 用
-/// `A::default()`（P2 假设用户 allocator 实现 `Default`，见
-/// `dev-notes/2026-12-05-p2-containers-and-allocator.md` §4）。
-fn allocator_init_expr_(allocator: Option<&Type>) -> TokenStream2 {
-    match allocator {
-        None => quote! { ::abs_denco::allocator::Global },
-        Some(ty) => quote! { <#ty as ::core::default::Default>::default() },
+/// 只有 `String` 且声明类型自带 allocator 实参时才改走 provider
+/// （`<Ty>::from_str_in(payload, alloc)`），其余情况保持 `Into::into`：
+///
+/// - `abs_str::String<A>`（声明参数）→ 经隐藏 provider 取 `A`，不再依赖
+///   `String<A>: From<&str>` 隐含的 `A: Default`；
+/// - `abs_str::String<Global>` / 具体 allocator → 用该类型的 `Default` 实现取值；
+/// - `std::string::String`（无 allocator 实参）→ 保持 `Into::into`。
+fn leaf_value_expr_(
+    kind: LeafKind,
+    leaf_ty: &Type,
+    payload: TokenStream2,
+    alloc_ctx: &AllocContext,
+) -> TokenStream2 {
+    let leaf_ty = crate::schema_::strip_option_ty_(leaf_ty);
+    let allocator = alloc_ctx.leaf_allocator_(leaf_ty);
+    if kind == LeafKind::String && !allocator.is_none_() {
+        let alloc = allocator.alloc_value_self_();
+        return quote! { <#leaf_ty>::from_str_in(#payload, #alloc) };
     }
+    quote! { ::core::convert::Into::into(#payload) }
 }
 
 /// 生成把 `value: ValueRef` 落进叶子槽的语句。
 ///
-/// `allocator` 只对 Bytes（`Vec<u8, A>`）有效：解码侧要用显式 allocator 构造
-/// 输出 `Vec`，不能依赖 `Vec<u8, A>: From<&[u8]>`（标准库只为默认 allocator
-/// 提供该转换）。
+/// `allocator` 是容器/包装容器自身的 allocator（`Vec<u8, A>` / `Box<T, A>` 的
+/// `A`），只有 Bytes（`Vec<u8, A>`）分支使用；`leaf_ty` 是字段/元素声明类型，
+/// 供 `String<A>` 的 provider 构造判断使用。
 fn build_leaf_store_(
     kind: LeafKind,
-    slot: &zyn::proc_macro2::Ident,
+    slot: &Ident,
     optional: bool,
-    allocator: Option<&Type>,
+    allocator: &AllocatorKind,
+    leaf_ty: &Type,
+    alloc_ctx: &AllocContext,
 ) -> TokenStream2 {
     let variant = kind.value_variant();
     if kind == LeafKind::Bytes {
-        let alloc_expr = allocator_init_expr_(allocator);
+        let alloc_expr = allocator.alloc_value_self_();
         let build = quote! {
             let mut __bytes = ::abs_denco::allocator::Vec::new_in(#alloc_expr);
             __bytes.extend_from_slice(__payload);
@@ -2548,6 +2733,7 @@ fn build_leaf_store_(
             };
         };
     }
+    let value_expr = leaf_value_expr_(kind, leaf_ty, quote! { __payload }, alloc_ctx);
     if optional {
         return quote! {
             self.#slot = match value {
@@ -2555,7 +2741,7 @@ fn build_leaf_store_(
                     ::core::option::Option::Some(::core::option::Option::None)
                 }
                 #variant(__payload) => ::core::option::Option::Some(
-                    ::core::option::Option::Some(::core::convert::Into::into(__payload)),
+                    ::core::option::Option::Some(#value_expr),
                 ),
                 _ => {
                     return ::core::result::Result::Err(TrMessageError::WrongType);
@@ -2566,7 +2752,7 @@ fn build_leaf_store_(
     quote! {
         self.#slot = match value {
             #variant(__payload) => {
-                ::core::option::Option::Some(::core::convert::Into::into(__payload))
+                ::core::option::Option::Some(#value_expr)
             }
             _ => {
                 return ::core::result::Result::Err(TrMessageError::WrongType);
@@ -2597,7 +2783,7 @@ fn build_seq_begin_arms_(
         let field_index = field.index;
         let kind_tokens = kind.token_kind();
         let optional = field.presence == Presence::Optional;
-        let new_expr = container.new_expr_(field.allocator.as_ref());
+        let new_expr = container.new_expr_(&field.allocator);
         let alloc = if optional {
             quote! {
                 self.#slot = ::core::option::Option::Some(
@@ -2659,6 +2845,7 @@ fn build_seq_null_arms_(
 fn build_seq_value_arms_(
     fields: &[FieldSchema],
     slot_idents: &[zyn::proc_macro2::Ident],
+    alloc_ctx: &AllocContext,
 ) -> Vec<TokenStream2> {
     let mut arms = Vec::new();
     for (field, slot) in fields.iter().zip(slot_idents) {
@@ -2677,6 +2864,12 @@ fn build_seq_value_arms_(
         let kind_tokens = kind.token_kind();
         let optional = field.presence == Presence::Optional;
         let variant = kind.value_variant();
+        let value_expr = leaf_value_expr_(
+            kind,
+            &crate::schema_::sequence_elem_decl_ty_(&field.ty),
+            quote! { __payload },
+            alloc_ctx,
+        );
         let push_pattern = if optional {
             quote! { ::core::option::Option::Some(::core::option::Option::Some(__vec)) }
         } else {
@@ -2713,7 +2906,7 @@ fn build_seq_value_arms_(
                 let __element = match value {
                     ::abs_denco::message::ValueRef::Null => ::core::option::Option::None,
                     #variant(__payload) => ::core::option::Option::Some(
-                        ::core::convert::Into::into(__payload),
+                        #value_expr,
                     ),
                     _ => {
                         return ::core::result::Result::Err(TrMessageError::WrongType);
@@ -2723,7 +2916,7 @@ fn build_seq_value_arms_(
         } else {
             quote! {
                 let __element = match value {
-                    #variant(__payload) => ::core::convert::Into::into(__payload),
+                    #variant(__payload) => #value_expr,
                     _ => {
                         return ::core::result::Result::Err(TrMessageError::WrongType);
                     }
@@ -2804,7 +2997,7 @@ struct EnumPayloadSite<'a> {
     context: EnumChildContext,
     ty: &'a Type,
     wire: &'a WireShape,
-    allocator: Option<&'a Type>,
+    allocator: &'a AllocatorKind,
     /// struct variant 字段是 `Option<...>`（newtype/tuple payload 元素不允许
     /// `Option`，见 `enum_schema_` 的校验）。
     optional: bool,
@@ -2820,7 +3013,7 @@ fn enum_payload_sites_(enum_schema: &EnumSchema) -> Vec<EnumPayloadSite<'_>> {
                 context: EnumChildContext::Newtype(variant_index),
                 ty: &element.ty,
                 wire: &element.wire,
-                allocator: element.allocator.as_ref(),
+                allocator: &element.allocator,
                 optional: false,
             }),
             VariantShape::Tuple(elements) => {
@@ -2829,7 +3022,7 @@ fn enum_payload_sites_(enum_schema: &EnumSchema) -> Vec<EnumPayloadSite<'_>> {
                         context: EnumChildContext::Tuple(variant_index, element_index),
                         ty: &element.ty,
                         wire: &element.wire,
-                        allocator: element.allocator.as_ref(),
+                        allocator: &element.allocator,
                         optional: false,
                     });
                 }
@@ -2843,7 +3036,7 @@ fn enum_payload_sites_(enum_schema: &EnumSchema) -> Vec<EnumPayloadSite<'_>> {
                         context: EnumChildContext::StructField(variant_index, field.index),
                         ty: &field.ty,
                         wire: &field.wire,
-                        allocator: field.allocator.as_ref(),
+                        allocator: &field.allocator,
                         optional: field.presence == Presence::Optional,
                     });
                 }
@@ -2893,11 +3086,13 @@ struct EnumPayloadVecChildDec {
     container: crate::schema_::SeqContainerKind,
     /// 元素是 leaf 时的 kind（`Vec<Inner>` 为 `None`）。
     kind: Option<LeafKind>,
+    /// 元素声明类型（leaf 元素时用于 `String<A>` 的 provider 构造）。
+    elem_ty: Type,
     /// 元素类型是 `Option<...>`（元素位置接受显式 null）。
     elem_optional: bool,
     /// struct variant 字段是 `Option<Vec<...>>`。
     optional: bool,
-    allocator: Option<Type>,
+    allocator: AllocatorKind,
     /// 元素是用户类型时的子机（leaf 元素为 `None`）。
     user: Option<EnumPayloadVecUserDec>,
 }
@@ -2945,9 +3140,10 @@ fn enum_payload_vec_children_decode_(enum_schema: &EnumSchema) -> Vec<EnumPayloa
             ordinal,
             container,
             kind,
+            elem_ty: crate::schema_::sequence_elem_decl_ty_(site.ty),
             elem_optional,
             optional: site.optional,
-            allocator: site.allocator.cloned(),
+            allocator: site.allocator.clone(),
             user,
         });
     }
@@ -2983,6 +3179,8 @@ struct EnumPayloadMapChildDec {
     key: LeafKind,
     /// `MapLeaf` 的 value kind；`MapUser` 为 `None`。
     value: Option<LeafKind>,
+    /// `MapLeaf` 的 value 声明类型（`String<A>` 的 provider 构造用）。
+    value_ty: Type,
     /// struct variant 字段是 `Option<map>`。
     optional: bool,
     /// key 的 Rust 类型（解析 entry 时落 key 槽用）。
@@ -3022,6 +3220,7 @@ fn enum_payload_map_children_decode_(enum_schema: &EnumSchema) -> Vec<EnumPayloa
             container,
             key,
             value,
+            value_ty: crate::schema_::map_value_ty_(site.ty),
             optional: site.optional,
             key_ty: crate::schema_::map_key_ty_(site.ty),
             key_slot: format_ident!("__pkey_{}_", ordinal),
@@ -3090,8 +3289,16 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
     let tag_width = schema.tag_width.tokens();
     let decoder_name = &schema.decoder_name;
     let self_ty = schema.self_ty_tokens_();
-    let user_decode_params = schema.decode_impl_params_();
     let user_generic_args = schema.generic_args_();
+    let alloc_ctx = AllocContext::new_(schema);
+    let provider_allocators: Vec<&Ident> = schema.allocator_params_();
+    let provider_generic_idents: Vec<Ident> = schema.decode_provider_args_();
+    let provider_field_idents: Vec<Ident> = (0usize..provider_allocators.len())
+        .map(schema_::provider_field_ident_)
+        .collect();
+    let provider_param_idents: Vec<Ident> = (0usize..provider_allocators.len())
+        .map(schema_::provider_param_ident_)
+        .collect();
     let variant_name_fn_ident = format_ident!("__denco_decode_match_variant_{}", ident);
     let variants = &enum_schema.variants;
     let children = enum_children_decode_(enum_schema)?;
@@ -3136,7 +3343,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         .iter()
         .map(|child| {
             let user_ty = &child.user_ty;
-            quote! { <#user_ty>::denco_decoder(config) }
+            child_ctor_expr_(user_ty, &alloc_ctx)
         })
         .collect();
     let child_slot_for = |context: EnumChildContext| -> Ident {
@@ -3214,11 +3421,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         .filter_map(|child| child.user.as_ref())
         .map(|user| {
             let user_ty = &user.user_ty;
-            quote! {
-                |__config: &::abs_denco::message::MessageConfig| {
-                    <#user_ty>::denco_decoder(__config)
-                }
-            }
+            child_factory_expr_(user_ty, &alloc_ctx)
         })
         .collect();
     let map_user_generic_params: Vec<TokenStream2> = map_children
@@ -3285,11 +3488,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         .filter_map(|child| child.user.as_ref())
         .map(|user| {
             let user_ty = &user.user_ty;
-            quote! {
-                |__config: &::abs_denco::message::MessageConfig| {
-                    <#user_ty>::denco_decoder(__config)
-                }
-            }
+            child_factory_expr_(user_ty, &alloc_ctx)
         })
         .collect();
     // map 的 key 槽：payload 位置 map 容器在解析 entry 前先落 key。
@@ -3458,8 +3657,14 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 })
                             }
                         });
-                        let store =
-                            build_leaf_store_(kind, &slot, false, element.allocator.as_ref());
+                        let store = build_leaf_store_(
+                            kind,
+                            &slot,
+                            false,
+                            &element.allocator,
+                            &element.ty,
+                            &alloc_ctx,
+                        );
                         payload_value_arms.push(quote! {
                             #variant_index => {
                                 if kind != #kind_tokens {
@@ -3495,7 +3700,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 ::core::result::Result::Ok(DecodeAction::NeedSeqBegin)
                             }
                         });
-                        let new_expr = container.new_expr_(element.allocator.as_ref());
+                        let new_expr = container.new_expr_(&element.allocator);
                         payload_seq_begin_arms.push(quote! {
                             #variant_index => {
                                 self.#slot = ::core::option::Option::Some(#new_expr);
@@ -3506,7 +3711,12 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 })
                             }
                         });
-                        let element_expr = build_element_expr_(kind, elem_optional);
+                        let element_expr = build_element_expr_(
+                            kind,
+                            elem_optional,
+                            &crate::schema_::sequence_elem_decl_ty_(&element.ty),
+                            &alloc_ctx,
+                        );
                         let push_stmt =
                             container.push_stmt_(quote! { __vec }, quote! { __element });
                         payload_seq_value_arms.push(quote! {
@@ -3617,7 +3827,9 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             &slot,
                             false,
                             container,
-                            element.allocator.as_ref(),
+                            &element.allocator,
+                            &crate::schema_::wrapper_inner_ty_(&element.ty),
+                            &alloc_ctx,
                         );
                         payload_value_arms.push(quote! {
                             #variant_index => {
@@ -3660,8 +3872,9 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         let context = EnumChildContext::Newtype(variant_index);
                         let child_slot = child_slot_for(context);
                         let wrap_output = match element.wire {
-                            WireShape::WrappedUser { container } => container
-                                .wrap_expr_(quote! { __output }, element.allocator.as_ref()),
+                            WireShape::WrappedUser { container } => {
+                                container.wrap_expr_(quote! { __output }, &element.allocator)
+                            }
                             _ => quote! { __output },
                         };
                         payload_begin_arms.push(quote! {
@@ -3843,8 +4056,14 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             let kind_tokens = kind.token_kind();
                             let slot =
                                 format_ident!("__slot_tuple_{}_{}_", variant_index, element_index);
-                            let store =
-                                build_leaf_store_(kind, &slot, false, element.allocator.as_ref());
+                            let store = build_leaf_store_(
+                                kind,
+                                &slot,
+                                false,
+                                &element.allocator,
+                                &element.ty,
+                                &alloc_ctx,
+                            );
                             value_element_arms.push(quote! {
                                 #element_index => {
                                     if kind != #kind_tokens {
@@ -3866,7 +4085,9 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 &slot,
                                 false,
                                 container,
-                                element.allocator.as_ref(),
+                                &element.allocator,
+                                &crate::schema_::wrapper_inner_ty_(&element.ty),
+                                &alloc_ctx,
                             );
                             value_element_arms.push(quote! {
                                 #element_index => {
@@ -3886,8 +4107,9 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             let slot =
                                 format_ident!("__slot_tuple_{}_{}_", variant_index, element_index);
                             let wrap_output = match element.wire {
-                                WireShape::WrappedUser { container } => container
-                                    .wrap_expr_(quote! { __output }, element.allocator.as_ref()),
+                                WireShape::WrappedUser { container } => {
+                                    container.wrap_expr_(quote! { __output }, &element.allocator)
+                                }
                                 _ => quote! { __output },
                             };
                             child_tuple_arms.push(quote! {
@@ -4031,7 +4253,9 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 kind,
                                 &slot,
                                 field.presence == Presence::Optional,
-                                field.allocator.as_ref(),
+                                &field.allocator,
+                                &field.ty,
+                                &alloc_ctx,
                             );
                             struct_value_arms.push(quote! {
                                 (#variant_index, #field_index) => {
@@ -4077,7 +4301,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                     }
                                 });
                             }
-                            let new_expr = container.new_expr_(field.allocator.as_ref());
+                            let new_expr = container.new_expr_(&field.allocator);
                             let alloc = if optional {
                                 quote! {
                                     self.#slot = ::core::option::Option::Some(
@@ -4116,7 +4340,12 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                     }
                                 });
                             }
-                            let element_expr = build_element_expr_(kind, elem_optional);
+                            let element_expr = build_element_expr_(
+                                kind,
+                                elem_optional,
+                                &crate::schema_::sequence_elem_decl_ty_(&field.ty),
+                                &alloc_ctx,
+                            );
                             let push_pattern = if optional {
                                 quote! {
                                     ::core::option::Option::Some(
@@ -4233,7 +4462,9 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 &slot,
                                 field.presence == Presence::Optional,
                                 container,
-                                field.allocator.as_ref(),
+                                &field.allocator,
+                                &crate::schema_::wrapper_inner_ty_(&field.ty),
+                                &alloc_ctx,
                             );
                             struct_value_arms.push(quote! {
                                 (#variant_index, #field_index) => {
@@ -4267,8 +4498,9 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             let context = EnumChildContext::StructField(variant_index, field_index);
                             let child_slot = child_slot_for(context);
                             let wrap_output = match field.wire {
-                                WireShape::WrappedUser { container } => container
-                                    .wrap_expr_(quote! { __output }, field.allocator.as_ref()),
+                                WireShape::WrappedUser { container } => {
+                                    container.wrap_expr_(quote! { __output }, &field.allocator)
+                                }
                                 _ => quote! { __output },
                             };
                             if field.presence == Presence::Optional {
@@ -4517,7 +4749,8 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
     // payload 容器状态机的分支：序列容器（leaf / 用户类型元素）与自由 map。
     let payload_seq_start_arms = build_enum_payload_vec_start_arms_(&vec_children, &state_ident);
     let payload_seq_null_arms = build_enum_payload_vec_null_arms_(&vec_children, &state_ident);
-    let payload_seq_leaf_value_arms = build_enum_payload_vec_leaf_value_arms_(&vec_children);
+    let payload_seq_leaf_value_arms =
+        build_enum_payload_vec_leaf_value_arms_(&vec_children, &alloc_ctx);
     let payload_seq_leaf_end_arms =
         build_enum_payload_vec_leaf_end_arms_(&vec_children, &vec_finish_code);
     let payload_seq_user_arms = build_enum_payload_vec_user_arms_(&vec_children, &state_ident);
@@ -4525,22 +4758,48 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         build_enum_payload_vec_next_arms_(&vec_children, &vec_finish_code, &state_ident);
     let payload_map_start_arms = build_enum_payload_map_start_arms_(&map_children, &state_ident);
     let payload_map_null_arms = build_enum_payload_map_null_arms_(&map_children, &state_ident);
-    let payload_map_key_arms = build_enum_payload_map_key_arms_(&map_children, &state_ident);
+    let payload_map_key_arms =
+        build_enum_payload_map_key_arms_(&map_children, &state_ident, &alloc_ctx);
     let payload_map_leaf_value_arms =
-        build_enum_payload_map_leaf_value_arms_(&map_children, &state_ident);
+        build_enum_payload_map_leaf_value_arms_(&map_children, &state_ident, &alloc_ctx);
     let payload_map_child_arms = build_enum_payload_map_child_arms_(&map_children, &state_ident);
     let payload_map_end_arms = build_enum_payload_map_end_arms_(&map_children, &map_finish_code);
 
-    let enum_generic_params: Vec<TokenStream2> = user_decode_params
-        .iter()
-        .cloned()
+    let enum_generic_params: Vec<TokenStream2> = schema
+        .decode_machine_params_()
+        .into_iter()
         .chain(all_generic_params.iter().cloned())
         .collect();
-    let enum_generic_args: Vec<TokenStream2> = user_generic_args
-        .iter()
-        .cloned()
+    let enum_generic_args: Vec<TokenStream2> = schema
+        .decode_machine_args_()
+        .into_iter()
         .chain(all_generic_idents.iter().map(|ident| quote! { #ident }))
         .collect();
+    let provider_field_decls: Vec<TokenStream2> = provider_field_idents
+        .iter()
+        .zip(&provider_generic_idents)
+        .map(|(field, generic)| {
+            // provider 字段在「有 allocator 参数但所有分配点都是具体 allocator」
+            // 的极端形状下可能不被读取；显式 allow，避免把 lint 泄漏到用户 crate。
+            quote! { #[allow(dead_code)] #field: #generic, }
+        })
+        .collect();
+    let provider_new_params: Vec<TokenStream2> = provider_param_idents
+        .iter()
+        .zip(&provider_generic_idents)
+        .map(|(param, generic)| quote! { #param: #generic, })
+        .collect();
+    let provider_field_inits: Vec<TokenStream2> = provider_field_idents
+        .iter()
+        .zip(&provider_param_idents)
+        .map(|(field, param)| quote! { #field: #param, })
+        .collect();
+    let entry_impl_params = schema.decode_entry_impl_params_();
+    let entry_tokens = build_decode_entry_tokens_(schema, &decoder_ident, &all_child_ctor_args);
+    let old_entry_where = &entry_tokens.old_where;
+    let old_entry_body = &entry_tokens.old_body;
+    let hidden_entry = &entry_tokens.hidden_entry;
+    let trait_impl_where = &entry_tokens.trait_impl_where;
 
     Ok(quote! {
         #[allow(non_camel_case_types)]
@@ -4589,6 +4848,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
             seen_: u64,
             last_index_: ::core::option::Option<usize>,
             output_: ::core::option::Option<#self_ty>,
+            #(#provider_field_decls)*
             #(#slot_decls)*
             #(#all_child_decls)*
         }
@@ -4597,7 +4857,8 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
             #[allow(clippy::too_many_arguments)]
             fn new_(
                 config: ::abs_denco::message::MessageConfig,
-                #(#all_child_params),*
+                #(#all_child_params,)*
+                #(#provider_new_params)*
             ) -> Self {
                 #decoder_ident {
                     config_: config,
@@ -4607,6 +4868,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     output_: ::core::option::Option::None,
                     #(#slot_inits)*
                     #(#all_child_inits)*
+                    #(#provider_field_inits)*
                 }
             }
 
@@ -4615,6 +4877,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         #[automatically_derived]
         impl<#(#enum_generic_params),*> ::abs_denco::message::TrMessageDecoder
             for #decoder_ident<#(#enum_generic_args),*>
+        #trait_impl_where
         {
             type Output = #self_ty;
 
@@ -4885,7 +5148,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
             }
         }
 
-        impl<#(#user_decode_params),*> #self_ty {
+        impl<#(#entry_impl_params),*> #self_ty {
             /// 构造格式无关的解码 parser。
             ///
             /// `config` 为复合层消息策略（顺序/未知/重复/Option 表示）。
@@ -4893,12 +5156,13 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
             pub fn #decoder_name(
                 config: &::abs_denco::message::MessageConfig,
             ) -> impl ::abs_denco::message::TrMessageDecoder<Output = Self>
-                + use<#(#user_generic_args),*> {
-                #decoder_ident::new_(
-                    *config,
-                    #(#all_child_ctor_args),*
-                )
+                + use<#(#user_generic_args),*>
+            #old_entry_where
+            {
+                #old_entry_body
             }
+
+            #hidden_entry
         }
 
         #(#struct_field_fns)*
@@ -4911,13 +5175,17 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
 
 /// 生成把 `value: ValueRef` 落进「单值包装容器叶子槽」的语句（enum payload 用）。
 ///
-/// `optional` 为真时（struct variant 字段 `Option<Box<T>>`）null 落 `Some(None)`。
+/// `optional` 为真时（struct variant 字段 `Option<Box<T>>`）null 落 `Some(None)`；
+/// `inner_ty` 是包装容器内部的叶子声明类型（`Box<T>` 的 `T`），用于 `String<A>`
+/// 的 provider 构造。
 fn build_wrapped_leaf_store_(
     kind: LeafKind,
     slot: &Ident,
     optional: bool,
     wrapper: crate::schema_::WrapperKind,
-    allocator: Option<&Type>,
+    allocator: &AllocatorKind,
+    inner_ty: &Type,
+    alloc_ctx: &AllocContext,
 ) -> TokenStream2 {
     let wrap_expr = wrapper.wrap_expr_(quote! { __value }, allocator);
     if kind == LeafKind::Unit {
@@ -4946,6 +5214,7 @@ fn build_wrapped_leaf_store_(
         };
     }
     let variant = kind.value_variant();
+    let value_expr = leaf_value_expr_(kind, inner_ty, quote! { __payload }, alloc_ctx);
     if optional {
         return quote! {
             self.#slot = match value {
@@ -4953,7 +5222,7 @@ fn build_wrapped_leaf_store_(
                     ::core::option::Option::Some(::core::option::Option::None)
                 }
                 #variant(__payload) => {
-                    let __value = ::core::convert::Into::into(__payload);
+                    let __value = #value_expr;
                     ::core::option::Option::Some(::core::option::Option::Some(#wrap_expr))
                 }
                 _ => {
@@ -4965,7 +5234,7 @@ fn build_wrapped_leaf_store_(
     quote! {
         self.#slot = match value {
             #variant(__payload) => {
-                let __value = ::core::convert::Into::into(__payload);
+                let __value = #value_expr;
                 ::core::option::Option::Some(#wrap_expr)
             }
             _ => {
@@ -5020,7 +5289,7 @@ fn build_enum_payload_vec_start_arms_(
     for child in vec_children {
         let ordinal = child.ordinal;
         let slot = enum_payload_slot_ident_(child.context);
-        let new_expr = child.container.new_expr_(child.allocator.as_ref());
+        let new_expr = child.container.new_expr_(&child.allocator);
         let alloc = if child.optional {
             quote! {
                 self.#slot = ::core::option::Option::Some(
@@ -5086,6 +5355,7 @@ fn build_enum_payload_vec_null_arms_(
 /// 生成 enum payload 序列容器 leaf 元素的 value 分支。
 fn build_enum_payload_vec_leaf_value_arms_(
     vec_children: &[EnumPayloadVecChildDec],
+    alloc_ctx: &AllocContext,
 ) -> Vec<TokenStream2> {
     let mut arms = Vec::new();
     for child in vec_children {
@@ -5096,7 +5366,7 @@ fn build_enum_payload_vec_leaf_value_arms_(
         let slot = enum_payload_slot_ident_(child.context);
         let kind_tokens = kind.token_kind();
         let elem_optional = child.elem_optional;
-        let element_expr = build_element_expr_(kind, elem_optional);
+        let element_expr = build_element_expr_(kind, elem_optional, &child.elem_ty, alloc_ctx);
         let push_stmt = child
             .container
             .push_stmt_(quote! { __vec }, quote! { __element });
@@ -5351,13 +5621,21 @@ fn build_enum_payload_map_null_arms_(
 fn build_enum_payload_map_key_arms_(
     map_children: &[EnumPayloadMapChildDec],
     state_ident: &Ident,
+    alloc_ctx: &AllocContext,
 ) -> Vec<TokenStream2> {
     let mut arms = Vec::new();
     for child in map_children {
         let ordinal = child.ordinal;
         let key_slot = &child.key_slot;
         let key_tokens = child.key.token_kind();
-        let key_store = build_leaf_store_(child.key, key_slot, false, None);
+        let key_store = build_leaf_store_(
+            child.key,
+            key_slot,
+            false,
+            &AllocatorKind::None,
+            &child.key_ty,
+            alloc_ctx,
+        );
         match child.value {
             Some(value_kind) => {
                 let value_tokens = value_kind.token_kind();
@@ -5409,6 +5687,7 @@ fn build_enum_payload_map_key_arms_(
 fn build_enum_payload_map_leaf_value_arms_(
     map_children: &[EnumPayloadMapChildDec],
     state_ident: &Ident,
+    alloc_ctx: &AllocContext,
 ) -> Vec<TokenStream2> {
     let mut arms = Vec::new();
     for child in map_children {
@@ -5424,6 +5703,8 @@ fn build_enum_payload_map_leaf_value_arms_(
             child
                 .container
                 .insert_stmt_(quote! { __map }, quote! { __key }, quote! { __value });
+        let value_expr =
+            leaf_value_expr_(value_kind, &child.value_ty, quote! { __payload }, alloc_ctx);
         let conversion = if value_kind == LeafKind::Unit {
             quote! {
                 match value {
@@ -5437,7 +5718,7 @@ fn build_enum_payload_map_leaf_value_arms_(
             let variant = value_kind.value_variant();
             quote! {
                 match value {
-                    #variant(__payload) => ::core::convert::Into::into(__payload),
+                    #variant(__payload) => #value_expr,
                     _ => {
                         return ::core::result::Result::Err(TrMessageError::WrongType);
                     }
@@ -5571,8 +5852,16 @@ fn build_enum_payload_map_end_arms_(
     arms
 }
 
-/// 生成枚举 payload 序列的元素转换语句（`value: ValueRef` → `__element`）。
-fn build_element_expr_(kind: LeafKind, elem_optional: bool) -> TokenStream2 {
+/// 生成序列元素值构造的代码片段（`ValueRef` → 元素类型并落 `__element`）。
+///
+/// `elem_ty` 是元素声明类型（`Vec<String<A>>` 的 `String<A>`），用于 `String<A>`
+/// 的 provider 构造。
+fn build_element_expr_(
+    kind: LeafKind,
+    elem_optional: bool,
+    elem_ty: &Type,
+    alloc_ctx: &AllocContext,
+) -> TokenStream2 {
     let variant = kind.value_variant();
     if kind == LeafKind::Unit {
         if elem_optional {
@@ -5594,12 +5883,13 @@ fn build_element_expr_(kind: LeafKind, elem_optional: bool) -> TokenStream2 {
             };
         };
     }
+    let value_expr = leaf_value_expr_(kind, elem_ty, quote! { __payload }, alloc_ctx);
     if elem_optional {
         return quote! {
             let __element = match value {
                 ::abs_denco::message::ValueRef::Null => ::core::option::Option::None,
                 #variant(__payload) => {
-                    ::core::option::Option::Some(::core::convert::Into::into(__payload))
+                    ::core::option::Option::Some(#value_expr)
                 }
                 _ => {
                     return ::core::result::Result::Err(TrMessageError::WrongType);
@@ -5609,7 +5899,7 @@ fn build_element_expr_(kind: LeafKind, elem_optional: bool) -> TokenStream2 {
     }
     quote! {
         let __element = match value {
-            #variant(__payload) => ::core::convert::Into::into(__payload),
+            #variant(__payload) => #value_expr,
             _ => {
                 return ::core::result::Result::Err(TrMessageError::WrongType);
             }
@@ -5696,7 +5986,7 @@ fn build_vec_seq_begin_arms_(
         let field_index = child.field_index;
         let slot = format_ident!("__slot_{}_", field_index);
         let helper_ident = format_ident!("__denco_elem_field_{}", field_index);
-        let new_expr = child.container.new_expr_(child.allocator.as_ref());
+        let new_expr = child.container.new_expr_(&child.allocator);
         let alloc = if child.field_optional {
             quote! {
                 self.#slot = ::core::option::Option::Some(
@@ -5922,10 +6212,12 @@ fn build_array_begin_arms_(
 fn build_array_value_arms_(
     arrays: &[(usize, Ident, Type, usize, LeafKind)],
     state_ident: &Ident,
+    alloc_ctx: &AllocContext,
 ) -> Vec<TokenStream2> {
     let mut arms = Vec::new();
-    for (field_index, slot, _elem_ty, len, kind) in arrays {
+    for (field_index, slot, elem_ty, len, kind) in arrays {
         let kind_tokens = kind.token_kind();
+        let value_expr = leaf_value_expr_(*kind, elem_ty, quote! { __payload }, alloc_ctx);
         let conversion = if *kind == LeafKind::Unit {
             quote! {
                 match value {
@@ -5939,7 +6231,7 @@ fn build_array_value_arms_(
             let variant = kind.value_variant();
             quote! {
                 match value {
-                    #variant(__payload) => ::core::convert::Into::into(__payload),
+                    #variant(__payload) => #value_expr,
                     _ => {
                         return ::core::result::Result::Err(TrMessageError::WrongType);
                     }
@@ -6046,13 +6338,14 @@ fn build_owned_arms_(
         usize,
         Ident,
         Type,
-        TokenStream2,
+        AllocatorKind,
         TokenStream2,
         LeafKind,
         Type,
     )],
     fields: &[FieldSchema],
     state_ident: &Ident,
+    alloc_ctx: &AllocContext,
 ) -> (
     Vec<TokenStream2>,
     Vec<TokenStream2>,
@@ -6063,8 +6356,10 @@ fn build_owned_arms_(
     let mut bytes_arms = Vec::new();
     let mut value_arms = Vec::new();
     let mut end_arms = Vec::new();
-    for (field_index, aux, elem_ty, alloc_tokens, kind_tokens, kind, field_ty) in owned {
+    for (field_index, aux, elem_ty, alloc_kind, kind_tokens, kind, field_ty) in owned {
         let value_slot = format_ident!("__slot_{}_", field_index);
+        let alloc_ty = alloc_kind.type_tokens_();
+        let alloc_value = alloc_kind.alloc_value_self_();
         if *kind == LeafKind::Bytes {
             let present = optional_container_wrap_(fields, *field_index, quote! { __out });
             let store = if fields
@@ -6079,12 +6374,8 @@ fn build_owned_arms_(
                             );
                         }
                         ::abs_denco::message::ValueRef::Bytes(__payload) => {
-                            let mut __vec: ::abs_denco::allocator::Vec<
-                                #elem_ty,
-                                #alloc_tokens,
-                            > = ::abs_denco::allocator::Vec::new_in(
-                                <#alloc_tokens as ::core::default::Default>::default(),
-                            );
+                            let mut __vec: ::abs_denco::allocator::Vec<#elem_ty, #alloc_ty> =
+                                ::abs_denco::allocator::Vec::new_in(#alloc_value);
                             __vec.extend_from_slice(__payload);
                             let __out: #field_ty = __vec.into();
                             self.#value_slot = ::core::option::Option::Some(#present);
@@ -6107,10 +6398,8 @@ fn build_owned_arms_(
                             return ::core::result::Result::Err(TrMessageError::WrongType);
                         }
                     };
-                    let mut __vec: ::abs_denco::allocator::Vec<#elem_ty, #alloc_tokens> =
-                        ::abs_denco::allocator::Vec::new_in(
-                            <#alloc_tokens as ::core::default::Default>::default(),
-                        );
+                    let mut __vec: ::abs_denco::allocator::Vec<#elem_ty, #alloc_ty> =
+                        ::abs_denco::allocator::Vec::new_in(#alloc_value);
                     __vec.extend_from_slice(__payload);
                     let __out: #field_ty = __vec.into();
                     self.#value_slot = ::core::option::Option::Some(__out);
@@ -6135,13 +6424,14 @@ fn build_owned_arms_(
             }
         });
         let variant = kind.value_variant();
+        let element_value = leaf_value_expr_(*kind, elem_ty, quote! { __payload }, alloc_ctx);
         value_arms.push(quote! {
             #field_index => {
                 if kind != #kind_tokens {
                     return ::core::result::Result::Err(TrMessageError::WrongType);
                 }
                 let __element = match value {
-                    #variant(__payload) => ::core::convert::Into::into(__payload),
+                    #variant(__payload) => #element_value,
                     _ => {
                         return ::core::result::Result::Err(TrMessageError::WrongType);
                     }
@@ -6158,9 +6448,7 @@ fn build_owned_arms_(
             #field_index => {
                 let __vec = ::core::mem::replace(
                     &mut self.#aux,
-                    ::abs_denco::allocator::Vec::new_in(
-                        <#alloc_tokens as ::core::default::Default>::default(),
-                    ),
+                    ::abs_denco::allocator::Vec::new_in(#alloc_value),
                 );
                 let __out: #field_ty = __vec.into();
                 self.#value_slot = ::core::option::Option::Some(#present);
@@ -6371,7 +6659,7 @@ fn build_array_user_end_arms_(
 
 /// owned 切片容器 + 用户类型元素的序列头分支：重置累积缓冲并创建首个子机。
 fn build_owned_user_begin_arms_(
-    children: &[(usize, Ident, Type, TokenStream2, Type, Type)],
+    children: &[(usize, Ident, Type, AllocatorKind, Type, Type)],
     child_slots: &[Ident],
     factory_slots: &[Ident],
     state_ident: &Ident,
@@ -6380,14 +6668,14 @@ fn build_owned_user_begin_arms_(
         .iter()
         .enumerate()
         .map(
-            |(ordinal, (field_index, accum, _elem_ty, alloc_tokens, _field_ty, _user_ty))| {
+            |(ordinal, (field_index, accum, _elem_ty, alloc_kind, _field_ty, _user_ty))| {
+                let alloc_value = alloc_kind.alloc_value_self_();
                 let child_slot = &child_slots[ordinal];
                 let factory_slot = &factory_slots[ordinal];
                 quote! {
                     #field_index => {
-                        self.#accum = ::abs_denco::allocator::Vec::new_in(
-                            <#alloc_tokens as ::core::default::Default>::default(),
-                        );
+                        self.#accum =
+                            ::abs_denco::allocator::Vec::new_in(#alloc_value);
                         self.#child_slot = ::core::option::Option::Some(
                             (self.#factory_slot)(&self.config_),
                         );
@@ -6423,7 +6711,7 @@ fn build_owned_user_begin_arms_(
 
 /// owned 切片容器 + 用户类型元素的 `SeqUser`（子机已激活）事件分支。
 fn build_owned_user_event_arms_(
-    children: &[(usize, Ident, Type, TokenStream2, Type, Type)],
+    children: &[(usize, Ident, Type, AllocatorKind, Type, Type)],
     child_slots: &[Ident],
     factory_slots: &[Ident],
     state_ident: &Ident,
@@ -6503,7 +6791,7 @@ fn build_owned_user_event_arms_(
 /// owned 切片容器 + 用户类型元素的 `SeqUserAwaitNext` 事件分支：外层 `SeqEnd`
 /// 时把累积缓冲转入容器。
 fn build_owned_user_next_arms_(
-    children: &[(usize, Ident, Type, TokenStream2, Type, Type)],
+    children: &[(usize, Ident, Type, AllocatorKind, Type, Type)],
     child_slots: &[Ident],
     fields: &[FieldSchema],
     state_ident: &Ident,
@@ -6512,7 +6800,8 @@ fn build_owned_user_next_arms_(
         .iter()
         .enumerate()
         .map(
-            |(ordinal, (field_index, accum, _elem_ty, alloc_tokens, field_ty, _user_ty))| {
+            |(ordinal, (field_index, accum, _elem_ty, alloc_kind, field_ty, _user_ty))| {
+                let alloc_value = alloc_kind.alloc_value_self_();
                 let child_slot = &child_slots[ordinal];
                 let value_slot = format_ident!("__slot_{}_", field_index);
                 let present = optional_container_wrap_(fields, *field_index, quote! { __out });
@@ -6522,9 +6811,7 @@ fn build_owned_user_next_arms_(
                             let _ = self.#child_slot.take();
                             let __vec = ::core::mem::replace(
                                 &mut self.#accum,
-                                ::abs_denco::allocator::Vec::new_in(
-                                    <#alloc_tokens as ::core::default::Default>::default(),
-                                ),
+                                ::abs_denco::allocator::Vec::new_in(#alloc_value),
                             );
                             let __out: #field_ty = __vec.into();
                             self.#value_slot = ::core::option::Option::Some(#present);
@@ -6629,6 +6916,7 @@ fn build_map_key_arms_(
     fields: &[FieldSchema],
     map_children: &[StructMapChildDec],
     state_ident: &Ident,
+    alloc_ctx: &AllocContext,
 ) -> Vec<TokenStream2> {
     let mut arms = Vec::new();
     for field in fields {
@@ -6645,7 +6933,14 @@ fn build_map_key_arms_(
             } => {
                 let key_tokens = key.token_kind();
                 let value_tokens = value_kind.token_kind();
-                let key_store = build_leaf_store_(key, &key_slot, false, None);
+                let key_store = build_leaf_store_(
+                    key,
+                    &key_slot,
+                    false,
+                    &AllocatorKind::None,
+                    &crate::schema_::map_key_ty_(&field.ty),
+                    alloc_ctx,
+                );
                 arms.push(quote! {
                     #field_index => {
                         if kind != #key_tokens {
@@ -6661,7 +6956,14 @@ fn build_map_key_arms_(
             }
             WireShape::MapUser { key, .. } => {
                 let key_tokens = key.token_kind();
-                let key_store = build_leaf_store_(key, &key_slot, false, None);
+                let key_store = build_leaf_store_(
+                    key,
+                    &key_slot,
+                    false,
+                    &AllocatorKind::None,
+                    &crate::schema_::map_key_ty_(&field.ty),
+                    alloc_ctx,
+                );
                 let Some(child) = map_children
                     .iter()
                     .find(|child| child.field_index == field_index)
@@ -6692,7 +6994,14 @@ fn build_map_key_arms_(
             }
             WireShape::MapNestedSeq { key, .. } => {
                 let key_tokens = key.token_kind();
-                let key_store = build_leaf_store_(key, &key_slot, false, None);
+                let key_store = build_leaf_store_(
+                    key,
+                    &key_slot,
+                    false,
+                    &AllocatorKind::None,
+                    &crate::schema_::map_key_ty_(&field.ty),
+                    alloc_ctx,
+                );
                 arms.push(quote! {
                     #field_index => {
                         if kind != #key_tokens {
@@ -6711,7 +7020,11 @@ fn build_map_key_arms_(
 }
 
 /// 自由 map 的 leaf value 事件分支：插入 entry 并回到 entry 位置。
-fn build_map_leaf_value_arms_(fields: &[FieldSchema], state_ident: &Ident) -> Vec<TokenStream2> {
+fn build_map_leaf_value_arms_(
+    fields: &[FieldSchema],
+    state_ident: &Ident,
+    alloc_ctx: &AllocContext,
+) -> Vec<TokenStream2> {
     let mut arms = Vec::new();
     for field in fields {
         if field.presence == Presence::Skipped {
@@ -6731,6 +7044,12 @@ fn build_map_leaf_value_arms_(fields: &[FieldSchema], state_ident: &Ident) -> Ve
         let key_tokens = key.token_kind();
         let value_tokens = value_kind.token_kind();
         let insert = container.insert_stmt_(quote! { __map }, quote! { __key }, quote! { __value });
+        let value_expr = leaf_value_expr_(
+            value_kind,
+            &crate::schema_::map_value_ty_(&field.ty),
+            quote! { __payload },
+            alloc_ctx,
+        );
         let conversion = if value_kind == LeafKind::Unit {
             quote! {
                 match value {
@@ -6744,7 +7063,7 @@ fn build_map_leaf_value_arms_(fields: &[FieldSchema], state_ident: &Ident) -> Ve
             let variant = value_kind.value_variant();
             quote! {
                 match value {
-                    #variant(__payload) => ::core::convert::Into::into(__payload),
+                    #variant(__payload) => #value_expr,
                     _ => {
                         return ::core::result::Result::Err(TrMessageError::WrongType);
                     }
@@ -6905,7 +7224,7 @@ fn build_vec_map_seq_begin_arms_(
         .map(|child| {
             let field_index = child.field_index;
             let slot = format_ident!("__slot_{}_", field_index);
-            let new_expr = child.container.new_expr_(child.allocator.as_ref());
+            let new_expr = child.container.new_expr_(&child.allocator);
             let alloc = if child.field_optional {
                 quote! {
                     self.#slot = ::core::option::Option::Some(
@@ -7028,13 +7347,21 @@ fn build_vec_map_elem_arms_(
 fn build_vec_map_key_arms_(
     vec_map_children: &[StructVecMapChildDec],
     state_ident: &Ident,
+    alloc_ctx: &AllocContext,
 ) -> Vec<TokenStream2> {
     let mut arms = Vec::new();
     for child in vec_map_children {
         let field_index = child.field_index;
         let key_slot = &child.key_slot;
         let key_tokens = child.key.token_kind();
-        let key_store = build_leaf_store_(child.key, key_slot, false, None);
+        let key_store = build_leaf_store_(
+            child.key,
+            key_slot,
+            false,
+            &AllocatorKind::None,
+            &crate::schema_::map_key_ty_(&child.elem_map_ty),
+            alloc_ctx,
+        );
         match child.value {
             crate::schema_::MapElemValue::Leaf(value_kind) => {
                 let value_tokens = value_kind.token_kind();
@@ -7086,6 +7413,7 @@ fn build_vec_map_key_arms_(
 fn build_vec_map_leaf_value_arms_(
     vec_map_children: &[StructVecMapChildDec],
     state_ident: &Ident,
+    alloc_ctx: &AllocContext,
 ) -> Vec<TokenStream2> {
     let mut arms = Vec::new();
     for child in vec_map_children {
@@ -7100,6 +7428,12 @@ fn build_vec_map_leaf_value_arms_(
         let insert = child
             .map
             .insert_stmt_(quote! { __map }, quote! { __key }, quote! { __value });
+        let value_expr = leaf_value_expr_(
+            value_kind,
+            &crate::schema_::map_value_ty_(&child.elem_map_ty),
+            quote! { __payload },
+            alloc_ctx,
+        );
         let conversion = if value_kind == LeafKind::Unit {
             quote! {
                 match value {
@@ -7113,7 +7447,7 @@ fn build_vec_map_leaf_value_arms_(
             let variant = value_kind.value_variant();
             quote! {
                 match value {
-                    #variant(__payload) => ::core::convert::Into::into(__payload),
+                    #variant(__payload) => #value_expr,
                     _ => {
                         return ::core::result::Result::Err(TrMessageError::WrongType);
                     }
@@ -7356,7 +7690,7 @@ fn build_nested_seq_begin_arms_(
         .map(|child| {
             let field_index = child.field_index;
             let slot = format_ident!("__slot_{}_", field_index);
-            let new_expr = child.container.new_expr_(child.allocator.as_ref());
+            let new_expr = child.container.new_expr_(&child.allocator);
             let alloc = if child.field_optional {
                 quote! {
                     self.#slot = ::core::option::Option::Some(
@@ -7453,7 +7787,7 @@ fn build_nested_outer_arms_(
                     );
                 }
             };
-            let inner_new_expr = child.inner_container.new_expr_(None);
+            let inner_new_expr = child.inner_container.new_expr_(&AllocatorKind::None);
             let inner_elem_optional = child.inner_elem_optional;
             let inner_begin = match child.inner {
                 crate::schema_::NestedInnerElem::Leaf(kind) => {
@@ -7542,6 +7876,7 @@ fn build_nested_inner_leaf_arms_(
     children: &[StructNestedChildDec],
     state_ident: &Ident,
     slot_idents: &[Ident],
+    alloc_ctx: &AllocContext,
 ) -> Vec<TokenStream2> {
     children
         .iter()
@@ -7566,7 +7901,12 @@ fn build_nested_inner_leaf_arms_(
                 quote! { __inner_vec }
             };
             let push_inner = child.container.push_stmt_(quote! { __vec }, pushed_inner);
-            let element_expr = build_element_expr_(kind, child.inner_elem_optional);
+            let element_expr = build_element_expr_(
+                kind,
+                child.inner_elem_optional,
+                &child.inner_elem_ty,
+                alloc_ctx,
+            );
             let inner_push = child
                 .inner_container
                 .push_stmt_(quote! { self.#accum }, quote! { __element });
@@ -7761,7 +8101,7 @@ fn build_map_nested_begin_arms_(
         .map(|child| {
             let field_index = child.field_index;
             let accum = format_ident!("__nested_inner_{}_", field_index);
-            let inner_new_expr = child.inner_container.new_expr_(None);
+            let inner_new_expr = child.inner_container.new_expr_(&AllocatorKind::None);
             let inner_elem_optional = child.inner_elem_optional;
             let inner_begin = match child.inner {
                 crate::schema_::NestedInnerElem::Leaf(kind) => {
@@ -7832,6 +8172,7 @@ fn build_map_nested_elem_arms_(
     children: &[StructMapNestedChildDec],
     state_ident: &Ident,
     slot_idents: &[Ident],
+    alloc_ctx: &AllocContext,
 ) -> Vec<TokenStream2> {
     children
         .iter()
@@ -7851,7 +8192,8 @@ fn build_map_nested_elem_arms_(
                 quote! { __inner_vec },
             );
             let inner_elem_optional = child.inner_elem_optional;
-            let element_expr = build_element_expr_(kind, inner_elem_optional);
+            let element_expr =
+                build_element_expr_(kind, inner_elem_optional, &child.inner_elem_ty, alloc_ctx);
             let inner_push = child
                 .inner_container
                 .push_stmt_(quote! { self.#accum }, quote! { __element });

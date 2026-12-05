@@ -3812,3 +3812,361 @@ fn derive_nested_option_repr_() {
     };
     assert_eq!(absent_bytes.as_slice(), br#"{"opt_elem":[null,[1]]}"#);
 }
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// P3-1：生成物内部改用 allocator provider（旧入口零变化 + 隐藏入口）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 只实现 `Default`（**不**实现 `Clone`）的测试 allocator。
+///
+/// 用于验证 P3-1 之后旧入口 `denco_decoder` 的有效约束仍是
+/// `A: Allocator + Default`，没有被迫新增 `Clone`（owned bump allocator 的既有
+/// 用法不应被破坏）。
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DefaultOnlyAlloc;
+
+// 安全性：`DefaultOnlyAlloc` 只做 `Global` 的透明转发，`allocate` 返回的指针
+// 与布局原样来自 `Global`，`deallocate` 再原样交还 `Global`；除此之外不持有
+// 任何状态，因此满足 `Allocator` 的安全契约。
+unsafe impl Allocator for DefaultOnlyAlloc {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        Global.allocate(layout)
+    }
+
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        // 安全性：`ptr` / `layout` 来自本 allocator 的 `allocate`（即 `Global`
+        // 分配），按 `Allocator` 契约原样交还 `Global` 释放。
+        unsafe { Global.deallocate(ptr, layout) }
+    }
+}
+
+/// allocator 泛型用户类型：allocator 只要求 `Allocator + Default`（不要求
+/// `Clone`），用于覆盖旧入口的兼容性约束。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct DefaultOnlyDecode<A: Allocator + Default> {
+    data: Vec<u8, A>,
+    nums: Vec<u64, A>,
+    boxed: Box<[u32], A>,
+}
+
+/// 只要求 `A: Allocator`（无 `Default`）的 allocator 泛型用户类型。
+///
+/// 旧入口 `denco_decoder` 对它的 `A` 有 `Default` 约束（不会生成不可用的调用），
+/// P3-1 新增的隐藏入口 `__denco_decoder_in_` 则可用 `A = &'static Global` 这类
+/// 无 `Default` 的 arena handle。
+// 不派生 `Debug` / `PartialEq`：内置 derive 会给 `A` 自身加 `A: PartialEq`
+// 约束，而 `Global` / `&Global` 并不实现这些 trait；测试里按字段比较。
+#[derive(Encode, Decode)]
+struct HiddenAlloc<A: Allocator> {
+    data: Vec<u8, A>,
+    nums: Vec<u64, A>,
+    title: abs_str::String<A>,
+}
+
+/// 断言隐藏入口的 provider 是泛型参数：任意
+/// `P: AllocProvider<Global> + Clone` 都能驱动同一份生成物。
+///
+/// 该函数只用于编译期形状验证 + 测试内调用，不参与公开 API。
+///
+/// - 目标 / Goal：隐藏入口 `__denco_decoder_in_` 对 provider 类型泛型化。
+///   / The hidden entry is generic over the provider type.
+/// - 手段 / Method：把传入的 provider 原样转交给 `HiddenAlloc<Global>` 的隐藏入口。
+///   / Forward the given provider to `HiddenAlloc<Global>`'s hidden entry.
+/// - 判定 / Criteria：返回类型是 `TrMessageDecoder<Output = HiddenAlloc<Global>>`
+///   的 opaque 类型（编译通过即证明形状）。
+///   / The return type is an opaque `TrMessageDecoder<Output = HiddenAlloc<Global>>`.
+fn hidden_decoder_generic_<P>(
+    provider: P,
+    config: &abs_denco::message::MessageConfig,
+) -> impl abs_denco::message::TrMessageDecoder<Output = HiddenAlloc<Global>> + use<P>
+where
+    P: abs_denco::message::__alloc::AllocProvider<Global> + Clone,
+{
+    HiddenAlloc::<Global>::__denco_decoder_in_(provider, config)
+}
+
+/// 验证旧入口对「`Default` 但不 `Clone`」的 allocator 仍然可用。
+/// Verify the old entry still works for a `Default`-but-not-`Clone` allocator.
+///
+/// - 目标 / Goal：P3-1 把生成物内部的 `<A as Default>::default()` 改成经 provider
+///   取值后，旧入口 `denco_decoder` 的有效约束仍只有 `A: Allocator + Default`，
+///   `Vec` / `Bytes` / owned 切片三类分配都能完成。
+///   / After P3-1 routes allocations through a provider, the old entry still only
+///   requires `A: Allocator + Default`; `Vec` / `Bytes` / owned-slice allocation
+///   all work.
+/// - 手段 / Method：以 `DefaultOnlyAlloc`（只实现 `Default`，未实现 `Clone`）为
+///   `A`，JSON 1 字节窗口编码 `DefaultOnlyDecode` 后用旧入口解码。
+///   / Encode `DefaultOnlyDecode<DefaultOnlyAlloc>` with JSON 1-byte windows and
+///   decode it with the old entry.
+/// - 判定 / Criteria：JSON 文本与声明顺序一致；解码结果等于原值。
+///   / JSON text matches declaration order; decoding returns the value.
+#[test]
+fn derive_default_only_allocator_old_entry_() {
+    let value = DefaultOnlyDecode::<DefaultOnlyAlloc> {
+        data: {
+            let mut buffer = Vec::new_in(DefaultOnlyAlloc);
+            buffer.extend_from_slice(&[1u8, 2u8]);
+            buffer
+        },
+        nums: {
+            let mut buffer = Vec::new_in(DefaultOnlyAlloc);
+            buffer.extend_from_slice(&[3u64]);
+            buffer
+        },
+        boxed: {
+            let mut buffer: Vec<u32, DefaultOnlyAlloc> = Vec::new_in(DefaultOnlyAlloc);
+            buffer.extend_from_slice(&[4u32]);
+            buffer.into()
+        },
+    };
+    let json = json_config_();
+    let bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, DefaultOnlyDecode<DefaultOnlyAlloc>>(&mut encoder)
+    };
+    assert_eq!(
+        bytes.as_slice(),
+        br#"{"data":[1,2],"nums":[3],"boxed":[4]}"#
+    );
+    let parser = DefaultOnlyDecode::<DefaultOnlyAlloc>::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, DefaultOnlyDecode<DefaultOnlyAlloc>>(decoder, &bytes)
+        .expect("解码不应失败");
+    assert_eq!(decoded, value);
+}
+
+/// 验证隐藏入口搭配 `ValueProvider` / `DefaultProvider` 可用且形状可泛型化。
+/// Verify the hidden entry works with `ValueProvider` / `DefaultProvider` and is
+/// generic over the provider type.
+///
+/// - 目标 / Goal：P3-1 新增的 `#[doc(hidden)] __denco_decoder_in_(provider, config)`
+///   能对「只有 `A: Allocator`」的 allocator 泛型用户类型工作：`A = &'static
+///   Global`（无 `Default`）走 `ValueProvider`，`A = Global` 走 `DefaultProvider`；
+///   并且 `P` 是真正的泛型参数（`hidden_decoder_generic_` 编译通过）。
+///   / The hidden entry works for allocator-generic user types with only
+///   `A: Allocator`: `A = &'static Global` (no `Default`) via `ValueProvider`, and
+///   `A = Global` via `DefaultProvider`; `P` is a genuine generic parameter.
+/// - 手段 / Method：分别构造 `HiddenAlloc<&'static Global>` / `HiddenAlloc<Global>`
+///   的值，JSON 1 字节窗口编码后经隐藏入口（直接调用 / 泛型函数）解码。
+///   / Build `HiddenAlloc<&'static Global>` / `HiddenAlloc<Global>` values, encode
+///   with JSON 1-byte windows, then decode through the hidden entry (direct and
+///   generic-helper calls).
+/// - 判定 / Criteria：JSON 文本一致；两条路径的解码结果各自等于原值。
+///   / JSON text matches; both decode paths return their original values.
+#[test]
+fn derive_hidden_provider_entry_() {
+    let arena: &'static Global = &Global;
+    let borrowed_value = HiddenAlloc::<&'static Global> {
+        data: {
+            let mut buffer = Vec::new_in(arena);
+            buffer.extend_from_slice(&[5u8, 6u8]);
+            buffer
+        },
+        nums: {
+            let mut buffer = Vec::new_in(arena);
+            buffer.extend_from_slice(&[10u64]);
+            buffer
+        },
+        title: AbsString::from_str_in("隐藏入口", arena),
+    };
+    let json = json_config_();
+    let bytes = {
+        let generator = borrowed_value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, HiddenAlloc<&'static Global>>(&mut encoder)
+    };
+    assert_eq!(
+        bytes.as_slice(),
+        "{\"data\":[5,6],\"nums\":[10],\"title\":\"隐藏入口\"}".as_bytes()
+    );
+    // 隐藏入口 + ValueProvider（A = &'static Global，不实现 Default）。
+    let parser = HiddenAlloc::<&'static Global>::__denco_decoder_in_(
+        abs_denco::message::__alloc::ValueProvider(arena),
+        &json.message,
+    );
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, HiddenAlloc<&'static Global>>(decoder, &bytes)
+        .expect("隐藏入口解码不应失败");
+    assert_eq!(decoded.data.as_slice(), borrowed_value.data.as_slice());
+    assert_eq!(decoded.nums.as_slice(), borrowed_value.nums.as_slice());
+    let decoded_title: &str = decoded.title.as_ref();
+    let expected_title: &str = borrowed_value.title.as_ref();
+    assert_eq!(decoded_title, expected_title);
+
+    // 隐藏入口 + DefaultProvider（A = Global）。
+    let owned_value = HiddenAlloc::<Global> {
+        data: {
+            let mut buffer = Vec::new_in(Global);
+            buffer.extend_from_slice(&[5u8, 6u8]);
+            buffer
+        },
+        nums: {
+            let mut buffer = Vec::new_in(Global);
+            buffer.extend_from_slice(&[10u64]);
+            buffer
+        },
+        title: AbsString::from_str_in("隐藏入口", Global),
+    };
+    let owned_bytes = {
+        let generator = owned_value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, HiddenAlloc<Global>>(&mut encoder)
+    };
+    assert_eq!(owned_bytes, bytes);
+    // 泛型 provider 形状（`P: AllocProvider<Global> + Clone`）。
+    let parser =
+        hidden_decoder_generic_(abs_denco::message::__alloc::DefaultProvider, &json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, HiddenAlloc<Global>>(decoder, &owned_bytes)
+        .expect("泛型 provider 解码不应失败");
+    assert_eq!(decoded.data.as_slice(), owned_value.data.as_slice());
+    assert_eq!(decoded.nums.as_slice(), owned_value.nums.as_slice());
+    let decoded_title: &str = decoded.title.as_ref();
+    let expected_title: &str = owned_value.title.as_ref();
+    assert_eq!(decoded_title, expected_title);
+}
+
+/// allocator 泛型 enum：覆盖 enum 隐藏入口、payload 容器分配与 payload `String<A>`。
+#[derive(Debug, PartialEq, Encode, Decode)]
+enum AllocHiddenEnum<A: Allocator + Default> {
+    /// struct variant，含 `Vec<u64, A>`（payload 序列容器）与 `String<A>`。
+    Data {
+        nums: Vec<u64, A>,
+        title: abs_str::String<A>,
+    },
+    /// unit variant。
+    Empty,
+}
+
+/// 验证 allocator 泛型 enum 的隐藏入口与旧入口结果一致。
+/// Verify the hidden entry and the old entry agree for an allocator-generic enum.
+///
+/// - 目标 / Goal：P3-1 的 provider 穿透 enum 生成物：payload 序列容器用
+///   provider 的 allocator 构造、payload `String<A>` 经 `from_str_in` 构造；隐藏
+///   入口 `__denco_decoder_in_` 对 enum 同样可用，旧入口行为不变。
+///   / P3-1 threads the provider through enum machines: payload sequence containers
+///   allocate via the provider, payload `String<A>` is built with `from_str_in`;
+///   the hidden entry works for enums too and the old entry is unchanged.
+/// - 手段 / Method：以 `TestAlloc` 为 `A`，JSON 1 字节窗口编码
+///   `AllocHiddenEnum::Data` 后分别用旧入口与隐藏入口（`ValueProvider`）解码。
+///   / With `TestAlloc` as `A`, encode `AllocHiddenEnum::Data` through JSON
+///   1-byte windows, then decode via the old entry and the hidden entry
+///   (`ValueProvider`).
+/// - 判定 / Criteria：JSON 文本与预期一致；两条路径的解码结果都等于原值。
+///   / JSON text matches; both decode paths return the original value.
+#[test]
+fn derive_hidden_provider_enum_() {
+    let value = AllocHiddenEnum::<TestAlloc>::Data {
+        nums: {
+            let mut buffer = Vec::new_in(TestAlloc);
+            buffer.extend_from_slice(&[1u64, 2u64]);
+            buffer
+        },
+        title: AbsString::from_str_in("enum", TestAlloc),
+    };
+    let json = json_config_();
+    let bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, AllocHiddenEnum<TestAlloc>>(&mut encoder)
+    };
+    assert_eq!(
+        bytes.as_slice(),
+        br#"["Data",{"nums":[1,2],"title":"enum"}]"#
+    );
+
+    let parser = AllocHiddenEnum::<TestAlloc>::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let old_decoded = decode_1byte_::<_, AllocHiddenEnum<TestAlloc>>(decoder, &bytes)
+        .expect("旧入口解码不应失败");
+    assert_eq!(old_decoded, value);
+
+    let parser = AllocHiddenEnum::<TestAlloc>::__denco_decoder_in_(
+        abs_denco::message::__alloc::ValueProvider(TestAlloc),
+        &json.message,
+    );
+    let decoder = JsonDecoder::new(parser, json);
+    let hidden_decoded = decode_1byte_::<_, AllocHiddenEnum<TestAlloc>>(decoder, &bytes)
+        .expect("隐藏入口解码不应失败");
+    assert_eq!(hidden_decoded, value);
+}
+
+/// 只含 allocator 泛型容器的子机类型（验证父类型把 provider 传给子机）。
+#[derive(Encode, Decode)]
+struct HiddenChild<A: Allocator> {
+    nums: Vec<u64, A>,
+}
+
+/// 含 allocator 泛型子机的父类型（单值子机 + 工厂闭包子机）。
+#[derive(Encode, Decode)]
+struct HiddenOuter<A: Allocator> {
+    child: HiddenChild<A>,
+    items: Vec<HiddenChild<A>, A>,
+}
+
+/// 验证父 parser 经隐藏入口把 provider 传给 allocator 泛型子机。
+/// Verify parent parsers forward the provider to allocator-generic child machines.
+///
+/// - 目标 / Goal：跨类型组合时，父类型只引用子类型的隐藏入口
+///   `<Child<A>>::__denco_decoder_in_(provider.clone(), config)`：单值子机与
+///   `Vec<子机>` 工厂闭包都必须拿到同一个 provider（`A = &'static Global` 无
+///   `Default`，只能经 provider 分配）。
+///   / When composing types, the parent only references the child's hidden entry
+///   `<Child<A>>::__denco_decoder_in_(provider.clone(), config)`: both the
+///   single-value child and the `Vec<child>` factory closure must receive the same
+///   provider (`A = &'static Global` has no `Default`, so allocation can only go
+///   through the provider).
+/// - 手段 / Method：以 `&'static Global` 为 `A` 构造 `HiddenOuter`，JSON 1 字节
+///   窗口编码后用隐藏入口 + `ValueProvider` 解码。
+///   / Build a `HiddenOuter<&'static Global>`, encode with JSON 1-byte windows, then
+///   decode through the hidden entry with `ValueProvider`.
+/// - 判定 / Criteria：子机与工厂子机的 `nums` 内容、items 数量都与原值一致。
+///   / The child's and factory child's `nums` contents and the item count match.
+#[test]
+fn derive_hidden_provider_nested_child_() {
+    let arena: &'static Global = &Global;
+    let value = HiddenOuter::<&'static Global> {
+        child: HiddenChild::<&'static Global> {
+            nums: {
+                let mut buffer = Vec::new_in(arena);
+                buffer.extend_from_slice(&[7u64]);
+                buffer
+            },
+        },
+        items: {
+            let mut buffer = Vec::new_in(arena);
+            buffer.push(HiddenChild::<&'static Global> {
+                nums: {
+                    let mut nums = Vec::new_in(arena);
+                    nums.extend_from_slice(&[8u64, 9u64]);
+                    nums
+                },
+            });
+            buffer
+        },
+    };
+    let json = json_config_();
+    let bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, HiddenOuter<&'static Global>>(&mut encoder)
+    };
+    assert_eq!(
+        bytes.as_slice(),
+        br#"{"child":{"nums":[7]},"items":[{"nums":[8,9]}]}"#
+    );
+    let parser = HiddenOuter::<&'static Global>::__denco_decoder_in_(
+        abs_denco::message::__alloc::ValueProvider(arena),
+        &json.message,
+    );
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, HiddenOuter<&'static Global>>(decoder, &bytes)
+        .expect("嵌套子机隐藏入口解码不应失败");
+    assert_eq!(decoded.child.nums.as_slice(), value.child.nums.as_slice());
+    assert_eq!(decoded.items.len(), value.items.len());
+    assert_eq!(
+        decoded.items[0usize].nums.as_slice(),
+        value.items[0usize].nums.as_slice()
+    );
+}

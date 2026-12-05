@@ -11,7 +11,7 @@
 
 use zyn::{
     proc_macro2::TokenStream as TokenStream2,
-    quote::quote,
+    quote::{format_ident, quote},
     syn::{
         Attribute, Data, DeriveInput, Error, Field, Fields, GenericArgument, Ident, LitInt, LitStr,
         PathArguments, Result, Type, meta::ParseNestedMeta,
@@ -40,6 +40,191 @@ impl SchemaTagWidth {
             SchemaTagWidth::U16 => quote!(::abs_denco::message::TagWidth::U16),
             SchemaTagWidth::U32 => quote!(::abs_denco::message::TagWidth::U32),
         }
+    }
+}
+
+/// 容器 allocator 的类型来源。
+///
+/// derive 生成物的每个分配点需要区分三种情况：
+///
+/// - [`AllocatorKind::None`]：类型没有显式 allocator 实参（`Vec<T>` / `Box<T>`），
+///   生成物用 `Global`；
+/// - [`AllocatorKind::Param`]：allocator 实参是本类型声明的 allocator 类型参数
+///   （`Vec<T, A>`、`abs_str::String<A>`），生成物经隐藏的 `AllocProvider` 取值
+///   （旧入口 `DefaultProvider`、新入口 `ValueProvider`）；
+/// - [`AllocatorKind::Concrete`]：allocator 实参是具体类型（`Vec<T, TestAlloc>`），
+///   继续用 `<Ty as Default>::default()`（P3 明确不覆盖具体 allocator 字段）。
+#[derive(Clone, Debug)]
+pub(crate) enum AllocatorKind {
+    /// 没有显式 allocator 实参（用 `Global`）。
+    None,
+    /// allocator 实参是本类型声明的第 `index` 个 allocator 类型参数（`ident`）。
+    Param {
+        /// allocator 类型参数的 ident（`A`）。
+        ident: Ident,
+        /// 该参数在类型声明泛型参数中的 allocator 序号（从 0 开始）。
+        index: usize,
+    },
+    /// allocator 实参是具体类型（生成物用 `<Ty as Default>::default()`）。
+    Concrete(Type),
+}
+
+impl AllocatorKind {
+    /// 是否没有显式 allocator（用 `Global`）。
+    pub(crate) fn is_none_(&self) -> bool {
+        matches!(self, AllocatorKind::None)
+    }
+
+    /// 作为容器类型 allocator 实参的 tokens（`Global` / `A` / 具体类型路径）。
+    pub(crate) fn type_tokens_(&self) -> TokenStream2 {
+        match self {
+            AllocatorKind::None => quote! { ::abs_denco::allocator::Global },
+            AllocatorKind::Param { ident, .. } => quote! { #ident },
+            AllocatorKind::Concrete(ty) => quote! { #ty },
+        }
+    }
+
+    /// 在 parser 的 `on_event`（有 `self`）里构造 allocator 值。
+    ///
+    /// `Param` 分支用隐藏 provider 的 UFCS 调用（`P: AllocProvider<A>` 的 `P` 与
+    /// `A` 都在 parser 泛型作用域内），因此不需要在生成物里导入 provider trait。
+    pub(crate) fn alloc_value_self_(&self) -> TokenStream2 {
+        match self {
+            AllocatorKind::None => quote! { ::abs_denco::allocator::Global },
+            AllocatorKind::Param { ident, index } => {
+                let provider = provider_generic_ident_(*index);
+                let field = provider_field_ident_(*index);
+                quote! {
+                    <#provider as ::abs_denco::message::__alloc::AllocProvider<#ident>>::alloc(
+                        &self.#field,
+                    )
+                }
+            }
+            AllocatorKind::Concrete(ty) => {
+                quote! { <#ty as ::core::default::Default>::default() }
+            }
+        }
+    }
+
+    /// 在 parser 的 `new_`（provider 形参在作用域内）里构造 allocator 值。
+    pub(crate) fn alloc_value_new_(&self) -> TokenStream2 {
+        match self {
+            AllocatorKind::None => quote! { ::abs_denco::allocator::Global },
+            AllocatorKind::Param { ident, index } => {
+                let provider = provider_generic_ident_(*index);
+                let param = provider_param_ident_(*index);
+                quote! {
+                    <#provider as ::abs_denco::message::__alloc::AllocProvider<#ident>>::alloc(
+                        &#param,
+                    )
+                }
+            }
+            AllocatorKind::Concrete(ty) => {
+                quote! { <#ty as ::core::default::Default>::default() }
+            }
+        }
+    }
+}
+
+/// provider 的 parser 泛型参数名（`__P_0`）。
+fn provider_generic_ident_(index: usize) -> Ident {
+    format_ident!("__P_{}", index)
+}
+
+/// provider 的 parser 字段名（`__provider_0_`）。
+pub(crate) fn provider_field_ident_(index: usize) -> Ident {
+    format_ident!("__provider_{}_", index)
+}
+
+/// provider 的 parser `new_` 形参名（`__provider_0`）。
+pub(crate) fn provider_param_ident_(index: usize) -> Ident {
+    format_ident!("__provider_{}", index)
+}
+
+/// 解码生成的上下文：只依赖类型声明，用来把「字段/元素声明类型」分类成
+/// [`AllocatorKind`]（例如 `abs_str::String<A>` 的 allocator 实参）。
+///
+/// 生成物里 `FieldSchema::allocator` 只记录**容器外层**的 allocator；元素类型的
+/// 自身 allocator（`Vec<abs_str::String<A>, A>` 的 `String<A>`）需要按声明类型
+/// 单独分类，否则会误用外层 allocator（`Vec<std::string::String, A>` 这种组合下
+/// 二者不同）。
+pub(crate) struct AllocContext {
+    /// 本类型声明的 allocator 类型参数（按声明顺序）。
+    type_params: Vec<Ident>,
+}
+
+impl AllocContext {
+    /// 从 derive 解析结果构造上下文。
+    pub(crate) fn new_(schema: &TypeSchema) -> Self {
+        let type_params = schema
+            .generics
+            .iter()
+            .filter_map(|entry| match entry {
+                GenericEntry::Type(param) => Some(param.ident.clone()),
+                GenericEntry::Lifetime(_) => None,
+            })
+            .collect();
+        AllocContext { type_params }
+    }
+
+    /// 把 allocator 实参类型分类（声明参数 → `Param`，否则 `Concrete`）。
+    pub(crate) fn classify_allocator_(&self, ty: &Type) -> AllocatorKind {
+        classify_allocator_(ty, &self.type_params)
+    }
+
+    /// 叶子声明类型**自身**的 allocator（`abs_str::String<A>` → `Param(A)`）。
+    ///
+    /// 非 `String` 叶子与无 allocator 实参的 `String`（`std::string::String` /
+    /// `abs_str::String<Global>` 省略实参）返回 [`AllocatorKind::None`]。入参可以
+    /// 是 `Option<叶子>`，内部会先剥掉外层 `Option`。
+    pub(crate) fn leaf_allocator_(&self, ty: &Type) -> AllocatorKind {
+        let ty = strip_option_ty_(ty);
+        let Some(ident) = path_last_ident_(ty) else {
+            return AllocatorKind::None;
+        };
+        if ident != "String" {
+            return AllocatorKind::None;
+        }
+        let Some(args) = path_type_args_(ty) else {
+            return AllocatorKind::None;
+        };
+        match args.as_slice() {
+            [allocator] => self.classify_allocator_(allocator),
+            _ => AllocatorKind::None,
+        }
+    }
+
+    /// 子用户类型（`Inner<A>` / `Inner<A, B>`）的 allocator 实参对应的 provider
+    /// 序号（`[A]` → `[0]`）。
+    ///
+    /// 无 allocator 实参（`Inner`）返回空，调用方继续走旧的
+    /// `<Inner>::denco_decoder(config)`。
+    pub(crate) fn child_provider_indices_(&self, user_ty: &Type) -> Vec<usize> {
+        let Some(args) = path_type_args_(user_ty) else {
+            return Vec::new();
+        };
+        args.iter()
+            .filter_map(|arg| {
+                let ident = path_last_ident_(arg)?;
+                self.type_params.iter().position(|param| param == ident)
+            })
+            .collect()
+    }
+}
+
+/// 把 allocator 实参类型分类成 [`AllocatorKind`]。
+///
+/// 实参是本类型声明的 allocator 类型参数 → `Param`；否则是具体类型 → `Concrete`。
+fn classify_allocator_(ty: &Type, type_params: &[Ident]) -> AllocatorKind {
+    match path_last_ident_(ty) {
+        Some(ident) => match type_params.iter().position(|param| param == ident) {
+            Some(index) => AllocatorKind::Param {
+                ident: ident.clone(),
+                index,
+            },
+            None => AllocatorKind::Concrete(ty.clone()),
+        },
+        None => AllocatorKind::Concrete(ty.clone()),
     }
 }
 
@@ -155,18 +340,24 @@ impl SeqContainerKind {
 
     /// 解码侧「构造空容器」表达式。
     ///
-    /// `allocator` 为 `None` 时用各容器稳定的 `new()`（对 `Vec` 用
-    /// `Vec::new_in(Global)` 亦可，但这里保持与其余容器一致的 `new()`）；
-    /// `Some(alloc_expr)` 时用 `new_in`（需要 allocator_api；集合容器暂不支持
-    /// allocator 参数，见 schema 校验）。
-    pub(crate) fn new_expr_(self, allocator: Option<&Type>) -> TokenStream2 {
+    /// `allocator` 为 [`AllocatorKind::None`] 时用各容器稳定的 `new()`（对 `Vec`
+    /// 用 `Vec::new_in(Global)` 亦可，但这里保持与其余容器一致的 `new()`）；
+    /// `Param` / `Concrete` 时用 `new_in`（allocator 值由生成物按 provider /
+    /// `<Ty as Default>::default()` 构造；集合容器暂不支持 allocator 参数，见
+    /// schema 校验）。
+    ///
+    /// 该表达式生成在 parser 的 `on_event` 内部（`self` 在作用域内）。
+    pub(crate) fn new_expr_(&self, allocator: &AllocatorKind) -> TokenStream2 {
         let path = self.path_tokens_();
-        match (self, allocator) {
-            (SeqContainerKind::HashSet, _) => quote! { #path::default() },
-            (_, None) => quote! { #path::new() },
-            (_, Some(alloc_ty)) => quote! {
-                #path::new_in(<#alloc_ty as ::core::default::Default>::default())
-            },
+        if *self == SeqContainerKind::HashSet {
+            return quote! { #path::default() };
+        }
+        match allocator {
+            AllocatorKind::None => quote! { #path::new() },
+            kind => {
+                let alloc = kind.alloc_value_self_();
+                quote! { #path::new_in(#alloc) }
+            }
         }
     }
 
@@ -235,17 +426,25 @@ impl WrapperKind {
     }
 
     /// 解码侧把解出的值包进容器的表达式。
-    pub(crate) fn wrap_expr_(self, value: TokenStream2, allocator: Option<&Type>) -> TokenStream2 {
+    ///
+    /// 生成在 parser 的 `on_event` 内部（`self` 在作用域内）；`allocator` 是
+    /// 包装容器自身的 allocator（`Box<T, A>` 的 `A`）。`Rc` / `Arc` 的自定义
+    /// allocator 已被 schema 拒绝，因此只有 `Box` 会用到 `new_in`。
+    pub(crate) fn wrap_expr_(
+        &self,
+        value: TokenStream2,
+        allocator: &AllocatorKind,
+    ) -> TokenStream2 {
         let path = self.path_tokens_();
-        match (self, allocator) {
-            (WrapperKind::Box, None) => quote! { #path::new(#value) },
-            (WrapperKind::Box, Some(alloc_ty)) => quote! {
-                #path::new_in(
-                    #value,
-                    <#alloc_ty as ::core::default::Default>::default(),
-                )
+        match self {
+            WrapperKind::Box => match allocator {
+                AllocatorKind::None => quote! { #path::new(#value) },
+                kind => {
+                    let alloc = kind.alloc_value_self_();
+                    quote! { #path::new_in(#value, #alloc) }
+                }
             },
-            (WrapperKind::Rc | WrapperKind::Arc, _) => quote! { #path::new(#value) },
+            WrapperKind::Rc | WrapperKind::Arc => quote! { #path::new(#value) },
         }
     }
 }
@@ -517,9 +716,9 @@ pub(crate) struct FieldSchema {
     pub presence: Presence,
     /// wire 形态。
     pub wire: WireShape,
-    /// 容器 allocator 类型（`Vec<T, A>` / `Vec<u8, A>` / owned 切片容器的第二
-    /// 个实参）；`None` 表示没有显式 allocator（解码用 `Global`）。
-    pub allocator: Option<Type>,
+    /// 容器 allocator 的类型来源（`Vec<T, A>` / `Vec<u8, A>` / owned 切片容器
+    /// 的第二个实参）；见 [`AllocatorKind`]。
+    pub allocator: AllocatorKind,
     /// 字段在声明顺序中的下标。
     pub index: usize,
 }
@@ -536,8 +735,8 @@ pub(crate) struct PayloadElement {
     pub ty: Type,
     /// wire 形态。
     pub wire: WireShape,
-    /// 容器 allocator 类型（同 [`FieldSchema::allocator`]）。
-    pub allocator: Option<Type>,
+    /// 容器 allocator 的类型来源（同 [`FieldSchema::allocator`]）。
+    pub allocator: AllocatorKind,
 }
 
 /// enum variant 的 payload 形态。
@@ -604,26 +803,20 @@ pub(crate) enum GenericEntry {
 impl GenericEntry {
     /// 该参数在 `impl<...>` 声明位置的 tokens。
     ///
-    /// `with_default` 为真时给类型参数补 `Default` 约束（解码侧用
-    /// `A::default()` 构造容器）；默认值（`A = Global`）不写进 impl。
-    pub(crate) fn impl_param_tokens_(&self, with_default: bool) -> TokenStream2 {
+    /// 类型参数只补框架需要的 `Allocator` 约束（P3 起 `Default` 不再出现在
+    /// parser/入口的 impl 泛型上，而是下放到旧入口方法的 `where`，见
+    /// [`TypeSchema::allocator_default_bounds_`]）。
+    pub(crate) fn impl_param_tokens_(&self) -> TokenStream2 {
         match self {
             GenericEntry::Lifetime(lifetime) => quote! { #lifetime },
             GenericEntry::Type(param) => {
                 let ident = &param.ident;
                 // 用户类型声明上的约束必须原样转发（否则 `Foo<A>` 不满足自身
-                // 声明）；再补框架需要的 `Allocator`（+ 解码侧 `Default`）。
+                // 声明）；再补框架需要的 `Allocator`。
                 let declared: Vec<TokenStream2> =
                     param.bounds.iter().map(|bound| quote! { #bound }).collect();
-                if with_default {
-                    quote! {
-                        #ident: #(#declared +)* ::core::alloc::Allocator
-                            + ::core::default::Default
-                    }
-                } else {
-                    quote! {
-                        #ident: #(#declared +)* ::core::alloc::Allocator
-                    }
+                quote! {
+                    #ident: #(#declared +)* ::core::alloc::Allocator
                 }
             }
         }
@@ -677,19 +870,118 @@ impl TypeSchema {
         quote! { #ident<#(#args),*> }
     }
 
-    /// `impl<...>` 声明位置的泛型参数（解码侧，类型参数补 `Default`）。
-    pub(crate) fn decode_impl_params_(&self) -> Vec<TokenStream2> {
+    /// 本类型声明的 allocator 类型参数的 idents（按声明顺序）。
+    ///
+    /// `parse_schema_` 只接受带 `Allocator` 约束的类型泛型参数，因此每个 `Type`
+    /// 条目都是 allocator 参数。
+    pub(crate) fn allocator_params_(&self) -> Vec<&Ident> {
         self.generics
             .iter()
-            .map(|entry| entry.impl_param_tokens_(true))
+            .filter_map(|entry| match entry {
+                GenericEntry::Type(param) => Some(&param.ident),
+                GenericEntry::Lifetime(_) => None,
+            })
             .collect()
+    }
+
+    /// 解码 parser 的 provider 泛型参数（每个 allocator 参数一个）。
+    ///
+    /// 形状：`__P_A: AllocProvider<A> + Clone`。`Clone` 供 parser 把同一个
+    /// provider 分发给子机与工厂闭包。
+    pub(crate) fn decode_provider_params_(&self) -> Vec<TokenStream2> {
+        self.allocator_params_()
+            .into_iter()
+            .enumerate()
+            .map(|(index, allocator)| {
+                let provider = provider_generic_ident_(index);
+                quote! {
+                    #provider: ::abs_denco::message::__alloc::AllocProvider<#allocator>
+                        + ::core::clone::Clone
+                }
+            })
+            .collect()
+    }
+
+    /// 解码 parser 的 provider 泛型实参 idents。
+    pub(crate) fn decode_provider_args_(&self) -> Vec<Ident> {
+        (0usize..self.allocator_params_().len())
+            .map(provider_generic_ident_)
+            .collect()
+    }
+
+    /// 解码 parser 的 `impl<...>` 泛型参数：用户泛型（类型参数只补 `Allocator`，
+    /// 不再补 `Default`）+ provider 泛型。
+    ///
+    /// `Default` 只在旧入口方法的 `where` 子句出现（见
+    /// [`TypeSchema::allocator_default_bounds_`]），因此 arena 类型（无 `Default`）
+    /// 也能用于隐藏的新入口。
+    pub(crate) fn decode_machine_params_(&self) -> Vec<TokenStream2> {
+        self.generics
+            .iter()
+            .map(|entry| entry.impl_param_tokens_())
+            .chain(self.decode_provider_params_())
+            .collect()
+    }
+
+    /// 解码 parser 的泛型实参（用户泛型实参 + provider idents）。
+    pub(crate) fn decode_machine_args_(&self) -> Vec<TokenStream2> {
+        self.generic_args_()
+            .into_iter()
+            .chain(
+                self.decode_provider_args_()
+                    .into_iter()
+                    .map(|ident| quote! { #ident }),
+            )
+            .collect()
+    }
+
+    /// decode 入口 inherent impl 的泛型参数：用户泛型，类型参数只要求
+    /// `Allocator`（`Default` 下放到旧入口方法，`Clone` 只由新入口要求）。
+    pub(crate) fn decode_entry_impl_params_(&self) -> Vec<TokenStream2> {
+        self.generics
+            .iter()
+            .map(|entry| entry.impl_param_tokens_())
+            .collect()
+    }
+
+    /// 旧入口 `denco_decoder` 的 `A: Default` 约束。
+    pub(crate) fn allocator_default_bounds_(&self) -> Vec<TokenStream2> {
+        self.allocator_params_()
+            .into_iter()
+            .map(|allocator| quote! { #allocator: ::core::default::Default })
+            .collect()
+    }
+
+    /// 保守的 allocator 生命周期约束：只要类型同时声明了生命周期与 allocator
+    /// 参数，就对每个组合生成 `A: 'l`。
+    ///
+    /// P3 借用输出（`&'a str` / `&'a [T]`）用 `Box::leak::<'a>` 需要该约束；
+    /// 父类型无法静态得知跨 crate 子机是否有借用字段，因此按「有生命周期 +
+    /// 有 allocator 参数」保守补齐（P2 的 Decode 类型没有这种组合，非破坏）。
+    pub(crate) fn allocator_outlives_bounds_(&self) -> Vec<TokenStream2> {
+        let lifetimes: Vec<&zyn::syn::Lifetime> = self
+            .generics
+            .iter()
+            .filter_map(|entry| match entry {
+                GenericEntry::Lifetime(param) => Some(&param.lifetime),
+                GenericEntry::Type(_) => None,
+            })
+            .collect();
+        let allocators = self.allocator_params_();
+        let mut bounds = Vec::new();
+        for allocator in allocators {
+            for lifetime in &lifetimes {
+                bounds.push(quote! { #allocator: #lifetime });
+            }
+        }
+        bounds
     }
 
     /// `impl<...>` 声明位置的泛型参数（编码侧，类型参数只要求 `Allocator`）。
     pub(crate) fn encode_impl_params_(&self) -> Vec<TokenStream2> {
         self.generics
             .iter()
-            .map(|entry| entry.impl_param_tokens_(false))
+            .map(|entry| entry.impl_param_tokens_())
             .collect()
     }
 
@@ -956,10 +1248,11 @@ fn leaf_kind_(ty: &Type) -> Option<LeafKind> {
 struct AnalyzedType {
     optional: bool,
     wire: WireShape,
-    /// 容器 allocator 类型：`None` 表示类型没有显式 allocator 实参（用
-    /// `Global`），`Some(A)` 表示 `Vec<T, A>` / `Vec<u8, A>` 等显式 allocator。
-    /// 解码侧据此用 `A::default()` 构造输出容器（P2 假设 `A: Default`）。
-    allocator: Option<Type>,
+    /// 容器 allocator 的类型来源：`None` 表示类型没有显式 allocator 实参（用
+    /// `Global`），`Param(A)` 表示 `Vec<T, A>` / `String<A>` 等声明参数的
+    /// allocator（解码侧经隐藏 provider 取值），`Concrete(ty)` 表示具体 allocator
+    /// （解码侧继续用 `<ty as Default>::default()`）。
+    allocator: AllocatorKind,
 }
 
 impl AnalyzedType {
@@ -968,7 +1261,7 @@ impl AnalyzedType {
         AnalyzedType {
             optional: false,
             wire,
-            allocator: None,
+            allocator: AllocatorKind::None,
         }
     }
 }
@@ -1099,8 +1392,11 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
             ));
         }
         // 集合的第二个实参是 hasher（`HashSet<T, S>`），没有 allocator 投影。
-        let allocator = args.get(1usize).map(|allocator| (*allocator).clone());
-        if container.is_set_() && container != SeqContainerKind::HashSet && allocator.is_some() {
+        let allocator = args
+            .get(1usize)
+            .map(|allocator| classify_allocator_(allocator, type_params))
+            .unwrap_or(AllocatorKind::None);
+        if container.is_set_() && container != SeqContainerKind::HashSet && !allocator.is_none_() {
             return Err(Error::new_spanned(
                 ty,
                 "denco derive 暂不支持 allocator 泛型的 BTreeSet（P3；默认 allocator 集合可用）",
@@ -1130,7 +1426,7 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                 kind,
                 elem_optional: inner_elem_optional,
             } => {
-                if element.allocator.is_some() {
+                if !element.allocator.is_none_() {
                     return Err(Error::new_spanned(
                         ty,
                         "denco derive 暂不支持内层序列的显式 allocator（如 Vec<Vec<T, A>>）",
@@ -1158,7 +1454,7 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                 container: inner_container,
                 elem_optional: inner_elem_optional,
             } => {
-                if element.allocator.is_some() {
+                if !element.allocator.is_none_() {
                     return Err(Error::new_spanned(
                         ty,
                         "denco derive 暂不支持内层序列的显式 allocator（如 Vec<Vec<Inner, A>>）",
@@ -1211,7 +1507,7 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                     "denco derive 暂不支持 map 作为集合/堆元素（可用 Vec / VecDeque / LinkedList）",
                 ));
             }
-            if element.allocator.is_some() {
+            if !element.allocator.is_none_() {
                 return Err(Error::new_spanned(
                     ty,
                     "denco derive 暂不支持 map 元素的显式 allocator（如 Vec<BTreeMap<K, V, A>>，属 P3）",
@@ -1304,7 +1600,7 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                 kind,
                 elem_optional: inner_elem_optional,
             } => {
-                if value.allocator.is_some() {
+                if !value.allocator.is_none_() {
                     return Err(Error::new_spanned(
                         value_ty,
                         "denco derive 暂不支持 map 内联序列的显式 allocator（如 BTreeMap<K, Vec<T, A>>）",
@@ -1328,7 +1624,7 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                 container: inner_container,
                 elem_optional: inner_elem_optional,
             } => {
-                if value.allocator.is_some() {
+                if !value.allocator.is_none_() {
                     return Err(Error::new_spanned(
                         value_ty,
                         "denco derive 暂不支持 map 内联序列的显式 allocator（如 BTreeMap<K, Vec<Inner, A>>）",
@@ -1376,14 +1672,17 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
         let Some(first) = args.first() else {
             return Err(Error::new_spanned(ty, "Box/Rc/Arc 必须至少有一个类型实参"));
         };
-        let allocator = args.get(1usize).map(|allocator| (*allocator).clone());
+        let allocator = args
+            .get(1usize)
+            .map(|allocator| classify_allocator_(allocator, type_params))
+            .unwrap_or(AllocatorKind::None);
         let wrapper = match container {
             OwnedSliceContainer::Box => WrapperKind::Box,
             OwnedSliceContainer::Rc => WrapperKind::Rc,
             OwnedSliceContainer::Arc => WrapperKind::Arc,
         };
         let Type::Slice(slice) = first else {
-            if wrapper != WrapperKind::Box && allocator.is_some() {
+            if wrapper != WrapperKind::Box && !allocator.is_none_() {
                 return Err(Error::new_spanned(
                     ty,
                     "denco derive 暂不支持 allocator 泛型的 Rc<T> / Arc<T>（nightly allocator_ext，P3）",
@@ -1431,8 +1730,27 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
             allocator,
         });
     }
-    // 标量 / String（`abs_str::String<A>` 也走 leaf，allocator 由 From impl 处理）。
+    // 标量 / String（`abs_str::String<A>` 也走 leaf；其 allocator 实参记录成
+    // `AllocatorKind`，解码侧改经 provider 构造，不再依赖
+    // `String<A>: From<&str>` 隐含的 `A: Default` 约束。
     if let Some(kind) = leaf_kind_(ty) {
+        if kind == LeafKind::String {
+            let allocator = match args.as_slice() {
+                [] => AllocatorKind::None,
+                [allocator] => classify_allocator_(allocator, type_params),
+                _ => {
+                    return Err(Error::new_spanned(
+                        ty,
+                        "denco derive 的 String 最多支持一个 allocator 泛型实参",
+                    ));
+                }
+            };
+            return Ok(AnalyzedType {
+                optional: false,
+                wire: WireShape::Leaf(kind),
+                allocator,
+            });
+        }
         return Ok(AnalyzedType::plain_(WireShape::Leaf(kind)));
     }
     // 其余视为已派生用户类型。P2 起允许带泛型实参（allocator 泛型用户类型，
@@ -1745,6 +2063,15 @@ pub(crate) fn sequence_elem_ty_(ty: &Type) -> Type {
         Some(GenericArgument::Type(inner)) => inner.clone(),
         _ => ty.clone(),
     }
+}
+
+/// 取序列容器的元素**声明类型**（剥掉外层 `Option`、容器与元素位置的
+/// `Option`）。
+///
+/// 用于解码生成物在构造序列元素时判断元素自身的 allocator（例如
+/// `Vec<abs_str::String<A>, A>` 的元素是 `abs_str::String<A>`）。
+pub(crate) fn sequence_elem_decl_ty_(ty: &Type) -> Type {
+    strip_option_ty_(&sequence_elem_ty_(ty)).clone()
 }
 
 /// 取序列字段的元素用户类型（剥掉外层 `Option<...>` / `Vec<...>`）。
