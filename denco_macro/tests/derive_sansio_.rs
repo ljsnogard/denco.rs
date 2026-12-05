@@ -3517,3 +3517,298 @@ fn derive_vec_map_variants_() {
     let decoded = decode_1byte_::<_, VecMapVariants>(decoder, &mp_bytes).expect("解码不应失败");
     assert_eq!(decoded, value);
 }
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// P2 缺口⑥：容器嵌套深化（内层非 Vec / 内层 Option / map value 内联序列）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 内层容器一般化 + 内层元素 Option 的嵌套序列派生结构体。
+///
+/// `BinaryHeap` 不实现 `PartialEq`，因此该类型不派生 `PartialEq`，测试用
+/// `nested_deep_eq_` 逐字段比较。
+#[derive(Debug, Encode, Decode)]
+struct NestedDeep {
+    /// 内层 VecDeque（leaf）。
+    deques: Vec<VecDeque<u64>>,
+    /// 内层 VecDeque（用户类型）。
+    user_deques: Vec<VecDeque<NestedLeaf>>,
+    /// 内层 LinkedList。
+    linked: Vec<LinkedList<u64>>,
+    /// 内层 BTreeSet（编码按集合迭代顺序）。
+    sets: Vec<BTreeSet<u64>>,
+    /// 内层 BinaryHeap（单元素保证 wire 稳定）。
+    heaps: Vec<BinaryHeap<u64>>,
+    /// 内层元素 Option（leaf）。
+    opt_elems: Vec<Vec<Option<u64>>>,
+    /// 内层元素 Option（用户类型）。
+    opt_user_elems: Vec<Vec<Option<NestedLeaf>>>,
+}
+
+/// map value 内联序列的内层容器一般化派生结构体。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct NestedMapDeep {
+    deque_rows: BTreeMap<u64, VecDeque<u64>>,
+    linked_rows: BTreeMap<u64, LinkedList<u64>>,
+    opt_rows: BTreeMap<u64, Vec<Option<u64>>>,
+    user_rows: BTreeMap<u64, VecDeque<NestedLeaf>>,
+}
+
+/// 既有 `Option<Vec<Vec<T>>>` / `Vec<Option<Vec<T>>>` 形态在 Null 表示下的
+/// 回归派生结构体。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct NestedOptionRepr {
+    opt_outer: Option<Vec<Vec<u64>>>,
+    opt_elem: Vec<Option<Vec<u64>>>,
+}
+
+/// 比较两个 `NestedDeep`（`BinaryHeap` 不实现 `PartialEq`，按排序后的元素
+/// 序列比较）。
+fn nested_deep_eq_(left: &NestedDeep, right: &NestedDeep) -> bool {
+    let heap_view = |heaps: &[BinaryHeap<u64>]| -> Vec<Vec<u64>> {
+        heaps
+            .iter()
+            .map(|heap| {
+                let mut items: Vec<u64> = heap.iter().copied().collect();
+                items.sort_unstable();
+                items
+            })
+            .collect()
+    };
+    left.deques == right.deques
+        && left.user_deques == right.user_deques
+        && left.linked == right.linked
+        && left.sets == right.sets
+        && heap_view(&left.heaps) == heap_view(&right.heaps)
+        && left.opt_elems == right.opt_elems
+        && left.opt_user_elems == right.opt_user_elems
+}
+
+/// 构造嵌套深化满样例。
+fn nested_deep_full_() -> NestedDeep {
+    NestedDeep {
+        deques: vec![VecDeque::from(vec![1u64, 2u64]), VecDeque::from(vec![3u64])],
+        user_deques: vec![VecDeque::from(vec![nested_leaf_()])],
+        linked: vec![LinkedList::from([4u64, 5u64])],
+        sets: vec![BTreeSet::from([2u64, 1u64]), BTreeSet::from([3u64])],
+        heaps: vec![BinaryHeap::from([6u64])],
+        opt_elems: vec![vec![Some(1u64), None], vec![Some(2u64)]],
+        opt_user_elems: vec![vec![Some(nested_leaf_()), None]],
+    }
+}
+
+/// 构造 map value 内联序列满样例。
+fn nested_map_deep_full_() -> NestedMapDeep {
+    let mut deque_rows = BTreeMap::new();
+    deque_rows.insert(1u64, VecDeque::from(vec![2u64, 3u64]));
+    let mut linked_rows = BTreeMap::new();
+    linked_rows.insert(4u64, LinkedList::from([5u64]));
+    let mut opt_rows = BTreeMap::new();
+    opt_rows.insert(6u64, vec![Some(7u64), None]);
+    let mut user_rows = BTreeMap::new();
+    user_rows.insert(8u64, VecDeque::from(vec![nested_leaf_()]));
+    NestedMapDeep {
+        deque_rows,
+        linked_rows,
+        opt_rows,
+        user_rows,
+    }
+}
+
+/// 验证内层非 `Vec` 容器、内层元素 `Option` 的 JSON 文本与 1 字节窗口往返。
+/// Verify JSON text and 1-byte round-trips for non-`Vec` inner containers and
+/// optional inner elements.
+///
+/// - 目标 / Goal：`NestedSeq` 的内层容器按 `SeqContainerKind` 投影（构造 /
+///   push / 迭代），内层元素为 `Option` 时元素位 `allow_null`、`None` 写显式
+///   null；map value 的内联序列同样支持。
+///   / The inner container of `NestedSeq` is projected by `SeqContainerKind`
+///   (construction, push, iteration); optional inner elements use element-level
+///   `allow_null` and write explicit null for `None`. Map-value inline
+///   sequences support the same.
+/// - 手段 / Method：编码 `NestedDeep` / `NestedMapDeep` 满样例，断言精确 JSON
+///   文本，再用 JSON 1 字节窗口解码。
+///   / Encode full `NestedDeep` / `NestedMapDeep` samples, assert exact JSON
+///   text, then decode through 1-byte JSON windows.
+/// - 判定 / Criteria：JSON 文本与手算一致；解码结果等于原值。
+///   / JSON text matches the hand-built expectation; decoding returns the value.
+#[test]
+fn derive_nested_deep_json_() {
+    let json = json_config_();
+    let value = nested_deep_full_();
+    let bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, NestedDeep>(&mut encoder)
+    };
+    assert_eq!(
+        bytes.as_slice(),
+        concat!(
+            r#"{"deques":[[1,2],[3]],"#,
+            r#""user_deques":[[{"id":5,"name":"x"}]],"#,
+            r#""linked":[[4,5]],"#,
+            r#""sets":[[1,2],[3]],"#,
+            r#""heaps":[[6]],"#,
+            r#""opt_elems":[[1,null],[2]],"#,
+            r#""opt_user_elems":[[{"id":5,"name":"x"},null]]}"#,
+        )
+        .as_bytes()
+    );
+    let parser = NestedDeep::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, NestedDeep>(decoder, &bytes).expect("解码不应失败");
+    assert!(nested_deep_eq_(&decoded, &value));
+
+    let map_value = nested_map_deep_full_();
+    let map_bytes = {
+        let generator = map_value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, NestedMapDeep>(&mut encoder)
+    };
+    assert_eq!(
+        map_bytes.as_slice(),
+        concat!(
+            r#"{"deque_rows":{"1":[2,3]},"linked_rows":{"4":[5]},"#,
+            r#""opt_rows":{"6":[7,null]},"user_rows":{"8":[{"id":5,"name":"x"}]}}"#,
+        )
+        .as_bytes()
+    );
+    let parser = NestedMapDeep::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, NestedMapDeep>(decoder, &map_bytes).expect("解码不应失败");
+    assert_eq!(decoded, map_value);
+}
+
+/// 验证嵌套深化的 MP 精确 wire 与 1 字节窗口往返。
+/// Verify exact MP wire and 1-byte round-trips for deepened nesting.
+///
+/// - 目标 / Goal：内层集合 / 双端队列与 `Option` 内层元素在 MP 下与 JSON
+///   同构（数组 + 显式 nil），wire 与手算一致。
+///   / Inner collections / deques and optional inner elements are isomorphic
+///   across MP and JSON (arrays + explicit nil), matching hand-built wire.
+/// - 手段 / Method：用 `map_tag_default()` 编码 `NestedMapDeep` 并逐字节比较；
+///   再编码 `NestedDeep`（含 BinaryHeap / 集合）并 1 字节往返。
+///   / Encode `NestedMapDeep` with `map_tag_default()` and compare byte-wise;
+///   encode `NestedDeep` (with BinaryHeap / sets) and round-trip via 1-byte
+///   windows.
+/// - 判定 / Criteria：`NestedMapDeep` wire 完全一致；两种类型的解码结果等于
+///   原值。
+///   / `NestedMapDeep` wire matches exactly; both decodes return the original
+///   values.
+#[test]
+fn derive_nested_deep_mp_() {
+    let mp = mp_map_tag_config_();
+    let field_tags = resolve_tags16_(&["deque_rows", "linked_rows", "opt_rows", "user_rows"]);
+    let nested_tags = resolve_tags16_(&["id", "name"]);
+    let mut wire = vec![0x84u8];
+    push_u16_tag_(&mut wire, field_tags[0]);
+    wire.extend_from_slice(&[0x81, 0x01, 0x92, 0x02, 0x03]);
+    push_u16_tag_(&mut wire, field_tags[1]);
+    wire.extend_from_slice(&[0x81, 0x04, 0x91, 0x05]);
+    push_u16_tag_(&mut wire, field_tags[2]);
+    wire.extend_from_slice(&[0x81, 0x06, 0x92, 0x07, 0xc0]);
+    push_u16_tag_(&mut wire, field_tags[3]);
+    wire.extend_from_slice(&[0x81, 0x08, 0x91, 0x82]);
+    push_u16_tag_(&mut wire, nested_tags[0]);
+    wire.push(0x05);
+    push_u16_tag_(&mut wire, nested_tags[1]);
+    wire.extend_from_slice(&[0xa1, 0x78]);
+    let map_value = nested_map_deep_full_();
+    let bytes = {
+        let generator = map_value.denco_encoder(&mp.message);
+        let mut encoder = MpEncoder::new(generator, mp);
+        encode_1byte_::<_, NestedMapDeep>(&mut encoder)
+    };
+    assert_eq!(bytes, wire);
+    let parser = NestedMapDeep::denco_decoder(&mp.message);
+    let decoder = MpDecoder::new(parser, mp);
+    let decoded = decode_1byte_::<_, NestedMapDeep>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, map_value);
+
+    let value = nested_deep_full_();
+    let bytes = {
+        let generator = value.denco_encoder(&mp.message);
+        let mut encoder = MpEncoder::new(generator, mp);
+        encode_1byte_::<_, NestedDeep>(&mut encoder)
+    };
+    let parser = NestedDeep::denco_decoder(&mp.message);
+    let decoder = MpDecoder::new(parser, mp);
+    let decoded = decode_1byte_::<_, NestedDeep>(decoder, &bytes).expect("解码不应失败");
+    assert!(nested_deep_eq_(&decoded, &value));
+
+    // 空内层序列与空外层序列。
+    let empty = NestedDeep {
+        deques: Vec::new(),
+        user_deques: Vec::new(),
+        linked: Vec::new(),
+        sets: Vec::new(),
+        heaps: Vec::new(),
+        opt_elems: vec![Vec::new()],
+        opt_user_elems: vec![Vec::new()],
+    };
+    let bytes = {
+        let generator = empty.denco_encoder(&mp.message);
+        let mut encoder = MpEncoder::new(generator, mp);
+        encode_1byte_::<_, NestedDeep>(&mut encoder)
+    };
+    let parser = NestedDeep::denco_decoder(&mp.message);
+    let decoder = MpDecoder::new(parser, mp);
+    let decoded = decode_1byte_::<_, NestedDeep>(decoder, &bytes).expect("解码不应失败");
+    assert!(nested_deep_eq_(&decoded, &empty));
+}
+
+/// 验证既有嵌套形态在 `OptionRepr::Null` 下仍可用（回归）。
+/// Verify the existing nested shapes still work under `OptionRepr::Null`.
+///
+/// - 目标 / Goal：`Option<Vec<Vec<T>>>` 字段为 `None` 时写显式 null、
+///   `Vec<Option<Vec<T>>>` 的元素 `None` 写 null，与内层容器一般化改动
+///   不冲突。
+///   / A `None` optional nested field writes explicit null and a `None` element
+///   in `Vec<Option<Vec<T>>>` writes null, unaffected by the inner-container
+///   generalization.
+/// - 手段 / Method：用 `json_null_config_()` 与 MP MapTag + Null 编码，断言
+///   JSON 文本并 1 字节往返；再用 Absent 配置断言字段省略。
+///   / Encode with `json_null_config_()` and MP MapTag + Null, assert JSON text
+///   and 1-byte round-trip; then use the Absent config and assert the field is
+///   omitted.
+/// - 判定 / Criteria：JSON 文本符合 null 表示 / 省略规则；解码结果等于原值。
+///   / JSON text follows the null / omission rules; decoding returns the value.
+#[test]
+fn derive_nested_option_repr_() {
+    let value = NestedOptionRepr {
+        opt_outer: None,
+        opt_elem: vec![None, Some(vec![1u64])],
+    };
+    let json = json_null_config_();
+    let bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, NestedOptionRepr>(&mut encoder)
+    };
+    assert_eq!(
+        bytes.as_slice(),
+        br#"{"opt_outer":null,"opt_elem":[null,[1]]}"#
+    );
+    let parser = NestedOptionRepr::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, NestedOptionRepr>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+
+    let mp = mp_map_tag_config_().with_option_repr(OptionRepr::Null);
+    let mp_bytes = {
+        let generator = value.denco_encoder(&mp.message);
+        let mut encoder = MpEncoder::new(generator, mp);
+        encode_1byte_::<_, NestedOptionRepr>(&mut encoder)
+    };
+    let parser = NestedOptionRepr::denco_decoder(&mp.message);
+    let decoder = MpDecoder::new(parser, mp);
+    let decoded = decode_1byte_::<_, NestedOptionRepr>(decoder, &mp_bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+
+    let absent = json_config_();
+    let absent_bytes = {
+        let generator = value.denco_encoder(&absent.message);
+        let mut encoder = JsonEncoder::new(generator, absent);
+        encode_1byte_::<_, NestedOptionRepr>(&mut encoder)
+    };
+    assert_eq!(absent_bytes.as_slice(), br#"{"opt_elem":[null,[1]]}"#);
+}

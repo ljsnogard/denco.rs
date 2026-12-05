@@ -225,16 +225,21 @@ struct StructNestedUser {
     user_ty: Type,
 }
 
-/// struct 的嵌套内联序列字段（`Vec<Vec<T>>` / `Vec<Option<Vec<T>>>`）generator 信息。
+/// struct 的嵌套内联序列字段（`Vec<Vec<T>>` / `Vec<Option<Vec<T>>>` 等，内层
+/// 容器与内层元素 `Option` 均已参数化）generator 信息。
 struct StructNestedChild {
     field_index: usize,
     field_ident: Ident,
     /// 字段类型是 `Option<Vec<Vec<T>>>`。
     field_optional: bool,
-    /// 外层元素类型是 `Option<Vec<T>>`（写入显式 null）。
+    /// 外层元素类型是 `Option<内层序列>`（写入显式 null）。
     elem_optional: bool,
     /// 外层容器种类。
     container: crate::schema_::SeqContainerKind,
+    /// 内层容器种类（`Vec` / `VecDeque` / `LinkedList` / 集合等）。
+    inner_container: crate::schema_::SeqContainerKind,
+    /// 内层元素是否 `Option<...>`（写入显式 null）。
+    inner_elem_optional: bool,
     /// 内层元素形态。
     inner: crate::schema_::NestedInnerElem,
     /// 内层用户类型元素的子 generator（leaf 内层为 `None`）。
@@ -248,6 +253,8 @@ fn struct_nested_children_(fields: &[FieldSchema]) -> Vec<StructNestedChild> {
         let WireShape::NestedSeq {
             container,
             elem_optional,
+            inner_container,
+            inner_elem_optional,
             inner,
         } = field.wire
         else {
@@ -271,6 +278,8 @@ fn struct_nested_children_(fields: &[FieldSchema]) -> Vec<StructNestedChild> {
             field_optional: field.presence == Presence::Optional,
             elem_optional,
             container,
+            inner_container,
+            inner_elem_optional,
             inner,
             user,
         });
@@ -278,7 +287,8 @@ fn struct_nested_children_(fields: &[FieldSchema]) -> Vec<StructNestedChild> {
     out
 }
 
-/// struct 的 map 内联序列字段（`BTreeMap<K, Vec<T>>`）generator 信息。
+/// struct 的 map 内联序列字段（`BTreeMap<K, Vec<T>>` 等，内层容器与内层元素
+/// `Option` 均已参数化）generator 信息。
 struct StructMapNestedChild {
     field_index: usize,
     field_ident: Ident,
@@ -286,6 +296,10 @@ struct StructMapNestedChild {
     field_optional: bool,
     /// key 的叶子 kind。
     key: LeafKind,
+    /// 内层容器种类（`Vec` / `VecDeque` / `LinkedList` / 集合等）。
+    inner_container: crate::schema_::SeqContainerKind,
+    /// 内层元素是否 `Option<...>`（写入显式 null）。
+    inner_elem_optional: bool,
     /// 内层元素形态。
     inner: crate::schema_::NestedInnerElem,
     /// 内层用户类型元素的子 generator。
@@ -299,6 +313,8 @@ fn struct_map_nested_children_(fields: &[FieldSchema]) -> Vec<StructMapNestedChi
         let WireShape::MapNestedSeq {
             container: _,
             key,
+            inner_container,
+            inner_elem_optional,
             inner,
         } = field.wire
         else {
@@ -321,6 +337,8 @@ fn struct_map_nested_children_(fields: &[FieldSchema]) -> Vec<StructMapNestedChi
             field_ident: field.ident.clone(),
             field_optional: field.presence == Presence::Optional,
             key,
+            inner_container,
+            inner_elem_optional,
             inner,
             user,
         });
@@ -5160,12 +5178,30 @@ fn build_nested_inner_elem_arms_(
                 .container
                 .elem_ref_expr_(quote! { __outer }, quote! { __offset });
             let outer_elem_expr = nested_unwrap_elem_expr_(child, outer_elem_ref);
+            let inner_elem_ref = child
+                .inner_container
+                .elem_ref_expr_(quote! { __inner }, quote! { __inner_offset });
+            let inner_elem_optional = child.inner_elem_optional;
             let element_action = match child.inner {
                 crate::schema_::NestedInnerElem::Leaf(kind) => {
                     let kind_tokens = kind.token_kind();
-                    let value_expr = leaf_payload_from_ref_(kind, quote! { __elem });
+                    let value_expr = if kind == LeafKind::Unit {
+                        quote! { ::abs_denco::message::ValueRef::Null }
+                    } else if inner_elem_optional {
+                        let payload_expr = leaf_payload_from_ref_(kind, quote! { __payload });
+                        quote! {
+                            match __elem {
+                                ::core::option::Option::Some(__payload) => #payload_expr,
+                                ::core::option::Option::None => {
+                                    ::abs_denco::message::ValueRef::Null
+                                }
+                            }
+                        }
+                    } else {
+                        leaf_payload_from_ref_(kind, quote! { __elem })
+                    };
                     quote! {
-                        let __elem = &__inner[__inner_offset];
+                        let __elem = #inner_elem_ref;
                         self.state_ = #state_ident::NestedInnerElem(
                             #field_index,
                             __offset,
@@ -5184,19 +5220,46 @@ fn build_nested_inner_elem_arms_(
                         .expect("用户类型内层必须有子 generator 槽");
                     let slot = &user.slot_ident;
                     let factory_slot = &user.factory_slot;
-                    quote! {
-                        self.#slot = ::core::option::Option::Some(
-                            (self.#factory_slot)(
-                                &__inner[__inner_offset],
-                                &self.config_,
-                            ),
-                        );
-                        self.state_ = #state_ident::NestedInnerChild(
-                            #field_index,
-                            __offset,
-                            __inner_offset,
-                        );
-                        continue;
+                    if inner_elem_optional {
+                        quote! {
+                            let __elem = #inner_elem_ref;
+                            let __inner_value = match __elem {
+                                ::core::option::Option::Some(__inner_value) => __inner_value,
+                                ::core::option::Option::None => {
+                                    self.state_ = #state_ident::NestedInnerElem(
+                                        #field_index,
+                                        __offset,
+                                        __inner_offset + 1usize,
+                                    );
+                                    return ::abs_denco::message::EncodeAction::WriteValue {
+                                        kind: ::abs_denco::message::TokenKind::Unit,
+                                        value: ::abs_denco::message::ValueRef::Null,
+                                    };
+                                }
+                            };
+                            self.#slot = ::core::option::Option::Some(
+                                (self.#factory_slot)(__inner_value, &self.config_),
+                            );
+                            self.state_ = #state_ident::NestedInnerChild(
+                                #field_index,
+                                __offset,
+                                __inner_offset,
+                            );
+                            continue;
+                        }
+                    } else {
+                        quote! {
+                            let __elem = #inner_elem_ref;
+                            self.#slot = ::core::option::Option::Some(
+                                (self.#factory_slot)(__elem, &self.config_),
+                            );
+                            self.state_ = #state_ident::NestedInnerChild(
+                                #field_index,
+                                __offset,
+                                __inner_offset,
+                            );
+                            continue;
+                        }
                     }
                 }
             };
@@ -5348,12 +5411,30 @@ fn build_map_nested_elem_arms_(
         .map(|child| {
             let field_index = child.field_index;
             let field_ident = &child.field_ident;
+            let inner_elem_ref = child
+                .inner_container
+                .elem_ref_expr_(quote! { __inner }, quote! { __inner_offset });
+            let inner_elem_optional = child.inner_elem_optional;
             let element_action = match child.inner {
                 crate::schema_::NestedInnerElem::Leaf(kind) => {
                     let kind_tokens = kind.token_kind();
-                    let value_expr = leaf_payload_from_ref_(kind, quote! { __elem });
+                    let value_expr = if kind == LeafKind::Unit {
+                        quote! { ::abs_denco::message::ValueRef::Null }
+                    } else if inner_elem_optional {
+                        let payload_expr = leaf_payload_from_ref_(kind, quote! { __payload });
+                        quote! {
+                            match __elem {
+                                ::core::option::Option::Some(__payload) => #payload_expr,
+                                ::core::option::Option::None => {
+                                    ::abs_denco::message::ValueRef::Null
+                                }
+                            }
+                        }
+                    } else {
+                        leaf_payload_from_ref_(kind, quote! { __elem })
+                    };
                     quote! {
-                        let __elem = &__inner[__inner_offset];
+                        let __elem = #inner_elem_ref;
                         self.state_ = #state_ident::MapNestedElem(
                             #field_index,
                             __entry,
@@ -5372,19 +5453,46 @@ fn build_map_nested_elem_arms_(
                         .expect("用户类型内层必须有子 generator 槽");
                     let slot = &user.slot_ident;
                     let factory_slot = &user.factory_slot;
-                    quote! {
-                        self.#slot = ::core::option::Option::Some(
-                            (self.#factory_slot)(
-                                &__inner[__inner_offset],
-                                &self.config_,
-                            ),
-                        );
-                        self.state_ = #state_ident::MapNestedChild(
-                            #field_index,
-                            __entry,
-                            __inner_offset,
-                        );
-                        continue;
+                    if inner_elem_optional {
+                        quote! {
+                            let __elem = #inner_elem_ref;
+                            let __inner_value = match __elem {
+                                ::core::option::Option::Some(__inner_value) => __inner_value,
+                                ::core::option::Option::None => {
+                                    self.state_ = #state_ident::MapNestedElem(
+                                        #field_index,
+                                        __entry,
+                                        __inner_offset + 1usize,
+                                    );
+                                    return ::abs_denco::message::EncodeAction::WriteValue {
+                                        kind: ::abs_denco::message::TokenKind::Unit,
+                                        value: ::abs_denco::message::ValueRef::Null,
+                                    };
+                                }
+                            };
+                            self.#slot = ::core::option::Option::Some(
+                                (self.#factory_slot)(__inner_value, &self.config_),
+                            );
+                            self.state_ = #state_ident::MapNestedChild(
+                                #field_index,
+                                __entry,
+                                __inner_offset,
+                            );
+                            continue;
+                        }
+                    } else {
+                        quote! {
+                            let __elem = #inner_elem_ref;
+                            self.#slot = ::core::option::Option::Some(
+                                (self.#factory_slot)(__elem, &self.config_),
+                            );
+                            self.state_ = #state_ident::MapNestedChild(
+                                #field_index,
+                                __entry,
+                                __inner_offset,
+                            );
+                            continue;
+                        }
                     }
                 }
             };
