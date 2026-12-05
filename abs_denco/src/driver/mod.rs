@@ -78,10 +78,9 @@
 //! # 错误
 //!
 //! 所有后端统一返回 [`DriverError`]：状态机错误与设备错误原样携带（不丢偏移），
-//! 取消 / EOF / 契约违规由驱动层标注。独立实现不再构造内部缓冲适配器，因此
-//! 便捷入口没有「初始化失败」这一类错误；[`InitError`] 是旧
-//! 「tokio/compio 复用 buffex 适配器」方案的遗留类型，当前后端不会产生它，
-//! 计划后续移除。
+//! 取消 / EOF / 契约违规由驱动层标注。四个后端都是独立实现、不再在函数内部构造
+//! 缓冲适配器，因此没有「初始化失败」这一类错误（D0 返工时移除了旧的
+//! `InitError` / `DriverError::Init`）。
 //!
 //! # Examples
 //!
@@ -137,7 +136,7 @@ mod sync_;
 #[cfg(feature = "driver-tokio")]
 mod tokio_;
 
-pub use error_::{DriverError, InitError};
+pub use error_::DriverError;
 
 /// 泛型 `abs_buff` 设备驱动（feature = `driver-buffex`，**no_std**）。
 ///

@@ -1,44 +1,9 @@
 //! 驱动层公共错误类型。
 //!
-//! 计划路径：`abs_denco::driver::{DriverError, InitError}`。本文件不依赖任何
-//! 具体后端，`no_std` 可用（只用 `core`）。
+//! 计划路径：`abs_denco::driver::DriverError`。本文件不依赖任何具体后端，
+//! `no_std` 可用（只用 `core`）。
 
 use core::fmt;
-
-/// 异步驱动初始化（构造内部缓冲适配器）失败的原因。
-///
-/// 只出现在 `driver::tokio` / `driver::compio` 的便捷入口：这些入口在函数内部
-/// 用调用方给的环容量构造缓冲适配器，失败时无法把错误塞进设备错误类型。
-/// 同步驱动与泛型 `driver::buffex` 永远不会产生本错误。
-///
-/// # Examples
-///
-/// ```
-/// use abs_denco::driver::InitError;
-///
-/// let err = InitError::InvalidCapacity(3usize);
-/// assert_eq!(format!("{err}"), "环容量 3 不在 buffex 允许的区间内");
-/// ```
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InitError {
-    /// 环容量不在 buffex 允许的区间内（容量过小或非允许的取值）。
-    InvalidCapacity(usize),
-    /// compio 适配器必须在运行中的 compio runtime 内构造（后台泵需要 spawn）。
-    NotInRuntime,
-}
-
-impl fmt::Display for InitError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::InvalidCapacity(cap) => {
-                write!(f, "环容量 {cap} 不在 buffex 允许的区间内")
-            }
-            Self::NotInRuntime => f.write_str("不在 compio runtime 内，无法构造驱动适配器"),
-        }
-    }
-}
-
-impl core::error::Error for InitError {}
 
 /// 驱动层错误。
 ///
@@ -48,8 +13,12 @@ impl core::error::Error for InitError {}
 /// * 状态机错误原样携带（`Machine`）：它已实现 `TrDecodeError` /
 ///   `TrEncodeError`，带 `read()` / `written()` / `sum()` 偏移；
 /// * 设备错误原样携带（`Io`）：类型由设备决定（如 `std::io::Error`、
-///   `ConsumerError<usize>`）；
+///   `abs_buff` 设备的 tag 错误）；
 /// * 取消、EOF、契约违规是**驱动层**才能判定的情形，因此各有独立变体。
+///
+/// 四个后端（`sync` / `buffex` / `tokio` / `compio`）都只返回本类型；
+/// 各后端都是独立实现，不再在函数内部构造缓冲适配器，因此没有「初始化失败」
+/// 这一类变体（D0 返工时移除了旧的 `Init` / `InitError`）。
 ///
 /// # 错误分类
 ///
@@ -60,7 +29,6 @@ impl core::error::Error for InitError {}
 /// | [`Self::Cancelled`] | 取消令牌触发 | 放弃本条消息，需要时重新构造 decoder |
 /// | [`Self::UnexpectedEof`] | 消息未完成而对端关闭 | 视为截断/坏连接 |
 /// | [`Self::Contract`] | 驱动与状态机契约不符 | 驱动/状态机 bug，不应出现 |
-/// | [`Self::Init`] | 便捷入口构造适配器失败 | 检查容量 / 运行时上下文 |
 ///
 /// # Examples
 ///
@@ -100,8 +68,6 @@ pub enum DriverError<TyMachineErr, TyIoErr> {
     /// 驱动与状态机的契约被破坏（例如状态机报告的 `read` 超过段长、窗口已满却
     /// 零进展）。正常情况不应出现，出现即说明状态机或驱动有 bug。
     Contract,
-    /// 便捷入口构造内部适配器失败（容量非法 / 不在 compio runtime 内）。
-    Init(InitError),
 }
 
 impl<TyMachineErr, TyIoErr> DriverError<TyMachineErr, TyIoErr> {
@@ -150,14 +116,13 @@ where
                 write!(f, "输入提前结束（EOF 前已消费 {sum} 字节）")
             }
             Self::Contract => f.write_str("驱动与状态机契约不符"),
-            Self::Init(err) => write!(f, "驱动初始化失败：{err}"),
         }
     }
 }
 
 // 不覆写 `source()`：`Error::source` 的返回类型要求 `'static` 的错误对象，而驱动
 // 错误的两个泛型参数不保证 `'static`（例如带 arena 生命周期的状态机错误）。
-// 需要错误链的调用方可以直接 match `Machine` / `Io` / `Init` 取内层错误。
+// 需要错误链的调用方可以直接 match `Machine` / `Io` 取内层错误。
 impl<TyMachineErr, TyIoErr> core::error::Error for DriverError<TyMachineErr, TyIoErr>
 where
     TyMachineErr: core::error::Error,

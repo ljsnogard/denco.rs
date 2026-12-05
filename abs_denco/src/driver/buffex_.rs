@@ -2,10 +2,12 @@
 //!
 //! 本模块**不接触任何具体运行时**：只依赖
 //! [`TrBuffRead`] / [`TrBuffWrite`]（`abs_buff`）与
-//! [`TrCancellationToken`]（`abs_cancel`），因此 buffex 环、tokio/compio 适配器、
-//! [`abs_buff::SliceBuffRead`] / [`abs_buff::SliceBuffWrite`] 内存设备都能复用同一份驱动代码。
+//! [`TrCancellationToken`]（`abs_cancel`），因此 buffex 环、
+//! [`abs_buff::SliceBuffRead`] / [`abs_buff::SliceBuffWrite`] 内存设备、以及外部 crate
+//! 提供的任意 `TrBuffRead`/`TrBuffWrite` 设备都能复用同一份驱动代码（本 crate 自己
+//! 不再依赖 tokio/compio 的 buffex 适配器）。
 //! `driver-buffex` **不隐含 `std`**：驱动本身是 `no_std`（`core` + `abs_buff`），
-//! 只有测试/上层便捷层（tokio/compio）才需要 `std`。
+//! 只有测试与 `driver-tokio`/`driver-compio` 的独立实现才需要 `std`。
 //!
 //! # 提供的能力
 //!
@@ -24,12 +26,34 @@
 //!
 //! # 实现约定
 //!
-//! 1. **零 unsafe**：编码侧先把状态机输出写进栈上小窗口，再用
-//!    `TrSegmMut::move_items_from(&[u8])` 安全拷贝进借出的段（多一次 memcpy）；
-//!    解码侧用 `ManualCommitSegmRef::commit`（`u8: Copy` 的安全提交）；
-//! 2. **不 spawn、不要求 `Send`**：驱动只借用设备，future 与 runtime 无关；
-//! 3. **不自动 flush/close**：泛型驱动不知道设备收尾语义；需要收尾的设备用
+//! 1. **写侧零额外拷贝**：编码时直接把 `TrSegmMut::first_segm_mut()` 借出的设备
+//!    可写段（`&mut [MaybeUninit<u8>]`）转成 `&mut [u8]` 交给
+//!    `TrEncodeMachine::feed`，再按状态机报告的 `written` 用
+//!    `ManualCommitSegmMut::commit_unchecked` 手动提交。**没有**
+//!    「machine → 本地窗口 → 再 `move_items_from` 拷进设备段」的中间拷贝；
+//!    这一步是 AGENTS #7 允许的 `unsafe`，安全性由本模块内的不变量论证（每处
+//!    `// SAFETY:` 注释）保证，不交给调用方；
+//! 2. **读侧保持安全**：解码把段视图 `&[u8]` 直接交给 `feed`，并用
+//!    `ManualCommitSegmRef::commit`（`u8: Copy` 的安全提交）按 `read_count()`
+//!    精确提交，不需要 `unsafe`；
+//! 3. **不 spawn、不要求 `Send`**：驱动只借用设备，future 与 runtime 无关；
+//! 4. **不自动 flush/close**：泛型驱动不知道设备收尾语义；需要收尾的设备用
 //!    `TrBuffFlush` 的 `flush_async`/`close_async`（tokio/compio 便捷层已内置）。
+//!
+//! # 取消安全与手动提交段
+//!
+//! 取消发生在两个层次：
+//!
+//! * **await 期间**：`.may_cancel_with(cancel.child_token())` 让 `write_async` /
+//!   `read_async` 的 future 在令牌触发时返回，驱动把错误映射为
+//!   [`DriverError::Cancelled`](super::DriverError::Cancelled)；
+//! * **手动提交段的生命周期**：段视图按值来自设备借出。正常/取消/错误路径下
+//!   段视图要么被 `commit_unchecked(written)` 提交后丢弃，要么未提交直接按值
+//!   drop（`ManualCommitSegmMut`/`SegmMut` 的 `drop` 通过 `TrReclaim` 上报提交
+//!   量）。因此**不会**出现「提交后再次提交」（`commit_unchecked` 消费 `self`，
+//!   类型系统保证只能提交一次）或「提交了未初始化的槽位」（只提交 `feed` /
+//!   `written()` 报告的有效前缀）；取消时未提交的槽位仍是未初始化状态，设备不会
+//!   把它们当 `u8` 读取。
 //!
 //! # 取消安全 future 的生成
 //!
@@ -41,7 +65,7 @@
 //!
 //! 见 [`decode`] / [`encode`] / [`block_on`] 的 `# Examples`。
 
-use core::future::Future;
+use core::{future::Future, ops::DerefMut};
 
 use crate::{
     de::{DecodeMachineStatus, TrDecodeError, TrDecodeMachine, TrDecoder},
@@ -49,19 +73,13 @@ use crate::{
 };
 use abs_buff::{
     Demand, TrBuffRead, TrBuffTryRead, TrBuffTryWrite, TrBuffWrite,
-    buffer::{TrSegmMut, TrSegmRef, TrSegmView},
+    buffer::{TrSegmMut, TrSegmRef},
     error::{ReadErrTag, TrTaggedError, WriteErrTag},
 };
 use abs_cancel::{TrCancellationToken, TrMayCancel};
 use gen_mcf2::gen_may_cancel_future;
 
 use super::error_::DriverError;
-
-/// 编码侧单次喂给状态机的本地窗口大小（字节）。
-///
-/// 取值只影响「每次 `feed` 能写多少」，不要求设备段有同样大小；1 字节窗口调试
-/// 路径由 `driver::sync` 的 `*_window` 变体覆盖，泛型驱动按设备段大小自适应。
-const ENCODE_WINDOW_: usize = 1024usize;
 
 /// `block_on` 的最大轮询次数（与现有测试驱动一致）。
 const MAX_POLLS_: usize = 16384usize;
@@ -269,6 +287,9 @@ where
 /// 返回累计写入字节数。**不自动 flush/close**：泛型驱动不知道设备收尾语义，
 /// 需要收尾的用户自行对 `W: TrBuffFlush` 调用 `flush_async`/`close_async`
 /// （`driver::tokio` / `driver::compio` 的便捷入口已内置收尾）。
+///
+/// 写侧直接把设备借出的可写段交给状态机 `feed`，再按 `written` 手动提交，
+/// 正常路径只有「状态机写入设备段」这一次写，没有额外的 machine→窗口→段拷贝。
 #[gen_may_cancel_future(Encode, pub(crate), new(pub(crate)))]
 async fn encode_driver_<'a, T, E, W, C>(
     encoder: &'a mut E,
@@ -301,41 +322,67 @@ where
             .await;
         let mut progressed = false;
         if let Some(segm) = x.as_mut().pick_left() {
-            // 段的总空闲量决定本次 `feed` 窗口，保证写入量一定能被完整拷入。
-            let capacity = segm
-                .iter_slices()
-                .into_iter()
-                .map(|slots| slots.len())
-                .sum::<usize>();
-            if capacity == 0 {
-                return Err(DriverError::Contract);
-            }
-            let chunk = capacity.min(ENCODE_WINDOW_);
-            let mut buf = [0u8; ENCODE_WINDOW_];
-            match machine.feed(&mut buf[..chunk]) {
-                Ok(next) => {
-                    let written = next.written_count();
-                    if written > chunk {
-                        return Err(DriverError::Contract);
-                    }
-                    if written > 0 {
-                        if segm.move_items_from(&buf[..written]) != written {
+            let mut had_segm = false;
+            // 设备借出的空闲空间可能跨环末端分成多段；逐段直接写、逐段提交。
+            while let Some(dst_segm) = segm.first_segm_mut() {
+                had_segm = true;
+                let mut manual = dst_segm.into_manual_commit();
+                let segm_len = manual.len();
+                // SAFETY: `MaybeUninit<u8>` 与 `u8` 布局相同，且段的 `[0, segm_len)`
+                // 在地址空间中是同一段连续内存。`manual` 按值独占该段（父段视图已被
+                // `into_manual_commit` 按值消费），在它被提交或丢弃前不存在其他别名；
+                // `TrEncodeMachine::feed` 的输出缓冲契约只允许写 `[0, written)`，不会
+                // 读取缓冲内容，因此把整段当作 `&mut [u8]` 交给状态机不会读到未初始化
+                // 字节。未写入的槽位保持 `MaybeUninit` 未初始化状态，只有状态机报告
+                // 的 `written` 才会在下方被提交。
+                let out: &mut [u8] = unsafe {
+                    let ptr = manual.deref_mut().as_mut_ptr().cast::<u8>();
+                    core::slice::from_raw_parts_mut(ptr, segm_len)
+                };
+                match machine.feed(out) {
+                    Ok(next) => {
+                        let written = next.written_count();
+                        if written > segm_len {
+                            // SAFETY: 提交 0 个槽位 = 不把任何槽位标记为已初始化，
+                            // 也不推进设备写位置；段视图随即 drop，未提交槽位仍为空闲。
+                            let _ = unsafe { manual.commit_unchecked(0usize) };
                             return Err(DriverError::Contract);
                         }
-                        progressed = true;
+                        // SAFETY: `feed` 的输出契约保证 `[0, written)` 已由状态机完整
+                        // 初始化；`written <= segm_len` 已在上方校验，且这些槽位尚未
+                        // 提交、无其他别名。提交后设备才会把它们当作已初始化的 `u8`
+                        // 读取；`[written, segm_len)` 保持未初始化、不会被设备读取。
+                        let _ = unsafe { manual.commit_unchecked(written) };
+                        if written > 0usize {
+                            progressed = true;
+                        }
+                        if let Some(sum) = next.total_consumed() {
+                            return Ok(sum);
+                        }
+                        if written == 0usize {
+                            // 设备借出了可写段却零进展：状态机违约（判据与 sync 驱动一致）。
+                            return Err(DriverError::Contract);
+                        }
                     }
-                    if let Some(sum) = next.total_consumed() {
-                        return Ok(sum);
+                    Err(err) => {
+                        // 错误也可能是「写了一半才发现」：有效前缀仍需交给设备。
+                        let written = err.written();
+                        if written > segm_len {
+                            // SAFETY: 同上方，只提交 0 个槽位，不暴露未初始化字节。
+                            let _ = unsafe { manual.commit_unchecked(0usize) };
+                            return Err(DriverError::Contract);
+                        }
+                        // SAFETY: `TrEncodeError::written()` 是失败前已写出的有效前缀，
+                        // 与 `feed` 一样保证 `[0, written)` 已初始化；只提交这一段，
+                        // 其余槽位不提交。错误返回前段视图按值 drop，未提交部分仍空闲。
+                        let _ = unsafe { manual.commit_unchecked(written) };
+                        return Err(DriverError::Machine(err));
                     }
                 }
-                Err(err) => {
-                    // 错误也可能是「写了一半才发现」：有效前缀仍需交给设备。
-                    let written = err.written();
-                    if written > 0 && written <= chunk {
-                        let _ = segm.move_items_from(&buf[..written]);
-                    }
-                    return Err(DriverError::Machine(err));
-                }
+            }
+            if !had_segm {
+                // 设备借出了段视图却没有可写段：契约破坏，避免忙等。
+                return Err(DriverError::Contract);
             }
         }
         let mut had_err = false;

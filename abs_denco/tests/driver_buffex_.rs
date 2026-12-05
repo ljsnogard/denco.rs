@@ -1,15 +1,29 @@
 //! D0 S2：泛型 `abs_buff` 驱动（`abs_denco::driver::buffex`）的集成测试。
 //!
 //! 覆盖：`SliceBuffRead`/`SliceBuffWrite` 往返、1 字节粒度窗口、与同步驱动的字节
-//! 交叉一致（同时启用 `driver-std` 时）、取消、截断 EOF、设备写满报错、`block_on`。
+//! 交叉一致（同时启用 `driver-std` 时）、取消、截断 EOF、设备写满报错、`block_on`，
+//! 以及**写侧手动提交设备段**的取消路径：设备在中途报 `WriteErrTag::Cancelled` 时，
+//! 驱动必须返回 `DriverError::Cancelled`，且状态机在取消前写出的有效前缀已按
+//! `written` 精确提交（不泄漏未初始化字节、不重复提交）。
 
 mod driver_support;
 
+use core::{mem::MaybeUninit, pin::Pin};
+
+use abs_buff::{
+    Demand, ReadySegm,
+    buffer::{SegmMut, SegmReclaim},
+    error::{TrTaggedError, WriteErrTag},
+    x_deps::anylr::SomeOf,
+};
 use abs_denco::{
     de::{DecodeMachineStatus, TrDecodeMachine, TrDecoder},
     driver::{
         DriverError,
-        buffex::{self, CancelledToken, NonCancellableToken, SliceBuffRead, SliceBuffWrite},
+        buffex::{
+            self, CancelledToken, NonCancellableToken, SliceBuffRead, SliceBuffWrite,
+            TrBuffTryWrite, TrBuffWrite,
+        },
     },
     en::{EncodeMachineStatus, TrEncodeMachine, TrEncoder},
 };
@@ -413,5 +427,151 @@ impl TrEncodeMachine for NulEncodeMachine<'_> {
                 needed: 1usize,
             })
         }
+    }
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 写侧手动提交段：取消路径
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 验证写侧手动提交段在取消路径上只提交有效前缀、不泄漏未初始化字节。
+/// Verify the manual-commit write path only commits the valid prefix on cancellation.
+///
+/// - 测试目标 / Goal：设备在中途报 `WriteErrTag::Cancelled` 时，驱动返回
+///   `DriverError::Cancelled`；取消前状态机写出的有效前缀已按 `written` 提交，
+///   其余槽位保持未写入的初始值（既不被设备当成已初始化数据，也不会重复提交）。
+///   / When the device reports `WriteErrTag::Cancelled`, the driver returns
+///   `DriverError::Cancelled`; the valid prefix written before cancellation is
+///   committed exactly once and the remaining slots stay untouched.
+/// - 测试手段 / Method：`CancelAfterWriter` 只借出一段 4 字节空间，下一次
+///   `write_async` 返回取消标签错误；用大于 4 字节的 payload 驱动 `encode`。
+///   / `CancelAfterWriter` lends one four-byte segment and returns a cancellation
+///   error on the next `write_async`; drive `encode` with a payload larger than
+///   four bytes.
+/// - 判定标准 / Criteria：返回 `Cancelled`；设备前 4 字节等于 wire 前缀；第 4 字节
+///   之后仍是初始值 0。
+///   / It returns `Cancelled`; the first four device bytes equal the wire prefix and
+///   the bytes after offset four remain zero.
+#[test]
+fn write_cancel_commits_valid_prefix_() {
+    let payload = b"manual-commit-cancel".as_slice();
+    let mut storage = [0u8; 64usize];
+    // `offset_` 只由「已提交量」的 drop 回写推进：若驱动忘了 commit，它仍是 0。
+    let (committed, result) = {
+        let mut writer = CancelAfterWriter::new_(&mut storage[..]);
+        let result = {
+            let mut encoder = MiniEncoder::new_(payload);
+            buffex::block_on(buffex::encode::<[u8], _, _, _>(
+                &mut encoder,
+                &mut writer,
+                NonCancellableToken::new(),
+            ))
+        };
+        (writer.offset_, result)
+    };
+    match result {
+        Err(err) => assert!(
+            err.is_cancelled(),
+            "设备取消标签应映射为 Cancelled，实际：{err:?}"
+        ),
+        Ok(_) => panic!("设备取消后 encode 不应成功"),
+    }
+    assert_eq!(committed, 4usize, "取消前写出的 4 字节有效前缀应已手动提交");
+    let wire = expected_wire_(payload);
+    assert_eq!(
+        &storage[..4usize],
+        &wire[..4usize],
+        "提交的有效前缀内容应等于 wire 前缀"
+    );
+    assert!(
+        storage[4usize..].iter().all(|b| *b == 0u8),
+        "未提交的槽位不应被当成已初始化数据写出"
+    );
+}
+
+/// 只借出一段 4 字节空间、随后报告「取消」标签的测试写设备。
+///
+/// 用于覆盖 `driver::buffex` 写侧「手动提交设备段 + 取消」的组合：第一段按值
+/// 借出（消费它的 `SegmMut` 在提交后 drop，`TrReclaim` 把提交量写回 `offset_`），
+/// 第二次 `write_async` 返回 [`WriteErrTag::Cancelled`]。
+struct CancelAfterWriter<'a> {
+    /// 设备存储。
+    storage_: &'a mut [u8],
+    /// 已提交的写入偏移（由 `SegmReclaim` 推进）。
+    offset_: usize,
+    /// 还能借出的段数。
+    rounds_: usize,
+}
+
+impl<'a> CancelAfterWriter<'a> {
+    /// 构造只借出一段 `4` 字节空间的设备。
+    fn new_(storage: &'a mut [u8]) -> Self {
+        Self {
+            storage_: storage,
+            offset_: 0usize,
+            rounds_: 1usize,
+        }
+    }
+}
+
+/// 取消标签错误：`TrTaggedError<WriteErrTag>::err_tag()` 返回
+/// `WriteErrTag::Cancelled`，驱动据此返回 `DriverError::Cancelled`。
+#[derive(Debug)]
+struct CancelWriteErr;
+
+impl core::fmt::Display for CancelWriteErr {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("测试设备：写入被取消")
+    }
+}
+
+impl core::error::Error for CancelWriteErr {}
+
+impl TrTaggedError<WriteErrTag> for CancelWriteErr {
+    fn err_tag(&self) -> WriteErrTag {
+        WriteErrTag::Cancelled
+    }
+}
+
+impl<'a> TrBuffTryWrite<u8> for CancelAfterWriter<'a> {
+    type SegmMut<'f>
+        = SegmMut<'f, u8, SegmReclaim<'f>>
+    where
+        Self: 'f;
+    type Err = CancelWriteErr;
+
+    fn try_write<'f>(
+        &'f mut self,
+        _demand: &Demand<usize>,
+    ) -> SomeOf<Self::SegmMut<'f>, Self::Err> {
+        if self.rounds_ == 0usize {
+            return SomeOf::new_right(CancelWriteErr);
+        }
+        self.rounds_ -= 1usize;
+        let start = self.offset_;
+        let end = (start + 4usize).min(self.storage_.len());
+        let target = &mut self.storage_[start..end];
+        let len = target.len();
+        let ptr = target.as_mut_ptr().cast::<MaybeUninit<u8>>();
+        // SAFETY:
+        // - `MaybeUninit<u8>` 与 `u8` 同布局同对齐，指针范围来自有效可变切片；
+        // - `u8` 没有 drop 资源，把已初始化的 `u8` 槽位视为 `MaybeUninit<u8>`
+        //   不会泄漏或重复释放；
+        // - 返回的段借用 `self`（`'f`），与 `SegmReclaim`（指向 `self.offset_`）
+        //   一起被 `SegmMut` 独占，不存在别名。
+        let slots: &'f mut [MaybeUninit<u8>] = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
+        let reclaim = SegmReclaim::new(Pin::new(&mut self.offset_));
+        SomeOf::new_left(SegmMut::new(slots, reclaim))
+    }
+}
+
+impl<'a> TrBuffWrite<u8> for CancelAfterWriter<'a> {
+    type WriteAsync<'f>
+        = ReadySegm<Self::SegmMut<'f>, Self::Err>
+    where
+        Self: 'f;
+
+    fn write_async<'f>(&'f mut self, demand: &'f Demand<usize>) -> Self::WriteAsync<'f> {
+        ReadySegm::new(<Self as TrBuffTryWrite<u8>>::try_write(self, demand))
     }
 }
