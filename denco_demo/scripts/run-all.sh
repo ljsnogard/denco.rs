@@ -2,21 +2,20 @@
 # denco 跨语言 JSON / MessagePack 互操作 demo：一键跑矩阵并落证据。
 #
 # 用法 / usage:
-#   denco_demo/scripts/run-all.sh [--peers rust,go] [--cases json-null,mp-array,...]
+#   denco_demo/scripts/run-all.sh [--drivers sync,buffex,tokio,compio]
+#                                 [--peers rust,go] [--cases json-null,...]
 #                                 [--no-build] [--no-compio] [--all-peers]
 #                                 [--matrix interop-lab]
 #
-# 当前覆盖：
-#   * 同步驱动 `abs_denco::driver::sync`：UDS + stdio 两条传输路径；
-#   * 对端：Rust `serde_json` / `rmp-serde`（demo crate 内的 bin）与 Go
-#     （`scripts/gen-peers.sh` 生成到 `denco/.tmp/demo-peers/go`，不入库）。
-# CP2 的 abs_buff / tokio / compio 三个 bin 会在后续检查点接入同一份脚本。
+# 矩阵维度（默认全跑）：
+#   * 驱动：sync（UDS + stdio）、buffex（sans-io 内存设备，UDS 传输）、
+#     tokio（UDS）、compio（UDS；不可用/--no-compio 时显式 SKIP）；
+#   * 对端：Rust serde_json / rmp-serde 与 Go（gen-peers.sh 生成，不入库）；
+#   * case：json-null / mp-mapname / mp-array / mp-enum-h。
+# 另跑四个驱动的取消路径自检（`--cancel-demo`）与 compio 运行时自检。
 #
-# 证据落盘：`denco/.tmp/demo-results/<run-id>/`（每 case 的 request/response 原始
-# 字节、日志、byte-equal.txt）与 `report.txt`。
-#
-# One-shot interoperability matrix for the denco demo: sync driver over UDS +
-# stdio with the Rust and Go peers; the other three drivers land in CP2.
+# 证据落盘：`denco/.tmp/demo-results/<run-id>/<case>/<driver>-<transport>-<peer>/`
+# （request/response 原始字节、双方日志、byte-equal.txt）与 `report.txt`。
 
 set -uo pipefail
 
@@ -28,6 +27,7 @@ RESULTS_ROOT="$REPO/.tmp/demo-results"
 PEERS_DIR="${DEMO_PEERS_DIR:-$REPO/.tmp/demo-peers}"
 
 PEERS="rust,go"
+DRIVERS="sync,buffex,tokio,compio"
 CASES=""
 NO_BUILD=0
 NO_COMPIO=0
@@ -40,6 +40,8 @@ usage_() {
   run-all.sh [选项 / options]
 
 选项 / options:
+  --drivers <list>  驱动列表，逗号分隔；支持 sync、buffex、tokio、compio
+                    driver list, comma separated (default: all four)
   --peers <list>    对端语言，逗号分隔；支持 rust、go（默认 rust,go）
                     peer languages, comma separated; `rust` and `go` (default)
   --cases <list>    case 列表，逗号分隔；默认全部
@@ -50,14 +52,18 @@ usage_() {
                     explicitly skip the compio driver (prints SKIP)
   --all-peers       运行全部可选对端（当前与默认 rust,go 等价）
                     run all optional peers (currently same as the default)
-  --matrix <name>   可选矩阵，目前仅支持 interop-lab（后续检查点接入）
-                    optional matrix; only `interop-lab` (later checkpoint)
+  --matrix <name>   可选矩阵，目前仅支持 interop-lab（CP3 接入）
+                    optional matrix; only `interop-lab` (CP3)
   -h, --help        显示本帮助 / show this help
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --drivers)
+            DRIVERS="${2:-}"
+            shift 2
+            ;;
         --peers)
             PEERS="${2:-}"
             shift 2
@@ -99,6 +105,22 @@ if [[ -n "$MATRIX" && "$MATRIX" != "interop-lab" ]]; then
     exit 2
 fi
 
+# 解析/校验驱动列表。
+IFS=',' read -r -a DRIVER_LIST <<<"$DRIVERS"
+if [[ "${#DRIVER_LIST[@]}" -eq 0 ]]; then
+    echo "FAIL --drivers 不能为空" >&2
+    exit 2
+fi
+for driver in "${DRIVER_LIST[@]}"; do
+    case "$driver" in
+        sync | buffex | tokio | compio) ;;
+        *)
+            echo "FAIL 未知驱动 '$driver'（支持 sync、buffex、tokio、compio）" >&2
+            exit 2
+            ;;
+    esac
+done
+
 # 解析/校验对端列表。
 IFS=',' read -r -a PEER_LIST <<<"$PEERS"
 if [[ "${#PEER_LIST[@]}" -eq 0 ]]; then
@@ -121,6 +143,24 @@ has_peer_() {
         [[ "$lang" == "$wanted" ]] && return 0
     done
     return 1
+}
+
+has_driver_() {
+    local wanted="$1" driver
+    for driver in "${DRIVER_LIST[@]}"; do
+        [[ "$driver" == "$wanted" ]] && return 0
+    done
+    return 1
+}
+
+driver_bin_() {
+    case "$1" in
+        sync) echo "demo_sync" ;;
+        buffex) echo "demo_buffex" ;;
+        tokio) echo "demo_tokio" ;;
+        compio) echo "demo_compio" ;;
+        *) echo "" ;;
+    esac
 }
 
 mkdir -p "$RESULTS_ROOT"
@@ -157,7 +197,14 @@ skip_() {
 echo "==> 构建 denco_demo --features driver（CARGO_TARGET_DIR=$TARGET_DIR）"
 if [[ "$NO_BUILD" -eq 1 ]]; then
     echo "SKIP cargo build（--no-build：复用已有二进制）"
-    for bin in demo_sync peer_serde_json peer_rmp_serde; do
+    for bin in peer_serde_json peer_rmp_serde; do
+        if [[ ! -x "$BINS/$bin" ]]; then
+            echo "FAIL --no-build 但缺少已有二进制：$BINS/$bin" >&2
+            exit 1
+        fi
+    done
+    for driver in "${DRIVER_LIST[@]}"; do
+        bin="$(driver_bin_ "$driver")"
         if [[ ! -x "$BINS/$bin" ]]; then
             echo "FAIL --no-build 但缺少已有二进制：$BINS/$bin" >&2
             exit 1
@@ -186,7 +233,24 @@ if has_peer_ go; then
     fi
 fi
 
-# ---- case / peer 元数据 -----------------------------------------------------
+# ---- compio 可用性 ----------------------------------------------------------
+COMPIO_OK=0
+if has_driver_ compio; then
+    if [[ "$NO_COMPIO" -eq 1 ]]; then
+        skip_ "driver=compio（--no-compio：验收第 3 条 compio 项不通过）"
+    else
+        mkdir -p "$RUN_DIR/self-check"
+        if timeout 30 "$BINS/demo_compio" --self-check --case json-null \
+            >"$RUN_DIR/self-check/compio.log" 2>&1; then
+            COMPIO_OK=1
+            pass_ "driver=compio transport=memory case=self-check io_uring=ok"
+        else
+            skip_ "driver=compio（self-check 失败：环境无 io_uring/compio runtime；验收第 3 条 compio 项不通过，见 $RUN_DIR/self-check/compio.log）"
+        fi
+    fi
+fi
+
+# ---- case / peer / driver 元数据 -------------------------------------------
 peer_for_case_() {
     case "$1" in
         json-null) echo "serde_json" ;;
@@ -227,8 +291,8 @@ hex_prefix_() {
 
 # 判定一次运行：双方退出码、双方 OK 行、证据文件、字节级（按 case 标志）。
 verdict_() {
-    local case_id="$1" peer="$2" transport="$3" dir="$4" rc_demo="$5" rc_peer="$6"
-    local label="case=$case_id peer=$peer transport=$transport"
+    local driver="$1" transport="$2" case_id="$3" peer="$4" dir="$5" rc_demo="$6" rc_peer="$7"
+    local label="driver=$driver transport=$transport case=$case_id peer=$peer"
 
     if [[ "$rc_demo" -ne 0 || "$rc_peer" -ne 0 ]]; then
         fail_ "$label（退出码 demo=$rc_demo peer=$rc_peer，见 $dir）"
@@ -253,7 +317,7 @@ verdict_() {
     if byte_equal_required_ "$case_id" "$peer"; then
         local evidence="$dir/byte-equal.txt"
         {
-            echo "case=$case_id peer=$peer transport=$transport"
+            echo "driver=$driver transport=$transport case=$case_id peer=$peer"
             echo "request_bytes=$(stat -c %s "$request") response_bytes=$(stat -c %s "$response")"
             echo "request_hex=$(hex_prefix_ "$request")"
             echo "response_hex=$(hex_prefix_ "$response")"
@@ -270,27 +334,27 @@ verdict_() {
     fi
 }
 
-# ---- 同步驱动：UDS 路径（Rust 对端与 Go 对端共用） ---------------------------
-run_sync_uds_() {
-    local case_id="$1" peer="$2" peer_bin="$3"
-    local dir="$RUN_DIR/$case_id/uds-$peer"
+# ---- UDS 路径（四种驱动共用同一协议） ---------------------------------------
+run_driver_uds_() {
+    local driver="$1" case_id="$2" peer="$3" peer_bin="$4"
+    local dir="$RUN_DIR/$case_id/$driver-uds-$peer"
     local tmp
     tmp="$(mktemp -d /tmp/denco-demo-XXXXXX)" || {
-        fail_ "case=$case_id peer=$peer transport=uds（mktemp 失败）"
+        fail_ "driver=$driver transport=uds case=$case_id peer=$peer（mktemp 失败）"
         return
     }
     local sock="$tmp/uds.sock"
     mkdir -p "$dir"
 
-    timeout 30 "$BINS/demo_sync" --role server --transport uds --path "$sock" \
-        --case "$case_id" >"$dir/demo.log" 2>&1 &
+    timeout 30 "$BINS/$(driver_bin_ "$driver")" --role server --transport uds \
+        --path "$sock" --case "$case_id" >"$dir/demo.log" 2>&1 &
     local demo_pid=$!
 
     if ! wait_ready_ "$dir/demo.log"; then
         kill "$demo_pid" 2>/dev/null
         wait "$demo_pid" 2>/dev/null
         rm -rf "$tmp"
-        fail_ "case=$case_id peer=$peer transport=uds（demo 5 秒内未就绪，见 $dir/demo.log）"
+        fail_ "driver=$driver transport=uds case=$case_id peer=$peer（demo 5 秒内未就绪，见 $dir/demo.log）"
         return
     fi
 
@@ -300,16 +364,16 @@ run_sync_uds_() {
     wait "$demo_pid"
     local rc_demo=$?
     rm -rf "$tmp"
-    verdict_ "$case_id" "$peer" "uds" "$dir" "$rc_demo" "$rc_peer"
+    verdict_ "$driver" "uds" "$case_id" "$peer" "$dir" "$rc_demo" "$rc_peer"
 }
 
-# ---- 同步驱动：stdio 对照路径（双 FIFO；仅 Rust 对端） ----------------------
+# ---- 同步驱动 stdio 对照路径（双 FIFO；仅 Rust 对端） ----------------------
 run_sync_stdio_() {
     local case_id="$1" peer="$2"
-    local dir="$RUN_DIR/$case_id/stdio-$peer"
+    local dir="$RUN_DIR/$case_id/sync-stdio-$peer"
     local tmp
     tmp="$(mktemp -d /tmp/denco-demo-XXXXXX)" || {
-        fail_ "case=$case_id peer=$peer transport=stdio（mktemp 失败）"
+        fail_ "driver=sync transport=stdio case=$case_id peer=$peer（mktemp 失败）"
         return
     }
     local input="$tmp/in" output="$tmp/out"
@@ -329,7 +393,22 @@ run_sync_stdio_() {
     wait "$demo_pid"
     local rc_demo=$?
     rm -rf "$tmp"
-    verdict_ "$case_id" "$peer" "stdio" "$dir" "$rc_demo" "$rc_peer"
+    verdict_ "sync" "stdio" "$case_id" "$peer" "$dir" "$rc_demo" "$rc_peer"
+}
+
+# ---- 驱动取消路径自检 -------------------------------------------------------
+run_cancel_demo_() {
+    local driver="$1"
+    local dir="$RUN_DIR/cancel/$driver"
+    mkdir -p "$dir"
+    local bin
+    bin="$(driver_bin_ "$driver")"
+    if timeout 30 "$BINS/$bin" --cancel-demo --case json-null >"$dir/$driver.log" 2>&1 &&
+        grep -q '^OK demo driver=' "$dir/$driver.log"; then
+        pass_ "driver=$driver transport=memory case=cancel-demo cancelled=ok"
+    else
+        fail_ "driver=$driver transport=memory case=cancel-demo（见 $dir/$driver.log）"
+    fi
 }
 
 # ---- 主流程 -----------------------------------------------------------------
@@ -339,22 +418,28 @@ else
     CASE_LIST=("json-null" "mp-mapname" "mp-array" "mp-enum-h")
 fi
 
+echo "==> 驱动=$DRIVERS 对端=$PEERS case=${CASE_LIST[*]}"
 for case_id in "${CASE_LIST[@]}"; do
-    if has_peer_ rust; then
-        peer="$(peer_for_case_ "$case_id")"
-        if [[ -z "$(peer_bin_ "$peer")" ]]; then
-            skip_ "case=$case_id peer=rust（未知 case，未找到对端）"
-        else
-            run_sync_uds_ "$case_id" "$peer" "$BINS/$(peer_bin_ "$peer")"
+    for driver in "${DRIVER_LIST[@]}"; do
+        if [[ "$driver" == "compio" && "$COMPIO_OK" -ne 1 ]]; then
+            continue
         fi
-    fi
-    if has_peer_ go && [[ "$GO_READY" -eq 1 ]]; then
-        run_sync_uds_ "$case_id" "go" "$GO_PEER_BIN"
-    fi
+        if has_peer_ rust; then
+            peer="$(peer_for_case_ "$case_id")"
+            if [[ -z "$(peer_bin_ "$peer")" ]]; then
+                skip_ "driver=$driver transport=uds case=$case_id peer=rust（未知 case，未找到对端）"
+            else
+                run_driver_uds_ "$driver" "$case_id" "$peer" "$BINS/$(peer_bin_ "$peer")"
+            fi
+        fi
+        if has_peer_ go && [[ "$GO_READY" -eq 1 ]]; then
+            run_driver_uds_ "$driver" "$case_id" "go" "$GO_PEER_BIN"
+        fi
+    done
 done
 
 # stdio 对照路径：JSON 与 MP 各一条（验收要求「也可保留 stdin/stdout 管道作为对照」）。
-if has_peer_ rust; then
+if has_driver_ sync && has_peer_ rust; then
     for case_id in "json-null" "mp-array"; do
         # 只跑用户显式选择过的 case（默认全跑）。
         if [[ -n "$CASES" && ",${CASES}," != *",${case_id},"* ]]; then
@@ -365,13 +450,23 @@ if has_peer_ rust; then
     done
 fi
 
-# ---- 未接入驱动/对端说明（不得静默降级） ------------------------------------
-if [[ "$NO_COMPIO" -eq 1 ]]; then
-    skip_ "driver=compio（--no-compio：验收第 3 条 compio 项不通过）"
-fi
-skip_ "driver=buffex/tokio/compio（CP2 尚未接入，S3-S5 在 CP2 接入；验收第 3 条当前未满足）"
+# 取消路径自检（异步驱动各一条；compio 不可用时由其 SKIP 覆盖）。
+# `sync` 驱动按 D0 设计**没有取消令牌**（靠设备读超时/信号），因此显式 SKIP 而不是
+# 假装演示；取消能力由 buffex/tokio/compio 三条 token 路径覆盖。
+for driver in "${DRIVER_LIST[@]}"; do
+    if [[ "$driver" == "compio" && "$COMPIO_OK" -ne 1 ]]; then
+        continue
+    fi
+    if [[ "$driver" == "sync" ]]; then
+        skip_ "driver=sync transport=memory case=cancel-demo（sync 驱动无取消令牌，按 D0 文档靠设备超时/信号；取消路径由 buffex/tokio/compio 演示）"
+        continue
+    fi
+    run_cancel_demo_ "$driver"
+done
+
+# ---- 未接入/未运行说明（不得静默降级） -------------------------------------
 if [[ -n "$MATRIX" ]]; then
-    skip_ "matrix=$MATRIX（.tmp/interop-lab 文件矩阵在 S7 接入；当前未运行）"
+    skip_ "matrix=$MATRIX（.tmp/interop-lab 文件矩阵在 CP3 接入；当前未运行）"
 fi
 
 # ---- 报告 -------------------------------------------------------------------
@@ -382,7 +477,9 @@ REPORT="$RUN_DIR/report.txt"
     echo "date: $(date -Is)"
     echo "repo: $REPO"
     echo "cargo target dir: $TARGET_DIR"
+    echo "drivers: $DRIVERS"
     echo "peers: $PEERS"
+    echo "cases: ${CASE_LIST[*]}"
     echo "build: $([[ "$NO_BUILD" -eq 1 ]] && echo "reused (--no-build)" || echo "cargo build --features driver")"
     echo
     echo "== 结果 / results =="

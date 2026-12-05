@@ -62,6 +62,14 @@ pub struct Cli {
     /// Evidence directory (peers only; no evidence files are written when
     /// `None`).
     pub evidence: Option<PathBuf>,
+    /// 是否运行驱动**取消路径自检**（`--cancel-demo`；忽略 role/transport/path）。
+    /// Whether to run the driver **cancellation self-check** (`--cancel-demo`;
+    /// role/transport/path are ignored).
+    pub cancel_demo: bool,
+    /// 是否运行**运行时自检**（`--self-check`；目前用于 compio 可用性探测）。
+    /// Whether to run a **runtime self-check** (`--self-check`; used to probe
+    /// compio availability).
+    pub self_check: bool,
 }
 
 /// 解析命令行参数（已跳过 `argv[0]`）。
@@ -80,6 +88,8 @@ where
     let mut path: Option<PathBuf> = None;
     let mut case: Option<Case> = None;
     let mut evidence: Option<PathBuf> = None;
+    let mut cancel_demo = false;
+    let mut self_check = false;
 
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
@@ -116,14 +126,29 @@ where
                 let value = iter.next().ok_or("--evidence 缺少取值")?;
                 evidence = Some(PathBuf::from(value));
             }
+            "--cancel-demo" => cancel_demo = true,
+            "--self-check" => self_check = true,
             "--help" | "-h" => return Err(usage_()),
             other => return Err(format!("未知参数：{other}（--help 查看用法）")),
         }
     }
 
+    let case = case.ok_or("缺少 --case <case-id>")?;
+    // `--cancel-demo` / `--self-check` 是自包含模式：不需要 role/transport/path
+    // （case 仍要求但被忽略，便于 run-all 用统一 CLI 调用）。
+    if cancel_demo || self_check {
+        return Ok(Cli {
+            role: role.unwrap_or(Role::Server),
+            transport: transport.unwrap_or(TransportKind::Uds),
+            path,
+            case,
+            evidence,
+            cancel_demo,
+            self_check,
+        });
+    }
     let role = role.ok_or("缺少 --role server|client")?;
     let transport = transport.ok_or("缺少 --transport uds|stdio")?;
-    let case = case.ok_or("缺少 --case <case-id>")?;
     let path = match transport {
         TransportKind::Uds => Some(path.ok_or("--transport uds 时必须给 --path <sock>")?),
         TransportKind::Stdio => path,
@@ -134,6 +159,8 @@ where
         path,
         case,
         evidence,
+        cancel_demo,
+        self_check,
     })
 }
 
@@ -151,7 +178,7 @@ pub(crate) fn transport_id_(transport: TransportKind) -> &'static str {
 pub fn usage_() -> String {
     let mut text = String::from(
         "用法 / usage:\n  <bin> --role server|client --transport uds|stdio --case <case-id> \
-         [--path <uds-path>] [--evidence <dir>]\n\n可用 case / available cases:\n",
+         [--path <uds-path>] [--evidence <dir>]\n  <driver-bin> --cancel-demo --case <case-id>   # 取消路径自检\n  <driver-bin> --self-check --case <case-id>   # 运行时自检（compio）\n\n可用 case / available cases:\n",
     );
     for case in Case::ALL_ {
         text.push_str("  ");

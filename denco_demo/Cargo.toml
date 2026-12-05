@@ -32,6 +32,7 @@ driver = [
     "dep:mp_denco",
     "dep:tokio",
     "dep:compio",
+    "dep:cantok_rs",
     "abs_denco/driver",
 ]
 
@@ -46,6 +47,27 @@ doctest = false
 name = "demo_sync"
 path = "src/bin/demo_sync.rs"
 # demo_sync 走 D0 驱动层（`abs_denco::driver::sync`），因此需要 `driver` feature。
+required-features = ["driver"]
+test = false
+
+[[bin]]
+name = "demo_buffex"
+path = "src/bin/demo_buffex.rs"
+# 走 D0 驱动层（`abs_denco::driver::buffex`），需要 `driver` feature。
+required-features = ["driver"]
+test = false
+
+[[bin]]
+name = "demo_tokio"
+path = "src/bin/demo_tokio.rs"
+# 走 D0 驱动层（`abs_denco::driver::tokio`），需要 `driver` feature。
+required-features = ["driver"]
+test = false
+
+[[bin]]
+name = "demo_compio"
+path = "src/bin/demo_compio.rs"
+# 走 D0 驱动层（`abs_denco::driver::compio`），需要 `driver` feature。
 required-features = ["driver"]
 test = false
 
@@ -81,10 +103,14 @@ tokio = { version = "1", features = [
 ], optional = true }
 compio = { version = "0.19.*", features = [
     "macros",
+    "io",
     "net",
     "runtime",
     "time",
 ], optional = true }
+# 动态取消源（`CancellationSource`）用于驱动取消路径演示；与 abs_denco 的
+# `abs_cancel` 同源（同一 gitee 仓库 / 同一版本），不引入新的第三方依赖。
+cantok_rs = { git = "https://gitee.com/lino_snsalias/cancel_rs.git", optional = true }
 
 # Rust 对端（peer_serde_json / peer_rmp_serde）用；版本与核心 crate 测试一致。
 serde = { version = "1", features = ["derive"] }

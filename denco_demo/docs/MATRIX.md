@@ -21,14 +21,22 @@
 
 ---
 
-## 2. 当前已覆盖（S6，证据 run `20261206-021610-634292`，完整构建）
+## 2. 当前已覆盖（CP2，证据 run `20261206-022752-662070`，完整构建）
 
-> 该轮 `run-all.sh` 正常执行 `cargo build -p denco_demo --bins --features driver`
-> （构建时工作树含并行 D0 返工的 `abs_denco` 改动，但 demo 只调用 `driver::sync`，
-> 不受影响）；另有 `--no-build` 轮 `20261206-021427-630416` 结论相同。CP2/CP3 会在
-> D0 返工定稿后重跑完整构建并更新本表。
+> 该轮 `run-all.sh` 正常执行 `cargo build -p denco_demo --bins --features driver`：
+> 四驱动 × 4 case × Rust/Go 对端 = 32 条 UDS PASS，sync stdio 对照 2 条 PASS，
+> 取消自检 3 条 PASS（buffex/tokio/compio），compio 运行时自检 1 条 PASS，
+> **PASS=38 FAIL=0 SKIP=1**（SKIP = sync 取消项，sync 驱动无取消令牌）。
+> 基线为 **D0 最终提交 `04050d4`**（`3f312e0` CP1 + `04050d4` CP2；最终 API 无
+> `InitError`/`DriverError::Init`，`driver-tokio`/`driver-compio` 不再隐含
+> `driver-buffex`；demo 用 umbrella `driver` 一次全开）。CP3 只补可选对端/矩阵与
+> 最终文档数字。
 
-### 2.1 同步驱动 `abs_denco::driver::sync`
+### 2.1 case × 对端（对**全部四个驱动**成立）
+
+> 下表的判据对 `sync`/`buffex`/`tokio`/`compio` 四种驱动**分别实测**（CP2 证据：
+> 每种驱动 × 3 个 MP case × rmp-serde 都落一份 `byte-equal.txt`，共 12 份 + stdio
+> 1 份）。传输列写 `UDS` 即四驱动都跑过；`stdio` 仅同步驱动支持。
 
 | case | 传输 | 对端 | 对端表示 | denco 配置 | 判据 | 结果 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -46,17 +54,19 @@
 SSOT（唯一事实来源）：`src/config.rs` 的 `config_for_`（编码/解码共用同一配置）与
 `byte_equal_required_`（字节级判据）；`run-all.sh` 的 `byte_equal_required_` 与之保持一致。
 
-### 2.2 驱动覆盖（handoff §2.D 验收第 3 条）
+### 2.2 驱动覆盖（handoff §2.D 验收第 3 条：**已满足**）
 
-| 驱动 | 设备/路径 | 状态 | 备注 |
-| --- | --- | --- | --- |
-| `driver::sync` | 阻塞 UDS + stdio | **已跑通** | `demo_sync`；UDS 4 case × Rust/Go，stdio 2 case |
-| `driver::buffex` | `SliceBuffRead/Write` 内存设备（无 runtime） | TODO（CP2，待 D0 返工） | 计划 UDS 收字节后 sans-io 驱动 |
-| `driver::tokio` | tokio UDS（按值传入） | TODO（CP2，待 D0 返工） | 一行薄调用；不 `spawn` |
-| `driver::compio` | compio UDS（`'static` 设备，runtime 内） | TODO（CP2，待 D0 返工） | `--no-compio` 时显式 SKIP 并注明该条不通过 |
+| 驱动 | bin | 设备/路径 | 状态 | 备注 |
+| --- | --- | --- | --- | --- |
+| `driver::sync` | `demo_sync` | 阻塞 UDS + stdio | **已跑通** | 4 case × Rust/Go × UDS + stdio 2 case；取消项 SKIP（无令牌） |
+| `driver::buffex` | `demo_buffex` | `SliceBuffRead/Write` 内存设备（无 runtime） | **已跑通** | UDS 收整条后 sans-io 驱动；取消自检 PASS |
+| `driver::tokio` | `demo_tokio` | tokio UDS 读/写半部（按值传入） | **已跑通** | 4 case × Rust/Go × UDS；取消自检 PASS（预先 + 运行中） |
+| `driver::compio` | `demo_compio` | compio UDS（按值传入，runtime 内） | **已跑通** | 4 case × Rust/Go × UDS；`--self-check` PASS；取消自检 PASS |
 
-> 当前 `run-all.sh` 汇总会打印 `SKIP driver=buffex/tokio/compio（...验收第 3 条当前
-> 未满足）`；这是诚实报告，不是已满足。
+- `run-all.sh` 在 `--no-compio` 或 compio `--self-check` 失败时显式打印
+  `SKIP driver=compio ...（验收第 3 条 compio 项不通过）`，不静默降级；
+- 取消路径（token + 异步取消）：buffex（预先取消）、tokio（预先 + 运行中）、
+  compio（预先 + 运行中）三条 PASS；sync 驱动按 D0 设计无取消令牌，显式 SKIP。
 
 ### 2.3 可选/计划 case（尚未实现，不得宣称支持）
 
@@ -127,8 +137,11 @@ denco_demo/scripts/run-all.sh --cases mp-array,mp-enum-h
 | run-id | 内容 | 结果 |
 | --- | --- | --- |
 | `20261206-021002-627050` | CP1：同步驱动 sync × Rust 对端 × 4 case × UDS + stdio | PASS=6 FAIL=0 SKIP=1 |
-| `20261206-021610-634292` | S6：同步驱动 sync × Rust+Go × 4 case × UDS + Rust stdio（完整构建，主证据） | PASS=10 FAIL=0 SKIP=1 |
-| `20261206-021427-630416` | 同上（`--no-build` 复核，结论相同） | PASS=10 FAIL=0 SKIP=1 |
+| `20261206-022752-662070` | **CP2（主证据，D0 最终 API `04050d4`）**：四驱动 × Rust+Go × 4 case × UDS + sync stdio + 取消自检 + compio 自检（完整构建） | PASS=38 FAIL=0 SKIP=1 |
+| `20261206-022533-651319` | CP2 早期轮（D0 C2 提交前状态，结论相同） | PASS=38 FAIL=0 SKIP=1 |
+| `20261206-022526-650118` | CP2 复核（`--no-build`，结论相同） | PASS=38 FAIL=0 SKIP=1 |
+| `20261206-022543-653412` | `--no-compio`：compio 相关项显式 SKIP | PASS=28 FAIL=0 SKIP=2 |
+| `20261206-021610-634292` | S6：sync × Rust+Go × 4 case × UDS + Rust stdio | PASS=10 FAIL=0 SKIP=1 |
 
 ---
 
@@ -136,7 +149,9 @@ denco_demo/scripts/run-all.sh --cases mp-array,mp-enum-h
 
 - 2026-12-06（S6）：新增 Go 对端（`scripts/gen-peers.sh`），`run-all.sh` 默认
   `--peers rust,go`（并新增 `--no-build`）；补本矩阵与 PEER_PROTOCOL/README 骨架；
-  发现并记录 Go `int64` tag 与 denco `u64` 解码的兼容边界（§4 #6）；
-  主证据 run `20261206-021610-634292`（完整构建，PASS=10 FAIL=0 SKIP=1）。
-- 待 CP2：补 abs_buff/tokio/compio 三驱动行；待 CP3：补最终数字、可选矩阵
-  （interop-lab 五语言文件级）与 C++/TS 可选 peer。
+  发现并记录 Go `int64` tag 与 denco `u64` 解码的兼容边界（§4 #6）。
+- 2026-12-06（CP2）：接入 buffex/tokio/compio 三驱动 bin 与取消自检，
+  `run-all.sh` 增加 `--drivers` 维度与 compio `--self-check` 可用性探测；
+  §2.2 四驱动全部跑通（handoff §2.D 验收第 3 条满足），主证据
+  `20261206-022533-651319`（PASS=38 FAIL=0 SKIP=1）。
+- 待 CP3：C++/TS 可选 peer、interop-lab 五语言文件矩阵、最终数字收口。

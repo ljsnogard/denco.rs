@@ -4,8 +4,9 @@
 `src/protocol.rs` / `src/transport.rs`；对端实现见 `src/peers.rs`（Rust）与
 `scripts/gen-peers.sh`（Go 等）。
 
-状态：S6（同步驱动 + Rust/Go 对端）。协议本身与驱动无关，CP2 的 abs_buff/tokio/
-compio 复用同一时序。
+状态：CP2（sync/buffex/tokio/compio 四驱动 + Rust/Go 对端 + 取消自检）。
+**协议与驱动无关**：四种驱动共用本文的时序、EOF 边界与证据约定，只是 demo 侧使用
+不同的服务端 bin（§1.1）。
 
 ---
 
@@ -25,6 +26,20 @@ compio 复用同一时序。
 | `--path` | UDS 路径 | `--transport uds` 时必填；`stdio` 时忽略 |
 | `--case` | case id | `json-null` / `mp-mapname` / `mp-array` / `mp-enum-h` |
 | `--evidence` | 目录 | 对端把 request/response 原始字节写入该目录（可选） |
+| `--cancel-demo` | 开关 | 驱动自检模式（仅 demo 驱动 bin）：只跑取消路径检查，不处理协议 |
+| `--self-check` | 开关 | 运行时自检模式（仅 `demo_compio`）：探测 io_uring/UDS 可用性 |
+
+`--cancel-demo` / `--self-check` 是自包含模式：不需要 `--role`/`--transport`/`--path`
+（`--case` 仍要求但被忽略，便于 `run-all.sh` 用统一 CLI 调用）。
+
+### 1.1 demo 服务端 bin ↔ 驱动
+
+| 驱动 | bin | 设备 | 传输标签 | 取消自检 |
+| --- | --- | --- | --- | --- |
+| `abs_denco::driver::sync` | `demo_sync` | 阻塞 `std::io` | `uds` / `stdio` | 无令牌（SKIP） |
+| `abs_denco::driver::buffex` | `demo_buffex` | `SliceBuffRead/Write` 内存设备（UDS 收整条后驱动） | `uds` | `--cancel-demo` |
+| `abs_denco::driver::tokio` | `demo_tokio` | tokio UDS 读/写半部（按值传入） | `uds` | `--cancel-demo`（预先 + 运行中） |
+| `abs_denco::driver::compio` | `demo_compio` | compio UDS（按值传入，runtime 内） | `uds` | `--cancel-demo`（预先 + 运行中）+ `--self-check` |
 
 退出码：`0` 成功；`1` 运行失败（解码/校验/IO）；`2` 用法错误。
 成功时双方各打印一行 `OK ...`（demo：`OK demo case=... driver=...`；对端：
@@ -100,9 +115,11 @@ peer_serde_json --role client --transport stdio --case json-null >"$tmp/in" <"$t
 | `<peer>-request.bin` | 对端 → demo 的原始字节（对端自己的编码） |
 | `<peer>-response.bin` | demo → 对端的原始字节（denco 的编码） |
 
-`run-all.sh` 另外在每 case 目录写 `demo.log`、`peer.log`；BYTE-EQUAL case 写
-`byte-equal.txt`（字节数、前 64 B hex、`cmp: equal|DIFFER`）。判定分级见
-[`MATRIX.md`](MATRIX.md)。
+`run-all.sh` 的证据目录按 `<case>/<driver>-<transport>-<peer>/` 组织（四驱动 ×
+Rust/Go 对端），并在每 case 目录写 `demo.log`、`peer.log`；BYTE-EQUAL case 写
+`byte-equal.txt`（driver/transport/case/peer、字节数、前 64 B hex、`cmp: equal|DIFFER`）。
+另在 `<run-id>/cancel/<driver>.log`（取消自检）与 `<run-id>/self-check/compio.log`
+（compio 运行时自检）。判定分级见 [`MATRIX.md`](MATRIX.md)。
 
 ---
 
@@ -116,6 +133,14 @@ peer_serde_json --role client --transport stdio --case json-null >"$tmp/in" <"$t
 - [ ] 成功打印一行 `OK peer=<name> case=... transport=... request_bytes=... response_bytes=... semantic=ok`；
 - [ ] 若该组合不承诺字节一致，不要打印 `expected_byte_equal=true`；
 - [ ] 在 `run-all.sh` 注册该语言，并在 `docs/MATRIX.md` 更新状态与不兼容项。
+
+新增**驱动**时（本 demo 的四驱动已齐，此清单供扩展参考）：
+
+- [ ] 在 `src/protocol.rs` 加一个 `serve_<driver>` 公开入口，驱动调用保持一行薄封装；
+- [ ] `Cargo.toml` 登记新 bin（`required-features = ["driver"]`、`test = false`）；
+- [ ] `run-all.sh` 的 `driver_bin_` / `DRIVERS` 支持新驱动；若需要运行时探测，
+  实现 `--self-check` 并接入 SKIP 逻辑；
+- [ ] 如需取消路径演示，在 `src/checks.rs` 加自检并接入 `--cancel-demo`。
 
 Go 对端实现要点（本仓库 `scripts/gen-peers.sh` 生成）：
 

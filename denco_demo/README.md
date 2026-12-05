@@ -5,10 +5,13 @@ JSON / MessagePack 库按同一份 wire 约定双向互操作**。它不引入�
 denco 的 derive 用户入口 + 格式 wrapper 完成，IO 推进全部交给 `abs_denco::driver`
 （D0 驱动层），对端只是「真实用户」写法的最小进程。
 
-> 当前状态（S6 检查点）：同步驱动 `driver::sync` 已覆盖 **UDS + stdio**；对端已接入
-> **Rust `serde_json` / `rmp-serde` + Go（encoding/json + vmihailenco/msgpack v5）**。
-> abs_buff / tokio / compio 三个驱动 bin 等 D0 返工完成后在 CP2 接入；文档/矩阵在 CP3
-> 补最终数字。**未接入的组合不得在文档/汇报中宣称已支持。**
+> 当前状态（CP2 检查点）：**四种驱动全部接入**——`driver::sync`（UDS + stdio）、
+> `driver::buffex`（sans-io 内存设备，UDS 收整条后驱动）、`driver::tokio`（UDS）、
+> `driver::compio`（UDS；不可用或 `--no-compio` 时显式 SKIP）；对端为
+> **Rust `serde_json` / `rmp-serde` + Go（encoding/json + vmihailenco/msgpack v5）**；
+> 另有 buffex/tokio/compio 三条取消路径自检与 compio 运行时自检。
+> C++/TS 可选对端、interop-lab 文件矩阵与最终文档数字在 CP3 收口。
+> **未接入的组合不得在文档/汇报中宣称已支持。**
 
 ---
 
@@ -28,10 +31,14 @@ denco_demo/
 │   ├── config.rs              # case 表 → denco 配置的唯一映射 + 字节级判据
 │   ├── cli.rs                 # demo/peer 统一命令行
 │   ├── transport.rs           # UDS / stdio 设备与生命周期
-│   ├── protocol.rs            # demo 服务端：解码 → 语义校验 → 编码回写
+│   ├── protocol.rs            # demo 服务端：四驱动 × 解码 → 校验 → 编码回写
+│   ├── checks.rs              # 取消路径自检（buffex/tokio/compio）+ compio 运行时自检
 │   ├── peers.rs               # Rust serde_json / rmp-serde 对端
 │   └── bin/
-│       ├── demo_sync.rs       # 同步驱动 demo 服务端（abs_denco::driver::sync）
+│       ├── demo_sync.rs       # 同步驱动服务端（abs_denco::driver::sync）
+│       ├── demo_buffex.rs     # sans-io 内存设备服务端（driver::buffex）
+│       ├── demo_tokio.rs      # tokio UDS 服务端（driver::tokio）
+│       ├── demo_compio.rs     # compio UDS 服务端（driver::compio）
 │       ├── peer_serde_json.rs # Rust JSON 对端
 │       └── peer_rmp_serde.rs  # Rust MessagePack 对端
 └── scripts/
@@ -98,10 +105,12 @@ compio}_`，45 个测试）：默认可执行 test target 会从 36 变 40、pas
 ```bash
 cd /root/projects/me.noli/old-cantare/denco
 
-# 默认跑 Rust + Go 对端 × 全部 case × UDS（+ Rust 对端的 stdio 对照）
+# 默认跑四种驱动 × Rust+Go 对端 × 全部 case（UDS）+ sync 的 stdio 对照 + 取消自检
 denco_demo/scripts/run-all.sh
 
-# 只跑某个/某几个对端或 case
+# 只跑某个/某几个驱动、对端或 case
+denco_demo/scripts/run-all.sh --drivers sync,buffex
+denco_demo/scripts/run-all.sh --drivers tokio,compio --peers rust,go
 denco_demo/scripts/run-all.sh --peers rust
 denco_demo/scripts/run-all.sh --peers rust,go --cases mp-array,mp-enum-h
 
@@ -125,9 +134,14 @@ denco_demo/scripts/run-all.sh --matrix interop-lab
 
 ```bash
 T=$(mktemp -d /tmp/denco-demo-XXXXXX)
-$CARGO_TARGET_DIR/debug/demo_sync --role server --transport uds --path "$T/uds.sock" --case mp-array
+# 服务端 bin 按驱动选：demo_sync / demo_buffex / demo_tokio / demo_compio
+$CARGO_TARGET_DIR/debug/demo_tokio --role server --transport uds --path "$T/uds.sock" --case mp-array
 $CARGO_TARGET_DIR/debug/peer_rmp_serde --role client --transport uds --path "$T/uds.sock" --case mp-array --evidence "$T"
 rm -rf "$T"
+
+# 驱动自检（无需对端）：取消路径与 compio 运行时
+$CARGO_TARGET_DIR/debug/demo_tokio  --cancel-demo --case json-null
+$CARGO_TARGET_DIR/debug/demo_compio --self-check  --case json-null
 ```
 
 ---
@@ -151,15 +165,21 @@ case 的 denco 配置只在 `src/config.rs` 构造；对端侧表示见各 peer 
 
 ## 6. 驱动选择
 
-| 驱动 | 设备 | 状态 | 说明 |
-| --- | --- | --- | --- |
-| `abs_denco::driver::sync` | `std::io::Read/Write`（阻塞 UDS / stdio） | **已接入** | `demo_sync`；UDS 与 stdio 两条路径都实测 |
-| `abs_denco::driver::buffex` | `abs_buff::TrBuffRead/TrBuffWrite`（内存切片设备） | CP2（待 D0 返工） | 无 runtime，`SliceBuffRead/Write` + `block_on` |
-| `abs_denco::driver::tokio` | tokio UDS（按值传入设备） | CP2（待 D0 返工） | 一行薄调用；不得 `tokio::spawn`（future 非 Send） |
-| `abs_denco::driver::compio` | compio UDS（需 `'static` 设备） | CP2（待 D0 返工） | 必须在 compio runtime 内；`--no-compio` 显式 SKIP |
+四种驱动都通过 D0 的 `abs_denco::driver` 现成 API 调用，协议与判据完全一致：
 
-约定：demo 内**不得**手写 `feed` 循环、不得复制 `tests/support` 的驱动代码、不得使用
-`unsafe`；每个驱动 bin 的 `main` 只做「socket 生命周期 + CLI + 一行驱动调用」。
+| 驱动 | bin | 设备 | 传输 | 取消路径 | 说明 |
+| --- | --- | --- | --- | --- | --- |
+| `driver::sync` | `demo_sync` | `std::io::Read/Write` | UDS + stdio | **无令牌**（D0 设计：靠设备读超时/信号） | 阻塞驱动；stdio 对照路径仅此驱动 |
+| `driver::buffex` | `demo_buffex` | `SliceBuffRead`/`SliceBuffWrite`（内存） | UDS（先收整条再 sans-io 驱动） | 预先取消令牌 → `Cancelled` | 无 async runtime；`block_on` 驱动 |
+| `driver::tokio` | `demo_tokio` | tokio UDS 读/写半部（按值） | UDS | 预先取消 + 20ms 后运行中取消 | must not `tokio::spawn`（future 非 Send） |
+| `driver::compio` | `demo_compio` | compio UDS（按值） | UDS | 预先取消 + 静默 UDS 上运行中取消 | 必须在 compio runtime 内；`--self-check` 探测 io_uring；`--no-compio` 或自检失败时显式 SKIP |
+
+- `run-all.sh` 的 compio 项在 `--no-compio` 或 `--self-check` 失败时打印
+  `SKIP driver=compio ...（验收第 3 条 compio 项不通过）`，**不静默降级**；
+- 取消自检：`demo_{buffex,tokio,compio} --cancel-demo --case json-null`；sync 无令牌
+  因此该项显式 SKIP（不是失败）；
+- 约定：demo 内**不得**手写 `feed` 循环、不得复制 `tests/support` 的驱动代码、不得
+  使用 `unsafe`；每个驱动 bin 的 `main` 只做「socket 生命周期 + CLI + 一行驱动调用」。
 
 ---
 
@@ -193,9 +213,12 @@ case 的 denco 配置只在 `src/config.rs` 构造；对端侧表示见各 peer 
 完整约定见 [`docs/PEER_PROTOCOL.md`](docs/PEER_PROTOCOL.md)：
 
 - **每连接一条消息、双向各一条**；JSON / MessagePack 都是自定界格式，因此**没有
-  长度前缀**；
+  长度前缀**；四种驱动共用同一协议，唯一差别是服务端 bin 与使用的驱动 API；
 - 对端（client）先写自己的编码，demo（server）解码到 `Success` → 语义校验 → 回写
   denco 编码 → 关闭写半部；对端读到 EOF 即响应结束；
+- `buffex` 驱动的字节传输仍是 UDS：先读到对端写半部关闭（`read_to_end`），再把
+  整条消息交给无 runtime 的 sans-io 驱动，响应字节写回同一 socket；
+- `sync` 额外支持 stdio 双 FIFO 对照路径（其它驱动仅 UDS）；
 - 统一 CLI：`<bin> --role server|client --transport uds|stdio --case <id>
   [--path <sock>] [--evidence <dir>]`；
 - 证据：每个 case 的 request/response 原始字节 + 双方日志 +（按判据）`byte-equal.txt`。
@@ -208,14 +231,16 @@ case 的 denco 配置只在 `src/config.rs` 构造；对端侧表示见各 peer 
 
 ```text
 <run-id>/
-├── report.txt                     # run-id、peers、逐条 PASS/FAIL/SKIP、汇总
-├── gen-peers.log                  # 非 Rust 对端生成/构建日志（有 Go 对端时）
-├── <case>/uds-<peer>/
+├── report.txt                     # run-id、drivers/peers/cases、逐条 PASS/FAIL/SKIP、汇总
+├── build.log / gen-peers.log      # cargo 构建 / Go 对端生成日志
+├── self-check/compio.log          # compio 运行时自检（io_uring/UDS）
+├── cancel/<driver>/<driver>.log   # 取消路径自检日志（buffex/tokio/compio）
+├── <case>/<driver>-uds-<peer>/    # 四驱动 × Rust/Go 对端
 │   ├── demo.log / peer.log        # 双方日志（各含一行 OK）
 │   ├── <peer>-request.bin         # 对端 → denco 的原始字节
 │   ├── <peer>-response.bin        # denco → 对端的原始字节
 │   └── byte-equal.txt             # 仅 BYTE-EQUAL case：字节数 + hex + cmp 结果
-└── <case>/stdio-<peer>/ ...       # stdio 对照路径（仅 Rust 对端）
+└── <case>/sync-stdio-<peer>/ ...  # stdio 对照路径（仅 sync + Rust 对端）
 ```
 
 判定分级（详见 MATRIX）：
@@ -258,7 +283,14 @@ case 的 denco 配置只在 `src/config.rs` 构造；对端侧表示见各 peer 
   > 构建时工作树含并行 D0 驱动返工（abs_denco driver 层独立实现中）；demo 只调用
   > `driver::sync`，不受影响。D0 定稿后的 CP2/CP3 会重跑完整构建并更新证据；
   > 另有 `--no-build` 复核轮 `20261206-021427-630416`，结论相同。
-- **未满足**：handoff §2.D 验收第 3 条「四种驱动各至少 1 条实际跑通路径」——目前
-  只有 `driver::sync`；abs_buff/tokio/compio 在 CP2 接入，`run-all.sh` 已显式打印
-  SKIP 并注明该条不通过。
-- 可选矩阵（interop-lab 五语言文件级）与 C++/TS 可选 peer 在 S7/CP3 接入。
+- 已实测（CP2 证据 run `20261206-022752-662070`，完整构建；基线为 D0 最终提交
+  `04050d4`，demo 只调 `abs_denco::driver` 最终 API）：
+  **PASS=38 FAIL=0 SKIP=1**；四种驱动 × 4 case × Rust/Go 对端 = 32 条 UDS PASS，
+  sync stdio 对照 2 条 PASS，取消自检 3 条 PASS（buffex/tokio/compio），
+  compio 运行时自检 1 条 PASS；rmp-serde 三个 MP case 在**每种驱动**下逐字节一致
+  （12 份 `byte-equal.txt`）。SKIP 为 sync 取消项（sync 驱动无取消令牌）。
+  > D0 返工已完成（`3f312e0` CP1 + `04050d4` CP2，最终 API 无 `InitError`）；
+  > CP3 只补 C++/TS 可选对端、interop-lab 矩阵与最终文档数字。
+- **已满足**：handoff §2.D 验收第 3 条「四种驱动各至少 1 条实际跑通路径」——
+  sync（UDS+stdio）/ buffex（UDS 传输 + 内存设备）/ tokio（UDS）/ compio（UDS）。
+- 未完成：可选矩阵（interop-lab 五语言文件级）与 C++/TS 可选 peer 在 CP3 接入。
