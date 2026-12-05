@@ -27,8 +27,27 @@
 //!   `HashSet`（leaf 或用户类型元素）；
 //! - 自由 map：`BTreeMap<K, V>` / `HashMap<K, V>`（K = String 或整数，
 //!   V = leaf 或用户类型）；
-//! - 数组/切片：`[T; N]`（leaf / 用户类型）、`&[T]`/`&mut [T]`（只编码）、
+//! - 数组/切片：`[T; N]`（leaf / 用户类型）、
 //!   `Box<[T], A>`/`Rc<[T], A>`/`Arc<[T], A>`（leaf / 用户类型）；
+//! - **arena 借用输出**（P3-3/P3-4）：`&'a str`、`&'a [u8]` / `&'a mut [u8]`、
+//!   `&'a [T]` / `&'a mut [T]`（`T` 为 leaf）以及它们的 `Option<...>` 包装；
+//!   编码直接借出（`&str`→String、`&[u8]`→Bytes、`&[T]`→序列），解码把值拷贝进
+//!   arena：
+//!   - `&'a str` / `&'a [u8]` 用 `copy_str_in` / `copy_bytes_in` 即时拷贝；
+//!   - `&'a [T]` / `&'a mut [T]` 增量累积到 `Vec<T, A>` 后
+//!     `into_boxed_slice() → Box::leak`（永久泄漏、arena 生命周期内有效，
+//!     `&mut [T]` 返回后仍可原地修改）；
+//!   - **约束**：借用字段必须写**命名生命周期**；类型必须**恰好声明 1 个
+//!     allocator 类型参数**作为 arena（如 `Foo<'a, A: Allocator>`），解码时用
+//!     `denco_decoder_in(alloc, config)`（`A: Allocator + Clone`）；
+//!   - 旧入口 `denco_decoder` 也生成（要求 `A: Default + 'a`），借用内存经
+//!     `A::default()` 分配的 arena 泄漏；生产环境建议用 `_in`，旧入口主要保留
+//!     兼容性（`A = Global` 时可用但会永久泄漏）；
+//!   - 只有借用字段的类型用
+//!     `#[denco(skip)] _alloc: core::marker::PhantomData<A>` 占住 allocator 参数
+//!     （`PhantomData` 作为 skip 字段被特判为无 wire 字段）；
+//!   - 借用输出目前只支持**顶层 struct 字段**；enum payload、容器元素/数组元素/
+//!     包装容器内部的借用类型属 P3-5（derive 给出清晰编译错误）；
 //! - 包装：`Box<T>`/`Box<T, A>`/`Rc<T>`/`Arc<T>`（leaf / 用户类型）；
 //! - 嵌套容器一层：`Vec<Vec<T>>`、`Vec<Option<Vec<T>>>`、
 //!   `Option<Vec<Vec<T>>>`、`BTreeMap/HashMap<K, Vec<T>>`；
@@ -55,7 +74,9 @@
 //! - 三层及以上嵌套容器、内层容器显式 allocator（`Vec<Vec<T, A>>`）、
 //!   `HashMap`/`HashSet` 的 no_std 等价物（详见
 //!   `dev-notes/2026-12-05-p2-containers-and-allocator.md` §2.4）；
-//! - `&[T]` / `&mut [T]` / `&str` 的解码（P3 arena/借用输出，进行中）；
+//! - 借用输出的其余位置（P3-5）：enum payload、容器元素/数组元素/包装容器内部、
+//!   `&[用户类型]` / `&mut [用户类型]`（叶子元素切片已支持）、`&mut [T]` 的
+//!   `#[denco(default)]`（`&mut [T]` 没有 `Default` 值）；
 //! - Rc/Arc 与 BTree* 的自定义 allocator（nightly `allocator_ext`/
 //!   `btreemap_alloc`，P3）；
 //! - String 字段须写成路径最后一段为 `String` 的类型（`abs_str::String`）；
@@ -79,7 +100,9 @@
 //! - `#[denco(alias = "...")]`：解码时额外接受的名字（可重复）；
 //! - `#[denco(tag = 1234)]`：显式 tag（冲突直接编译错误）；
 //! - `#[denco(default)]`：字段可缺省，缺省时填 `Default::default()`；
-//! - `#[denco(skip)]`：字段不出现在 wire 上，值取 `Default::default()`。
+//! - `#[denco(skip)]`：字段不出现在 wire 上，值取 `Default::default()`；
+//!   `#[denco(skip)] _alloc: PhantomData<A>` 是借用输出类型的 allocator 参数
+//!   witness（`PhantomData` 特判为无 wire 字段，不参与编解码）。
 //!
 //! # Examples
 //!

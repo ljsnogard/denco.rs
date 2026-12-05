@@ -194,6 +194,22 @@ impl AllocContext {
         }
     }
 
+    /// 借用输出类型唯一的 allocator 参数对应的 [`AllocatorKind`]（`Param`，
+    /// index 0）。
+    ///
+    /// 借用字段（`&'a str` / `&'a [T]` 等）本身没有容器 allocator 实参，解码分配
+    /// 直接使用「类型声明的 1 个 allocator 参数」；`expand_decode_` 已保证含借用
+    /// 字段的类型恰好有 1 个 allocator 参数。
+    pub(crate) fn borrowed_allocator_kind_(&self) -> Option<AllocatorKind> {
+        match self.type_params.as_slice() {
+            [ident] => Some(AllocatorKind::Param {
+                ident: ident.clone(),
+                index: 0usize,
+            }),
+            _ => None,
+        }
+    }
+
     /// 子用户类型（`Inner<A>` / `Inner<A, B>`）的 allocator 实参对应的 provider
     /// 序号（`[A]` → `[0]`）。
     ///
@@ -616,15 +632,29 @@ pub(crate) enum WireShape {
         /// 数组长度（要求字面量）。
         len: usize,
     },
-    /// 切片 `&[T]` / `&mut [T]`，元素是 leaf。P2 只支持**编码**（借用输入），
-    /// 解码需要 arena/借用输出（P3）。
-    SliceLeaf {
+    /// 借用 leaf 切片 `&'a [T]` / `&'a mut [T]`（元素是 leaf，`T != u8`）。
+    ///
+    /// 编码复用序列写出；解码（P3-4）增量累积到 `Vec<T, A>` 后
+    /// `into_boxed_slice() → Box::leak` 得到 `&'a [T]` / `&'a mut [T]`（arena
+    /// 语义）。命名生命周期与 allocator 参数约束见 `analyze_type_`。
+    BorrowedSliceLeaf {
         /// 元素 kind。
         kind: LeafKind,
+        /// 是否为 `&'a mut [T]`。
+        mutable: bool,
     },
-    /// `&[u8]` / `&mut [u8]`：编码为 Bytes（JSON 数字数组 / MP bin），与
-    /// `Vec<u8>` 的约定一致。只支持编码（解码属 P3）。
-    SliceBytes,
+    /// 借用字节切片 `&'a [u8]` / `&'a mut [u8]`：wire 上是 Bytes（JSON 数字
+    /// 数组 / MP bin），与 `Vec<u8>` 的约定一致。
+    ///
+    /// 编码直接借出字节；解码（P3-3）用 `copy_bytes_in` /
+    /// `copy_slice_mut_in` 即时拷贝到 arena。
+    BorrowedBytes {
+        /// 是否为 `&'a mut [u8]`。
+        mutable: bool,
+    },
+    /// 借用字符串 `&'a str`：wire 上是 String leaf；解码（P3-3）用
+    /// `copy_str_in` 即时拷贝到 arena。
+    BorrowedStr,
     /// owned 切片容器 `Box<[T], A>` / `Rc<[T], A>` / `Arc<[T], A>`（元素 leaf；
     /// `T = u8` 时映射 Bytes）。
     OwnedSlice {
@@ -685,6 +715,18 @@ pub(crate) enum WireShape {
     /// 嵌套用户类型（子状态机由 derive 生成的 `denco_decoder`/`denco_encoder`
     /// 提供）。
     UserType,
+}
+
+impl WireShape {
+    /// 是否是借用输出形态（`&'a str` / `&'a [u8]` / `&'a [T]` / `&'a mut [T]`）。
+    pub(crate) fn is_borrowed_(&self) -> bool {
+        matches!(
+            self,
+            WireShape::BorrowedStr
+                | WireShape::BorrowedBytes { .. }
+                | WireShape::BorrowedSliceLeaf { .. }
+        )
+    }
 }
 
 /// 字段 presence。
@@ -868,6 +910,29 @@ impl TypeSchema {
             .map(|entry| entry.arg_tokens_())
             .collect();
         quote! { #ident<#(#args),*> }
+    }
+
+    /// 类型是否含借用输出字段（`&'a str` / `&'a [u8]` / `&'a [T]` / `&'a mut [T]`）。
+    ///
+    /// 解码侧据此要求「恰 1 个 allocator 类型参数」（arena handle）并生成
+    /// `A: 'l` 约束；编码侧不需要 allocator。
+    pub(crate) fn has_borrowed_(&self) -> bool {
+        match &self.shape {
+            TypeShape::Struct(struct_schema) => struct_has_borrowed_(struct_schema),
+            TypeShape::Enum(enum_schema) => {
+                enum_schema
+                    .variants
+                    .iter()
+                    .any(|variant| match &variant.shape {
+                        VariantShape::Unit => false,
+                        VariantShape::Newtype(element) => element.wire.is_borrowed_(),
+                        VariantShape::Tuple(elements) => {
+                            elements.iter().any(|element| element.wire.is_borrowed_())
+                        }
+                        VariantShape::Struct(struct_schema) => struct_has_borrowed_(struct_schema),
+                    })
+            }
+        }
     }
 
     /// 本类型声明的 allocator 类型参数的 idents（按声明顺序）。
@@ -1220,6 +1285,39 @@ fn is_u8_(ty: &Type) -> bool {
     matches!(path_last_ident_(ty), Some(ident) if ident == "u8")
 }
 
+/// 判断类型是否为 `PhantomData<...>`（`PhantomData` 在 core/std 的末段同名）。
+fn is_phantom_data_(ty: &Type) -> bool {
+    matches!(path_last_ident_(ty), Some(ident) if ident == "PhantomData")
+}
+
+/// 借用字段是否声明为可变引用（`&'a mut ...`；入参可带外层 `Option`）。
+pub(crate) fn borrowed_mutable_(ty: &Type) -> bool {
+    match strip_option_ty_(ty) {
+        Type::Reference(reference) => reference.mutability.is_some(),
+        _ => false,
+    }
+}
+
+/// 借用切片字段（`&'a [T]` / `&'a mut [T]`，可带外层 `Option`）的元素声明类型。
+pub(crate) fn borrowed_slice_elem_ty_(ty: &Type) -> Type {
+    let ty = strip_option_ty_(ty);
+    let Type::Reference(reference) = ty else {
+        return ty.clone();
+    };
+    let Type::Slice(slice) = &*reference.elem else {
+        return ty.clone();
+    };
+    (*slice.elem).clone()
+}
+
+/// struct 字段里是否存在借用输出字段（`#[denco(skip)]` 字段不参与）。
+pub(crate) fn struct_has_borrowed_(struct_schema: &StructSchema) -> bool {
+    struct_schema
+        .fields
+        .iter()
+        .any(|field| field.presence != Presence::Skipped && field.wire.is_borrowed_())
+}
+
 /// 把简单路径类型识别成 leaf kind。
 fn leaf_kind_(ty: &Type) -> Option<LeafKind> {
     let ident = path_last_ident_(ty)?;
@@ -1268,6 +1366,14 @@ impl AnalyzedType {
 
 /// 分析字段/元素类型。
 fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
+    // `PhantomData<...>`：只允许作为 `#[denco(skip)]` 字段（allocator witness），
+    // 由 `struct_schema_` 特判为无 wire 的跳过字段；其余位置没有 wire 语义。
+    if is_phantom_data_(ty) {
+        return Err(Error::new_spanned(
+            ty,
+            "`PhantomData` 只能作为 `#[denco(skip)]` 字段（用于为只有借用字段的类型声明 allocator 参数 witness）",
+        ));
+    }
     // `()`（unit）
     if let Type::Tuple(tuple) = ty
         && tuple.elems.is_empty()
@@ -1281,6 +1387,12 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
             return Err(Error::new_spanned(
                 ty,
                 "denco derive 暂不支持 Option<...> 作为数组元素",
+            ));
+        }
+        if element.wire.is_borrowed_() {
+            return Err(Error::new_spanned(
+                ty,
+                "denco derive 暂不支持数组元素位置的借用类型（属 P3-5；P3 只在 struct 字段支持借用输出）",
             ));
         }
         let wire = match element.wire {
@@ -1316,33 +1428,57 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
         };
         return Ok(AnalyzedType::plain_(wire));
     }
-    // 切片 `&[T]` / `&mut [T]`：P2 只支持编码（解码属 P3 arena/借用输出）。
-    if let Type::Reference(reference) = ty
-        && let Type::Slice(slice) = &*reference.elem
-    {
-        {
+    // 借用字段 `&'a str` / `&'a [u8]` / `&'a [T]` / `&'a mut [T]`（P3-3/P3-4）。
+    //
+    // 只允许**命名生命周期**：arena 借用输出需要把 `A: 'l` 约束与字段声明的
+    // 生命周期绑死（匿名/省略生命周期无法在生成物里表达 `Box::leak::<'l>` 与
+    // `copy_*_in::<'l>`）。
+    if let Type::Reference(reference) = ty {
+        if reference.lifetime.is_none() {
+            return Err(Error::new_spanned(
+                ty,
+                "denco derive 的借用字段必须写命名生命周期（如 `&'a str` / `&'a [T]` / `&'a mut [T]`）",
+            ));
+        }
+        let mutable = reference.mutability.is_some();
+        if let Type::Slice(slice) = &*reference.elem {
             if is_u8_(&slice.elem) {
-                return Ok(AnalyzedType::plain_(WireShape::SliceBytes));
+                return Ok(AnalyzedType::plain_(WireShape::BorrowedBytes { mutable }));
             }
             let element = analyze_type_(&slice.elem, type_params)?;
             if element.optional {
                 return Err(Error::new_spanned(
                     ty,
-                    "denco derive 暂不支持 Option<...> 作为切片元素",
+                    "denco derive 暂不支持 Option<...> 作为借用切片元素",
                 ));
             }
             let wire = match element.wire {
-                WireShape::Leaf(kind) => WireShape::SliceLeaf { kind },
+                WireShape::Leaf(kind) => WireShape::BorrowedSliceLeaf { kind, mutable },
+                // 用户类型元素切片：编码继续支持（P2 已支持）；解码属 P3-5，
+                // 由 `expand_decode_`/`expand_struct_decode_` 给出清晰错误。
                 WireShape::UserType => WireShape::SliceUser,
                 _ => {
                     return Err(Error::new_spanned(
                         ty,
-                        "denco derive 暂不支持嵌套容器作为切片元素",
+                        "denco derive 暂不支持嵌套容器作为借用切片元素",
                     ));
                 }
             };
             return Ok(AnalyzedType::plain_(wire));
         }
+        if path_last_ident_(&reference.elem).is_some_and(|ident| ident == "str") {
+            if mutable {
+                return Err(Error::new_spanned(
+                    ty,
+                    "denco derive 暂不支持 `&mut str`（只支持 `&'a str` / `&'a [T]` / `&'a mut [T]`）",
+                ));
+            }
+            return Ok(AnalyzedType::plain_(WireShape::BorrowedStr));
+        }
+        return Err(Error::new_spanned(
+            ty,
+            "denco derive 的引用字段只支持 `&'a str` / `&'a [u8]` / `&'a [T]` / `&'a mut [T]`",
+        ));
     }
     let Some(ident) = path_last_ident_(ty) else {
         return Err(Error::new_spanned(
@@ -1411,6 +1547,12 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
             });
         }
         let element = analyze_type_(first, type_params)?;
+        if element.wire.is_borrowed_() {
+            return Err(Error::new_spanned(
+                ty,
+                "denco derive 暂不支持容器元素位置的借用类型（&'a str / &'a [T] 属 P3-5；P3 只在 struct 字段支持借用输出）",
+            ));
+        }
         if container.is_set_() && element.optional {
             return Err(Error::new_spanned(
                 ty,
@@ -1593,6 +1735,12 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                 "denco derive 暂不支持 Option<...> 作为 map value",
             ));
         }
+        if value.wire.is_borrowed_() {
+            return Err(Error::new_spanned(
+                value_ty,
+                "denco derive 暂不支持 map value 位置的借用类型（属 P3-5；P3 只在 struct 字段支持借用输出）",
+            ));
+        }
         // 嵌套容器：map value 是一层内联 `Vec<T>`（`BTreeMap<K, Vec<T>>`）。
         match value.wire {
             WireShape::VecLeaf {
@@ -1695,6 +1843,12 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                     "denco derive 暂不支持 Option<...> 作为包装容器元素",
                 ));
             }
+            if inner.wire.is_borrowed_() {
+                return Err(Error::new_spanned(
+                    ty,
+                    "denco derive 暂不支持包装容器内部的借用类型（属 P3-5）",
+                ));
+            }
             let wire = match inner.wire {
                 WireShape::Leaf(kind) => WireShape::WrappedLeaf {
                     container: wrapper,
@@ -1790,7 +1944,14 @@ fn struct_schema_(
     let mut parsed: Vec<(Field, FieldAttrs, AnalyzedType)> = Vec::new();
     for field in &named.named {
         let attrs = field_attrs_(&field.attrs)?;
-        let analyzed = analyze_type_(&field.ty, type_params)?;
+        // `#[denco(skip)]` 的 `PhantomData<A>` 是「allocator 参数 witness」：
+        // 它没有 wire 语义，只用于让只有借用字段的类型在声明处使用 allocator
+        // 参数；按无 wire 的跳过字段处理（存在性/编解码都跳过）。
+        let analyzed = if attrs.skip && is_phantom_data_(&field.ty) {
+            AnalyzedType::plain_(WireShape::Leaf(LeafKind::Unit))
+        } else {
+            analyze_type_(&field.ty, type_params)?
+        };
         parsed.push((field.clone(), attrs, analyzed));
     }
     let names: Vec<String> = parsed
@@ -1873,6 +2034,12 @@ fn enum_schema_(
                             "denco derive 暂不支持 Option<...> 作为 enum payload 元素",
                         ));
                     }
+                    if analyzed.wire.is_borrowed_() {
+                        return Err(Error::new_spanned(
+                            &field.ty,
+                            "denco derive 暂不支持 enum payload 的借用类型（&'a str / &'a [T] 属 P3-5；P3 只在 struct 字段支持）",
+                        ));
+                    }
                     elements.push(PayloadElement {
                         ty: field.ty.clone(),
                         wire: analyzed.wire,
@@ -1896,6 +2063,12 @@ fn enum_schema_(
             Fields::Named(named) => {
                 let schema =
                     struct_schema_(&Fields::Named(named.clone()), width, owner, type_params)?;
+                if struct_has_borrowed_(&schema) {
+                    return Err(Error::new_spanned(
+                        variant,
+                        "denco derive 暂不支持 enum struct variant 字段的借用类型（属 P3-5；P3 只在顶层 struct 字段支持）",
+                    ));
+                }
                 VariantShape::Struct(schema)
             }
         };

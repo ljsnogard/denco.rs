@@ -1464,6 +1464,20 @@ fn build_encode_field_arm_(field: &FieldSchema, state_ident: Ident) -> TokenStre
                 }
             }
         }
+        WireShape::BorrowedStr => {
+            let value_expr = leaf_field_value_expr_(field, LeafKind::String);
+            quote! {
+                #index => {
+                    self.state_ = #state_ident::Fields(#index + 1usize);
+                    EncodeAction::WriteField {
+                        field: #field_ref,
+                        key_width: __tag_width,
+                        kind: ::abs_denco::message::TokenKind::String,
+                        value: #value_expr,
+                    }
+                }
+            }
+        }
         WireShape::VecLeaf { .. } => {
             let _ = field_ident;
             quote! {
@@ -1527,7 +1541,7 @@ fn build_encode_field_arm_(field: &FieldSchema, state_ident: Ident) -> TokenStre
                 }
             }
         }
-        WireShape::SliceLeaf { .. } => quote! {
+        WireShape::BorrowedSliceLeaf { .. } => quote! {
             #index => {
                 self.state_ = #state_ident::FieldBegin(#index);
                 EncodeAction::WriteFieldBegin {
@@ -1536,8 +1550,24 @@ fn build_encode_field_arm_(field: &FieldSchema, state_ident: Ident) -> TokenStre
                 }
             }
         },
-        WireShape::SliceBytes => {
+        WireShape::BorrowedBytes { .. } => {
             let field_ident = &field.ident;
+            let payload = if field.presence == Presence::Optional {
+                quote! {
+                    match __value.#field_ident.as_ref() {
+                        ::core::option::Option::Some(__inner) => {
+                            ::abs_denco::message::ValueRef::Bytes(&**__inner)
+                        }
+                        ::core::option::Option::None => {
+                            ::abs_denco::message::ValueRef::Null
+                        }
+                    }
+                }
+            } else {
+                quote! {
+                    ::abs_denco::message::ValueRef::Bytes(&*__value.#field_ident)
+                }
+            };
             quote! {
                 #index => {
                     self.state_ = #state_ident::Fields(#index + 1usize);
@@ -1545,9 +1575,7 @@ fn build_encode_field_arm_(field: &FieldSchema, state_ident: Ident) -> TokenStre
                         field: #field_ref,
                         key_width: __tag_width,
                         kind: ::abs_denco::message::TokenKind::Bytes,
-                        value: ::abs_denco::message::ValueRef::Bytes(
-                            &*__value.#field_ident,
-                        ),
+                        value: #payload,
                     }
                 }
             }
@@ -1733,8 +1761,11 @@ fn build_encode_field_arm_(field: &FieldSchema, state_ident: Ident) -> TokenStre
 fn field_kind_tokens_(field: &FieldSchema) -> TokenStream2 {
     match field.wire {
         WireShape::Leaf(kind) => kind.token_kind(),
-        WireShape::VecLeaf { kind, .. } | WireShape::SliceLeaf { kind } => kind.token_kind(),
-        WireShape::SliceBytes => quote!(::abs_denco::message::TokenKind::Bytes),
+        WireShape::BorrowedStr => quote!(::abs_denco::message::TokenKind::String),
+        WireShape::VecLeaf { kind, .. } | WireShape::BorrowedSliceLeaf { kind, .. } => {
+            kind.token_kind()
+        }
+        WireShape::BorrowedBytes { .. } => quote!(::abs_denco::message::TokenKind::Bytes),
         WireShape::OwnedSlice { kind, .. } => kind.token_kind(),
         WireShape::ArrayLeaf { kind, .. } => kind.token_kind(),
         WireShape::UserType
@@ -1868,7 +1899,7 @@ fn build_encode_seq_begin_arm_(field: &FieldSchema, state_ident: Ident) -> Optio
             kind,
             elem_optional,
         } => (Some(container), kind, elem_optional, false),
-        WireShape::SliceLeaf { kind } => (None, kind, false, false),
+        WireShape::BorrowedSliceLeaf { kind, .. } => (None, kind, false, false),
         WireShape::OwnedSlice {
             kind: LeafKind::Bytes,
             ..
@@ -1924,7 +1955,7 @@ fn build_encode_seq_elem_arm_(field: &FieldSchema, state_ident: Ident) -> Option
             kind,
             elem_optional,
         } => (Some(container), kind, elem_optional, false),
-        WireShape::SliceLeaf { kind } => (None, kind, false, false),
+        WireShape::BorrowedSliceLeaf { kind, .. } => (None, kind, false, false),
         WireShape::OwnedSlice {
             kind: LeafKind::Bytes,
             ..
@@ -1989,7 +2020,7 @@ fn build_encode_field_end_arm_(field: &FieldSchema, state_ident: Ident) -> Optio
     if !matches!(
         field.wire,
         WireShape::VecLeaf { .. }
-            | WireShape::SliceLeaf { .. }
+            | WireShape::BorrowedSliceLeaf { .. }
             | WireShape::SliceUser
             | WireShape::VecUser { .. }
             | WireShape::ArrayLeaf { .. }
@@ -2304,8 +2335,9 @@ fn enum_children_(enum_schema: &EnumSchema) -> Result<Vec<EnumChild>> {
             WireShape::UserType | WireShape::WrappedUser { .. } => {}
             WireShape::ArrayLeaf { .. }
             | WireShape::ArrayUser { .. }
-            | WireShape::SliceLeaf { .. }
-            | WireShape::SliceBytes
+            | WireShape::BorrowedStr
+            | WireShape::BorrowedSliceLeaf { .. }
+            | WireShape::BorrowedBytes { .. }
             | WireShape::SliceUser
             | WireShape::OwnedSlice { .. }
             | WireShape::OwnedSliceUser { .. }
@@ -2656,6 +2688,12 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                 });
             }
             VariantShape::Newtype(element) => match element.wire {
+                WireShape::BorrowedStr => {
+                    return Err(Error::new_spanned(
+                        &element.ty,
+                        "denco derive 暂不支持 enum payload 的借用类型（属 P3-5；P3 只在 struct 字段支持）",
+                    ));
+                }
                 WireShape::Leaf(kind) => {
                     let kind_tokens = kind.token_kind();
                     let value_expr = if kind == LeafKind::Unit {
@@ -2788,8 +2826,8 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     ));
                 }
                 WireShape::ArrayLeaf { .. }
-                | WireShape::SliceLeaf { .. }
-                | WireShape::SliceBytes
+                | WireShape::BorrowedSliceLeaf { .. }
+                | WireShape::BorrowedBytes { .. }
                 | WireShape::OwnedSlice { .. } => {
                     return Err(Error::new_spanned(
                         &element.ty,
@@ -2843,6 +2881,12 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                 let mut element_arms: Vec<TokenStream2> = Vec::new();
                 for (element_index, element) in elements.iter().enumerate() {
                     match element.wire {
+                        WireShape::BorrowedStr => {
+                            return Err(Error::new_spanned(
+                                &element.ty,
+                                "denco derive 暂不支持 enum payload 的借用类型（属 P3-5；P3 只在 struct 字段支持）",
+                            ));
+                        }
                         WireShape::Leaf(kind) => {
                             let kind_tokens = kind.token_kind();
                             let binding = format_ident!("__e{}", element_index);
@@ -2983,8 +3027,8 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         }
                         WireShape::ArrayLeaf { .. }
                         | WireShape::ArrayUser { .. }
-                        | WireShape::SliceLeaf { .. }
-                        | WireShape::SliceBytes
+                        | WireShape::BorrowedSliceLeaf { .. }
+                        | WireShape::BorrowedBytes { .. }
                         | WireShape::SliceUser
                         | WireShape::OwnedSlice { .. }
                         | WireShape::OwnedSliceUser { .. }
@@ -3106,6 +3150,12 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     };
                     let binding = format_ident!("__f{}", field_index);
                     match field.wire {
+                        WireShape::BorrowedStr => {
+                            return Err(Error::new_spanned(
+                                &field.ty,
+                                "denco derive 暂不支持 enum struct variant 字段的借用类型（属 P3-5；P3 只在顶层 struct 字段支持）",
+                            ));
+                        }
                         WireShape::VecUser {
                             container,
                             elem_optional,
@@ -3326,8 +3376,8 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         }
                         WireShape::ArrayLeaf { .. }
                         | WireShape::ArrayUser { .. }
-                        | WireShape::SliceLeaf { .. }
-                        | WireShape::SliceBytes
+                        | WireShape::BorrowedSliceLeaf { .. }
+                        | WireShape::BorrowedBytes { .. }
                         | WireShape::SliceUser
                         | WireShape::OwnedSlice { .. }
                         | WireShape::OwnedSliceUser { .. }

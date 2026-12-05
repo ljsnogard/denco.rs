@@ -28,6 +28,17 @@ use crate::schema_::{
 
 /// 生成解码侧代码（trait impl + inherent 入口）。
 pub(crate) fn expand_decode_(schema: &TypeSchema) -> Result<TokenStream2> {
+    // 借用输出（`&'a str` / `&'a [u8]` / `&'a [T]` / `&'a mut [T]`）需要 arena：
+    // 恰好 1 个 allocator 类型参数就是 arena handle（`A = &'a Arena`），`A: 'l`
+    // 约束把 arena 生命周期与输出借用的生命周期绑死。0 / ≥2 个参数无法表达。
+    // 该约束只放在解码侧：只 derive `Encode` 的借用类型（P2 已有用法）不需要
+    // allocator 参数。
+    if schema.has_borrowed_() && schema.allocator_params_().len() != 1usize {
+        return Err(Error::new_spanned(
+            &schema.ident,
+            "含借用输出字段（&'a str / &'a [u8] / &'a [T] / &'a mut [T]）的类型必须恰好声明 1 个 allocator 类型参数作为 arena（如 `Foo<'a, A: Allocator>`）；旧入口还要求 `A: Default`，arena 场景请用 `denco_decoder_in`",
+        ));
+    }
     match &schema.shape {
         TypeShape::Struct(struct_schema) => expand_struct_decode_(schema, struct_schema),
         TypeShape::Enum(enum_schema) => expand_enum_decode_(schema, enum_schema),
@@ -198,6 +209,32 @@ fn build_decode_entry_tokens_(
         public_in_entry,
         hidden_entry,
         trait_impl_where,
+    }
+}
+
+/// 生成旧入口 `denco_decoder` 的方法文档。
+///
+/// 含借用输出字段的类型额外提示：旧入口要求 `A: Default`，借用内存经
+/// `A::default()` 分配的 arena 永久泄漏，生产环境应改用 `denco_decoder_in`。
+fn old_entry_doc_tokens_(schema: &TypeSchema) -> TokenStream2 {
+    if schema.has_borrowed_() {
+        quote! {
+            /// 构造格式无关的解码 parser。
+            ///
+            /// `config` 为复合层消息策略（顺序/未知/重复/Option 表示）。
+            ///
+            /// **借用输出提示**：本类型含 `&'a str` / `&'a [T]` 等借用字段；旧入口
+            /// 要求 allocator 类型参数实现 `Default`，借用内存经 `A::default()`
+            /// 分配的 arena **永久泄漏**。生产环境请改用
+            /// `denco_decoder_in(alloc, config)`（arena handle，`A: Allocator +
+            /// Clone`）。
+        }
+    } else {
+        quote! {
+            /// 构造格式无关的解码 parser。
+            ///
+            /// `config` 为复合层消息策略（顺序/未知/重复/Option 表示）。
+        }
     }
 }
 
@@ -505,6 +542,47 @@ struct StructNestedUserDec {
     user_ty: Type,
 }
 
+/// struct 的借用切片字段（`&'a [T]` / `&'a mut [T]`，元素为 leaf）解码信息。
+///
+/// 解码增量累积到 `Vec<T, A>`，`SeqEnd` 时 `into_boxed_slice()` → `Box::leak`
+/// 得到 `&'a [T]` / `&'a mut [T]`（arena 语义，全部安全代码）。
+struct BorrowedSliceDec {
+    /// 字段下标。
+    field_index: usize,
+    /// 累积缓冲槽（`Vec<T, A>`）。
+    accum: Ident,
+    /// 元素声明类型 `T`（来自 `&'a [T]` 的切片元素）。
+    elem_ty: Type,
+    /// 元素 kind。
+    kind: LeafKind,
+    /// 字段是否为 `&'a mut [T]`。
+    mutable: bool,
+    /// 字段是否为 `Option<&'a [T]>` / `Option<&'a mut [T]>`。
+    optional: bool,
+}
+
+/// 收集 struct 的借用切片字段。
+fn struct_borrowed_slices_decode_(fields: &[FieldSchema]) -> Vec<BorrowedSliceDec> {
+    let mut out = Vec::new();
+    for field in fields {
+        let WireShape::BorrowedSliceLeaf { kind, mutable } = field.wire else {
+            continue;
+        };
+        if field.presence == Presence::Skipped {
+            continue;
+        }
+        out.push(BorrowedSliceDec {
+            field_index: field.index,
+            accum: format_ident!("__borrowed_{}_", field.index),
+            elem_ty: crate::schema_::borrowed_slice_elem_ty_(&field.ty),
+            kind,
+            mutable,
+            optional: field.presence == Presence::Optional,
+        });
+    }
+    out
+}
+
 /// struct 的嵌套内联序列字段（`Vec<Vec<T>>` / `Vec<Option<Vec<T>>>` 等，内层
 /// 容器与内层元素 `Option` 均已参数化）解码信息。
 struct StructNestedChildDec {
@@ -673,15 +751,24 @@ fn expand_struct_decode_(
     let nested_children = struct_nested_children_decode_(fields);
     let map_nested_children = struct_map_nested_children_decode_(fields);
     let vec_map_children = struct_vec_map_children_decode_(fields);
+    let borrowed_slices = struct_borrowed_slices_decode_(fields);
     for field in fields {
-        match field.wire {
-            WireShape::SliceLeaf { .. } | WireShape::SliceBytes | WireShape::SliceUser => {
-                return Err(Error::new_spanned(
-                    &field.ty,
-                    "denco derive 暂不支持切片解码（&[T]/&mut [T] 属 P3 arena/借用输出；P2 可编码）",
-                ));
-            }
-            _ => {}
+        if matches!(field.wire, WireShape::SliceUser) {
+            return Err(Error::new_spanned(
+                &field.ty,
+                "denco derive 暂不支持用户类型元素的借用切片解码（`&[Inner]` / `&mut [Inner]` 属 P3-5；P3 支持叶子元素）",
+            ));
+        }
+        // `&mut [T]` 没有 `Default` 值（`&[T]` / `&str` 有），因此
+        // `#[denco(default)]` 对可变借用切片无法生成缺省值。
+        if matches!(field.wire, WireShape::BorrowedSliceLeaf { .. })
+            && field.presence == Presence::Default
+            && crate::schema_::borrowed_mutable_(&field.ty)
+        {
+            return Err(Error::new_spanned(
+                &field.ty,
+                "`&'a mut [T]` 字段不支持 #[denco(default)]（`&mut [T]` 没有 Default 值；请改为必填字段或 Option<&'a mut [T]>）",
+            ));
         }
     }
     let array_children: Vec<(usize, Ident, Type, usize, LeafKind)> = fields
@@ -1566,6 +1653,33 @@ fn expand_struct_decode_(
             }
         })
         .collect();
+    let borrowed_slice_slot_decls: Vec<TokenStream2> = borrowed_slices
+        .iter()
+        .map(|child| {
+            let alloc_kind = alloc_ctx
+                .borrowed_allocator_kind_()
+                .expect("含借用字段的类型必须恰好 1 个 allocator 参数");
+            let alloc_ty = alloc_kind.type_tokens_();
+            let accum = &child.accum;
+            let elem_ty = &child.elem_ty;
+            quote! {
+                #accum: ::abs_denco::allocator::Vec<#elem_ty, #alloc_ty>,
+            }
+        })
+        .collect();
+    let borrowed_slice_slot_inits: Vec<TokenStream2> = borrowed_slices
+        .iter()
+        .map(|child| {
+            let alloc_kind = alloc_ctx
+                .borrowed_allocator_kind_()
+                .expect("含借用字段的类型必须恰好 1 个 allocator 参数");
+            let alloc_expr = alloc_kind.alloc_value_new_();
+            let accum = &child.accum;
+            quote! {
+                #accum: ::abs_denco::allocator::Vec::new_in(#alloc_expr),
+            }
+        })
+        .collect();
     let array_slot_decls: Vec<TokenStream2> = array_field_slots
         .iter()
         .map(|(_, slot, elem_ty, len, _)| {
@@ -1617,6 +1731,7 @@ fn expand_struct_decode_(
         .map(|(field, param)| quote! { #field: #param, })
         .collect();
     let entry_impl_params = schema.decode_entry_impl_params_();
+    let old_entry_doc = old_entry_doc_tokens_(schema);
     let entry_tokens = build_decode_entry_tokens_(schema, &decoder_ident, &all_child_ctor_args);
     let old_entry_where = &entry_tokens.old_where;
     let old_entry_body = &entry_tokens.old_body;
@@ -1748,9 +1863,28 @@ fn expand_struct_decode_(
     );
     let array_user_end_arms =
         build_array_user_end_arms_(&array_user_children, fields, &state_ident);
-    let (owned_seq_begin_arms, owned_bytes_arms, owned_seq_value_arms, owned_seq_end_arms) =
+    let (owned_seq_begin_arms, owned_bytes_arms, mut owned_seq_value_arms, mut owned_seq_end_arms) =
         build_owned_arms_(&owned_children, fields, &state_ident, &alloc_ctx);
     seq_begin_arms.extend(owned_seq_begin_arms);
+    seq_begin_arms.extend(build_borrowed_slice_begin_arms_(
+        &borrowed_slices,
+        &state_ident,
+        &alloc_ctx,
+    ));
+    seq_null_arms.extend(build_borrowed_slice_null_arms_(
+        &borrowed_slices,
+        &state_ident,
+    ));
+    owned_seq_value_arms.extend(build_borrowed_slice_value_arms_(
+        &borrowed_slices,
+        &state_ident,
+        &alloc_ctx,
+    ));
+    owned_seq_end_arms.extend(build_borrowed_slice_end_arms_(
+        &borrowed_slices,
+        &state_ident,
+        &alloc_ctx,
+    ));
     seq_begin_arms.extend(build_owned_user_begin_arms_(
         &owned_user_children,
         &owned_user_child_slots,
@@ -1965,6 +2099,7 @@ fn expand_struct_decode_(
             #(#array_slot_decls)*
             #(#array_user_slot_decls)*
             #(#owned_slot_decls)*
+            #(#borrowed_slice_slot_decls)*
             #(#owned_user_accum_decls)*
             #(#map_key_decls)*
             #(#vec_map_slot_decls)*
@@ -1989,6 +2124,7 @@ fn expand_struct_decode_(
                     #(#array_slot_inits)*
                     #(#array_user_slot_inits)*
                     #(#owned_slot_inits)*
+                    #(#borrowed_slice_slot_inits)*
                     #(#owned_user_accum_inits)*
                     #(#map_key_inits)*
                     #(#vec_map_slot_inits)*
@@ -2271,9 +2407,7 @@ fn expand_struct_decode_(
         }
 
         impl<#(#entry_impl_params),*> #self_ty {
-            /// 构造格式无关的解码 parser。
-            ///
-            /// `config` 为复合层消息策略（顺序/未知/重复/Option 表示）。
+            #old_entry_doc
             #[automatically_derived]
             pub fn #decoder_name(
                 config: &::abs_denco::message::MessageConfig,
@@ -2448,7 +2582,40 @@ fn build_field_dispatch_arms_(
                     }
                 }
             }
-            WireShape::SliceLeaf { .. } | WireShape::SliceBytes | WireShape::SliceUser => quote! {
+            WireShape::BorrowedStr => quote! {
+                #field_index => {
+                    self.state_ = #state_ident::Value(#field_index);
+                    ::core::result::Result::Ok(DecodeAction::NeedValue {
+                        kind: ::abs_denco::message::TokenKind::String,
+                    })
+                }
+            },
+            WireShape::BorrowedBytes { .. } => quote! {
+                #field_index => {
+                    self.state_ = #state_ident::Value(#field_index);
+                    ::core::result::Result::Ok(DecodeAction::NeedValue {
+                        kind: ::abs_denco::message::TokenKind::Bytes,
+                    })
+                }
+            },
+            WireShape::BorrowedSliceLeaf { .. } => {
+                if field.presence == Presence::Optional {
+                    quote! {
+                        #field_index => {
+                            self.state_ = #state_ident::SeqBeginOrNull(#field_index);
+                            ::core::result::Result::Ok(DecodeAction::NeedSeqBeginOrNull)
+                        }
+                    }
+                } else {
+                    quote! {
+                        #field_index => {
+                            self.state_ = #state_ident::SeqBegin(#field_index);
+                            ::core::result::Result::Ok(DecodeAction::NeedSeqBegin)
+                        }
+                    }
+                }
+            }
+            WireShape::SliceUser => quote! {
                 #field_index => {
                     ::core::result::Result::Err(TrMessageError::UnexpectedToken)
                 }
@@ -2588,6 +2755,65 @@ fn build_field_dispatch_arms_(
     arms
 }
 
+/// 生成把 `ValueRef` 即时拷贝进 arena 并落进借用 leaf 槽的语句。
+///
+/// 只处理 `&'a str` / `&'a [u8]` / `&'a mut [u8]`；`&'a [T]`（非 u8）走借用切片
+/// 累积路径（`build_borrowed_slice_*`）。拷贝用 `abs_denco::message::copy_*_in`
+/// 安全 helper；`A: 'l` 约束由入口/trait impl 的 where 子句提供。
+fn build_borrowed_leaf_store_(
+    field: &FieldSchema,
+    slot: &Ident,
+    alloc_ctx: &AllocContext,
+) -> TokenStream2 {
+    let allocator = alloc_ctx
+        .borrowed_allocator_kind_()
+        .expect("含借用字段的类型必须恰好 1 个 allocator 参数");
+    let alloc_expr = allocator.alloc_value_self_();
+    let (variant, value_expr) = match field.wire {
+        WireShape::BorrowedStr => (
+            quote! { ::abs_denco::message::ValueRef::String },
+            quote! { ::abs_denco::message::copy_str_in(__payload, #alloc_expr) },
+        ),
+        WireShape::BorrowedBytes { mutable: true } => (
+            quote! { ::abs_denco::message::ValueRef::Bytes },
+            quote! {
+                ::abs_denco::message::copy_slice_mut_in::<u8, _>(__payload, #alloc_expr)
+            },
+        ),
+        WireShape::BorrowedBytes { mutable: false } => (
+            quote! { ::abs_denco::message::ValueRef::Bytes },
+            quote! { ::abs_denco::message::copy_bytes_in(__payload, #alloc_expr) },
+        ),
+        _ => unreachable!("build_borrowed_leaf_store_ 只处理借用 leaf（str / bytes）"),
+    };
+    if field.presence == Presence::Optional {
+        quote! {
+            self.#slot = match value {
+                ::abs_denco::message::ValueRef::Null => {
+                    ::core::option::Option::Some(::core::option::Option::None)
+                }
+                #variant(__payload) => ::core::option::Option::Some(
+                    ::core::option::Option::Some(#value_expr),
+                ),
+                _ => {
+                    return ::core::result::Result::Err(TrMessageError::WrongType);
+                }
+            };
+        }
+    } else {
+        quote! {
+            self.#slot = match value {
+                #variant(__payload) => {
+                    ::core::option::Option::Some(#value_expr)
+                }
+                _ => {
+                    return ::core::result::Result::Err(TrMessageError::WrongType);
+                }
+            };
+        }
+    }
+}
+
 /// 生成叶子值解码分支：校验 kind、把 `ValueRef` 转成字段类型并落槽。
 fn build_value_arms_(
     fields: &[FieldSchema],
@@ -2600,12 +2826,26 @@ fn build_value_arms_(
         if field.presence == Presence::Skipped {
             continue;
         }
+        let field_index = field.index;
+        if matches!(
+            field.wire,
+            WireShape::BorrowedStr | WireShape::BorrowedBytes { .. }
+        ) {
+            let store = build_borrowed_leaf_store_(field, slot, alloc_ctx);
+            arms.push(quote! {
+                #field_index => {
+                    #store
+                    self.state_ = #state_ident::Fields;
+                    ::core::result::Result::Ok(DecodeAction::NeedFieldOrEnd)
+                }
+            });
+            continue;
+        }
         let (kind, wrapper) = match field.wire {
             WireShape::Leaf(kind) => (kind, None),
             WireShape::WrappedLeaf { container, kind } => (kind, Some(container)),
             _ => continue,
         };
-        let field_index = field.index;
         let kind_tokens = kind.token_kind();
         let optional = field.presence == Presence::Optional;
         let leaf_ty = crate::schema_::strip_option_ty_(&field.ty);
@@ -3320,8 +3560,9 @@ fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> 
             WireShape::WrappedUser { .. } => crate::schema_::wrapper_inner_ty_(site.ty),
             WireShape::ArrayLeaf { .. }
             | WireShape::ArrayUser { .. }
-            | WireShape::SliceLeaf { .. }
-            | WireShape::SliceBytes
+            | WireShape::BorrowedStr
+            | WireShape::BorrowedSliceLeaf { .. }
+            | WireShape::BorrowedBytes { .. }
             | WireShape::SliceUser
             | WireShape::OwnedSlice { .. }
             | WireShape::OwnedSliceUser { .. }
@@ -3717,6 +3958,12 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     #slot: ::core::option::Option::None,
                 });
                 match element.wire {
+                    WireShape::BorrowedStr => {
+                        return Err(Error::new_spanned(
+                            element_ty,
+                            "denco derive 暂不支持 enum payload 的借用类型（属 P3-5；P3 只在 struct 字段支持）",
+                        ));
+                    }
                     WireShape::Leaf(kind) => {
                         let kind_tokens = kind.token_kind();
                         payload_begin_arms.push(quote! {
@@ -3925,8 +4172,8 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     }
                     WireShape::ArrayLeaf { .. }
                     | WireShape::ArrayUser { .. }
-                    | WireShape::SliceLeaf { .. }
-                    | WireShape::SliceBytes
+                    | WireShape::BorrowedSliceLeaf { .. }
+                    | WireShape::BorrowedBytes { .. }
                     | WireShape::SliceUser
                     | WireShape::OwnedSlice { .. }
                     | WireShape::OwnedSliceUser { .. }
@@ -4043,6 +4290,11 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 };
                             }
                         }
+                        WireShape::BorrowedStr => quote! {
+                            ::abs_denco::message::DecodeAction::NeedValue {
+                                kind: ::abs_denco::message::TokenKind::Unit,
+                            }
+                        },
                         WireShape::VecLeaf { .. } | WireShape::VecUser { .. } => {
                             let ordinal = enum_payload_vec_ordinal_(&vec_children, context)
                                 .expect("序列容器子机必须存在");
@@ -4061,8 +4313,8 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         }
                         WireShape::ArrayLeaf { .. }
                         | WireShape::ArrayUser { .. }
-                        | WireShape::SliceLeaf { .. }
-                        | WireShape::SliceBytes
+                        | WireShape::BorrowedSliceLeaf { .. }
+                        | WireShape::BorrowedBytes { .. }
                         | WireShape::SliceUser
                         | WireShape::OwnedSlice { .. }
                         | WireShape::OwnedSliceUser { .. }
@@ -4124,6 +4376,12 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                 for (element_index, element) in elements.iter().enumerate() {
                     let advance = advance_code(element_index);
                     match element.wire {
+                        WireShape::BorrowedStr => {
+                            return Err(Error::new_spanned(
+                                &element.ty,
+                                "denco derive 暂不支持 enum payload 的借用类型（属 P3-5；P3 只在 struct 字段支持）",
+                            ));
+                        }
                         WireShape::Leaf(kind) => {
                             let kind_tokens = kind.token_kind();
                             let slot =
@@ -4238,8 +4496,8 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         }
                         WireShape::ArrayLeaf { .. }
                         | WireShape::ArrayUser { .. }
-                        | WireShape::SliceLeaf { .. }
-                        | WireShape::SliceBytes
+                        | WireShape::BorrowedSliceLeaf { .. }
+                        | WireShape::BorrowedBytes { .. }
                         | WireShape::SliceUser
                         | WireShape::OwnedSlice { .. }
                         | WireShape::OwnedSliceUser { .. }
@@ -4308,6 +4566,12 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     let field_index = field.index;
                     let slot = format_ident!("__slot_struct_{}_{}_", variant_index, field_index);
                     match field.wire {
+                        WireShape::BorrowedStr => {
+                            return Err(Error::new_spanned(
+                                &field.ty,
+                                "denco derive 暂不支持 enum struct variant 字段的借用类型（属 P3-5；P3 只在顶层 struct 字段支持）",
+                            ));
+                        }
                         WireShape::Leaf(kind) => {
                             let kind_tokens = kind.token_kind();
                             field_dispatch.push(quote! {
@@ -4553,8 +4817,8 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         }
                         WireShape::ArrayLeaf { .. }
                         | WireShape::ArrayUser { .. }
-                        | WireShape::SliceLeaf { .. }
-                        | WireShape::SliceBytes
+                        | WireShape::BorrowedSliceLeaf { .. }
+                        | WireShape::BorrowedBytes { .. }
                         | WireShape::SliceUser
                         | WireShape::OwnedSlice { .. }
                         | WireShape::OwnedSliceUser { .. }
@@ -4867,6 +5131,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         .map(|(field, param)| quote! { #field: #param, })
         .collect();
     let entry_impl_params = schema.decode_entry_impl_params_();
+    let old_entry_doc = old_entry_doc_tokens_(schema);
     let entry_tokens = build_decode_entry_tokens_(schema, &decoder_ident, &all_child_ctor_args);
     let old_entry_where = &entry_tokens.old_where;
     let old_entry_body = &entry_tokens.old_body;
@@ -5237,9 +5502,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         }
 
         impl<#(#entry_impl_params),*> #self_ty {
-            /// 构造格式无关的解码 parser。
-            ///
-            /// `config` 为复合层消息策略（顺序/未知/重复/Option 表示）。
+            #old_entry_doc
             #[automatically_derived]
             pub fn #decoder_name(
                 config: &::abs_denco::message::MessageConfig,
@@ -6547,6 +6810,144 @@ fn build_owned_arms_(
         });
     }
     (begin_arms, bytes_arms, value_arms, end_arms)
+}
+
+/// 生成借用切片（`&'a [T]` / `&'a mut [T]`）的序列头分支：重置累积缓冲并请求
+/// 首元素。
+fn build_borrowed_slice_begin_arms_(
+    children: &[BorrowedSliceDec],
+    state_ident: &Ident,
+    alloc_ctx: &AllocContext,
+) -> Vec<TokenStream2> {
+    children
+        .iter()
+        .map(|child| {
+            let field_index = child.field_index;
+            let accum = &child.accum;
+            let kind_tokens = child.kind.token_kind();
+            let alloc_kind = alloc_ctx
+                .borrowed_allocator_kind_()
+                .expect("含借用字段的类型必须恰好 1 个 allocator 参数");
+            let alloc_expr = alloc_kind.alloc_value_self_();
+            quote! {
+                #field_index => {
+                    self.#accum = ::abs_denco::allocator::Vec::new_in(#alloc_expr);
+                    self.state_ = #state_ident::SeqOwned(#field_index);
+                    ::core::result::Result::Ok(DecodeAction::NeedElemOrEnd {
+                        elem: ::abs_denco::message::ElemKind::Value(#kind_tokens),
+                        allow_null: false,
+                    })
+                }
+            }
+        })
+        .collect()
+}
+
+/// 生成 `Option<&'a [T]>` / `Option<&'a mut [T]>` 字段的显式 null 分支。
+fn build_borrowed_slice_null_arms_(
+    children: &[BorrowedSliceDec],
+    state_ident: &Ident,
+) -> Vec<TokenStream2> {
+    children
+        .iter()
+        .filter(|child| child.optional)
+        .map(|child| {
+            let field_index = child.field_index;
+            let slot = format_ident!("__slot_{}_", field_index);
+            quote! {
+                #field_index => {
+                    self.#slot = ::core::option::Option::Some(::core::option::Option::None);
+                    self.state_ = #state_ident::Fields;
+                    ::core::result::Result::Ok(DecodeAction::NeedFieldOrEnd)
+                }
+            }
+        })
+        .collect()
+}
+
+/// 生成借用切片的元素值分支：把元素推进累积缓冲。
+fn build_borrowed_slice_value_arms_(
+    children: &[BorrowedSliceDec],
+    _state_ident: &Ident,
+    alloc_ctx: &AllocContext,
+) -> Vec<TokenStream2> {
+    children
+        .iter()
+        .map(|child| {
+            let field_index = child.field_index;
+            let accum = &child.accum;
+            let kind = child.kind;
+            let kind_tokens = kind.token_kind();
+            let variant = kind.value_variant();
+            let element_value =
+                leaf_value_expr_(kind, &child.elem_ty, quote! { __payload }, alloc_ctx);
+            quote! {
+                #field_index => {
+                    if kind != #kind_tokens {
+                        return ::core::result::Result::Err(TrMessageError::WrongType);
+                    }
+                    let __element = match value {
+                        #variant(__payload) => #element_value,
+                        _ => {
+                            return ::core::result::Result::Err(TrMessageError::WrongType);
+                        }
+                    };
+                    self.#accum.push(__element);
+                    ::core::result::Result::Ok(DecodeAction::NeedElemOrEnd {
+                        elem: ::abs_denco::message::ElemKind::Value(#kind_tokens),
+                        allow_null: false,
+                    })
+                }
+            }
+        })
+        .collect()
+}
+
+/// 生成借用切片的收尾分支：累积缓冲 `into_boxed_slice()` 后 `Box::leak`，写入
+/// `&'a [T]` / `&'a mut [T]` 槽。
+fn build_borrowed_slice_end_arms_(
+    children: &[BorrowedSliceDec],
+    state_ident: &Ident,
+    alloc_ctx: &AllocContext,
+) -> Vec<TokenStream2> {
+    children
+        .iter()
+        .map(|child| {
+            let field_index = child.field_index;
+            let slot = format_ident!("__slot_{}_", field_index);
+            let accum = &child.accum;
+            let elem_ty = &child.elem_ty;
+            let alloc_kind = alloc_ctx
+                .borrowed_allocator_kind_()
+                .expect("含借用字段的类型必须恰好 1 个 allocator 参数");
+            let alloc_ty = alloc_kind.type_tokens_();
+            let alloc_expr = alloc_kind.alloc_value_self_();
+            let leaked_expr = if child.mutable {
+                quote! { __leaked }
+            } else {
+                quote! { &*__leaked }
+            };
+            let wrapped = if child.optional {
+                quote! { ::core::option::Option::Some(#leaked_expr) }
+            } else {
+                leaked_expr
+            };
+            quote! {
+                #field_index => {
+                    let __vec = ::core::mem::replace(
+                        &mut self.#accum,
+                        ::abs_denco::allocator::Vec::new_in(#alloc_expr),
+                    );
+                    let __boxed: ::abs_denco::allocator::Box<[#elem_ty], #alloc_ty> =
+                        __vec.into_boxed_slice();
+                    let __leaked = ::abs_denco::allocator::Box::leak(__boxed);
+                    self.#slot = ::core::option::Option::Some(#wrapped);
+                    self.state_ = #state_ident::Fields;
+                    ::core::result::Result::Ok(DecodeAction::NeedFieldOrEnd)
+                }
+            }
+        })
+        .collect()
 }
 
 /// `[Inner; N]` 的序列头分支：校验 count、初始化槽并创建首个子机。
