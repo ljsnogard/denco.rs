@@ -1,0 +1,5 @@
+error: denco derive 暂不支持 Option<...> 作为 enum payload 元素
+ --> tests/ui/enum_payload_option_.rs:5:11
+  |
+5 |     Value(Option<u64>),
+  |           ^^^^^^^^^^^

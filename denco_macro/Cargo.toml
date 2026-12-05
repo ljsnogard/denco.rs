@@ -22,3 +22,8 @@ json_denco = { path = "../json_denco" }
 mp_denco = { path = "../mp_denco" }
 rmp-serde = "1.3.1"
 serde = { version = "1", features = ["derive"] }
+# C1：derive 的 compile-fail UI 快照（`tests/compile_fail_.rs`）。锁定与已验证
+# 离线缓存一致的版本；trybuild 内层 cargo 硬编码 `--offline`，且内层 target
+# 独立于主 target（`<target_dir>/tests/trybuild`）。`Cargo.lock` 被 gitignore，
+# 新增 dev-dep 不产生被跟踪文件的改动。
+trybuild = "=1.0.126"

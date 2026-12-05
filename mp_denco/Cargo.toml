@@ -42,3 +42,15 @@ tokio = { version = "1", features = [
     "io-util",
     "time",
 ] }
+
+# C2 基准（自写 `std::time` harness，无第三方基准依赖）：`harness = false` 时
+# cargo 不再生成默认的 libtest main，两个 bench 文件各自提供 `main`。
+# 运行：`cargo bench -p mp_denco --offline --bench window_` /
+# `cargo bench -p mp_denco --offline --bench enum_auto_`
+[[bench]]
+name = "window_"
+harness = false
+
+[[bench]]
+name = "enum_auto_"
+harness = false

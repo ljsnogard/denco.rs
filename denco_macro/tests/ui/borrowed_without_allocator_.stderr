@@ -1,0 +1,5 @@
+error: 含借用输出字段（&'a str / &'a [u8] / &'a [T] / &'a mut [T]）的类型必须恰好声明 1 个 allocator 类型参数作为 arena（如 `Foo<'a, A: Allocator>`）；旧入口还要求 `A: Default`，arena 场景请用 `denco_decoder_in`
+ --> tests/ui/borrowed_without_allocator_.rs:4:8
+  |
+4 | struct Borrowed<'a> {
+  |        ^^^^^^^^
