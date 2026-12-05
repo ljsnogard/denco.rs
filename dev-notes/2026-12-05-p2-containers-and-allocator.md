@@ -518,6 +518,13 @@ P3（arena/借用与 allocator 上下文）的入口形状已确认，落地留�
 - **本轮优先级**：先补齐 P2 剩余缺口（map 作元素、enum payload 容器、嵌套
   深化），再做 P3。
 
+**2026-12-05 落地回填**：该入口已实现（P3-0 `a07da32`、P3-1 `6ce5b1f`、
+P3-2 `a823430`、P3-3/4 `9cd7dc7`）：`denco_decoder_in(alloc, config)` 仅对
+「恰 1 个 allocator 参数」的类型生成（`A: Allocator + Clone`，不要求 Default），
+旧 `denco_decoder` 保留；`&'a str` / `&'a [u8]` / `&'a [T]` / `&'a mut [T]`
+用 arena 拷贝实现（安全 `Box::leak`），零拷贝输入借用仍留后续。详见
+`2026-12-01-v0.2-sans-io-and-allocator.md` §8.6。
+
 ## 5. 落地顺序（已完成/待做）
 
 P2 的顺序与状态：
