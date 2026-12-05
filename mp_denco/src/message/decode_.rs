@@ -1367,7 +1367,7 @@ fn feed_impl_<P: TrMessageDecoder>(
                             },
                             read,
                         )?,
-                        ElemKind::Struct { .. } | ElemKind::Seq => {
+                        ElemKind::Struct { .. } | ElemKind::Seq | ElemKind::Map => {
                             emit_(parser_, state_, TokenEvent::Null, read)?;
                         }
                     }
@@ -1469,6 +1469,49 @@ fn feed_impl_<P: TrMessageDecoder>(
                                     parser_,
                                     state_,
                                     TokenEvent::SeqBegin {
+                                        count: Some(inner_count),
+                                    },
+                                    read,
+                                )?;
+                            }
+                            Err(error) => {
+                                return Err(token_error_(state_, error, read));
+                            }
+                        }
+                    }
+                    ElemKind::Map => {
+                        // 自由 map 元素：头与 `NeedMapBegin` 相同（普通 MP map），
+                        // 与 `MpStructLayout` 无关；entry 与 MapEnd 由
+                        // `NeedEntryOrEnd` 按 Map 帧计数推进，外层 Seq 帧在
+                        // 读头时已计入本元素。
+                        let mut decoder = match state_.active_header_.take() {
+                            Some(decoder) => decoder,
+                            None => ContainerHeaderDec::new_(ContainerKind::Map),
+                        };
+                        match decoder.feed_(&rx[read..]) {
+                            Ok(HeaderStatus::Progress {
+                                read_: header_read,
+                                needed_: needed,
+                            }) => {
+                                state_.active_header_ = Some(decoder);
+                                read += header_read;
+                                return Ok(progress_(state_, read, needed));
+                            }
+                            Ok(HeaderStatus::Done {
+                                read_: header_read,
+                                count_: inner_count,
+                            }) => {
+                                read += header_read;
+                                consume_element_(state_);
+                                state_.stack_.push(ContainerFrame::Map {
+                                    count_: inner_count,
+                                    entries_: 0usize,
+                                    pending_: false,
+                                });
+                                emit_(
+                                    parser_,
+                                    state_,
+                                    TokenEvent::MapBegin {
                                         count: Some(inner_count),
                                     },
                                     read,

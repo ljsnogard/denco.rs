@@ -238,15 +238,17 @@ pub enum TokenEvent<'k> {
     /// 信息）；本事件**没有 kind**，仅表示「此容器位置是显式 null」。token 层
     /// 在 [`DecodeAction::NeedStructBeginOrNull`] /
     /// [`DecodeAction::NeedSeqBeginOrNull`] /
-    /// [`DecodeAction::NeedMapBeginOrNull`] 下探测到 null 时发出。
+    /// [`DecodeAction::NeedMapBeginOrNull`] 下探测到 null 时发出；序列元素位置
+    /// 则由 [`DecodeAction::NeedElemOrEnd`] 的 `allow_null` + 容器型
+    /// [`ElemKind`]（`Struct` / `Seq` / `Map`）决定。
     Null,
 }
 
 /// 未知长度序列的元素形态。
 ///
 /// [`DecodeAction::NeedElemOrEnd`] 用它表达「元素位置下一个 token 是什么」：
-/// leaf 值、嵌套 struct 头、嵌套 array/union 头。元素形状由 parser 从子机
-/// `start()` 得到（token 层不感知 schema）。
+/// leaf 值、嵌套 struct 头、嵌套 array/union 头、嵌套自由 map 头。元素形状由
+/// parser 从子机 `start()` 得到（token 层不感知 schema）。
 ///
 /// 公共枚举封闭：新增变体视为 breaking（derive 生成物可以穷尽 `match`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -262,6 +264,11 @@ pub enum ElemKind {
     /// 嵌套序列 / enum union：token 层读 array 头，push Seq 帧并发出
     /// [`TokenEvent::SeqBegin`]。
     Seq,
+    /// 嵌套自由 map（如 `Vec<BTreeMap<K, V>>` 的元素）：token 层按
+    /// [`DecodeAction::NeedMapBegin`] 相同的 wire 读 map 头（MP fixmap/map16/
+    /// map32，与 `MpStructLayout` 无关；JSON `{`），push Map 帧并发
+    /// [`TokenEvent::MapBegin`]，entry 读取沿用 [`DecodeAction::NeedEntryOrEnd`]。
+    Map,
 }
 
 /// 复合层 → 字节层：下一步读什么。
@@ -310,15 +317,15 @@ pub enum DecodeAction {
     /// 未知长度序列的元素位置：下一 token 可能是元素、显式 null（当
     /// `allow_null == true` 时），也可能是序列结束。
     ///
-    /// `elem` 描述元素形态（leaf / 嵌套 struct / 嵌套 seq）；结束判定与元素
-    /// 形态无关（MP 由 Seq 帧 `entries >= count` 合成，JSON peek `]`/`,`）。
+    /// `elem` 描述元素形态（leaf / 嵌套 struct / 嵌套 seq / 嵌套 map）；结束判定
+    /// 与元素形态无关（MP 由 Seq 帧 `entries >= count` 合成，JSON peek `]`/`,`）。
     ///
     /// `allow_null` 的 null 事件按 `elem` 分流（用于 `Vec<Option<T>>` /
-    /// `Vec<Option<Inner>>`）：
+    /// `Vec<Option<Inner>>` / `Vec<Option<Map<K, V>>>`）：
     /// - `ElemKind::Value(kind)`：发 `Value { kind, value: ValueRef::Null }`
     ///   （与字段位置 leaf `Option<T>` 一致）；
-    /// - `ElemKind::Struct` / `ElemKind::Seq`：发 [`TokenEvent::Null`]
-    ///   （与字段位置容器型 Option 一致，无 kind）。
+    /// - `ElemKind::Struct` / `ElemKind::Seq` / `ElemKind::Map`：发
+    ///   [`TokenEvent::Null`]（与字段位置容器型 Option 一致，无 kind）。
     NeedElemOrEnd {
         /// 元素形态。
         elem: ElemKind,

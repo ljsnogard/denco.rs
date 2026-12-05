@@ -889,7 +889,7 @@ fn close_seq_<P: TrMessageDecoder>(
     emit_(parser_, state_, TokenEvent::SeqEnd, read)
 }
 
-/// 启动一个序列元素：leaf / 嵌套 struct / 嵌套 seq / 显式 null。
+/// 启动一个序列元素：leaf / 嵌套 struct / 嵌套 seq / 嵌套 map / 显式 null。
 ///
 /// `ElemKind` 的 null 语义与消息层约定一致：leaf Option 元素发
 /// `Value{kind,Null}`，容器 Option 元素发 `TokenEvent::Null`。
@@ -904,7 +904,9 @@ fn start_seq_elem_<P: TrMessageDecoder>(
     if allow_null && rx[*read] == b'n' {
         match elem {
             ElemKind::Value(kind) => start_null_(state_, kind),
-            ElemKind::Struct { .. } | ElemKind::Seq => start_container_null_(state_),
+            ElemKind::Struct { .. } | ElemKind::Seq | ElemKind::Map => {
+                start_container_null_(state_);
+            }
         }
         return Ok(());
     }
@@ -939,6 +941,23 @@ fn start_seq_elem_<P: TrMessageDecoder>(
                 comma_: CommaState::Start,
             });
             emit_(parser_, state_, TokenEvent::SeqBegin { count: None }, *read)?;
+            Ok(())
+        }
+        ElemKind::Map => {
+            // 自由 map 元素：与 `NeedMapBegin` 相同的 `{` 与 Map 帧；entry 与
+            // `MapEnd` 由 `NeedEntryOrEnd` 推进，外层 Seq 逗号状态在
+            // `consume_element_` 中置为 AfterValue。
+            if rx[*read] != b'{' {
+                return Err(syntax_error_(state_, *read));
+            }
+            *read += 1usize;
+            consume_element_(state_);
+            state_.stack_.push(ContainerFrame::Map {
+                entries_: 0usize,
+                comma_: CommaState::Start,
+                pending_: false,
+            });
+            emit_(parser_, state_, TokenEvent::MapBegin { count: None }, *read)?;
             Ok(())
         }
     }

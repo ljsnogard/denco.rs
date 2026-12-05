@@ -6075,3 +6075,219 @@ fn option_map_begin_or_null_decode_() {
         &config,
     );
 }
+
+// == 序列元素位置的自由 map（ElemKind::Map） ==================================
+
+/// `Vec<Option<Map<u64, u64>>>` 的解码结果。
+type OptMapSeq = Vec<Option<Vec<(u64, u64)>>>;
+
+/// 元素位置可以是自由 map（或显式 null）的序列 parser。
+///
+/// `allow_null_` 为 `false` 时元素动作是
+/// `NeedElemOrEnd { elem: ElemKind::Map, allow_null: false }`（`Vec<map>`）；
+/// 为 `true` 时是 `allow_null: true`（`Vec<Option<map>>`，null 解成 `None`）。
+#[derive(Debug)]
+struct MapSeqParser {
+    state_: MapSeqPhase,
+    allow_null_: bool,
+    seq_count_: usize,
+    elements_: OptMapSeq,
+    map_count_: usize,
+    map_key_: Option<u64>,
+    map_entries_: Vec<(u64, u64)>,
+    output_: Option<OptMapSeq>,
+}
+
+/// `MapSeqParser` 的阶段。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MapSeqPhase {
+    Start,
+    Elements,
+    MapEntries,
+    Done,
+}
+
+impl MapSeqParser {
+    fn new_(allow_null: bool) -> Self {
+        MapSeqParser {
+            state_: MapSeqPhase::Start,
+            allow_null_: allow_null,
+            seq_count_: 0usize,
+            elements_: Vec::new(),
+            map_count_: 0usize,
+            map_key_: None,
+            map_entries_: Vec::new(),
+            output_: None,
+        }
+    }
+
+    /// 元素位置动作：`ElemKind::Map` + 构造时给定的 `allow_null`。
+    fn elem_action_(&self) -> DecodeAction {
+        DecodeAction::NeedElemOrEnd {
+            elem: ElemKind::Map,
+            allow_null: self.allow_null_,
+        }
+    }
+}
+
+impl TrMessageDecoder for MapSeqParser {
+    type Output = OptMapSeq;
+
+    const TAG_WIDTH: TagWidth = TagWidth::U16;
+
+    fn start(&self) -> DecodeAction {
+        DecodeAction::NeedSeqBegin
+    }
+
+    fn on_event(&mut self, event: TokenEvent<'_>) -> Result<DecodeAction, TrMessageError> {
+        match (self.state_, event) {
+            (MapSeqPhase::Start, TokenEvent::SeqBegin { count }) => {
+                self.seq_count_ = count.ok_or(TrMessageError::UnexpectedToken)?;
+                self.state_ = MapSeqPhase::Elements;
+                Ok(self.elem_action_())
+            }
+            (MapSeqPhase::Elements, TokenEvent::Null) => {
+                self.elements_.push(None);
+                Ok(self.elem_action_())
+            }
+            (MapSeqPhase::Elements, TokenEvent::MapBegin { count }) => {
+                self.map_count_ = count.ok_or(TrMessageError::UnexpectedToken)?;
+                self.state_ = MapSeqPhase::MapEntries;
+                Ok(DecodeAction::NeedEntryOrEnd {
+                    key: TokenKind::U64,
+                })
+            }
+            (
+                MapSeqPhase::MapEntries,
+                TokenEvent::Value {
+                    kind: TokenKind::U64,
+                    value: ValueRef::U64(value),
+                },
+            ) => match self.map_key_.take() {
+                None => {
+                    self.map_key_ = Some(value);
+                    Ok(DecodeAction::NeedValue {
+                        kind: TokenKind::U64,
+                    })
+                }
+                Some(key) => {
+                    self.map_entries_.push((key, value));
+                    Ok(DecodeAction::NeedEntryOrEnd {
+                        key: TokenKind::U64,
+                    })
+                }
+            },
+            (MapSeqPhase::MapEntries, TokenEvent::MapEnd) => {
+                if self.map_count_ != self.map_entries_.len() {
+                    return Err(TrMessageError::CountMismatch);
+                }
+                self.elements_
+                    .push(Some(core::mem::take(&mut self.map_entries_)));
+                self.state_ = MapSeqPhase::Elements;
+                Ok(self.elem_action_())
+            }
+            (MapSeqPhase::Elements, TokenEvent::SeqEnd) => {
+                if self.seq_count_ != self.elements_.len() {
+                    return Err(TrMessageError::CountMismatch);
+                }
+                self.output_ = Some(core::mem::take(&mut self.elements_));
+                self.state_ = MapSeqPhase::Done;
+                Ok(DecodeAction::Done)
+            }
+            _ => Err(TrMessageError::UnexpectedToken),
+        }
+    }
+
+    #[allow(clippy::result_large_err)]
+    fn finish(mut self) -> Result<Self::Output, Self> {
+        match self.output_.take() {
+            Some(output) => Ok(output),
+            None => Err(self),
+        }
+    }
+}
+
+/// 对一组序列元素期望值做 1 字节 sync 与真实 async 解码断言。
+fn assert_map_seq_case_(
+    wire: &[u8],
+    expected: OptMapSeq,
+    allow_null: bool,
+    config: &MpFormatConfig,
+) {
+    let decoded = decode_sync_generic_(MapSeqParser::new_(allow_null), wire, config)
+        .expect("ElemKind::Map 同步解码不应失败");
+    assert_eq!(decoded, expected);
+    let async_decoded = decode_async_generic_output_(MapSeqParser::new_(allow_null), wire, config)
+        .expect("ElemKind::Map 异步解码不应失败");
+    assert_eq!(async_decoded, expected);
+}
+
+/// 验证序列元素位置自由 map（`ElemKind::Map`）的解码（MP 产品机）。
+/// Verify free-map elements (`ElemKind::Map`) in a sequence (MP machine).
+///
+/// - 目标 / Goal：Seq 元素返回 `NeedElemOrEnd { elem: ElemKind::Map,
+///   allow_null: false }` 时，token 层读普通 MP map 头（与 struct layout
+///   无关）、push Map 帧并发 `MapBegin { count }`；entry 走 `NeedEntryOrEnd`，
+///   计数用尽合成 `MapEnd` 后回到外层 `NeedElemOrEnd`，最后 `SeqEnd` 收尾。
+///   / With `NeedElemOrEnd { elem: ElemKind::Map, allow_null: false }` the token
+///   layer reads a plain MP map header (independent of struct layout), pushes a
+///   Map frame and emits `MapBegin { count }`; entries go through
+///   `NeedEntryOrEnd`, `MapEnd` is synthesized when the count is exhausted, the
+///   outer `NeedElemOrEnd` resumes and `SeqEnd` closes the sequence.
+/// - 手段 / Method：手写 `MapSeqParser` + 1 字节窗口 sync 与真实 async 解码三组
+///   字节：`[{1:2},{}]`（`92 81 01 02 80`）、`[]`（`90`）、以及 map16 头元素
+///   `[{1:2}]`（`91 de 00 01 01 02`，头 3 字节跨 feed 验证
+///   `active_header_` 的 Progress）。
+///   / Hand-written `MapSeqParser` decodes three byte inputs through a one-byte
+///   sync window and real async: `[{1:2},{}]` (`92 81 01 02 80`), `[]` (`90`)
+///   and a map16-header element `[{1:2}]` (`91 de 00 01 01 02`, whose 3-byte
+///   header crosses feeds to exercise `active_header_` Progress).
+/// - 判定 / Criteria：三组分别解出 `[Some([(1,2)]), Some([])]`、`[]`、
+///   `[Some([(1,2)])]`，且 sync 与 async 一致、`finish()` 成功。
+///   / They decode to `[Some([(1,2)]), Some([])]`, `[]` and `[Some([(1,2)])]`
+///   respectively; sync and async agree and `finish()` succeeds.
+#[test]
+fn elem_map_in_seq_decode_() {
+    let config = map_tag_config_();
+    assert_map_seq_case_(
+        &[0x92u8, 0x81u8, 0x01u8, 0x02u8, 0x80u8],
+        vec![Some(vec![(1u64, 2u64)]), Some(Vec::new())],
+        false,
+        &config,
+    );
+    assert_map_seq_case_(&[0x90u8], Vec::new(), false, &config);
+    assert_map_seq_case_(
+        &[0x91u8, 0xdeu8, 0x00u8, 0x01u8, 0x01u8, 0x02u8],
+        vec![Some(vec![(1u64, 2u64)])],
+        false,
+        &config,
+    );
+}
+
+/// 验证 `Vec<Option<map>>` 元素位置的显式 null（`ElemKind::Map` + allow_null）。
+/// Verify the explicit null at a `Vec<Option<map>>` element position.
+///
+/// - 目标 / Goal：`NeedElemOrEnd { elem: ElemKind::Map, allow_null: true }` 下
+///   元素位置是 nil 时，token 层消费 `0xc0`、计入外层 Seq 元素并发出
+///   `TokenEvent::Null`（与 Struct/Seq 容器元素一致），parser 解出 `None`；
+///   后续 map 元素仍正常解出 `Some`。
+///   / Under `NeedElemOrEnd { elem: ElemKind::Map, allow_null: true }`, a nil at
+///   the element position is consumed, counted into the outer sequence and
+///   emitted as `TokenEvent::Null` (matching Struct/Seq container elements), so
+///   the parser yields `None`; a following map element still yields `Some`.
+/// - 手段 / Method：手写 `MapSeqParser(allow_null = true)`，1 字节窗口 sync 与
+///   真实 async 解码 `[null,{1:2}]`（`92 c0 81 01 02`）。
+///   / Hand-written `MapSeqParser(allow_null = true)` decodes
+///   `[null,{1:2}]` (`92 c0 81 01 02`) through a one-byte window and real async.
+/// - 判定 / Criteria：解出 `[None, Some([(1,2)])]`，sync 与 async 一致。
+///   / The output is `[None, Some([(1,2)])]` and sync agrees with async.
+#[test]
+fn elem_map_or_null_in_seq_decode_() {
+    let config = map_tag_config_();
+    assert_map_seq_case_(
+        &[0x92u8, 0xc0u8, 0x81u8, 0x01u8, 0x02u8],
+        vec![None, Some(vec![(1u64, 2u64)])],
+        true,
+        &config,
+    );
+}
