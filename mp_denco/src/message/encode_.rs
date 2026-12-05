@@ -13,9 +13,19 @@
 //! struct 布局由 [`MpFormatConfig`] 选择：`MapTag`/`MapName` 写 map 头并分别写
 //! 固定宽度 tag / MP str 字段名 key，`Array` 写 array 头且不写 key 字节。
 //!
-//! enum 的 variant 标识由 [`MpFormatConfig::variant`]（[`MpVariantRepr`]）选择：
-//! `Tagged` 写固定宽度整数 tag（既有 wire）；`NameArray` 写 MP `str` variant 名；
-//! `IndexMin` 写最小宽度整数索引。后两种表示不使用 `TagWidth`。
+//! enum 由 [`MpFormatConfig::enum_repr`]
+//! （[`MpEnumRepr`](crate::message::MpEnumRepr)）的三维正交配置决定：
+//!
+//! * 包裹 [`MpEnumWrap`]：`Array2` 写 `fixarray(2)`、`Map1` 写 `fixmap(1)`、
+//!   `Bare` 不写头；unit variant 在 `unit = Bare` 时脱出包裹只写标识。
+//! * 标识 [`MpEnumIdentity`]：`Tagged` 写固定宽度整数 tag（既有 wire）；
+//!   `Name` 写 MP `str` variant 名；`IndexMin` 写最小宽度整数索引。
+//! * unit payload [`MpUnitPayload`]：包裹内写 `nil` / `[]` / `{}`，或 `Bare`
+//!   时吞掉随后的 `WriteValue { Unit, Null }` 动作（不写字节）。
+//!
+//! `Auto` **只允许解码**：编码侧遇到 `Auto` 报
+//! [`MpEncodeKind::UnsupportedEnumAuto`](crate::MpEncodeKind::UnsupportedEnumAuto)，
+//! 不静默退化。
 
 use abs_denco::{
     en::{EncodeMachineStatus, TrEncodeError, TrEncodeMachine, TrEncoder},
@@ -25,7 +35,7 @@ use abs_denco::{
 use crate::{MpEncodeError, en::StrEncoder};
 
 use super::{
-    config_::{MpFormatConfig, MpStructLayout, MpVariantRepr},
+    config_::{MpEnumIdentity, MpEnumWrap, MpFormatConfig, MpStructLayout, MpUnitPayload},
     leaf_::LeafEncoder,
 };
 
@@ -298,6 +308,7 @@ impl<'v> ActionWriter<'v> {
 /// [`MpEncodeKind::UnsupportedMapKey`](crate::MpEncodeKind::UnsupportedMapKey)；
 /// 错误偏移由产品机按当前 feed 已写出量补齐。
 fn make_writer_<'v>(
+    state_: &mut MpEncodeState<'_>,
     config_: &MpFormatConfig,
     action: EncodeAction<'v>,
 ) -> Result<Option<(ActionWriter<'v>, EncodeAck)>, MpEncodeError> {
@@ -357,38 +368,66 @@ fn make_writer_<'v>(
             ))
         }
         EncodeAction::WriteVariantTag { tag, width, name } => {
-            // 三种 variant 表示共用同一个动作：MP 按 `config_.variant` 选择把
-            // 「标识」写成固定宽度 tag / MP str 名 / 最小编码整数索引。
-            let writer = match config_.variant {
-                MpVariantRepr::Tagged => {
+            // 「标识」维度由生效表示决定：固定宽度 tag / MP str 名 / 最小编码
+            // 整数索引。`Auto` 已在 `WriteEnumHead` 处报错，不会到达这里。
+            let writer = match config_.enum_repr.identity {
+                MpEnumIdentity::Tagged | MpEnumIdentity::Auto => {
                     let (bytes, len) = tag_bytes_(tag, width);
                     ActionWriter::Bytes(BytesWriter::new_(bytes, len))
                 }
                 // 复用 MapName 字段名的 MP str writer；名字来自动作的
                 // `name: &'static str`（可 coerce 到窗口借用的 `'v`）。
-                MpVariantRepr::NameArray => {
-                    ActionWriter::Head(FieldHead::Name(StrEncoder::new(name)))
-                }
+                MpEnumIdentity::Name => ActionWriter::Head(FieldHead::Name(StrEncoder::new(name))),
                 // 复用叶子整数编码的最小表示（fixint/uint8/16/32/64 选择）。
-                MpVariantRepr::IndexMin => {
+                MpEnumIdentity::IndexMin => {
                     ActionWriter::Leaf(LeafEncoder::new_(ValueRef::U32(tag)))
                 }
             };
             Some((writer, EncodeAck::VariantTag))
         }
-        EncodeAction::WriteEnumHead { .. } => {
-            // 阶段 1 的 MP enum 恒为 array2：`[variant, payload]`，与既有
-            // `Tagged`/`NameArray`/`IndexMin` wire 逐字节一致。`has_payload`
-            // 在本阶段不参与写法（unit payload 仍由随后的
-            // `WriteValue { Unit, Null }` 写 nil）。
-            let (bytes, len) = array_header_(2usize);
-            Some((
-                ActionWriter::Bytes(BytesWriter::new_(bytes, len)),
-                EncodeAck::EnumHead,
-            ))
+        EncodeAction::WriteEnumHead { has_payload } => {
+            // `Auto` 只允许解码：编码侧必须显式选择具体维度，禁止静默退化。
+            let repr = config_.enum_repr;
+            if matches!(repr.wrap, MpEnumWrap::Auto)
+                || matches!(repr.identity, MpEnumIdentity::Auto)
+            {
+                return Err(MpEncodeError::new_(
+                    crate::MpEncodeKind::UnsupportedEnumAuto,
+                    0usize,
+                    0usize,
+                ));
+            }
+            // 包裹维度：unit variant 允许用 `unit = Bare` 脱出包裹（rmp-serde
+            // 的 `"V"` 形状）；其余情况按配置的 wrap 写头。
+            let wrap = if !has_payload && repr.unit == MpUnitPayload::Bare {
+                MpEnumWrap::Bare
+            } else {
+                match repr.wrap {
+                    MpEnumWrap::Map1 => MpEnumWrap::Map1,
+                    MpEnumWrap::Bare => MpEnumWrap::Bare,
+                    MpEnumWrap::Array2 | MpEnumWrap::Auto => MpEnumWrap::Array2,
+                }
+            };
+            // unit variant：随后 derive 会发 `WriteValue { Unit, Null }`，
+            // 该动作按 unit 维度改写（nil / [] / {} / 无字节）。
+            state_.enum_unit_ = if has_payload { None } else { Some(repr.unit) };
+            let writer = match wrap {
+                MpEnumWrap::Array2 => {
+                    let (bytes, len) = array_header_(2usize);
+                    ActionWriter::Bytes(BytesWriter::new_(bytes, len))
+                }
+                MpEnumWrap::Map1 => {
+                    let (bytes, len) = map_header_(1usize);
+                    ActionWriter::Bytes(BytesWriter::new_(bytes, len))
+                }
+                MpEnumWrap::Bare | MpEnumWrap::Auto => ActionWriter::Noop,
+            };
+            Some((writer, EncodeAck::EnumHead))
         }
-        // MP 无 enum 结束标记：只有 ack 推进。
-        EncodeAction::WriteEnumEnd => Some((ActionWriter::Noop, EncodeAck::EnumEnd)),
+        EncodeAction::WriteEnumEnd => {
+            state_.enum_unit_ = None;
+            Some((ActionWriter::Noop, EncodeAck::EnumEnd))
+        }
         EncodeAction::WriteFieldBegin { field, key_width } => {
             let head = make_field_head_(config_.layout, field, key_width);
             Some((ActionWriter::Head(head), EncodeAck::FieldBegin))
@@ -406,10 +445,28 @@ fn make_writer_<'v>(
                 EncodeAck::Field,
             ))
         }
-        EncodeAction::WriteValue { value, .. } => Some((
-            ActionWriter::Leaf(LeafEncoder::new_(value)),
-            EncodeAck::Value,
-        )),
+        EncodeAction::WriteValue { value, .. } => {
+            // enum unit variant 的 payload：按 unit 维度写 nil / [] / {} / 无字节。
+            if let Some(unit) = state_.enum_unit_.take() {
+                let writer = match unit {
+                    MpUnitPayload::Null => ActionWriter::Leaf(LeafEncoder::new_(value)),
+                    MpUnitPayload::EmptyArray => {
+                        let (bytes, len) = array_header_(0usize);
+                        ActionWriter::Bytes(BytesWriter::new_(bytes, len))
+                    }
+                    MpUnitPayload::EmptyMap => {
+                        let (bytes, len) = map_header_(0usize);
+                        ActionWriter::Bytes(BytesWriter::new_(bytes, len))
+                    }
+                    MpUnitPayload::Bare => ActionWriter::Noop,
+                };
+                return Ok(Some((writer, EncodeAck::Value)));
+            }
+            Some((
+                ActionWriter::Leaf(LeafEncoder::new_(value)),
+                EncodeAck::Value,
+            ))
+        }
         EncodeAction::Done => None,
     };
     Ok(mapped)
@@ -430,6 +487,9 @@ fn make_writer_<'v>(
 pub struct MpEncodeState<'v> {
     active_: Option<(ActionWriter<'v>, EncodeAck)>,
     total_: usize,
+    /// 当前 enum variant 的 unit payload 策略（`Some` 表示下一个
+    /// `WriteValue { Unit, .. }` 是该 variant 的 payload）。
+    enum_unit_: Option<MpUnitPayload>,
 }
 
 impl<'v> MpEncodeState<'v> {
@@ -438,6 +498,7 @@ impl<'v> MpEncodeState<'v> {
         MpEncodeState {
             active_: None,
             total_: 0usize,
+            enum_unit_: None,
         }
     }
 }
@@ -460,8 +521,8 @@ pub struct MpMessageEncoder<'a, 'v, G: TrMessageEncoder<'v>> {
 impl<'a, 'v, G: TrMessageEncoder<'v>> MpMessageEncoder<'a, 'v, G> {
     /// 用 generator、编码状态与 MP 格式配置构造产品机。
     ///
-    /// `config.layout` 决定 struct 头与字段 key 的写法，`config.variant`
-    /// （[`MpVariantRepr`]）决定 enum variant 标识的写法。
+    /// `config.layout` 决定 struct 头与字段 key 的写法，`config.enum_repr`
+    /// （[`MpEnumRepr`](crate::message::MpEnumRepr)）决定 enum 的包裹/标识/unit 三维写法。
     pub fn new(
         generator: &'a mut G,
         state: &'a mut MpEncodeState<'v>,
@@ -518,7 +579,7 @@ impl<'v, G: TrMessageEncoder<'v>> TrEncodeMachine for MpMessageEncoder<'_, 'v, G
                     }
                 }
             }
-            let mapped = match make_writer_(config_, generator_.next()) {
+            let mapped = match make_writer_(state_, config_, generator_.next()) {
                 Ok(mapped) => mapped,
                 Err(error) => return Err(error.rebase_(written, state_.total_ + written)),
             };

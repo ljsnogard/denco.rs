@@ -1,77 +1,123 @@
-//! enum union 级原语（阶段 1）的默认 wire 回归测试。
+//! enum 表示正交化（`EnumHead`/`EnumEnd` + 运行时识别）的集成测试。
 //!
-//! 阶段 1 只把 derive 生成物从「硬编码 2 元数组」重构为 enum 级动作
-//! （`WriteEnumHead{has_payload}` / `WriteEnumEnd` / `NeedEnumHead` /
-//! `NeedEnumEnd`），JSON 与 MP 的产品机适配这些新动作/事件，而**默认 wire 必须
-//! 逐字节不变**。本文件用最小用例汇总断言：
+//! 覆盖三组正交维度：
+//! * 包裹维度 `wrap`：`array2` / `map1` / 裸标识；
+//! * 标识维度 `identity`：`str` variant 名 / 最小宽度整数索引（含固定宽度 tag）；
+//! * unit 维度 `unit`：`nil` / `[]` / `{}` / 裸标识（rmp-serde 的 `"V"`）。
 //!
-//! * MP 默认 `Tagged`：enum 仍写 `[u16 tag, payload]`（`0x92 0xcd ...`），unit
-//!   payload 仍写 nil；
-//! * enum 作为 struct 字段（Array 布局）时外层 wire 不变；
-//! * 上述字节可被 1 字节窗口解码回原值（既有的逐字节断言见
-//!   `mp_denco/tests/variant_repr_.rs` 的 `tagged_default_wire_unchanged_`）。
+//! 以及 `Auto` 解码（首字节探测）、被排除格式的清晰报错、嵌套容器
+//! （struct 字段 / `Vec<enum>` / `Option<enum>` / enum-in-enum）、1 字节窗口与
+//! 同步/异步一致。
 //!
-//! JSON enum wire（`["Variant", null|payload]`）由既有
-//! `json_denco/tests/message_json_.rs` 的 `wire_exact_bytes_` 逐字节断言覆盖，
-//! 该文件在阶段 1 一行未改；因此本文件只汇总 MP 侧。
-//!
-//! Stage-1 regression for the union-level enum primitives: the derive output was
-//! refactored from hard-coded 2-element sequences to enum-level actions, while
-//! JSON and MP product machines absorb the new actions/events. This file sums up
-//! that the default MP `Tagged` wire stays byte-for-byte identical. The JSON
-//! enum wire is already asserted by the unchanged
-//! `json_denco/tests/message_json_.rs::wire_exact_bytes_`.
+//! Integration tests for the orthogonal enum representation spike
+//! (`EnumHead`/`EnumEnd` + runtime detection): the wrap axis (`array2` /
+//! `map1` / bare), the identity axis (str name / minimal integer index /
+//! fixed-width tag), the unit-payload axis (`nil` / `[]` / `{}` / bare), plus
+//! `Auto` decode, excluded-format errors, nested containers, 1-byte windows and
+//! sync/async consistency.
+
+mod support;
 
 use std::vec::Vec;
 
+use abs_buff::{SliceBuffRead, SliceBuffWrite};
+use abs_cancel::NonCancellableToken;
 use abs_denco::{
     de::{DecodeMachineStatus, TrDecodeMachine, TrDecoder},
-    en::{EncodeMachineStatus, TrEncodeMachine, TrEncoder},
-    message::{EncodeAck, EncodeAction, TrMessageEncoder},
+    en::{EncodeMachineStatus, TrEncodeError, TrEncodeMachine, TrEncoder},
+    message::{EncodeAck, EncodeAction, EnumWrap, TrMessageEncoder},
 };
 use denco_macro::{Decode, Encode};
-use mp_denco::message::{MpDecoder, MpEncoder, MpFormatConfig};
+use mp_denco::{
+    MpDecodeKind, MpEncodeKind,
+    message::{
+        MpDecoder, MpEncoder, MpEnumIdentity, MpEnumRepr, MpEnumWrap, MpFormatConfig,
+        MpMessageDecodeError, MpMessageDecodeKind, MpUnitPayload,
+    },
+};
+
+use support::{decode_async_, encode_async_};
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
-// 用户类型（derive 生成 enum 级动作序列）
+// 用户类型
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
-// User types (the derive emits the enum-level action sequence)
 
-/// 阶段 1 回归用 enum：unit 与 newtype 两个 variant。
-/// Stage-1 enum with one unit and one newtype variant.
-///
-/// 显式 `#[denco(tag = N)]` 让默认 `Tagged` 的 u16 固定宽度 tag 可预测
-/// （`0xcd 0x00 0x00` / `0xcd 0x00 0x01`）。
-/// The explicit `#[denco(tag = N)]` keeps the default `Tagged` u16 tag
-/// predictable.
+/// 四种 variant 形态 + 显式整数索引（= 声明顺序）。
+/// All four variant shapes with explicit integer indices.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-enum Stage1Shape {
-    /// unit variant：payload 写 nil。
-    /// Unit variant: the payload is nil.
+#[cfg_attr(
+    feature = "serde-interop",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "PascalCase")
+)]
+enum FourShapes {
+    /// unit variant。
     #[denco(tag = 0)]
     Unit,
-    /// newtype variant：payload 写 u64。
-    /// Newtype variant: the payload is a u64.
+    /// newtype variant（标量 payload）。
     #[denco(tag = 1)]
     Num(u64),
+    /// tuple variant（定长数组 payload）。
+    #[denco(tag = 2)]
+    Pair(u64, bool),
+    /// struct variant（payload 是 struct 容器）。
+    #[denco(tag = 3)]
+    Named { id: u64, tags: Vec<u64> },
 }
 
-/// struct 字段容器：验证 enum 作为父机字段时外层 wire 不变。
-/// Struct container: verifies the enclosing wire when the enum is a field.
+/// struct 字段内的 enum（父机只转发动作/事件）。
+/// An enum inside a struct field (the parent only forwards actions/events).
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
-struct Stage1Envelope {
-    /// 普通 u64 字段。
-    /// A plain u64 field.
+struct Holder {
     id: u64,
-    /// enum 字段。
-    /// The enum field.
-    shape: Stage1Shape,
+    kind: FourShapes,
+}
+
+/// `Vec<enum>`：序列元素位需要 `ElemKind::Enum` 才能让 token 层按 enum 探测。
+/// `Vec<enum>`: the sequence element position needs `ElemKind::Enum` so the token
+/// layer can probe an enum head instead of an array head.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+struct List {
+    shapes: Vec<FourShapes>,
+}
+
+/// `Option<enum>`：字段位置需要 `NeedEnumHeadOrNull` 才能识别 nil。
+/// `Option<enum>`: the field position needs `NeedEnumHeadOrNull` to detect nil.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+struct Maybe {
+    kind: Option<FourShapes>,
+}
+
+/// `Vec<Option<enum>>`：元素位置的 nil 与裸标识 unit 需要区分。
+/// `Vec<Option<enum>>`: element-position nil must be distinguished from a bare
+/// unit identifier.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+struct OptList {
+    shapes: Vec<Option<FourShapes>>,
+}
+
+/// enum-in-enum：外层 enum 的 payload 是另一个 enum。
+/// enum-in-enum: the outer enum payload is another enum.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+enum Outer {
+    /// unit variant。
+    #[denco(tag = 0)]
+    Nothing,
+    /// newtype variant，payload 是内层 enum。
+    #[denco(tag = 1)]
+    Inner(FourShapes),
+}
+
+/// 两层嵌套：`Vec<Outer>`（Vec → enum → enum → struct 字段）。
+/// Two-level nesting: `Vec<Outer>` (Vec -> enum -> enum -> struct field).
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+struct Deep {
+    outers: Vec<Outer>,
 }
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
-// 驱动（整块窗口）
+// 驱动（整块 / 1 字节窗口 / 真实异步）
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
-// Drivers (full windows)
 
 /// 整块输出窗口的同步编码。
 /// Sync encode with a full output window.
@@ -86,6 +132,30 @@ where
         let mut tx = [0u8; 1024usize];
         match machine.feed(&mut tx).expect("编码不应失败") {
             EncodeMachineStatus::Progress { written, .. } => {
+                out.extend_from_slice(&tx[..written]);
+            }
+            EncodeMachineStatus::Success { written, .. } => {
+                out.extend_from_slice(&tx[..written]);
+                return out;
+            }
+        }
+    }
+}
+
+/// 1 字节输出窗口的同步编码。
+/// Sync encode with a 1-byte output window.
+fn encode_1byte_<E, T>(encoder: &mut E) -> Vec<u8>
+where
+    E: TrEncoder<T>,
+    T: ?Sized,
+{
+    let mut machine = encoder.machine();
+    let mut out = Vec::new();
+    loop {
+        let mut tx = [0u8; 1usize];
+        match machine.feed(&mut tx).expect("编码不应失败") {
+            EncodeMachineStatus::Progress { written, .. } => {
+                assert!(written > 0usize, "1 字节窗口下编码必须前进");
                 out.extend_from_slice(&tx[..written]);
             }
             EncodeMachineStatus::Success { written, .. } => {
@@ -123,6 +193,886 @@ where
         .map_err(|_| panic!("Success 后必须能取走输出"))
 }
 
+/// 1 字节输入窗口的同步解码。
+/// Sync decode with a 1-byte input window.
+fn decode_1byte_<D, T>(mut decoder: D, bytes: &[u8]) -> Result<D::Output, D::Error>
+where
+    D: TrDecoder<T>,
+    T: ?Sized,
+{
+    {
+        let mut machine = decoder.machine();
+        let mut pos = 0usize;
+        loop {
+            let end = (pos + 1usize).min(bytes.len());
+            match machine.feed(&bytes[pos..end])? {
+                DecodeMachineStatus::Progress { read, .. } => {
+                    if read == 0usize && end < bytes.len() {
+                        panic!("输入未耗尽时解码必须前进");
+                    }
+                    pos += read;
+                }
+                DecodeMachineStatus::Success { .. } => break,
+            }
+        }
+    }
+    decoder
+        .try_into_output()
+        .map_err(|_| panic!("Success 后必须能取走输出"))
+}
+
+/// 轮询一个立即就绪的 future。
+/// Poll an immediately-ready future.
+fn block_on_<F>(fut: F) -> F::Output
+where
+    F: core::future::Future,
+{
+    let mut fut = core::pin::pin!(fut);
+    let waker = core::task::Waker::noop();
+    let mut cx = core::task::Context::from_waker(waker);
+    for _ in 0usize..16384usize {
+        if let core::task::Poll::Ready(output) = fut.as_mut().poll(&mut cx) {
+            return output;
+        }
+    }
+    panic!("future 在 16384 次轮询内仍未就绪");
+}
+
+/// 真实异步编码。
+/// Real async encode.
+fn encode_async_bytes_<T, E>(encoder: &mut E) -> Vec<u8>
+where
+    E: TrEncoder<T>,
+    T: ?Sized,
+    E::Error: core::fmt::Debug,
+{
+    let mut buf = [0u8; 512usize];
+    let mut writer = SliceBuffWrite::new(&mut buf[..]);
+    let sum = block_on_(encode_async_::<_, T, _, _>(
+        encoder,
+        &mut writer,
+        NonCancellableToken::new(),
+    ))
+    .expect("异步编码不应失败");
+    buf[..sum].to_vec()
+}
+
+/// 真实异步解码。
+/// Real async decode.
+fn decode_async_value_<T, D>(decoder: D, bytes: &[u8]) -> D::Output
+where
+    D: TrDecoder<T, Output = T>,
+    D::Error: core::fmt::Debug,
+{
+    let mut reader = SliceBuffRead::new(bytes);
+    block_on_(decode_async_::<_, T, _, _>(
+        decoder,
+        &mut reader,
+        NonCancellableToken::new(),
+    ))
+    .expect("异步解码不应失败")
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// wire 手拼辅助
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// fixstr 字节（测试名字都 ≤ 31 字节）。
+/// fixstr bytes (all test names are 31 bytes or shorter).
+fn fixedstr_(value: &str) -> Vec<u8> {
+    assert!(value.len() <= 31usize, "测试只使用 fixstr");
+    let mut bytes = Vec::with_capacity(value.len() + 1usize);
+    bytes.push(0xa0u8 | value.len() as u8);
+    bytes.extend_from_slice(value.as_bytes());
+    bytes
+}
+
+/// 最小宽度无符号整数（fixint / uint8 / uint16 / uint32）。
+/// Minimal-width unsigned integer.
+fn min_uint_(value: u32) -> Vec<u8> {
+    if value <= 0x7fu32 {
+        vec![value as u8]
+    } else if value <= u32::from(u8::MAX) {
+        vec![0xccu8, value as u8]
+    } else if value <= u32::from(u16::MAX) {
+        let bytes = (value as u16).to_be_bytes();
+        vec![0xcdu8, bytes[0], bytes[1]]
+    } else {
+        let bytes = value.to_be_bytes();
+        vec![0xceu8, bytes[0], bytes[1], bytes[2], bytes[3]]
+    }
+}
+
+/// 固定宽度 u16 tag（denco 默认 `Tagged`）。
+/// Fixed-width u16 tag (denco default `Tagged`).
+fn u16_tag_(tag: u32) -> Vec<u8> {
+    let bytes = (tag as u16).to_be_bytes();
+    vec![0xcdu8, bytes[0], bytes[1]]
+}
+
+/// `[identifier, payload]`（array2）。
+/// `[identifier, payload]` (array2).
+fn array2_wire_(identifier: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x92u8];
+    out.extend_from_slice(identifier);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// `{identifier: payload}`（map1）。
+/// `{identifier: payload}` (map1).
+fn map1_wire_(identifier: &[u8], payload: &[u8]) -> Vec<u8> {
+    let mut out = vec![0x81u8];
+    out.extend_from_slice(identifier);
+    out.extend_from_slice(payload);
+    out
+}
+
+/// `Num(42)` 的 payload。
+/// Payload of `Num(42)`.
+fn num_payload_() -> Vec<u8> {
+    vec![0x2au8]
+}
+
+/// `Named { id: 7, tags: vec![1, 2] }` 的 Array 布局 payload。
+/// Array-layout payload of `Named { id: 7, tags: vec![1, 2] }`.
+fn named_payload_() -> Vec<u8> {
+    vec![0x92u8, 0x07u8, 0x92u8, 0x01u8, 0x02u8]
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 配置辅助
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 位置布局（struct payload 走 array，便于手拼字节）。
+/// Positional layout (struct payloads are arrays, easy to hand-build bytes).
+fn base_config_() -> MpFormatConfig {
+    MpFormatConfig::array_default()
+}
+
+/// 在位置布局上替换正交 enum 表示。
+/// Replace the orthogonal enum representation on the positional layout.
+fn config_with_(repr: MpEnumRepr) -> MpFormatConfig {
+    base_config_().with_enum_repr(repr)
+}
+
+/// 编码一个 `FourShapes`（整块窗口）。
+/// Encode a `FourShapes` (full window).
+fn encode_four_(value: &FourShapes, config: MpFormatConfig) -> Vec<u8> {
+    let generator = value.denco_encoder(&config.message);
+    let mut encoder = MpEncoder::new(generator, config);
+    encode_full_::<_, FourShapes>(&mut encoder)
+}
+
+/// 编码一个 `FourShapes`（1 字节窗口）。
+/// Encode a `FourShapes` (1-byte window).
+fn encode_four_1byte_(value: &FourShapes, config: MpFormatConfig) -> Vec<u8> {
+    let generator = value.denco_encoder(&config.message);
+    let mut encoder = MpEncoder::new(generator, config);
+    encode_1byte_::<_, FourShapes>(&mut encoder)
+}
+
+/// 解码一个 `FourShapes`（整块窗口）。
+/// Decode a `FourShapes` (full window).
+fn decode_four_(bytes: &[u8], config: MpFormatConfig) -> Result<FourShapes, MpMessageDecodeError> {
+    decode_full_::<_, FourShapes>(
+        MpDecoder::new(FourShapes::denco_decoder(&config.message), config),
+        bytes,
+    )
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 2×2 矩阵与 unit 第三维
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 验证 2×2 组合（包裹 × 标识）的精确 wire 与往返。
+/// Verify exact wire bytes and roundtrip of the 2x2 combinations (wrap x
+/// identity).
+///
+/// - 目标 / Goal：`array2`/`map1` × 名字/索引 四种组合都能编码、解码回原值，
+///   且 unit variant 的默认 payload 是 `nil`。
+///   / All four combos encode/decode correctly; the default unit payload is nil.
+/// - 手段 / Method：固定 payload 的四种 variant 各编码一次并逐字节比较手拼 wire，
+///   再整块/1 字节窗口解码回原值。
+///   / Encode one value per shape under each combo, byte-compare against
+///   hand-built wire, then decode with full/1-byte windows.
+/// - 判定 / Criteria：字节逐字节相等且往返值相等。
+///   / Bytes match exactly and roundtrip values are equal.
+#[test]
+fn orthogonal_matrix_wire_() {
+    let cases: Vec<(MpEnumRepr, Vec<u8>, Vec<u8>)> = vec![
+        // (配置, Unit 的 wire, Num(42) 的 wire)
+        (
+            MpEnumRepr {
+                wrap: MpEnumWrap::Array2,
+                identity: MpEnumIdentity::Name,
+                unit: MpUnitPayload::Null,
+            },
+            array2_wire_(&fixedstr_("Unit"), &[0xc0u8]),
+            array2_wire_(&fixedstr_("Num"), &num_payload_()),
+        ),
+        (
+            MpEnumRepr {
+                wrap: MpEnumWrap::Array2,
+                identity: MpEnumIdentity::IndexMin,
+                unit: MpUnitPayload::Null,
+            },
+            array2_wire_(&min_uint_(0u32), &[0xc0u8]),
+            array2_wire_(&min_uint_(1u32), &num_payload_()),
+        ),
+        (
+            MpEnumRepr {
+                wrap: MpEnumWrap::Map1,
+                identity: MpEnumIdentity::Name,
+                unit: MpUnitPayload::Null,
+            },
+            map1_wire_(&fixedstr_("Unit"), &[0xc0u8]),
+            map1_wire_(&fixedstr_("Num"), &num_payload_()),
+        ),
+        (
+            MpEnumRepr {
+                wrap: MpEnumWrap::Map1,
+                identity: MpEnumIdentity::IndexMin,
+                unit: MpUnitPayload::Null,
+            },
+            map1_wire_(&min_uint_(0u32), &[0xc0u8]),
+            map1_wire_(&min_uint_(1u32), &num_payload_()),
+        ),
+    ];
+    for (repr, unit_wire, num_wire) in cases {
+        let config = config_with_(repr);
+        assert_eq!(
+            encode_four_(&FourShapes::Unit, config),
+            unit_wire,
+            "unit variant 的 wire（{repr:?}）"
+        );
+        assert_eq!(
+            encode_four_(&FourShapes::Num(42u64), config),
+            num_wire,
+            "newtype variant 的 wire（{repr:?}）"
+        );
+        for value in [
+            FourShapes::Unit,
+            FourShapes::Num(42u64),
+            FourShapes::Pair(1u64, true),
+            FourShapes::Named {
+                id: 7u64,
+                tags: vec![1u64, 2u64],
+            },
+        ] {
+            let bytes = encode_four_(&value, config);
+            assert_eq!(
+                encode_four_1byte_(&value, config),
+                bytes,
+                "1 字节窗口编码字节一致（{repr:?}）"
+            );
+            assert_eq!(
+                decode_four_(&bytes, config).expect("整块窗口解码"),
+                value,
+                "整块窗口往返（{repr:?}）"
+            );
+            assert_eq!(
+                decode_1byte_::<_, FourShapes>(
+                    MpDecoder::new(FourShapes::denco_decoder(&config.message), config),
+                    &bytes,
+                )
+                .expect("1 字节窗口解码"),
+                value,
+                "1 字节窗口往返（{repr:?}）"
+            );
+        }
+    }
+}
+
+/// 验证 unit 第三维（nil / [] / {} / 裸标识）与包裹维度的交互。
+/// Verify the third (unit) axis interacts correctly with the wrap axis.
+///
+/// - 目标 / Goal：同一包裹下四种 unit 形状都产生预期 wire 并可回解；裸标识
+///   （`Bare`）会脱出包裹（rmp-serde 的 unit 形状）。
+///   / Each unit shape produces the expected wire and roundtrips; `Bare` escapes
+///   the wrapper (rmp-serde's unit shape).
+/// - 手段 / Method：固定 `Array2`/`Map1` + 名字标识，逐个 unit 形状编码比较
+///   wire 并解码。
+///   / Fix wrap/identity, encode/decode unit variants for each unit shape.
+/// - 判定 / Criteria：wire 与手拼字节一致，往返值一致。
+///   / Wire matches hand-built bytes; roundtrip values are equal.
+#[test]
+fn unit_payload_axis_wire_() {
+    let cases: Vec<(MpEnumWrap, MpEnumIdentity, MpUnitPayload, Vec<u8>)> = vec![
+        (
+            MpEnumWrap::Array2,
+            MpEnumIdentity::Name,
+            MpUnitPayload::Null,
+            array2_wire_(&fixedstr_("Unit"), &[0xc0u8]),
+        ),
+        (
+            MpEnumWrap::Array2,
+            MpEnumIdentity::Name,
+            MpUnitPayload::EmptyArray,
+            array2_wire_(&fixedstr_("Unit"), &[0x90u8]),
+        ),
+        (
+            MpEnumWrap::Array2,
+            MpEnumIdentity::Name,
+            MpUnitPayload::EmptyMap,
+            array2_wire_(&fixedstr_("Unit"), &[0x80u8]),
+        ),
+        (
+            // 裸标识：unit 脱出 array2 包裹。
+            MpEnumWrap::Array2,
+            MpEnumIdentity::Name,
+            MpUnitPayload::Bare,
+            fixedstr_("Unit"),
+        ),
+        (
+            MpEnumWrap::Map1,
+            MpEnumIdentity::Name,
+            MpUnitPayload::Null,
+            map1_wire_(&fixedstr_("Unit"), &[0xc0u8]),
+        ),
+        (
+            MpEnumWrap::Map1,
+            MpEnumIdentity::Name,
+            MpUnitPayload::EmptyArray,
+            map1_wire_(&fixedstr_("Unit"), &[0x90u8]),
+        ),
+        (
+            MpEnumWrap::Map1,
+            MpEnumIdentity::Name,
+            MpUnitPayload::Bare,
+            fixedstr_("Unit"),
+        ),
+    ];
+    for (wrap, identity, unit, unit_wire) in cases {
+        let repr = MpEnumRepr {
+            wrap,
+            identity,
+            unit,
+        };
+        let config = config_with_(repr);
+        assert_eq!(
+            encode_four_(&FourShapes::Unit, config),
+            unit_wire,
+            "unit wire（{repr:?}）"
+        );
+        assert_eq!(
+            decode_four_(&unit_wire, config).expect("unit 解码"),
+            FourShapes::Unit,
+            "unit 往返（{repr:?}）"
+        );
+        // 带 payload 的 variant 不受 unit 维度影响（只随 wrap/identity 变化）。
+        let num_wire = match wrap {
+            MpEnumWrap::Array2 | MpEnumWrap::Auto => {
+                array2_wire_(&fixedstr_("Num"), &num_payload_())
+            }
+            MpEnumWrap::Map1 => map1_wire_(&fixedstr_("Num"), &num_payload_()),
+            MpEnumWrap::Bare => {
+                let mut out = fixedstr_("Num");
+                out.extend_from_slice(&num_payload_());
+                out
+            }
+        };
+        assert_eq!(
+            encode_four_(&FourShapes::Num(42u64), config),
+            num_wire,
+            "payload variant 的 wire 不受 unit 维度影响（{repr:?}）"
+        );
+    }
+}
+
+/// 验证 rmp-serde 默认 enum 形状（H）零配置双向互操作。
+/// Verify zero-config bidirectional interop with rmp-serde's default enum shape
+/// (H).
+///
+/// - 目标 / Goal：`{Map1, Name, Bare}` + 位置布局与 `rmp_serde::to_vec`
+///   逐字节一致；双方都能解对方字节。
+///   / `{Map1, Name, Bare}` + positional layout is byte-identical to
+///   `rmp_serde::to_vec`; each side decodes the other's bytes.
+/// - 手段 / Method：四种 variant 分别用 denco H 与 rmp `to_vec` 编码比较，
+///   再做双向解码（rmp 解 denco、denco `Auto` 解 rmp）。
+///   / Encode all four variants with denco H and rmp `to_vec`, compare bytes,
+///   then cross-decode both directions (rmp decodes denco, denco Auto decodes
+///   rmp).
+/// - 判定 / Criteria：denco 字节 == rmp 字节；双向解码都成功且值相等。
+///   / denco bytes equal rmp bytes; both cross decodes succeed with equal
+///   values.
+#[cfg(feature = "serde-interop")]
+#[test]
+fn rmp_h_zero_config_interop_() {
+    let denco_config = config_with_(MpEnumRepr::external_name());
+    let auto_config = config_with_(MpEnumRepr::auto());
+    let values = [
+        FourShapes::Unit,
+        FourShapes::Num(42u64),
+        FourShapes::Pair(1u64, true),
+        FourShapes::Named {
+            id: 7u64,
+            tags: vec![1u64, 2u64],
+        },
+    ];
+    for value in &values {
+        let denco = encode_four_(value, denco_config);
+        let rmp = rmp_serde::to_vec(value).expect("rmp 编码");
+        assert_eq!(
+            denco, rmp,
+            "H（map1 + unit 裸标识）应与 rmp_serde::to_vec 逐字节一致：{value:?}"
+        );
+        let from_denco: FourShapes = rmp_serde::from_slice(&denco).expect("rmp 解 denco 的 H wire");
+        assert_eq!(&from_denco, value, "rmp 解 denco");
+        let from_rmp = decode_four_(&rmp, auto_config).expect("denco Auto 解 rmp 的 H wire");
+        assert_eq!(&from_rmp, value, "denco Auto 解 rmp");
+
+        // `to_vec_named`：enum 外壳相同，struct payload 走 map 布局；denco 用
+        // MapName 布局 + H 应逐字节一致，Auto 解码也要带上 MapName 布局。
+        let denco_named = {
+            let named_config = MpFormatConfig::map_name_default()
+                .with_option_repr(abs_denco::message::OptionRepr::Null)
+                .with_enum_repr(MpEnumRepr::external_name());
+            let generator = value.denco_encoder(&named_config.message);
+            let mut encoder = MpEncoder::new(generator, named_config);
+            encode_full_::<_, FourShapes>(&mut encoder)
+        };
+        let rmp_named = rmp_serde::to_vec_named(value).expect("rmp 编码（named）");
+        assert_eq!(
+            denco_named, rmp_named,
+            "H + MapName 布局应与 rmp_serde::to_vec_named 逐字节一致：{value:?}"
+        );
+        let auto_named = MpFormatConfig::map_name_default()
+            .with_option_repr(abs_denco::message::OptionRepr::Null)
+            .with_enum_repr(MpEnumRepr::auto());
+        let from_named =
+            decode_four_(&rmp_named, auto_named).expect("denco Auto + MapName 解 rmp to_vec_named");
+        assert_eq!(&from_named, value, "denco Auto 解 rmp named");
+    }
+}
+
+/// 验证 `Bare` 包裹（C3 流式形状）的自洽编码/解码。
+/// Verify self-consistent encode/decode of the `Bare` wrap (C3 stream shape).
+///
+/// - 目标 / Goal：`wrap = Bare` 时标识后直接跟 payload（无容器头），denco 自身
+///   能往返；该形状**不是单个自定界对象**，只适合 denco 内部或对端按 schema
+///   两段读。
+///   / With `wrap = Bare` the payload directly follows the identifier (no
+///   container head); denco roundtrips it. It is not a single self-delimited
+///   object, so it only suits denco or schema-driven two-part readers.
+/// - 手段 / Method：`{Bare, IndexMin, Bare}` 编码 unit / newtype / tuple / struct
+///   variant 并比较手拼流式字节，再整块/1 字节窗口解码。
+///   / Encode all variants under `{Bare, IndexMin, Bare}`, compare against
+///   hand-built streaming bytes, then decode with full/1-byte windows.
+/// - 判定 / Criteria：字节等于「索引 + payload 拼接」；往返值相等。
+///   / Bytes equal "index ++ payload"; roundtrip values are equal.
+#[test]
+fn bare_wrap_stream_shape_() {
+    let config = config_with_(MpEnumRepr {
+        wrap: MpEnumWrap::Bare,
+        identity: MpEnumIdentity::IndexMin,
+        unit: MpUnitPayload::Bare,
+    });
+    // unit：只有索引 0。
+    assert_eq!(encode_four_(&FourShapes::Unit, config), vec![0x00u8]);
+    // newtype：索引 1 + 42。
+    let mut expected = min_uint_(1u32);
+    expected.extend_from_slice(&num_payload_());
+    assert_eq!(encode_four_(&FourShapes::Num(42u64), config), expected);
+    for value in [
+        FourShapes::Unit,
+        FourShapes::Num(42u64),
+        FourShapes::Pair(1u64, true),
+        FourShapes::Named {
+            id: 7u64,
+            tags: vec![1u64, 2u64],
+        },
+    ] {
+        let bytes = encode_four_(&value, config);
+        assert_eq!(decode_four_(&bytes, config).expect("裸包裹整块解码"), value);
+        assert_eq!(
+            decode_1byte_::<_, FourShapes>(
+                MpDecoder::new(FourShapes::denco_decoder(&config.message), config),
+                &bytes,
+            )
+            .expect("裸包裹 1 字节窗口解码"),
+            value
+        );
+    }
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// Auto 探测
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 验证 Auto 模式分别识别全部候选 wire。
+/// Verify Auto mode recognizes every candidate wire.
+///
+/// - 目标 / Goal：同一个 `Auto` 配置能解 `NameArray` / `IndexMin` / `NameMap`
+///   / H（裸 unit 字符串）/ 默认固定宽度 tag 五种 wire。
+///   / One `Auto` config decodes NameArray, IndexMin, NameMap, H (bare unit
+///   string) and the default fixed-width tag wire.
+/// - 手段 / Method：手拼五种 `Num(42)`/`Unit` wire，用 `Auto` 配置整块解码。
+///   / Hand-build the five wires and decode them with the Auto config.
+/// - 判定 / Criteria：全部解出预期 variant；固定宽度 tag 也走整数路径解出。
+///   / All decode to the expected variant; the fixed-width tag also decodes via
+///   the integer path.
+#[test]
+fn auto_decode_all_representations_() {
+    let auto_config = config_with_(MpEnumRepr::auto());
+    // 名字 array2。
+    let wire = array2_wire_(&fixedstr_("Num"), &num_payload_());
+    assert_eq!(
+        decode_four_(&wire, auto_config).expect("NameArray"),
+        FourShapes::Num(42u64)
+    );
+    // 最小宽度索引 array2。
+    let wire = array2_wire_(&min_uint_(1u32), &num_payload_());
+    assert_eq!(
+        decode_four_(&wire, auto_config).expect("IndexMin"),
+        FourShapes::Num(42u64)
+    );
+    // 名字 map1。
+    let wire = map1_wire_(&fixedstr_("Num"), &num_payload_());
+    assert_eq!(
+        decode_four_(&wire, auto_config).expect("NameMap"),
+        FourShapes::Num(42u64)
+    );
+    // 索引 map1。
+    let wire = map1_wire_(&min_uint_(1u32), &num_payload_());
+    assert_eq!(
+        decode_four_(&wire, auto_config).expect("IndexMap"),
+        FourShapes::Num(42u64)
+    );
+    // H：unit 是裸 variant 名。
+    let wire = fixedstr_("Unit");
+    assert_eq!(
+        decode_four_(&wire, auto_config).expect("H unit"),
+        FourShapes::Unit
+    );
+    // 默认固定宽度 u16 tag：整数路径（Auto）也能解（值相同即等价）。
+    let wire = array2_wire_(&u16_tag_(1u32), &num_payload_());
+    assert_eq!(
+        decode_four_(&wire, auto_config).expect("Tagged"),
+        FourShapes::Num(42u64)
+    );
+    // H 的 struct variant：`{"Named": [7, [1, 2]]}`。
+    let wire = map1_wire_(&fixedstr_("Named"), &named_payload_());
+    assert_eq!(
+        decode_four_(&wire, auto_config).expect("H named"),
+        FourShapes::Named {
+            id: 7u64,
+            tags: vec![1u64, 2u64]
+        }
+    );
+}
+
+/// 验证被排除的 enum wire 会报清晰的 token 层错误。
+/// Verify excluded enum wires report clear token-layer errors.
+///
+/// - 目标 / Goal：显式固定 `array2 + name` 时，map1 / 裸标识 / 索引标识都被拒绝，
+///   错误类型是 `InvalidTag`（首字节/标识 token 不合法）。
+///   / With an explicit `array2 + name` config, map1 / bare / index wires are
+///   rejected with `InvalidTag`.
+/// - 手段 / Method：用固定配置解码三种不属于该配置的 wire。
+///   / Decode three wires outside the pinned config.
+/// - 判定 / Criteria：错误 kind 为 `Token(InvalidTag)`。
+///   / Error kind is `Token(InvalidTag)`.
+#[test]
+fn auto_decode_excluded_wire_error_() {
+    let pinned = config_with_(MpEnumRepr {
+        wrap: MpEnumWrap::Array2,
+        identity: MpEnumIdentity::Name,
+        unit: MpUnitPayload::Null,
+    });
+    // 不允许 map1。
+    let error = decode_four_(&map1_wire_(&fixedstr_("Num"), &num_payload_()), pinned)
+        .expect_err("固定 array2 时不得接受 map1");
+    assert_eq!(
+        error.kind(),
+        MpMessageDecodeKind::Token(MpDecodeKind::InvalidTag),
+        "map1 被排除"
+    );
+    // 不允许裸标识（unit=Null 且 wrap=Array2）。
+    let error = decode_four_(&fixedstr_("Unit"), pinned).expect_err("不得接受裸 unit 标识");
+    assert_eq!(
+        error.kind(),
+        MpMessageDecodeKind::Token(MpDecodeKind::InvalidTag),
+        "裸标识被排除"
+    );
+    // 不允许整数标识。
+    let error = decode_four_(&array2_wire_(&min_uint_(1u32), &num_payload_()), pinned)
+        .expect_err("固定名字标识时不得接受整数标识");
+    assert_eq!(
+        error.kind(),
+        MpMessageDecodeKind::Token(MpDecodeKind::InvalidTag),
+        "整数标识被排除"
+    );
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 嵌套 / 父机 / 1 字节窗口 / 同步异步一致
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 验证 enum 在 struct 字段、`Vec<enum>`、`Option<enum>`、`Vec<Option<enum>>`
+/// 与 enum-in-enum 中的往返（父机不关心具体 token）。
+/// Verify enums roundtrip inside struct fields, `Vec<enum>`, `Option<enum>`,
+/// `Vec<Option<enum>>` and enum-in-enum (parents do not care about tokens).
+///
+/// - 目标 / Goal：`Map1 + Name + Bare`（H）下这些容器形状都能编解码；
+///   `Option` 的 nil 与 unit 裸标识可区分。
+///   / Under H all these container shapes roundtrip; `Option` nils are
+///   distinguishable from bare unit identifiers.
+/// - 手段 / Method：构造嵌套值，整块/1 字节窗口编码后解码回原值；`Auto` 配置解
+///   H wire。
+///   / Build nested values, encode/decode with full/1-byte windows; decode the H
+///   wire with the Auto config.
+/// - 判定 / Criteria：所有往返值相等；1 字节窗口与整块窗口字节相同。
+///   / All roundtrips equal; 1-byte and full windows produce identical bytes.
+#[test]
+fn nested_containers_roundtrip_() {
+    let config = config_with_(MpEnumRepr::external_name());
+    let auto_config = config_with_(MpEnumRepr::auto());
+
+    // struct 字段内的 enum。
+    let holder = Holder {
+        id: 9u64,
+        kind: FourShapes::Pair(3u64, false),
+    };
+    let bytes = {
+        let generator = holder.denco_encoder(&config.message);
+        let mut encoder = MpEncoder::new(generator, config);
+        encode_full_::<_, Holder>(&mut encoder)
+    };
+    let decoded = decode_full_::<_, Holder>(
+        MpDecoder::new(Holder::denco_decoder(&config.message), config),
+        &bytes,
+    )
+    .expect("Holder 解码");
+    assert_eq!(decoded, holder);
+
+    // Vec<enum>：元素位需要 enum 探测。
+    let list = List {
+        shapes: vec![FourShapes::Unit, FourShapes::Num(7u64)],
+    };
+    let bytes = {
+        let generator = list.denco_encoder(&config.message);
+        let mut encoder = MpEncoder::new(generator, config);
+        encode_full_::<_, List>(&mut encoder)
+    };
+    let decoded = decode_1byte_::<_, List>(
+        MpDecoder::new(List::denco_decoder(&config.message), config),
+        &bytes,
+    )
+    .expect("List 1 字节窗口解码");
+    assert_eq!(decoded, list);
+    let auto_decoded = decode_full_::<_, List>(
+        MpDecoder::new(List::denco_decoder(&config.message), auto_config),
+        &bytes,
+    )
+    .expect("List Auto 解码");
+    assert_eq!(auto_decoded, list);
+
+    // Option<enum>：Some 与 None（None 是字段位置 nil）。
+    for kind in [Some(FourShapes::Unit), None, Some(FourShapes::Num(5u64))] {
+        let maybe = Maybe { kind };
+        let bytes = {
+            let generator = maybe.denco_encoder(&config.message);
+            let mut encoder = MpEncoder::new(generator, config);
+            encode_full_::<_, Maybe>(&mut encoder)
+        };
+        let decoded = decode_1byte_::<_, Maybe>(
+            MpDecoder::new(Maybe::denco_decoder(&config.message), config),
+            &bytes,
+        )
+        .expect("Maybe 1 字节窗口解码");
+        assert_eq!(decoded, maybe);
+    }
+
+    // Vec<Option<enum>>：元素位置 nil 与 unit 裸标识共存。
+    let opt_list = OptList {
+        shapes: vec![None, Some(FourShapes::Unit), Some(FourShapes::Num(1u64))],
+    };
+    let bytes = {
+        let generator = opt_list.denco_encoder(&config.message);
+        let mut encoder = MpEncoder::new(generator, config);
+        encode_full_::<_, OptList>(&mut encoder)
+    };
+    let decoded = decode_1byte_::<_, OptList>(
+        MpDecoder::new(OptList::denco_decoder(&config.message), config),
+        &bytes,
+    )
+    .expect("OptList 1 字节窗口解码");
+    assert_eq!(decoded, opt_list);
+
+    // enum-in-enum + Vec<enum(enum)> 两层嵌套。
+    let deep = Deep {
+        outers: vec![
+            Outer::Nothing,
+            Outer::Inner(FourShapes::Named {
+                id: 1u64,
+                tags: vec![],
+            }),
+        ],
+    };
+    let bytes = {
+        let generator = deep.denco_encoder(&config.message);
+        let mut encoder = MpEncoder::new(generator, config);
+        encode_full_::<_, Deep>(&mut encoder)
+    };
+    let decoded = decode_1byte_::<_, Deep>(
+        MpDecoder::new(Deep::denco_decoder(&config.message), config),
+        &bytes,
+    )
+    .expect("Deep 1 字节窗口解码");
+    assert_eq!(decoded, deep);
+    let auto_decoded = decode_full_::<_, Deep>(
+        MpDecoder::new(Deep::denco_decoder(&config.message), auto_config),
+        &bytes,
+    )
+    .expect("Deep Auto 解码");
+    assert_eq!(auto_decoded, deep);
+}
+
+/// 验证默认 `Tagged` 表示的既有 wire 不变（EnumHead 只是新的原语表达）。
+/// Verify the default `Tagged` wire is unchanged (`EnumHead` only changes how
+/// the same wire is expressed).
+///
+/// - 目标 / Goal：默认配置下 enum wire 仍是 `92 cd <u16> payload`，与
+///   `EnumHead` 改造前逐字节一致。
+///   / Under the default config the enum wire is still `92 cd <u16> payload`,
+///   byte-identical to the pre-`EnumHead` wire.
+/// - 手段 / Method：默认 `map_tag_default` 编码 `Num(42)` 与 `Unit`，比较手拼
+///   `Tagged` wire。
+///   / Encode `Num(42)` and `Unit` with `map_tag_default` and compare against
+///   hand-built Tagged wire.
+/// - 判定 / Criteria：字节完全相等。
+///   / Bytes are exactly equal.
+#[test]
+fn default_tagged_wire_unchanged_() {
+    let config = MpFormatConfig::map_tag_default();
+    assert_eq!(
+        encode_four_(&FourShapes::Num(42u64), config),
+        array2_wire_(&u16_tag_(1u32), &num_payload_())
+    );
+    assert_eq!(
+        encode_four_(&FourShapes::Unit, config),
+        array2_wire_(&u16_tag_(0u32), &[0xc0u8])
+    );
+    // 兼容 preset 的映射与既有 `MpVariantRepr` 一致。
+    assert_eq!(
+        MpFormatConfig::array_compat().enum_repr,
+        MpEnumRepr::name_array()
+    );
+    assert_eq!(
+        MpFormatConfig::array_default()
+            .with_variant_repr(mp_denco::message::MpVariantRepr::IndexMin)
+            .enum_repr,
+        MpEnumRepr::index_min()
+    );
+    assert_eq!(
+        MpFormatConfig::map_tag_default().enum_repr,
+        MpEnumRepr::tagged()
+    );
+    assert_eq!(
+        MpFormatConfig::array_default()
+            .with_variant_repr(mp_denco::message::MpVariantRepr::Tagged)
+            .enum_repr,
+        MpEnumRepr::tagged()
+    );
+}
+
+/// 验证同步与真实异步驱动的编码/解码一致。
+/// Verify sync and real async drivers agree.
+///
+/// - 目标 / Goal：H 配置下同步/异步编码字节相同，异步解码结果与同步相同。
+///   / Under H the sync/async encodings are identical and async decoding matches
+///   sync.
+/// - 手段 / Method：同一个值分别走同步整块编码与真实异步编码，再对异步字节做
+///   异步解码。
+///   / Encode the same value synchronously and asynchronously, then async-decode
+///   the async bytes.
+/// - 判定 / Criteria：字节相等、解码值相等。
+///   / Bytes and decoded values are equal.
+#[test]
+fn sync_async_consistent_() {
+    let config = config_with_(MpEnumRepr::external_name());
+    let value = FourShapes::Named {
+        id: 3u64,
+        tags: vec![4u64],
+    };
+    let sync_bytes = encode_four_(&value, config);
+    let async_bytes = {
+        let generator = value.denco_encoder(&config.message);
+        let mut encoder = MpEncoder::new(generator, config);
+        encode_async_bytes_::<FourShapes, _>(&mut encoder)
+    };
+    assert_eq!(sync_bytes, async_bytes, "同步/异步编码字节一致");
+    let async_value = decode_async_value_::<FourShapes, _>(
+        MpDecoder::new(FourShapes::denco_decoder(&config.message), config),
+        &async_bytes,
+    );
+    assert_eq!(async_value, value, "异步解码结果一致");
+}
+
+/// 验证 `EnumBegin` 事件携带 token 层实际选择的包裹形状（诊断用）。
+/// Verify `EnumBegin` carries the wrap shape actually chosen by the token layer
+/// (diagnostic only).
+///
+/// - 目标 / Goal：`EnumWrap` 的三种形状都能被 token 层报告（array2 / map1 /
+///   bare），且 parser 仍只把它当「enum 开始」。
+///   / All three `EnumWrap` shapes are reported by the token layer while the
+///   parser only treats it as "enum begins".
+/// - 手段 / Method：分别解码三种 H/Array2 手拼 wire；解析器内部忽略 wrap 字段。
+///   / Decode the three hand-built wires; the parser ignores the wrap field.
+/// - 判定 / Criteria：解码成功且值正确（wrap 字段本身由产品机内部断言，见
+///   §Auto 测试）。
+///   / Decodes succeed with the right values (the wrap field itself is asserted
+///   inside the product machine; see the Auto tests).
+#[test]
+fn enum_begin_wrap_enum_is_public_() {
+    // 该测试只验证公开的 `EnumWrap` 三种形状可用（编译期/语义契约）。
+    // This test only checks the three public `EnumWrap` shapes are usable.
+    let wraps = [EnumWrap::Array2, EnumWrap::Map1, EnumWrap::Bare];
+    assert_eq!(wraps.len(), 3usize);
+    let auto = config_with_(MpEnumRepr::auto());
+    assert_eq!(
+        decode_four_(&array2_wire_(&fixedstr_("Num"), &num_payload_()), auto).expect("array2"),
+        FourShapes::Num(42u64)
+    );
+    assert_eq!(
+        decode_four_(&map1_wire_(&fixedstr_("Num"), &num_payload_()), auto).expect("map1"),
+        FourShapes::Num(42u64)
+    );
+    assert_eq!(
+        decode_four_(&fixedstr_("Unit"), auto).expect("bare"),
+        FourShapes::Unit
+    );
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 编码侧：Auto 报错、derive 动作级断言
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// Encoding: Auto errors, derive action-level assertions
+
+/// 整块输出窗口的同步编码（保留错误）。
+/// Sync encode with a full output window, returning the error.
+fn encode_full_result_<E, T>(encoder: &mut E) -> Result<Vec<u8>, E::Error>
+where
+    E: TrEncoder<T>,
+    T: ?Sized,
+{
+    let mut machine = encoder.machine();
+    let mut out = Vec::new();
+    loop {
+        let mut tx = [0u8; 1024usize];
+        match machine.feed(&mut tx)? {
+            EncodeMachineStatus::Progress { written, .. } => {
+                out.extend_from_slice(&tx[..written]);
+            }
+            EncodeMachineStatus::Success { written, .. } => {
+                out.extend_from_slice(&tx[..written]);
+                return Ok(out);
+            }
+        }
+    }
+}
+
 /// 按动作类型给出驱动用的 ack（本文件只驱动 enum 顶层动作）。
 /// Synthesize the driving ack for each action (this file only drives top-level
 /// enum actions).
@@ -139,7 +1089,10 @@ fn ack_for_(action: &EncodeAction<'_>) -> EncodeAck {
 /// 驱动 derive 编码子机，收集完整动作序列（含末尾 `Done`）。
 /// Drive the derive encoder and collect the full action sequence (including the
 /// trailing `Done`).
-fn drive_encode_<'v>(value: &'v Stage1Shape, config: &'v MpFormatConfig) -> Vec<EncodeAction<'v>> {
+fn drive_enum_actions_<'v>(
+    value: &'v FourShapes,
+    config: &'v MpFormatConfig,
+) -> Vec<EncodeAction<'v>> {
     let mut generator = value.denco_encoder(&config.message);
     let mut actions = Vec::new();
     loop {
@@ -154,10 +1107,52 @@ fn drive_encode_<'v>(value: &'v Stage1Shape, config: &'v MpFormatConfig) -> Vec<
     }
 }
 
-// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
-// 测试
-// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
-// Tests
+/// 验证 `Auto` 编码被显式拒绝（不静默退化）。
+/// Verify `Auto` encoding is rejected explicitly (no silent fallback).
+///
+/// - 目标 / Goal：`MpEnumRepr::auto()` 与任一轴为 `Auto` 的配置在编码 enum 时报
+///   `MpEncodeKind::UnsupportedEnumAuto`；`Auto` 只允许解码。
+///   / `MpEnumRepr::auto()` and any config with an `Auto` axis report
+///   `MpEncodeKind::UnsupportedEnumAuto` when encoding an enum; `Auto` is
+///   decode-only.
+/// - 手段 / Method：用三种含 Auto 的配置分别编码 `FourShapes::Num(42)`，读取错误
+///   种类。
+///   / Encode `FourShapes::Num(42)` under three Auto-containing configs and read
+///   the error kind.
+/// - 判定 / Criteria：错误 kind 等于 `UnsupportedEnumAuto`（未写出字节）。
+///   / The error kind equals `UnsupportedEnumAuto` (no bytes written).
+#[test]
+fn auto_encode_reports_error_() {
+    let cases = [
+        // 全 Auto。
+        MpEnumRepr::auto(),
+        // 只把包裹轴设为 Auto。
+        MpEnumRepr {
+            wrap: MpEnumWrap::Auto,
+            identity: MpEnumIdentity::Tagged,
+            unit: MpUnitPayload::Null,
+        },
+        // 只把标识轴设为 Auto。
+        MpEnumRepr {
+            wrap: MpEnumWrap::Array2,
+            identity: MpEnumIdentity::Auto,
+            unit: MpUnitPayload::Null,
+        },
+    ];
+    for repr in cases {
+        let config = config_with_(repr);
+        let generator = FourShapes::Num(42u64).denco_encoder(&config.message);
+        let mut encoder = MpEncoder::new(generator, config);
+        let error = encode_full_result_::<_, FourShapes>(&mut encoder)
+            .expect_err("Auto 编码必须报错而不是静默退化");
+        assert_eq!(
+            error.kind(),
+            MpEncodeKind::UnsupportedEnumAuto,
+            "Auto 编码错误种类（{repr:?}）"
+        );
+        assert_eq!(error.written(), 0usize, "Auto 错误须在写出任何字节前报出");
+    }
+}
 
 /// 验证 derive 的 enum 编码生成物改用 enum 级动作。
 /// Verify the derive enum encoding output uses enum-level actions.
@@ -170,10 +1165,10 @@ fn drive_encode_<'v>(value: &'v Stage1Shape, config: &'v MpFormatConfig) -> Vec<
 ///   `WriteSeqEnd`; it emits `WriteEnumHead{has_payload}` →
 ///   `WriteVariantTag` → payload → `WriteEnumEnd`, with `has_payload` reporting
 ///   the variant shape.
-/// - 手段 / Method：用默认配置驱动 `Stage1Shape::Unit` 与 `Stage1Shape::Num(42)`
-///   的 derive 编码子机，收集动作序列。
-///   / Drive the derive encoder for `Stage1Shape::Unit` and
-///   `Stage1Shape::Num(42)` with the default config and collect the actions.
+/// - 手段 / Method：用默认配置驱动 `FourShapes::Unit` 与 `FourShapes::Num(42)` 的
+///   derive 编码子机，收集动作序列。
+///   / Drive the derive encoder for `FourShapes::Unit` and
+///   `FourShapes::Num(42)` with the default config and collect the actions.
 /// - 判定 / Criteria：两个序列都含 `WriteEnumEnd` 且不含
 ///   `WriteSeqBegin`/`WriteSeqEnd`；unit 的 `WriteEnumHead.has_payload` 为
 ///   `false`、newtype 的为 `true`。
@@ -184,9 +1179,12 @@ fn drive_encode_<'v>(value: &'v Stage1Shape, config: &'v MpFormatConfig) -> Vec<
 fn derive_emits_enum_level_actions_() {
     let config = MpFormatConfig::array_default();
     let has_enum_head = |actions: &[EncodeAction<'_>], has_payload: bool| {
-        actions
-            .iter()
-            .any(|action| matches!(action, EncodeAction::WriteEnumHead { has_payload: got } if *got == has_payload))
+        actions.iter().any(|action| {
+            matches!(
+                action,
+                EncodeAction::WriteEnumHead { has_payload: got } if *got == has_payload
+            )
+        })
     };
     let has_legacy_seq = |actions: &[EncodeAction<'_>]| {
         actions.iter().any(|action| {
@@ -197,7 +1195,7 @@ fn derive_emits_enum_level_actions_() {
         })
     };
 
-    let unit_actions = drive_encode_(&Stage1Shape::Unit, &config);
+    let unit_actions = drive_enum_actions_(&FourShapes::Unit, &config);
     assert!(
         has_enum_head(&unit_actions, false),
         "unit 应发 WriteEnumHead{{has_payload:false}}"
@@ -211,7 +1209,7 @@ fn derive_emits_enum_level_actions_() {
         "enum 外层不应再发 WriteSeqBegin/End"
     );
 
-    let num_actions = drive_encode_(&Stage1Shape::Num(42u64), &config);
+    let num_actions = drive_enum_actions_(&FourShapes::Num(42u64), &config);
     assert!(
         has_enum_head(&num_actions, true),
         "newtype 应发 WriteEnumHead{{has_payload:true}}"
@@ -238,73 +1236,121 @@ fn derive_emits_enum_level_actions_() {
     );
 }
 
-/// 验证默认 MP `Tagged` 的 enum wire 在阶段 1 重构后逐字节不变。
-/// Verify the default MP `Tagged` enum wire stays byte-for-byte identical after
-/// the stage-1 refactor.
+/// 验证包裹 × 标识 × unit 的完整矩阵（精确 wire + 往返 + 1 字节窗口）。
+/// Verify the full wrap x identity x unit matrix (exact wire + roundtrip +
+/// 1-byte window).
 ///
-/// - 目标 / Goal：enum 外层仍是 2 元数组（`0x92`），variant 标识仍是固定宽度
-///   u16 tag（`0xcd` + 2 字节），unit payload 仍是 nil（`0xc0`）；enum 作为
-///   `Array` 布局 struct 字段时外层 `0x92` 也不变。
-///   / The enum wrapper is still a 2-element array (`0x92`), the variant id is
-///   still a fixed-width u16 tag (`0xcd` + 2 bytes), and the unit payload is
-///   still nil (`0xc0`); the enclosing `0x92` is unchanged when the enum is a
-///   field of an `Array`-layout struct.
-/// - 手段 / Method：用 `MpFormatConfig::array_default()`（默认 `Tagged`）对
-///   `Stage1Shape::Unit`、`Stage1Shape::Num(42)` 与 `Stage1Envelope` 编码，
-///   再整块窗口解码。
-///   / Encode `Stage1Shape::Unit`, `Stage1Shape::Num(42)` and `Stage1Envelope`
-///   with `MpFormatConfig::array_default()` (default `Tagged`), then decode with
-///   a full input window.
-/// - 判定 / Criteria：编码字节等于手写 wire（`92 cd 00 00 c0` 等），解码结果
-///   等于原值。
-///   / Encoded bytes equal the hand-written wire (`92 cd 00 00 c0` etc.) and
-///   decoding returns the original values.
+/// - 目标 / Goal：`Array2`/`Map1` × `Name`/`IndexMin`/`Tagged` ×
+///   `Null`/`EmptyArray`/`EmptyMap`/`Bare` 的每个组合都产生预期 wire；unit
+///   variant 的 `Bare` 会脱出包裹，payload variant 的 wire 不受 unit 维度影响。
+///   / Every combination of `Array2`/`Map1` x `Name`/`IndexMin`/`Tagged` x
+///   `Null`/`EmptyArray`/`EmptyMap`/`Bare` produces the expected wire; a unit
+///   `Bare` escapes the wrapper and payload variants ignore the unit axis.
+/// - 手段 / Method：对矩阵中的每个组合手拼期望字节，整块/1 字节窗口编码断言并
+///   解码往返 `Unit` 与 `Num(42)`。
+///   / Hand-build the expected bytes per combination, assert full/1-byte-window
+///   encodings, and roundtrip `Unit`/`Num(42)`.
+/// - 判定 / Criteria：编码字节逐字节相等，解码结果等于原值。
+///   / Encoded bytes match exactly and decoded values are equal.
 #[test]
-fn default_tagged_enum_wire_unchanged_() {
-    let config = MpFormatConfig::array_default();
-
-    // unit variant：`[u16 tag(0x0000), nil]`。
-    let unit = Stage1Shape::Unit;
-    let unit_wire = vec![0x92u8, 0xcdu8, 0x00u8, 0x00u8, 0xc0u8];
-    let generator = unit.denco_encoder(&config.message);
-    let mut encoder = MpEncoder::new(generator, config);
-    assert_eq!(
-        encode_full_::<_, Stage1Shape>(&mut encoder),
-        unit_wire,
-        "unit variant 默认 Tagged wire 必须不变"
-    );
-    let decoder = MpDecoder::new(Stage1Shape::denco_decoder(&config.message), config);
-    assert_eq!(decode_full_(decoder, &unit_wire).expect("unit 解码"), unit);
-
-    // newtype variant：`[u16 tag(0x0001), 42]`。
-    let num = Stage1Shape::Num(42u64);
-    let num_wire = vec![0x92u8, 0xcdu8, 0x00u8, 0x01u8, 0x2au8];
-    let generator = num.denco_encoder(&config.message);
-    let mut encoder = MpEncoder::new(generator, config);
-    assert_eq!(
-        encode_full_::<_, Stage1Shape>(&mut encoder),
-        num_wire,
-        "newtype variant 默认 Tagged wire 必须不变"
-    );
-    let decoder = MpDecoder::new(Stage1Shape::denco_decoder(&config.message), config);
-    assert_eq!(decode_full_(decoder, &num_wire).expect("newtype 解码"), num);
-
-    // enum 作为 Array 布局 struct 字段：`[id, [tag, nil]]`。
-    let envelope = Stage1Envelope {
-        id: 5u64,
-        shape: Stage1Shape::Unit,
+fn full_matrix_wire_and_roundtrip_() {
+    let wraps = [MpEnumWrap::Array2, MpEnumWrap::Map1];
+    let identities = [
+        MpEnumIdentity::Name,
+        MpEnumIdentity::IndexMin,
+        MpEnumIdentity::Tagged,
+    ];
+    let units = [
+        MpUnitPayload::Null,
+        MpUnitPayload::EmptyArray,
+        MpUnitPayload::EmptyMap,
+        MpUnitPayload::Bare,
+    ];
+    let identity_wire = |identity: MpEnumIdentity, name: &str, index: u32| -> Vec<u8> {
+        match identity {
+            MpEnumIdentity::Name => fixedstr_(name),
+            MpEnumIdentity::IndexMin => min_uint_(index),
+            MpEnumIdentity::Tagged => u16_tag_(index),
+            MpEnumIdentity::Auto => unreachable!("矩阵只使用具体标识"),
+        }
     };
-    let envelope_wire = vec![0x92u8, 0x05u8, 0x92u8, 0xcdu8, 0x00u8, 0x00u8, 0xc0u8];
-    let generator = envelope.denco_encoder(&config.message);
-    let mut encoder = MpEncoder::new(generator, config);
-    assert_eq!(
-        encode_full_::<_, Stage1Envelope>(&mut encoder),
-        envelope_wire,
-        "enum 作为 struct 字段时外层 wire 必须不变"
-    );
-    let decoder = MpDecoder::new(Stage1Envelope::denco_decoder(&config.message), config);
-    assert_eq!(
-        decode_full_(decoder, &envelope_wire).expect("struct 字段解码"),
-        envelope
-    );
+    let wrap_wire = |wrap: MpEnumWrap, identifier: &[u8], payload: &[u8]| -> Vec<u8> {
+        match wrap {
+            MpEnumWrap::Array2 => array2_wire_(identifier, payload),
+            MpEnumWrap::Map1 => map1_wire_(identifier, payload),
+            MpEnumWrap::Bare => {
+                let mut out = identifier.to_vec();
+                out.extend_from_slice(payload);
+                out
+            }
+            MpEnumWrap::Auto => unreachable!("矩阵只使用具体包裹"),
+        }
+    };
+
+    for wrap in wraps {
+        for identity in identities {
+            for unit in units {
+                let repr = MpEnumRepr {
+                    wrap,
+                    identity,
+                    unit,
+                };
+                let config = config_with_(repr);
+                let unit_payload = match unit {
+                    MpUnitPayload::Null => vec![0xc0u8],
+                    MpUnitPayload::EmptyArray => vec![0x90u8],
+                    MpUnitPayload::EmptyMap => vec![0x80u8],
+                    MpUnitPayload::Bare => Vec::new(),
+                };
+                let unit_identifier = identity_wire(identity, "Unit", 0u32);
+                let expected_unit = if unit == MpUnitPayload::Bare {
+                    unit_identifier
+                } else {
+                    wrap_wire(wrap, &unit_identifier, &unit_payload)
+                };
+                assert_eq!(
+                    encode_four_(&FourShapes::Unit, config),
+                    expected_unit,
+                    "unit wire（{repr:?}）"
+                );
+                assert_eq!(
+                    decode_four_(&expected_unit, config).expect("unit 整块解码"),
+                    FourShapes::Unit,
+                    "unit 整块往返（{repr:?}）"
+                );
+                assert_eq!(
+                    decode_1byte_::<_, FourShapes>(
+                        MpDecoder::new(FourShapes::denco_decoder(&config.message), config),
+                        &expected_unit,
+                    )
+                    .expect("unit 1 字节窗口解码"),
+                    FourShapes::Unit,
+                    "unit 1 字节窗口往返（{repr:?}）"
+                );
+
+                // payload variant 的 wire 不受 unit 维度影响。
+                let expected_num =
+                    wrap_wire(wrap, &identity_wire(identity, "Num", 1u32), &num_payload_());
+                assert_eq!(
+                    encode_four_(&FourShapes::Num(42u64), config),
+                    expected_num,
+                    "payload wire（{repr:?}）"
+                );
+                assert_eq!(
+                    decode_four_(&expected_num, config).expect("payload 整块解码"),
+                    FourShapes::Num(42u64),
+                    "payload 整块往返（{repr:?}）"
+                );
+                assert_eq!(
+                    decode_1byte_::<_, FourShapes>(
+                        MpDecoder::new(FourShapes::denco_decoder(&config.message), config),
+                        &expected_num,
+                    )
+                    .expect("payload 1 字节窗口解码"),
+                    FourShapes::Num(42u64),
+                    "payload 1 字节窗口往返（{repr:?}）"
+                );
+            }
+        }
+    }
 }

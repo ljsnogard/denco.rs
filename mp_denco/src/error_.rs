@@ -14,6 +14,13 @@ pub enum MpEncodeKind {
     /// `String` 与整数 kind 之外的叶子类型（bool / char / float / unit /
     /// `Bytes`）不能作为 map key；该错误在 key 写出前报出（尚未写出任何字节）。
     UnsupportedMapKey,
+    /// enum 表示含 `Auto` 轴，不能用于编码。
+    ///
+    /// `Auto`（[`MpEnumWrap::Auto`](crate::message::MpEnumWrap::Auto) /
+    /// [`MpEnumIdentity::Auto`](crate::message::MpEnumIdentity::Auto)）只允许解码：
+    /// 编码侧没有足够信息选择具体 wire，必须显式给出具体维度。该错误在 enum 头
+    /// 写出前报出（尚未写出任何字节），避免静默退化成默认表示。
+    UnsupportedEnumAuto,
 }
 
 /// MessagePack 编码错误：携带失败前已写出的字节数。

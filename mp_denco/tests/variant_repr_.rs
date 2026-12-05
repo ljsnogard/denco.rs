@@ -33,7 +33,8 @@ use denco_macro::{Decode, Encode};
 use mp_denco::{
     MpDecodeKind,
     message::{
-        MpDecoder, MpEncoder, MpFormatConfig, MpMessageDecodeKind, MpStructLayout, MpVariantRepr,
+        MpDecoder, MpEncoder, MpEnumIdentity, MpFormatConfig, MpMessageDecodeKind, MpStructLayout,
+        MpVariantRepr,
     },
 };
 
@@ -692,10 +693,10 @@ fn tagged_key_(tag: u32) -> Vec<u8> {
 #[test]
 fn tagged_default_wire_unchanged_() {
     let config = MpFormatConfig::array_default();
-    assert_eq!(config.variant, MpVariantRepr::Tagged);
+    assert_eq!(config.enum_repr.identity, MpEnumIdentity::Tagged);
     assert_eq!(
-        MpFormatConfig::map_tag_default().variant,
-        MpVariantRepr::Tagged
+        MpFormatConfig::map_tag_default().enum_repr.identity,
+        MpEnumIdentity::Tagged
     );
 
     for value in shapes_() {

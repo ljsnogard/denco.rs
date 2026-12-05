@@ -14,11 +14,21 @@
 //! `FieldKey::Index`；`OptionRepr::Null` 时 `NeedValue` 位置的 `0xc0` 直接发
 //! `ValueRef::Null`。
 //!
-//! enum 的 variant 标识同样按 [`MpFormatConfig::variant`]（[`MpVariantRepr`]）
-//! 选择：`Tagged` 读固定宽度整数并发 `TokenEvent::VariantTag`；`NameArray` 读
-//! MP `str` 并发 `TokenEvent::VariantName`（与 JSON 同构）；`IndexMin` 读任意
-//! 宽度整数（u32 范围检查）并发 `TokenEvent::VariantTag`。后两种表示不使用
-//! `TagWidth`。
+//! enum 由 [`MpFormatConfig::enum_repr`]（[`MpEnumRepr`](crate::message::MpEnumRepr)）的三维正交配置驱动：
+//!
+//! * 包裹 [`MpEnumWrap`]：`NeedEnumHead` 按固定形状读对应头并校验 count
+//!   （`Array2`=2 / `Map1`=1）；`Auto` 按首字节探测 array/map/str/int。
+//! * 标识 [`MpEnumIdentity`]：`Tagged` 读固定宽度整数并发
+//!   `TokenEvent::VariantTag`；`Name` 读 MP `str` 并发 `TokenEvent::VariantName`
+//!   （与 JSON 同构）；`IndexMin` 读任意宽度整数（u32 范围检查）并发
+//!   `TokenEvent::VariantTag`；`Auto` 按标识首字节选择 str/整数。
+//! * unit payload [`MpUnitPayload`]：Wrapped 形状宽容接受 `nil`/`[]`/`{}`；
+//!   `Bare` 包裹的 unit variant 由 token 层直接合成 `Value { Unit, Null }`，
+//!   不消费字节。
+//!
+//! 被 pin 排除的表示（例如 `wrap=Array2` 却读到 map 头、`identity=Name` 却读到
+//! 整数标识）报 `Token(InvalidTag)`；`Auto` 是宽容超集，unit 形状不做严格排除。
+//! `NeedEnumEnd` 按包裹形状结账（array/map 计数校验；裸标识无长度校验）。
 //!
 //! [`DecodeAction::SkipValue`]（未知字段 / 重复字段策略）由本模块的跨 feed
 //! `SkipState` 实现：跳过恰好一个完整 MP 值（含嵌套数组/map/ext），完成后把动作
@@ -38,7 +48,7 @@ use abs_str::String;
 use crate::{MpDecodeError, MpDecodeKind, de::StrDecoder};
 
 use super::{
-    config_::{MpFormatConfig, MpStructLayout, MpVariantRepr},
+    config_::{MpEnumIdentity, MpEnumWrap, MpFormatConfig, MpStructLayout, MpUnitPayload},
     error_::{MpMessageDecodeError, MpMessageDecodeKind},
     leaf_::{LeafDecoder, LeafOutput},
 };
@@ -234,15 +244,43 @@ enum ContainerFrame {
         pending_: bool,
     },
     /// enum union 帧：吸收 variant 标识与 payload 的元素计数，`NeedEnumEnd`
-    /// 时按 `count_` 结账。
+    /// 时按 `expected_` 结账。
     ///
-    /// 阶段 1 的 MP enum 恒为 `array2`（`[variant, payload]`），因此 `count_`
-    /// 恒为 2；帧字段与 `Seq` 同形是为了让标识/payload 的既有事件路径复用
-    /// `consume_element_`，无需为 enum 单独实现计数。
+    /// `expected_ = None` 表示裸标识（[`EnumWrap::Bare`]）形状：payload 是否
+    /// 存在由 parser 的 payload 动作决定，没有可校验的长度头。
     Enum {
-        count_: usize,
+        wrap_: EnumWrap,
+        expected_: Option<usize>,
         entries_: usize,
     },
+}
+
+/// 首字节是否是 MP array 头（fixarray / array16 / array32）。
+fn is_array_marker_(tag: u8) -> bool {
+    matches!(tag, 0x90u8..=0x9fu8 | 0xdcu8 | 0xddu8)
+}
+
+/// 首字节是否是 MP map 头（fixmap / map16 / map32）。
+fn is_map_marker_(tag: u8) -> bool {
+    matches!(tag, 0x80u8..=0x8fu8 | 0xdeu8 | 0xdfu8)
+}
+
+/// 首字节是否是 MP str 头（fixstr / str8 / str16 / str32）。
+fn is_str_marker_(tag: u8) -> bool {
+    matches!(tag, 0xa0u8..=0xbfu8 | 0xd9u8 | 0xdau8 | 0xdbu8)
+}
+
+/// 首字节是否是 MP 非负整数头（fixint / uint8/16/32/64；不含负整数）。
+fn is_uint_marker_(tag: u8) -> bool {
+    matches!(tag, 0x00u8..=0x7fu8 | 0xccu8..=0xcfu8)
+}
+
+/// 当前 enum 帧（栈顶）的包裹形状。
+fn enum_wrap_top_(state_: &MpDecodeState) -> Option<EnumWrap> {
+    match state_.stack_.last() {
+        Some(ContainerFrame::Enum { wrap_, .. }) => Some(*wrap_),
+        _ => None,
+    }
 }
 
 /// 叶子值落槽位置：让 `ValueRef::String/Bytes` 借用产品机自有的 scratch。
@@ -589,6 +627,9 @@ pub struct MpDecodeState {
     total_: usize,
     /// 当前动作；`None` 表示尚未取首个动作。
     action_: Option<DecodeAction>,
+    /// `NeedEnumHead` 探测中：已按首字节确定包裹形状，正在等容器头（array/map
+    /// 头可能跨 feed）。
+    pending_enum_wrap_: Option<EnumWrap>,
 }
 
 impl MpDecodeState {
@@ -608,6 +649,7 @@ impl MpDecodeState {
             skip_: None,
             total_: 0usize,
             action_: None,
+            pending_enum_wrap_: None,
         }
     }
 }
@@ -633,8 +675,8 @@ impl<'a, P: TrMessageDecoder> MpMessageDecoder<'a, P> {
     /// 用 parser、解码状态与 MP 格式配置构造产品机。
     ///
     /// 构造时会把 `parser.start()` 记入状态作为首个动作；`config.layout` 决定
-    /// struct 的 wire 布局，`config.variant`（[`MpVariantRepr`]）决定 enum
-    /// variant 标识的读法，`config.message.option_repr` 决定 `Option` 的 nil
+    /// struct 的 wire 布局，`config.enum_repr`（[`MpEnumRepr`](crate::message::MpEnumRepr)）决定 enum 的
+    /// 包裹/标识/unit 三维读法，`config.message.option_repr` 决定 `Option` 的 nil
     /// 表示。
     pub fn new(
         parser: &'a mut P,
@@ -1215,7 +1257,7 @@ fn feed_impl_<P: TrMessageDecoder>(
                 }
             }
             DecodeAction::NeedEnumHeadOrNull => {
-                // 容器型 Option<enum>：先探测显式 null（MP nil 0xc0）。
+                // 容器型 `Option<enum>`：先探测显式 null（MP nil 0xc0）。
                 let Some(&tag) = rx.get(read) else {
                     return Ok(progress_(state_, read, 1usize));
                 };
@@ -1231,54 +1273,124 @@ fn feed_impl_<P: TrMessageDecoder>(
                 continue;
             }
             DecodeAction::NeedEnumHead => {
-                // 阶段 1 的 MP enum 恒为 array2：先按 array 头读取，校验 count == 2
-                // 后发 `EnumBegin { wrap: Array2 }`。多字节头跨 feed 状态复用
-                // `active_header_`（与 `NeedSeqBegin` 相同）。
-                let mut decoder = match state_.active_header_.take() {
-                    Some(decoder) => decoder,
-                    None => ContainerHeaderDec::new_(ContainerKind::Array),
-                };
-                match decoder.feed_(&rx[read..]) {
-                    Ok(HeaderStatus::Progress {
-                        read_: header_read,
-                        needed_: needed,
-                    }) => {
-                        state_.active_header_ = Some(decoder);
-                        read += header_read;
-                        return Ok(progress_(state_, read, needed));
-                    }
-                    Ok(HeaderStatus::Done {
-                        read_: header_read,
-                        count_: count,
-                    }) => {
-                        read += header_read;
-                        if count != 2usize {
-                            return Err(message_error_(
+                // 阶段二：已由首字节确定包裹形状，等容器头跨 feed 完成。
+                if let Some(wrap) = state_.pending_enum_wrap_ {
+                    let kind = match wrap {
+                        EnumWrap::Array2 => ContainerKind::Array,
+                        EnumWrap::Map1 => ContainerKind::Map,
+                        EnumWrap::Bare => {
+                            // 裸标识不需要先读容器头。
+                            state_.pending_enum_wrap_ = None;
+                            if parent_is_seq_(state_) {
+                                consume_element_(state_);
+                            }
+                            state_.stack_.push(ContainerFrame::Enum {
+                                wrap_: EnumWrap::Bare,
+                                expected_: None,
+                                entries_: 0usize,
+                            });
+                            emit_(
+                                parser_,
                                 state_,
-                                TrMessageError::CountMismatch,
+                                TokenEvent::EnumBegin {
+                                    wrap: EnumWrap::Bare,
+                                },
                                 read,
-                            ));
+                            )?;
+                            continue;
                         }
-                        if parent_is_seq_(state_) {
-                            consume_element_(state_);
+                    };
+                    let mut decoder = match state_.active_header_.take() {
+                        Some(decoder) => decoder,
+                        None => ContainerHeaderDec::new_(kind),
+                    };
+                    match decoder.feed_(&rx[read..]) {
+                        Ok(HeaderStatus::Progress {
+                            read_: header_read,
+                            needed_: needed,
+                        }) => {
+                            state_.active_header_ = Some(decoder);
+                            read += header_read;
+                            return Ok(progress_(state_, read, needed));
                         }
-                        state_.stack_.push(ContainerFrame::Enum {
-                            count_: 2usize,
-                            entries_: 0usize,
-                        });
-                        emit_(
-                            parser_,
-                            state_,
-                            TokenEvent::EnumBegin {
-                                wrap: EnumWrap::Array2,
-                            },
-                            read,
-                        )?;
-                    }
-                    Err(error) => {
-                        return Err(token_error_(state_, error, read));
+                        Ok(HeaderStatus::Done {
+                            read_: header_read,
+                            count_: count,
+                        }) => {
+                            read += header_read;
+                            state_.pending_enum_wrap_ = None;
+                            // array2 必须恰好 2 个元素；map1 必须恰好 1 个 entry
+                            // （identifier + payload 两个「元素」）。
+                            let expected = match wrap {
+                                EnumWrap::Array2 if count == 2usize => 2usize,
+                                EnumWrap::Map1 if count == 1usize => 2usize,
+                                _ => {
+                                    return Err(message_error_(
+                                        state_,
+                                        TrMessageError::CountMismatch,
+                                        read,
+                                    ));
+                                }
+                            };
+                            if parent_is_seq_(state_) {
+                                consume_element_(state_);
+                            }
+                            state_.stack_.push(ContainerFrame::Enum {
+                                wrap_: wrap,
+                                expected_: Some(expected),
+                                entries_: 0usize,
+                            });
+                            emit_(parser_, state_, TokenEvent::EnumBegin { wrap }, read)?;
+                            continue;
+                        }
+                        Err(error) => {
+                            return Err(token_error_(state_, error, read));
+                        }
                     }
                 }
+                // 阶段一：按首字节探测/校验包裹形状。
+                let Some(&tag) = rx.get(read) else {
+                    return Ok(progress_(state_, read, 1usize));
+                };
+                let repr = config_.enum_repr;
+                let wrap_allowed = |wrap: MpEnumWrap| match repr.wrap {
+                    MpEnumWrap::Auto => true,
+                    MpEnumWrap::Array2 => wrap == MpEnumWrap::Array2,
+                    MpEnumWrap::Map1 => wrap == MpEnumWrap::Map1,
+                    MpEnumWrap::Bare => wrap == MpEnumWrap::Bare,
+                };
+                // unit 维度为 `Bare` 时允许「裸标识」头（rmp-serde 的 unit 形状）。
+                let bare_allowed =
+                    wrap_allowed(MpEnumWrap::Bare) || repr.unit == MpUnitPayload::Bare;
+                let identity_allows_str =
+                    matches!(repr.identity, MpEnumIdentity::Name | MpEnumIdentity::Auto);
+                let identity_allows_uint = matches!(
+                    repr.identity,
+                    MpEnumIdentity::Tagged | MpEnumIdentity::IndexMin | MpEnumIdentity::Auto
+                );
+                let detected = if is_array_marker_(tag) && wrap_allowed(MpEnumWrap::Array2) {
+                    Some(EnumWrap::Array2)
+                } else if is_map_marker_(tag) && wrap_allowed(MpEnumWrap::Map1) {
+                    Some(EnumWrap::Map1)
+                } else if bare_allowed
+                    && ((is_str_marker_(tag) && identity_allows_str)
+                        || (is_uint_marker_(tag) && identity_allows_uint))
+                {
+                    // 裸标识头：str 名或整数（Tagged/IndexMin 共用整数路径）。
+                    Some(EnumWrap::Bare)
+                } else {
+                    None
+                };
+                let Some(wrap) = detected else {
+                    // 被排除/不支持的 enum 头：明确报首字节不合法。
+                    return Err(synthetic_token_error_(
+                        state_,
+                        MpDecodeKind::InvalidTag,
+                        read,
+                    ));
+                };
+                state_.pending_enum_wrap_ = Some(wrap);
+                continue;
             }
             DecodeAction::NeedMapBeginOrNull => {
                 // 容器型 Option<map>：先探测显式 null（MP nil 0xc0）。
@@ -1377,30 +1489,62 @@ fn feed_impl_<P: TrMessageDecoder>(
                 state_.active_value_is_key_ = true;
                 start_leaf_(state_, key, read)?;
             }
-            DecodeAction::NeedVariantTag { tag_width } => match config_.variant {
-                // 默认：读固定宽度整数 tag（0xcd/0xce + 2/4 字节大端）。
-                MpVariantRepr::Tagged => {
-                    if state_.active_tag_.is_none() {
-                        state_.tag_is_field_ = false;
-                        state_.active_tag_ = Some(TagDec::new_(tag_width));
+            DecodeAction::NeedVariantTag { tag_width } => {
+                // 标识维度：固定宽度 tag / MP str 名 / 最小宽度整数索引；`Auto`
+                // 按标识 token 首字节选择 str 或整数。
+                let identity = config_.enum_repr.identity;
+                let identity = match identity {
+                    MpEnumIdentity::Auto => {
+                        let Some(&tag) = rx.get(read) else {
+                            return Ok(progress_(state_, read, 1usize));
+                        };
+                        if is_str_marker_(tag) {
+                            MpEnumIdentity::Name
+                        } else if is_uint_marker_(tag) {
+                            // 任意宽度整数路径同时覆盖固定宽度 tag 与最小索引。
+                            MpEnumIdentity::IndexMin
+                        } else {
+                            return Err(synthetic_token_error_(
+                                state_,
+                                MpDecodeKind::InvalidTag,
+                                read,
+                            ));
+                        }
+                    }
+                    concrete => concrete,
+                };
+                match identity {
+                    // 固定宽度整数 tag（0xcd/0xce + 2/4 字节大端）。
+                    MpEnumIdentity::Tagged => {
+                        if state_.active_tag_.is_none() {
+                            state_.tag_is_field_ = false;
+                            state_.active_tag_ = Some(TagDec::new_(tag_width));
+                        }
+                    }
+                    // MP str variant 名，完成时发 `VariantName`。
+                    MpEnumIdentity::Name => {
+                        if state_.active_key_.is_none() {
+                            state_.name_target_ = NameTarget::Variant;
+                            state_.active_key_ = Some(StrDecoder::new());
+                        }
+                    }
+                    // 任意宽度整数（u32 范围检查），完成时发 `VariantTag`。
+                    MpEnumIdentity::IndexMin => {
+                        if state_.active_value_.is_none() {
+                            start_leaf_(state_, TokenKind::U32, read)?;
+                            state_.active_value_is_variant_ = true;
+                        }
+                    }
+                    MpEnumIdentity::Auto => {
+                        // 上一段已把 Auto 解析成具体值。
+                        return Err(synthetic_token_error_(
+                            state_,
+                            MpDecodeKind::InvalidTag,
+                            read,
+                        ));
                     }
                 }
-                // `NameArray`：读 MP str variant 名，完成时发 `VariantName`。
-                MpVariantRepr::NameArray => {
-                    if state_.active_key_.is_none() {
-                        state_.name_target_ = NameTarget::Variant;
-                        state_.active_key_ = Some(StrDecoder::new());
-                    }
-                }
-                // `IndexMin`：读任意宽度整数（u32 范围检查），完成时发
-                // `VariantTag`。此时 `tag_width` 不参与 wire 宽度。
-                MpVariantRepr::IndexMin => {
-                    if state_.active_value_.is_none() {
-                        start_leaf_(state_, TokenKind::U32, read)?;
-                        state_.active_value_is_variant_ = true;
-                    }
-                }
-            },
+            }
             DecodeAction::NeedFieldOrEnd => {
                 if state_.active_tag_.is_none() && state_.active_key_.is_none() {
                     // MP 无 end tag：当前 struct 的 count 已用尽时合成 StructEnd。
@@ -1533,9 +1677,8 @@ fn feed_impl_<P: TrMessageDecoder>(
                     continue;
                 }
                 match elem {
-                    // enum 元素：转入统一的 enum 头读取（`NeedEnumHead` 会消费
-                    // 父序列元素计数并压入 union 帧），避免在元素分支重复实现
-                    // 头读取与计数校验。
+                    // enum 元素：转入统一的 enum 头探测（`NeedEnumHead` 会消费
+                    // 父序列元素计数并压入 union 帧），避免在元素分支重复实现探测。
                     ElemKind::Enum => {
                         state_.action_ = Some(DecodeAction::NeedEnumHead);
                         continue;
@@ -1692,6 +1835,53 @@ fn feed_impl_<P: TrMessageDecoder>(
             }
             DecodeAction::NeedValue { kind } => {
                 if kind == TokenKind::Unit {
+                    // enum unit variant 的 payload：按第三条维度处理——裸标识
+                    // 形状没有 payload 字节，token 层在此**合成** `Value{Unit,Null}`；
+                    // 包裹内形状读 nil / `[]` / `{}`。
+                    if let Some(wrap) = enum_wrap_top_(state_) {
+                        match wrap {
+                            EnumWrap::Bare => {
+                                // 无 payload 字节：不消费、不计数（裸形状无长度校验）。
+                                emit_(
+                                    parser_,
+                                    state_,
+                                    TokenEvent::Value {
+                                        kind: TokenKind::Unit,
+                                        value: ValueRef::Null,
+                                    },
+                                    read,
+                                )?;
+                                continue;
+                            }
+                            EnumWrap::Array2 | EnumWrap::Map1 => {
+                                let Some(&tag) = rx.get(read) else {
+                                    return Ok(progress_(state_, read, 1usize));
+                                };
+                                let is_nil = tag == 0xc0u8;
+                                let is_empty_array = tag == 0x90u8;
+                                let is_empty_map = tag == 0x80u8;
+                                if !(is_nil || is_empty_array || is_empty_map) {
+                                    return Err(synthetic_token_error_(
+                                        state_,
+                                        MpDecodeKind::InvalidTag,
+                                        read,
+                                    ));
+                                }
+                                read += 1usize;
+                                consume_element_(state_);
+                                emit_(
+                                    parser_,
+                                    state_,
+                                    TokenEvent::Value {
+                                        kind: TokenKind::Unit,
+                                        value: ValueRef::Null,
+                                    },
+                                    read,
+                                )?;
+                                continue;
+                            }
+                        }
+                    }
                     let Some(&tag) = rx.get(read) else {
                         return Ok(progress_(state_, read, 1usize));
                     };
@@ -1768,14 +1958,21 @@ fn feed_impl_<P: TrMessageDecoder>(
                         read,
                     ));
                 };
-                let ContainerFrame::Enum { count_, entries_ } = frame else {
+                let ContainerFrame::Enum {
+                    expected_,
+                    entries_,
+                    ..
+                } = frame
+                else {
                     return Err(message_error_(
                         state_,
                         TrMessageError::UnexpectedToken,
                         read,
                     ));
                 };
-                if count_ != entries_ {
+                if let Some(expected) = expected_
+                    && entries_ != expected
+                {
                     return Err(message_error_(state_, TrMessageError::CountMismatch, read));
                 }
                 emit_(parser_, state_, TokenEvent::EnumEnd, read)?;

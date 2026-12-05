@@ -16,14 +16,33 @@
 //!
 //! struct 的 wire 布局由 [`MpFormatConfig`] 的 `layout` 选择：`MapTag`（map 头 +
 //! 固定宽度 tag key）、`MapName`（map 头 + MP str 字段名 key）、`Array`（array
-//! 头 + 位置 key）；enum 的 variant 标识由同一配置的 `variant`
-//! （[`MpVariantRepr`]）选择：`Tagged`（默认，固定宽度整数 tag）、`NameArray`
-//! （MP str variant 名）、`IndexMin`（最小编码整数索引）。`OptionRepr` 等消息
-//! 语义策略同属该配置。
+//! 头 + 位置 key）。
+//!
+//! enum 的表示由同一配置的 `enum_repr`（[`MpEnumRepr`]）三维正交决定：
+//!
+//! * 包裹 [`MpEnumWrap`]：`Array2`（`[id, payload]`）、`Map1`
+//!   （`{id: payload}`）、`Bare`（id 后直接跟 payload）、`Auto`（解码按首字节
+//!   识别；编码报 [`MpEncodeKind::UnsupportedEnumAuto`](crate::MpEncodeKind::UnsupportedEnumAuto)）；
+//! * 标识 [`MpEnumIdentity`]：`Tagged`（默认，固定宽度整数 tag）、`Name`
+//!   （MP str variant 名）、`IndexMin`（最小编码整数索引）、`Auto`（解码按标识
+//!   token 识别）；
+//! * unit payload [`MpUnitPayload`]：`Null`/`EmptyArray`/`EmptyMap`（留在包裹内）
+//!   或 `Bare`（unit variant 脱出包裹只写标识，即 rmp-serde 的 H 形状）。
+//!
+//! 默认 [`MpEnumRepr::tagged`]（`{Array2, Tagged, Null}`）保持 denco 既有 wire。
+//! [`MpVariantRepr`] 与 `with_variant_repr`/`array_compat`/`map_name_compat` 保留为
+//! 兼容 preset（映射到 `{Array2, *, Null}`）。`OptionRepr` 等消息语义策略同属该
+//! 配置。
 //!
 //! 注意：`Tagged` 之外的 variant 表示不使用 `TagWidth`；此时 derive 的
 //! `TAG_WIDTH`（以及动作里的 `tag_width`/`key_width`）只约束 `MapTag` 布局与
 //! struct-variant 的字段 key，不再约束 variant 标识的 wire 宽度。
+//!
+//! # Breaking（0.x 接受）
+//!
+//! `MpFormatConfig` 的公开字段由阶段 1 的 `variant: MpVariantRepr` 替换为单一
+//! `enum_repr: MpEnumRepr`；结构体字面量构造者需改字段。`MpVariantRepr` 类型与
+//! `with_variant_repr` 等兼容入口保留，旧用法（`with_variant_repr`）行为不变。
 //!
 //! 用户入口（derive 方案 A）由 [`MpDecoder`] / [`MpEncoder`] 提供：它们把
 //! parser/generator、产品机状态与格式配置打包成 `TrDecoder`/`TrEncoder`；
@@ -37,7 +56,10 @@ mod error_;
 mod leaf_;
 mod wrapper_;
 
-pub use config_::{MpFormatConfig, MpStructLayout, MpVariantRepr};
+pub use config_::{
+    MpEnumIdentity, MpEnumRepr, MpEnumWrap, MpFormatConfig, MpStructLayout, MpUnitPayload,
+    MpVariantRepr,
+};
 pub use decode_::{MpDecodeState, MpMessageDecoder};
 pub use encode_::{MpEncodeState, MpMessageEncoder};
 pub use error_::{MpMessageDecodeError, MpMessageDecodeKind};
