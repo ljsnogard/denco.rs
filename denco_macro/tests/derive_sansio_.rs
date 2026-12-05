@@ -2933,3 +2933,298 @@ fn derive_vec_enum_elements_() {
     let decoded = decode_1byte_::<_, VecEnumHolder>(decoder, &bytes).expect("解码不应失败");
     assert_eq!(decoded, empty);
 }
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// P2 缺口④：enum payload 容器形态（newtype / tuple / struct variant）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// enum payload 容器测试用的用户类型元素。
+#[derive(Clone, Debug, PartialEq, Encode, Decode)]
+struct PayloadItem {
+    id: u64,
+}
+
+/// 覆盖 newtype / tuple / struct variant 的 payload 容器形态。
+#[derive(Debug, PartialEq, Encode, Decode)]
+enum PayloadKind {
+    /// newtype leaf 序列。
+    Leaves(Vec<u64>),
+    /// newtype 用户类型序列。
+    Items(Vec<PayloadItem>),
+    /// newtype 自由 map（leaf value）。
+    Counts(BTreeMap<u64, u64>),
+    /// newtype 自由 map（用户类型 value）。
+    Rows(BTreeMap<u64, PayloadItem>),
+    /// newtype 单值包装容器（leaf / 用户类型；Box / Rc / Arc）。
+    Boxed(Box<u64>),
+    BoxedItem(Box<PayloadItem>),
+    RcLeaf(Rc<u64>),
+    ArcItem(Arc<PayloadItem>),
+    /// tuple 元素位置的容器。
+    Pair(u64, Vec<u64>),
+    TupleItems(Vec<PayloadItem>, BTreeMap<u64, u64>),
+    /// struct variant 字段位置的容器（含 `Option<容器>` 的 None 边界）。
+    Named {
+        items: Vec<PayloadItem>,
+        counts: BTreeMap<u64, u64>,
+        maybe_items: Option<Vec<PayloadItem>>,
+        maybe_counts: Option<BTreeMap<u64, u64>>,
+    },
+}
+
+/// 构造 `Named` 全部容器字段为 `Some` / 非空的样例。
+fn payload_kind_named_full_() -> PayloadKind {
+    let mut counts = BTreeMap::new();
+    counts.insert(2u64, 3u64);
+    let mut maybe_counts = BTreeMap::new();
+    maybe_counts.insert(5u64, 6u64);
+    PayloadKind::Named {
+        items: vec![PayloadItem { id: 1u64 }],
+        counts,
+        maybe_items: Some(vec![PayloadItem { id: 4u64 }]),
+        maybe_counts: Some(maybe_counts),
+    }
+}
+
+/// 构造 `Named` 容器字段为空集合 / `None` 的边界样例。
+fn payload_kind_named_none_() -> PayloadKind {
+    PayloadKind::Named {
+        items: Vec::new(),
+        counts: BTreeMap::new(),
+        maybe_items: None,
+        maybe_counts: None,
+    }
+}
+
+/// 构造 JSON 精确文本与值的用例表（覆盖空集合 / 用户类型元素 / 包装容器）。
+fn payload_kind_json_cases_() -> Vec<(PayloadKind, &'static [u8])> {
+    let mut counts = BTreeMap::new();
+    counts.insert(1u64, 2u64);
+    counts.insert(3u64, 4u64);
+    let mut rows = BTreeMap::new();
+    rows.insert(5u64, PayloadItem { id: 6u64 });
+    let mut tuple_map = BTreeMap::new();
+    tuple_map.insert(1u64, 2u64);
+    vec![
+        (PayloadKind::Leaves(Vec::new()), br#"["Leaves",[]]"#.as_slice()),
+        (
+            PayloadKind::Leaves(vec![1u64, 2u64]),
+            br#"["Leaves",[1,2]]"#.as_slice(),
+        ),
+        (PayloadKind::Items(Vec::new()), br#"["Items",[]]"#.as_slice()),
+        (
+            PayloadKind::Items(vec![PayloadItem { id: 5u64 }, PayloadItem { id: 6u64 }]),
+            br#"["Items",[{"id":5},{"id":6}]]"#.as_slice(),
+        ),
+        (
+            PayloadKind::Counts(BTreeMap::new()),
+            br#"["Counts",{}]"#.as_slice(),
+        ),
+        (
+            PayloadKind::Counts(counts),
+            br#"["Counts",{"1":2,"3":4}]"#.as_slice(),
+        ),
+        (
+            PayloadKind::Rows(rows),
+            br#"["Rows",{"5":{"id":6}}]"#.as_slice(),
+        ),
+        (
+            PayloadKind::Boxed(Box::new(7u64)),
+            br#"["Boxed",7]"#.as_slice(),
+        ),
+        (
+            PayloadKind::BoxedItem(Box::new(PayloadItem { id: 8u64 })),
+            br#"["BoxedItem",{"id":8}]"#.as_slice(),
+        ),
+        (
+            PayloadKind::RcLeaf(Rc::new(9u64)),
+            br#"["RcLeaf",9]"#.as_slice(),
+        ),
+        (
+            PayloadKind::ArcItem(Arc::new(PayloadItem { id: 10u64 })),
+            br#"["ArcItem",{"id":10}]"#.as_slice(),
+        ),
+        (
+            PayloadKind::Pair(9u64, vec![10u64, 11u64]),
+            br#"["Pair",[9,[10,11]]]"#.as_slice(),
+        ),
+        (
+            PayloadKind::TupleItems(vec![PayloadItem { id: 1u64 }], tuple_map),
+            br#"["TupleItems",[[{"id":1}],{"1":2}]]"#.as_slice(),
+        ),
+        (
+            payload_kind_named_full_(),
+            br#"["Named",{"items":[{"id":1}],"counts":{"2":3},"maybe_items":[{"id":4}],"maybe_counts":{"5":6}}]"#
+                .as_slice(),
+        ),
+        (
+            payload_kind_named_none_(),
+            br#"["Named",{"items":[],"counts":{}}]"#.as_slice(),
+        ),
+    ]
+}
+
+/// 验证 enum payload 容器形态在 JSON 下的精确文本与 1 字节窗口往返。
+/// Verify enum payload container shapes: exact JSON text and 1-byte round-trip.
+///
+/// - 目标 / Goal：newtype / tuple / struct variant 的 payload 元素位置支持
+///   `Vec<T>`（leaf / 用户类型）、自由 `map`、`Box<T>` 包装容器；struct variant
+///   字段的 `Option<容器>` 为 `None` 时按 Absent 语义省略 key。
+///   / Payload positions of newtype/tuple/struct variants support `Vec<T>`
+///   (leaf/user type), free maps and `Box<T>` wrappers; a `None` optional
+///   container field of a struct variant is absent under Absent semantics.
+/// - 手段 / Method：对每个用例用派生入口 + `JsonEncoder` 1 字节窗口编码，
+///   再用 `JsonDecoder` 1 字节窗口解码。
+///   / Encode each case through the derived entry with a 1-byte `JsonEncoder`
+///   window, then decode with a 1-byte `JsonDecoder` window.
+/// - 判定 / Criteria：编码文本与预期完全一致；解码结果等于原值。
+///   / Encoded text matches exactly and decoding returns the original value.
+#[test]
+fn derive_enum_payload_containers_json_() {
+    let config = json_config_();
+    for (value, expected) in payload_kind_json_cases_() {
+        let bytes = {
+            let generator = value.denco_encoder(&config.message);
+            let mut encoder = JsonEncoder::new(generator, config);
+            encode_1byte_::<_, PayloadKind>(&mut encoder)
+        };
+        assert_eq!(bytes.as_slice(), expected, "JSON 文本不符：{value:?}");
+        let parser = PayloadKind::denco_decoder(&config.message);
+        let decoder = JsonDecoder::new(parser, config);
+        let decoded = decode_1byte_::<_, PayloadKind>(decoder, &bytes).expect("解码不应失败");
+        assert_eq!(decoded, value);
+    }
+}
+
+/// 验证 enum payload 容器形态在 MP 下的 1 字节窗口往返与部分精确 wire。
+/// Verify enum payload containers in MP: 1-byte round-trip and exact wire.
+///
+/// - 目标 / Goal：payload 容器在 MP MapTag 布局下按普通数组 / map / 值编码，
+///   外层仍是 `[variant_tag, payload]` 2 元数组；空集合写空头。
+///   / Payload containers use plain arrays/maps/values in MP MapTag layout
+///   while the outer shape stays a `[variant_tag, payload]` two-element array;
+///   empty collections write empty headers.
+/// - 手段 / Method：用 `map_tag_default()` 编码全部用例并 1 字节解码；对
+///   `Leaves` / `Pair` / `Counts` / `Named(空)` 逐字节与手算 wire 比较。
+///   / Encode all cases with `map_tag_default()` and decode with 1-byte
+///   windows; compare `Leaves` / `Pair` / `Counts` / empty `Named` byte-wise
+///   against hand-built wire.
+/// - 判定 / Criteria：手算 wire 完全一致；全部用例解码结果等于原值。
+///   / Hand-built wire matches exactly; every case decodes back to its value.
+#[test]
+fn derive_enum_payload_containers_mp_() {
+    let config = mp_map_tag_config_();
+    let variant_tags = resolve_tags16_(&[
+        "Leaves",
+        "Items",
+        "Counts",
+        "Rows",
+        "Boxed",
+        "BoxedItem",
+        "RcLeaf",
+        "ArcItem",
+        "Pair",
+        "TupleItems",
+        "Named",
+    ]);
+    let item_field_tags = resolve_tags16_(&["id"]);
+    let named_field_tags = resolve_tags16_(&["items", "counts", "maybe_items", "maybe_counts"]);
+
+    let mut counts = BTreeMap::new();
+    counts.insert(1u64, 2u64);
+    counts.insert(3u64, 4u64);
+
+    // 手算 wire：`[tag, [1, 2]]`。
+    let mut leaves_wire = vec![0x92u8];
+    push_u16_tag_(&mut leaves_wire, variant_tags[0]);
+    leaves_wire.extend_from_slice(&[0x92, 0x01, 0x02]);
+
+    // 手算 wire：`[tag, [9, [10, 11]]]`。
+    let mut pair_wire = vec![0x92u8];
+    push_u16_tag_(&mut pair_wire, variant_tags[8]);
+    pair_wire.extend_from_slice(&[0x92, 0x09, 0x92, 0x0a, 0x0b]);
+
+    // 手算 wire：`[tag, {1: 2, 3: 4}]`。
+    let mut counts_wire = vec![0x92u8];
+    push_u16_tag_(&mut counts_wire, variant_tags[2]);
+    counts_wire.extend_from_slice(&[0x82, 0x01, 0x02, 0x03, 0x04]);
+
+    // 手算 wire：`[tag, {"items": [], "counts": {}}]`（None 字段 Absent）。
+    let mut named_none_wire = vec![0x92u8];
+    push_u16_tag_(&mut named_none_wire, variant_tags[10]);
+    named_none_wire.push(0x82);
+    push_u16_tag_(&mut named_none_wire, named_field_tags[0]);
+    named_none_wire.push(0x90);
+    push_u16_tag_(&mut named_none_wire, named_field_tags[1]);
+    named_none_wire.push(0x80);
+
+    let exact_cases: Vec<(PayloadKind, Vec<u8>)> = vec![
+        (PayloadKind::Leaves(vec![1u64, 2u64]), leaves_wire),
+        (PayloadKind::Pair(9u64, vec![10u64, 11u64]), pair_wire),
+        (PayloadKind::Counts(counts), counts_wire),
+        (payload_kind_named_none_(), named_none_wire),
+    ];
+    let mut all_cases: Vec<PayloadKind> = exact_cases
+        .iter()
+        .map(|(value, _)| match value {
+            PayloadKind::Leaves(items) => PayloadKind::Leaves(items.clone()),
+            PayloadKind::Pair(head, tail) => PayloadKind::Pair(*head, tail.clone()),
+            PayloadKind::Counts(map) => PayloadKind::Counts(map.clone()),
+            payload => match payload {
+                PayloadKind::Named {
+                    items,
+                    counts,
+                    maybe_items,
+                    maybe_counts,
+                } => PayloadKind::Named {
+                    items: items.clone(),
+                    counts: counts.clone(),
+                    maybe_items: maybe_items.clone(),
+                    maybe_counts: maybe_counts.clone(),
+                },
+                _ => payload_kind_named_none_(),
+            },
+        })
+        .collect();
+    all_cases.extend(
+        payload_kind_json_cases_()
+            .into_iter()
+            .map(|(value, _)| value),
+    );
+
+    for value in all_cases {
+        let bytes = {
+            let generator = value.denco_encoder(&config.message);
+            let mut encoder = MpEncoder::new(generator, config);
+            encode_1byte_::<_, PayloadKind>(&mut encoder)
+        };
+        let parser = PayloadKind::denco_decoder(&config.message);
+        let decoder = MpDecoder::new(parser, config);
+        let decoded = decode_1byte_::<_, PayloadKind>(decoder, &bytes).expect("解码不应失败");
+        assert_eq!(decoded, value);
+    }
+
+    for (value, expected) in exact_cases {
+        let bytes = {
+            let generator = value.denco_encoder(&config.message);
+            let mut encoder = MpEncoder::new(generator, config);
+            encode_1byte_::<_, PayloadKind>(&mut encoder)
+        };
+        assert_eq!(bytes, expected, "MP wire 不符：{value:?}");
+    }
+
+    // 用户类型元素子机的 wire：`[tag, [ {"id": 5} ]]`。
+    let mut items_wire = vec![0x92u8];
+    push_u16_tag_(&mut items_wire, variant_tags[1]);
+    items_wire.push(0x91);
+    items_wire.push(0x81);
+    push_u16_tag_(&mut items_wire, item_field_tags[0]);
+    items_wire.push(0x05);
+    let value = PayloadKind::Items(vec![PayloadItem { id: 5u64 }]);
+    let bytes = {
+        let generator = value.denco_encoder(&config.message);
+        let mut encoder = MpEncoder::new(generator, config);
+        encode_1byte_::<_, PayloadKind>(&mut encoder)
+    };
+    assert_eq!(bytes, items_wire);
+}
