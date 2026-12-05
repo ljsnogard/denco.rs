@@ -13,12 +13,13 @@
 //! | --- | --- | --- | --- | --- | --- |
 //! | `sync` | `std::io::Read` / `std::io::Write`（stdio、阻塞 UDS、文件、内存） | 无 | 不 spawn | **无令牌**：靠设备读超时/信号 | 编码结束 `flush`，不 close |
 //! | `buffex` | `abs_buff::TrBuffRead` / `abs_buff::TrBuffWrite`（buffex 环、各种适配器、内存切片） | 无 | 不 spawn | 令牌入参，每个 await 点响应 | 不自动收尾（用户对 `TrBuffFlush` 调 flush/close） |
-//! | `tokio` | `tokio::io::AsyncRead` / `tokio::io::AsyncWrite`（按值传入） | 在 tokio runtime 内调用 | 不 spawn（适配器按需驱动） | 令牌入参 | `encode` 内置 flush；`encode_close` 再 close |
-//! | `compio` | `compio::io::AsyncRead` / `compio::io::AsyncWrite`（按值传入，需 `'static`） | **必须在运行中的 compio runtime 内构造** | 适配器自身 spawn 后台泵；驱动层不 spawn 上层任务 | 令牌入参 | `encode` 内置 flush；`encode_close` 再 close |
+//! | `tokio` | `tokio::io::AsyncRead` / `tokio::io::AsyncWrite`（按值传入） | 在 tokio runtime 内轮询 | 不 spawn | 令牌入参，每个 await 点响应 | `encode` 内置 flush；`encode_close` 再 shutdown |
+//! | `compio` | `compio::io::AsyncRead` / `compio::io::AsyncWrite`（按值传入） | **在运行中的 compio runtime 内轮询** | 不 spawn | 令牌入参，每个 await 点响应 | `encode` 内置 flush；`encode_close` 再 shutdown |
 //!
-//! 四者共用同一套 sans-io 状态机与 [`DriverError`]；`tokio`/`compio` 只是把
-//! `buffex` 泛型驱动套上对应运行时的环形缓冲适配器，因此行为（分窗、取消、
-//! EOF、错误偏移）保持一致。
+//! 四者共用同一套 sans-io 状态机与 [`DriverError`]、相同的「一条消息 / EOF /
+//! 契约 / 取消 / flush vs close」语义，但**实现各自独立**：`tokio` / `compio`
+//! 直接对各自的 `AsyncRead` / `AsyncWrite` 写驱动循环，不经 `abs_buff` 适配器，
+//! 也不依赖 `driver-buffex`。
 //!
 //! # feature 与依赖边界
 //!
@@ -29,14 +30,18 @@
 //! | --- | --- | --- | --- |
 //! | `driver-std` | `sync`：同步 `std::io` 驱动（stdio / 阻塞 UDS / 内存设备） | `std` | 否 |
 //! | `driver-buffex` | `buffex`：泛型 over `abs_buff` 的 sans-io 异步驱动（**no_std**） | `abs_buff`、`abs_cancel`、`gen_mcf2` | 是 |
-//! | `driver-tokio` | `tokio`：tokio 异步设备便捷层 | `driver-buffex`、`std`、`tokio`、`buffex_tokio_adapt` | 是 |
-//! | `driver-compio` | `compio`：compio 异步设备便捷层 | `driver-buffex`、`std`、`compio`、`buffex_compio_adapt` | 是 |
+//! | `driver-tokio` | `tokio`：tokio 设备独立驱动 | `std`、`tokio`、`abs_cancel`、`gen_mcf2`；**不隐含 `abs_buff` / `driver-buffex`** | 是 |
+//! | `driver-compio` | `compio`：compio 设备独立驱动 | `std`、`compio`、`abs_cancel`、`gen_mcf2`；**不隐含 `abs_buff` / `driver-buffex`** | 是 |
 //! | `driver` | umbrella：以上四种全开（demo/集成测试方便） | 以上全部 | 是 |
 //!
 //! 要点：
 //!
 //! * `driver-buffex` **不隐含 `std`**（驱动只用 `core` + `abs_buff` + `abs_cancel`），
 //!   `block_on` 也只依赖 `core`；
+//! * `driver-tokio` / `driver-compio` 的依赖树**不含 `abs_buff`**：这两个 feature
+//!   只拉各自 runtime + `abs_cancel`/`gen_mcf2`，`abs_buff` 只在显式启用
+//!   `driver-buffex`（或 umbrella `driver`）时进入依赖图——这是「每个 runtime
+//!   独立一套实现」而不是「复用 buffex 适配器」的核心理由（feature 真隔离）；
 //! * `driver-std` 不需要 nightly；其余三个（含 umbrella `driver`）需要 nightly
 //!   （`abs_buff` 的 nightly features + `gen_mcf2` 生成物用
 //!   `impl_trait_in_assoc_type`）；
@@ -59,19 +64,24 @@
 //! # 取消与收尾
 //!
 //! 异步后端（`buffex`/`tokio`/`compio`）的公开函数都接收任意
-//! `abs_cancel::TrCancellationToken`：内部每个 await 点用
-//! `may_cancel_with(child_token())` 包裹，循环头再查 `is_cancelled()` 快速失败，
-//! 令牌触发时返回 [`DriverError::Cancelled`]，不 panic。取消后消息不完整，不能续读。
+//! `abs_cancel::TrCancellationToken`：公开面是普通 `fn` 返回 `gen_mcf2` 生成的
+//! 可取消 future（生成类型私有），循环头再查 `is_cancelled()` 快速失败，令牌触发时
+//! 返回 [`DriverError::Cancelled`]，不 panic。`tokio`/`compio` 的原生 IO future 不
+//! 实现 `TrMayCancel`，内部用 `cancel_` 模块把「设备 future」与令牌的
+//! `cancellation()` 竞速，达到同样的「每个 await 点可取消」效果。取消后消息不完整，
+//! 不能续读。
 //!
 //! 写侧收尾有两种语义：`flush`（保证数据到达设备，可继续写）与 `close`
 //! （shutdown 写半部，让对端读到 EOF）。`sync` 与 `buffex` 不替调用方决定收尾；
-//! `tokio`/`compio` 提供 `encode`（flush）与 `encode_close`（flush + close）两个入口。
+//! `tokio`/`compio` 提供 `encode`（flush）与 `encode_close`（flush + shutdown）两个入口。
 //!
 //! # 错误
 //!
 //! 所有后端统一返回 [`DriverError`]：状态机错误与设备错误原样携带（不丢偏移），
-//! 取消 / EOF / 契约违规由驱动层标注；便捷入口构造适配器失败返回 [`InitError`]
-//! （容量非法 / 不在 compio runtime 内）。
+//! 取消 / EOF / 契约违规由驱动层标注。独立实现不再构造内部缓冲适配器，因此
+//! 便捷入口没有「初始化失败」这一类错误；[`InitError`] 是旧
+//! 「tokio/compio 复用 buffex 适配器」方案的遗留类型，当前后端不会产生它，
+//! 计划后续移除。
 //!
 //! # Examples
 //!
@@ -95,22 +105,25 @@
 //! ```
 //!
 //! ```ignore
-//! // ③ tokio：设备按值传入，内部建环；encode_close 让对端读到 EOF
+//! // ③ tokio：设备按值传入，内部用本地窗口；encode_close 让对端读到 EOF
 //! use abs_denco::driver::tokio as tokio_driver;
 //! let (r, w) = stream.into_split();
-//! let got: Record = tokio_driver::decode(decoder, r, tokio_driver::DEFAULT_RING_CAP, token).await?;
-//! tokio_driver::encode_close::<Record, _, _, _>(&mut encoder, w, tokio_driver::DEFAULT_RING_CAP, token).await?;
+//! let got: Record = tokio_driver::decode(decoder, r, token).await?;
+//! tokio_driver::encode_close::<Record, _, _, _>(&mut encoder, w, token).await?;
 //! ```
 //!
 //! ```ignore
-//! // ④ compio：必须在 compio runtime 内调用，设备需 'static
+//! // ④ compio：必须在运行中的 compio runtime 内轮询
 //! use abs_denco::driver::compio as compio_driver;
 //! let (r, w) = stream.into_split();
-//! let got: Record = compio_driver::decode(decoder, r, compio_driver::DEFAULT_RING_CAP, token).await?;
-//! compio_driver::encode_close::<Record, _, _, _>(&mut encoder, w, compio_driver::DEFAULT_RING_CAP, token).await?;
+//! let got: Record = compio_driver::decode(decoder, r, token).await?;
+//! compio_driver::encode_close::<Record, _, _, _>(&mut encoder, w, token).await?;
 //! ```
 
 mod error_;
+
+#[cfg(any(feature = "driver-compio", feature = "driver-tokio"))]
+mod cancel_;
 
 #[cfg(feature = "driver-buffex")]
 mod buffex_;
@@ -145,43 +158,42 @@ pub mod buffex {
     pub use super::buffex_::{block_on, decode, encode};
 }
 
-/// tokio 便捷驱动（feature = `driver-tokio`）。
+/// tokio 独立驱动（feature = `driver-tokio`）。
 ///
-/// 内部复用 [`buffex`]（泛型 `abs_buff` 驱动）+ `buffex_tokio_adapt`：调用方只给
-/// 「tokio 设备 + 环容量 + 取消令牌」，适配器与收尾（flush/close）由本模块负责。
+/// 直接对 `tokio::io::AsyncRead` / `tokio::io::AsyncWrite` 设备写驱动循环：
+/// 调用方只给「tokio 设备 + 取消令牌」，窗口、收尾（flush/shutdown）由本模块负责。
 /// 不 spawn 任务；future 不是 `Send`（不能 `tokio::spawn`），单连接顺序处理即可。
-/// 取消语义与 [`buffex`] 一致（AGENTS #4）。
+/// 内部**不依赖** `abs_buff` / `driver-buffex`，取消语义见模块文档（AGENTS #4）。
 ///
-/// 高级逃生口：[`tokio::buffered_read`] / [`tokio::buffered_write`] 自行构造适配器，
-/// [`tokio::adapt`] 暴露底层适配器（可用 `take_error` 取设备原始 `io::Error`）。
+/// 需要非默认窗口时用 `*_with_window` 变体；设备读写 future 需要 tokio reactor，
+/// 所以要在 tokio runtime 内 `.await`。
 #[cfg(feature = "driver-tokio")]
 pub mod tokio {
-    pub use super::tokio_::{AllocConfig, CancelledToken, ConsumerError, NonCancellableToken};
+    pub use super::tokio_::{CancelledToken, NonCancellableToken};
     pub use super::tokio_::{
-        DEFAULT_RING_CAP, adapt, buffered_read, buffered_write, decode, encode, encode_close,
+        DEFAULT_WINDOW, decode, decode_with_window, encode, encode_close, encode_close_with_window,
+        encode_with_window,
     };
-    pub use super::tokio_::{ProducerError, ReadIoError, WriteIoError};
 }
 
-/// compio 便捷驱动（feature = `driver-compio`）。
+/// compio 独立驱动（feature = `driver-compio`）。
 ///
-/// 内部复用 [`buffex`]（泛型 `abs_buff` 驱动）+ `buffex_compio_adapt`：调用方只给
-/// 「compio 设备 + 环容量 + 取消令牌」，适配器与收尾（flush/close）由本模块负责。
-/// **适配器构造即 spawn 后台泵**，因此必须在运行中的 compio runtime 内调用，否则
-/// 返回 `InitError::NotInRuntime`；设备需 `'static`。本模块自身不 spawn 上层任务，
-/// future 不是 `Send`、绑定本线程 runtime。取消语义与 [`buffex`] 一致（AGENTS #4）。
+/// 直接对 `compio::io::AsyncRead` / `compio::io::AsyncWrite` 设备写驱动循环：
+/// 调用方只给「compio 设备 + 取消令牌」，窗口、收尾（flush/shutdown）由本模块负责。
+/// 设备读写是**完成式**（缓冲区随操作交给 runtime，完成后退还），因此
+/// **必须在运行中的 compio runtime 内 `.await`**；本模块不 spawn 任何任务，future
+/// 不是 `Send`、绑定本线程 runtime。内部**不依赖** `abs_buff` / `driver-buffex`。
 ///
-/// 高级逃生口：[`compio::buffered_read`] / [`compio::buffered_write`] 自行构造适配器，
-/// [`compio::adapt`] 暴露底层适配器（可用 `take_error` 取设备原始 `io::Error`）。
+/// 需要非默认窗口时用 `*_with_window` 变体。
 ///
 /// **命名提示**：模块名与 `compio` crate 同名，建议别名导入
 /// `use abs_denco::driver::compio as compio_driver;`。
 #[cfg(feature = "driver-compio")]
 pub mod compio {
-    pub use super::compio_::{AdapterInitError, AllocConfig, ConsumerError, ProducerError};
-    pub use super::compio_::{CancelledToken, NonCancellableToken, ReadIoError, WriteIoError};
+    pub use super::compio_::{CancelledToken, NonCancellableToken};
     pub use super::compio_::{
-        DEFAULT_RING_CAP, adapt, buffered_read, buffered_write, decode, encode, encode_close,
+        DEFAULT_WINDOW, decode, decode_with_window, encode, encode_close, encode_close_with_window,
+        encode_with_window,
     };
 }
 
