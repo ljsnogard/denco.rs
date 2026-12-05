@@ -326,8 +326,21 @@ message 层的 derive 生成物统一通过 `abs_denco::allocator` re-export 引
   序列在字段槽里维护 `Vec<T>` 累积缓冲，内层结束才推入外层容器；内层用户
   类型元素惰性创建子机并用 active 标记区分「子机自身 SeqEnd」与「内层序列
   SeqEnd」。
-- **`Option<容器>` 的 map/数组形态**：`Option<BTreeMap>`、`Option<[T; N]>`
-  需要新的 `NeedMapBeginOrNull` 等析取动作；`Option<Box/Rc/Arc<T>>` 也暂缺。
+- **`Option<容器>` 的 map/数组形态**：
+  - 序列容器（`Option<Vec/VecDeque/LinkedList/BinaryHeap/BTreeSet/HashSet<T>>`）
+    已支持，复用 `NeedSeqBeginOrNull`；
+  - `Option<[T; N]>` **协议上不需要新动作**：数组 begin 仍是 seq begin，复用
+    `NeedSeqBeginOrNull` 即可（parser 收到 `SeqBegin{count}` 后按现有
+    `CountMismatch` 校验长度）；当前只是 derive 在 schema 阶段显式拒绝，缺的是
+    校验/生成，不是动作面；
+  - `Option<BTreeMap/HashMap>` **解码需要新的析取动作**：`NeedMapBegin` 没有
+    null 分支，token 层见到 `null`/nil 会按 map 头解析并报错；需要
+    `NeedMapBeginOrNull`（或给 `NeedMapBegin` 加 `allow_null`，或把现有两个
+    `...OrNull` 合并成 `NeedBeginOrNull { begin }`）。编码方向不需要新动作
+    （`None` 写 `WriteValue{Unit,Null}`/省略，`Some(空 map)` 写
+    `WriteMapBegin{count:0}`，两者已是不同 wire）；
+  - `Option<Box/Rc/Arc<T>>`、`Option<map/array>` 的元素位置（
+    `Vec<Option<map>>`）还需要 `ElemKind` 能表达 map 形态，属下一项。
 - **map 作为序列元素 / map 的 allocator 上下文**：`ElemKind` 没有 `Map` 变体，
   `Vec<BTreeMap<..>>` 需要动作面扩展；`BTreeMap<K, V, A>` 需要 P3 的
   allocator/arena 上下文。

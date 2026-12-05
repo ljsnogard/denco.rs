@@ -70,8 +70,12 @@
   `Vec`/数组/切片/owned 切片/map/包装容器（目前只支持 leaf 与用户类型）。
 - **容器嵌套不完整**：内层再嵌套（`Vec<Vec<Vec<T>>>`）、内层非 `Vec`、
   内层元素 `Option`、内层显式 allocator、map 值嵌套容器。
-- **`Option<容器>` 的 map/数组形态**：`Option<BTreeMap>`、`Option<[T; N]>`
-  需要新的 `...OrNull` 析取动作（`Option<Vec<T>>`/`Option<Vec<Inner>>` 已支持）。
+- **`Option<容器>` 的 map/数组形态**：`Option<序列容器>` 已支持（复用
+  `NeedSeqBeginOrNull`）；`Option<[T; N]>` 协议上也可复用
+  `NeedSeqBeginOrNull`，只缺 derive 校验/生成；`Option<BTreeMap/HashMap>`
+  解码需要 map-begin-or-null 的析取动作（新增 `NeedMapBeginOrNull` / 给
+  `NeedMapBegin` 加 `allow_null` / 合并成 `NeedBeginOrNull { begin }`），
+  编码方向不需要新动作。
 - **map 作为序列元素**：`ElemKind` 没有 `Map` 变体，`Vec<BTreeMap<..>>` 需要
   动作面扩展。
 - **重复 key/元素策略**：map 解码按容器 insert（后写覆盖），集合按容器去重，
