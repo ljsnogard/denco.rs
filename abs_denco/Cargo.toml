@@ -47,6 +47,10 @@ driver-tokio = ["std", "driver-buffex", "dep:tokio", "dep:buffex_tokio_adapt"]
 # 隐含 `std` 与 `driver-buffex`；适配器构造即 spawn 后台泵，需在 compio runtime 内。
 driver-compio = ["std", "driver-buffex", "dep:compio", "dep:buffex_compio_adapt"]
 
+# S5：umbrella feature = 四种后端全开（demo/集成测试方便；**不加入 default**）。
+# 库用户建议按需启用细粒度 feature，避免把两个 runtime 都拉进依赖图。
+driver = ["driver-std", "driver-tokio", "driver-compio", "driver-buffex"]
+
 [dependencies]
 abs_buff = { git = "https://gitee.com/lino_snsalias/buffex.rs.git", optional = true }
 abs_cancel = { git = "https://gitee.com/lino_snsalias/cancel_rs.git", optional = true }

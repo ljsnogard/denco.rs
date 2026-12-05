@@ -4,52 +4,110 @@
 //! [`TrDecoder`](crate::de::TrDecoder) /
 //! [`TrEncoder`](crate::en::TrEncoder) 的 sans-io 状态机完成，驱动只做
 //! 「借缓冲 → `feed` → 按状态提交/继续」与设备收尾，不感知具体格式
-//! （JSON / MessagePack / 未来格式都复用同一套驱动）。
+//! （JSON / MessagePack / 未来格式都复用同一套驱动）。成功时不读取下一条消息；
+//! 取消或输入提前结束时消息不完整（需要重试请重新构造 decoder/encoder）。
 //!
-//! # feature
+//! # 四种后端对照
+//!
+//! | 后端模块 | 设备类型 | runtime 要求 | spawn 语义 | 取消 | 写侧收尾 |
+//! | --- | --- | --- | --- | --- | --- |
+//! | `sync` | `std::io::Read` / `std::io::Write`（stdio、阻塞 UDS、文件、内存） | 无 | 不 spawn | **无令牌**：靠设备读超时/信号 | 编码结束 `flush`，不 close |
+//! | `buffex` | `abs_buff::TrBuffRead` / `abs_buff::TrBuffWrite`（buffex 环、各种适配器、内存切片） | 无 | 不 spawn | 令牌入参，每个 await 点响应 | 不自动收尾（用户对 `TrBuffFlush` 调 flush/close） |
+//! | `tokio` | `tokio::io::AsyncRead` / `tokio::io::AsyncWrite`（按值传入） | 在 tokio runtime 内调用 | 不 spawn（适配器按需驱动） | 令牌入参 | `encode` 内置 flush；`encode_close` 再 close |
+//! | `compio` | `compio::io::AsyncRead` / `compio::io::AsyncWrite`（按值传入，需 `'static`） | **必须在运行中的 compio runtime 内构造** | 适配器自身 spawn 后台泵；驱动层不 spawn 上层任务 | 令牌入参 | `encode` 内置 flush；`encode_close` 再 close |
+//!
+//! 四者共用同一套 sans-io 状态机与 [`DriverError`]；`tokio`/`compio` 只是把
+//! `buffex` 泛型驱动套上对应运行时的环形缓冲适配器，因此行为（分窗、取消、
+//! EOF、错误偏移）保持一致。
+//!
+//! # feature 与依赖边界
 //!
 //! 驱动层全部是**默认关闭**的 optional feature；默认构建仍是 `no_std` core、
 //! 不拉 tokio/compio/buffex。各 feature 含义见下表：
 //!
 //! | feature | 提供的后端 | 隐含 | 需要 nightly |
 //! | --- | --- | --- | --- |
-//! | `driver-std` | `sync`：同步 `std::io::{Read,Write}`（stdio / 阻塞 UDS / 内存设备） | `std` | 否 |
-//! | `driver-buffex` | `buffex`：泛型 over `abs_buff` trait 的 sans-io 异步驱动（`decode`/`encode`/`block_on`，**no_std**） | `abs_buff`、`abs_cancel`、`gen_mcf2` | 是 |
-//! | `driver-tokio` | `tokio`：tokio 异步设备便捷层（`decode`/`encode`/`encode_close`） | `driver-buffex`、`std`、`tokio`、`buffex_tokio_adapt` | 是 |
-//! | `driver-compio` | `compio`：compio 异步设备便捷层（`decode`/`encode`/`encode_close`，构造需在 compio runtime 内） | `driver-buffex`、`std`、`compio`、`buffex_compio_adapt` | 是 |
-//! | `driver` | umbrella：以上全部（**待 S4**） | 全部 | 是 |
+//! | `driver-std` | `sync`：同步 `std::io` 驱动（stdio / 阻塞 UDS / 内存设备） | `std` | 否 |
+//! | `driver-buffex` | `buffex`：泛型 over `abs_buff` 的 sans-io 异步驱动（**no_std**） | `abs_buff`、`abs_cancel`、`gen_mcf2` | 是 |
+//! | `driver-tokio` | `tokio`：tokio 异步设备便捷层 | `driver-buffex`、`std`、`tokio`、`buffex_tokio_adapt` | 是 |
+//! | `driver-compio` | `compio`：compio 异步设备便捷层 | `driver-buffex`、`std`、`compio`、`buffex_compio_adapt` | 是 |
+//! | `driver` | umbrella：以上四种全开（demo/集成测试方便） | 以上全部 | 是 |
 //!
-//! # 与 runtime 的关系
+//! 要点：
 //!
-//! `driver::sync` 后端不依赖任何 runtime；`driver::buffex`（S2）同样不依赖
-//! runtime、不 spawn 任务，只以 `abs_buff` trait 泛化设备。后续 tokio/compio
-//! 便捷层（S3/S4）复用 `driver::buffex`，也不 spawn 上层任务（适配器自身的泵
-//! 约束见对应模块文档）。
+//! * `driver-buffex` **不隐含 `std`**（驱动只用 `core` + `abs_buff` + `abs_cancel`），
+//!   `block_on` 也只依赖 `core`；
+//! * `driver-std` 不需要 nightly；其余三个（含 umbrella `driver`）需要 nightly
+//!   （`abs_buff` 的 nightly features + `gen_mcf2` 生成物用
+//!   `impl_trait_in_assoc_type`）；
+//! * `driver` **不加入 default**：它会把 tokio 与 compio 两个 runtime 都拉进依赖图，
+//!   库用户应只开自己需要的细粒度 feature；
+//! * 依赖来源是 gitee 的 `buffex.rs` / `cancel_rs` 仓库（与仓库其它 dev-deps 同源）；
+//!   git 依赖**不能发布到 crates.io**，`abs_denco` 若计划发布，D0 驱动 feature 只能在
+//!   源仓库内使用，或等这些 crate 发布后切换为 registry 源（见
+//!   `dev-notes/2026-12-06-abs-denco-driver-layer.md`）。
+//!
+//! # 命名提示
+//!
+//! 模块名与依赖 crate 同名会遮蔽路径：
+//!
+//! * `driver::sync` 用 `sync` 而非 `std`，避免 `use abs_denco::driver::std;` 遮蔽标准库；
+//! * `driver::tokio` / `driver::compio` 与 crate 同名：建议别名导入
+//!   `use abs_denco::driver::tokio as tokio_driver;`（compio 同理），否则
+//!   `tokio::io::...` 会解析到驱动模块。
+//!
+//! # 取消与收尾
+//!
+//! 异步后端（`buffex`/`tokio`/`compio`）的公开函数都接收任意
+//! `abs_cancel::TrCancellationToken`：内部每个 await 点用
+//! `may_cancel_with(child_token())` 包裹，循环头再查 `is_cancelled()` 快速失败，
+//! 令牌触发时返回 [`DriverError::Cancelled`]，不 panic。取消后消息不完整，不能续读。
+//!
+//! 写侧收尾有两种语义：`flush`（保证数据到达设备，可继续写）与 `close`
+//! （shutdown 写半部，让对端读到 EOF）。`sync` 与 `buffex` 不替调用方决定收尾；
+//! `tokio`/`compio` 提供 `encode`（flush）与 `encode_close`（flush + close）两个入口。
 //!
 //! # 错误
 //!
-//! 所有后端统一返回 [`DriverError`]：状态机错误与设备错误原样携带，取消 /
-//! EOF / 契约违规由驱动层标注；便捷入口构造失败返回 [`InitError`]。
+//! 所有后端统一返回 [`DriverError`]：状态机错误与设备错误原样携带（不丢偏移），
+//! 取消 / EOF / 契约违规由驱动层标注；便捷入口构造适配器失败返回 [`InitError`]
+//! （容量非法 / 不在 compio runtime 内）。
 //!
 //! # Examples
 //!
-//! 最小用法（解码端形状示意，真实 decoder 来自格式 crate 或 derive 生成的用户
-//! 入口）：
+//! 下面是四条使用路径的**形状示意**（`JsonDecoder`/`Record`/`cfg` 来自格式 crate 与
+//! derive 生成的用户入口，不在本 crate 内；每个后端可编译的完整示例见对应子模块的
+//! rustdoc）：
 //!
 //! ```ignore
+//! // ① 同步 std::io：stdio / 阻塞 UDS / 内存设备
 //! use abs_denco::driver::sync;
-//!
-//! let decoder = JsonDecoder::new(Record::denco_decoder(&cfg.message), cfg);
-//! let got: Record = sync::decode(decoder, &mut reader)?;
+//! let got: Record = sync::decode(JsonDecoder::new(Record::denco_decoder(&cfg.message), cfg), &mut reader)?;
+//! let mut encoder = JsonEncoder::new(resp.denco_encoder(&cfg.message), cfg);
+//! sync::encode::<Record, _, _>(&mut encoder, &mut writer)?; // 写完自动 flush
 //! ```
 //!
-//! 异步设备用 `buffex`（S2）：
-//!
 //! ```ignore
+//! // ② 泛型 abs_buff：无 runtime 的内存设备（也可换成任意 TrBuffRead/TrBuffWrite）
 //! use abs_denco::driver::buffex::{self, SliceBuffRead};
-//!
 //! let mut reader = SliceBuffRead::new(&wire);
 //! let got: Record = buffex::block_on(buffex::decode(decoder, &mut reader, token))?;
+//! ```
+//!
+//! ```ignore
+//! // ③ tokio：设备按值传入，内部建环；encode_close 让对端读到 EOF
+//! use abs_denco::driver::tokio as tokio_driver;
+//! let (r, w) = stream.into_split();
+//! let got: Record = tokio_driver::decode(decoder, r, tokio_driver::DEFAULT_RING_CAP, token).await?;
+//! tokio_driver::encode_close::<Record, _, _, _>(&mut encoder, w, tokio_driver::DEFAULT_RING_CAP, token).await?;
+//! ```
+//!
+//! ```ignore
+//! // ④ compio：必须在 compio runtime 内调用，设备需 'static
+//! use abs_denco::driver::compio as compio_driver;
+//! let (r, w) = stream.into_split();
+//! let got: Record = compio_driver::decode(decoder, r, compio_driver::DEFAULT_RING_CAP, token).await?;
+//! compio_driver::encode_close::<Record, _, _, _>(&mut encoder, w, compio_driver::DEFAULT_RING_CAP, token).await?;
 //! ```
 
 mod error_;
@@ -130,7 +188,7 @@ pub mod compio {
 /// 同步 `std::io` 驱动（feature = `driver-std`）。
 ///
 /// 覆盖 `stdin`/`stdout`、阻塞 `UnixStream`、文件、`&[u8]` / `Vec<u8>` 等一切
-/// 实现 [`std::io::Read`] / [`std::io::Write`] 的设备；驱动只接触 sans-io 状态机，
+/// 实现 `std::io::Read` / `std::io::Write` 的设备；驱动只接触 sans-io 状态机，
 /// 不感知具体格式。
 ///
 /// 同步路径**不接收取消令牌**：阻塞 `read` 无法被令牌打断，取消由设备读超时
