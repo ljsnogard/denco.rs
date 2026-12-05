@@ -18,9 +18,8 @@ use zyn::{
 };
 
 use crate::schema_::{
-    self,
-    EnumSchema, FieldSchema, LeafKind, Presence,
-    StructSchema, TypeSchema, TypeShape, VariantShape, WireShape,
+    self, EnumSchema, FieldSchema, LeafKind, Presence, StructSchema, TypeSchema, TypeShape,
+    VariantShape, WireShape,
 };
 
 /// 生成解码侧代码（trait impl + inherent 入口）。
@@ -155,6 +154,8 @@ fn struct_map_children_decode_(fields: &[FieldSchema]) -> Vec<StructMapChildDec>
 
 /// 取 `BTreeMap<K, V>` 的 value 用户类型 `V`。
 fn map_value_user_ty_(ty: &Type) -> Type {
+    // 可选字段的 `field.ty` 是 `Option<map>`，先剥掉外层 `Option`。
+    let ty = crate::schema_::strip_option_ty_(ty);
     let Type::Path(path) = ty else {
         return ty.clone();
     };
@@ -326,47 +327,11 @@ fn expand_struct_decode_(
     let nested_children = struct_nested_children_decode_(fields);
     let map_nested_children = struct_map_nested_children_decode_(fields);
     for field in fields {
-        if matches!(
-            field.wire,
-            WireShape::MapLeaf { .. } | WireShape::MapUser { .. } | WireShape::MapNestedSeq { .. }
-        ) && field.presence == Presence::Optional
-        {
-            return Err(Error::new_spanned(
-                &field.ty,
-                "denco derive 暂不支持 Option<BTreeMap<...>> 字段（需要 MapBeginOrNull，P2 后段）",
-            ));
-        }
-    }
-    for field in fields {
         match field.wire {
             WireShape::SliceLeaf { .. } | WireShape::SliceBytes | WireShape::SliceUser => {
                 return Err(Error::new_spanned(
                     &field.ty,
                     "denco derive 暂不支持切片解码（&[T]/&mut [T] 属 P3 arena/借用输出；P2 可编码）",
-                ));
-            }
-            WireShape::OwnedSlice { .. } | WireShape::OwnedSliceUser { .. }
-                if field.presence == Presence::Optional =>
-            {
-                return Err(Error::new_spanned(
-                    &field.ty,
-                    "denco derive 暂不支持 Option<Box/Rc/Arc<[T]>> 字段",
-                ));
-            }
-            WireShape::ArrayLeaf { .. } | WireShape::ArrayUser { .. }
-                if field.presence == Presence::Optional =>
-            {
-                return Err(Error::new_spanned(
-                    &field.ty,
-                    "denco derive 暂不支持 Option<[T; N]> 字段（P2c 后续）",
-                ));
-            }
-            WireShape::WrappedLeaf { .. } | WireShape::WrappedUser { .. }
-                if field.presence == Presence::Optional =>
-            {
-                return Err(Error::new_spanned(
-                    &field.ty,
-                    "denco derive 暂不支持 Option<Box/Rc/Arc<T>> 字段（P2 后段）",
                 ));
             }
             _ => {}
@@ -376,7 +341,7 @@ fn expand_struct_decode_(
         .iter()
         .filter_map(|field| match field.wire {
             WireShape::ArrayLeaf { kind, len } => {
-                let Type::Array(array) = &field.ty else {
+                let Type::Array(array) = crate::schema_::strip_option_ty_(&field.ty) else {
                     return None;
                 };
                 let elem_ty = (*array.elem).clone();
@@ -392,7 +357,7 @@ fn expand_struct_decode_(
         .iter()
         .filter_map(|field| match field.wire {
             WireShape::ArrayUser { len } => {
-                let Type::Array(array) = &field.ty else {
+                let Type::Array(array) = crate::schema_::strip_option_ty_(&field.ty) else {
                     return None;
                 };
                 let elem_ty = (*array.elem).clone();
@@ -418,7 +383,7 @@ fn expand_struct_decode_(
                     accum,
                     elem_ty.clone(),
                     alloc_tokens,
-                    field.ty.clone(),
+                    crate::schema_::strip_option_ty_(&field.ty).clone(),
                     elem_ty,
                 ))
             }
@@ -450,7 +415,7 @@ fn expand_struct_decode_(
                     alloc_tokens,
                     kind.token_kind(),
                     kind,
-                    field.ty.clone(),
+                    crate::schema_::strip_option_ty_(&field.ty).clone(),
                 ))
             }
             _ => None,
@@ -1190,6 +1155,11 @@ fn expand_struct_decode_(
             let ty = &field.ty;
             if field.presence == Presence::Skipped {
                 quote! { #slot: #ty, }
+            } else if optional_map_slot_(field) {
+                // 可选 map 的槽直接存内层 map：解析期间 map 边读边插入，
+                // `Option<map>` 的外层 `Some`/`None` 由槽本身表达。
+                let inner = crate::schema_::strip_option_ty_(&field.ty);
+                quote! { #slot: ::core::option::Option<#inner>, }
             } else {
                 quote! { #slot: ::core::option::Option<#ty>, }
             }
@@ -1248,6 +1218,7 @@ fn expand_struct_decode_(
     seq_user_next_arms.extend(build_owned_user_next_arms_(
         &owned_user_children,
         &owned_user_child_slots,
+        fields,
         &state_ident,
     ));
     let mut array_begin_arms = build_array_begin_arms_(&array_field_slots, &state_ident);
@@ -1257,8 +1228,10 @@ fn expand_struct_decode_(
         &array_user_factory_slots,
         &state_ident,
     ));
+    let array_null_arms = build_array_null_arms_(fields, &state_ident);
     let map_begin_arms =
         build_map_begin_event_arms_(fields, &slot_idents, &map_children, &state_ident);
+    let map_null_arms = build_map_null_arms_(fields, &state_ident);
     let map_key_arms = build_map_key_arms_(fields, &map_children, &state_ident);
     let map_leaf_value_arms = build_map_leaf_value_arms_(fields, &state_ident);
     let map_child_arms = build_map_child_arms_(fields, &map_children, &state_ident);
@@ -1280,9 +1253,10 @@ fn expand_struct_decode_(
         &array_user_factory_slots,
         &state_ident,
     );
-    let array_user_end_arms = build_array_user_end_arms_(&array_user_children, &state_ident);
+    let array_user_end_arms =
+        build_array_user_end_arms_(&array_user_children, fields, &state_ident);
     let (owned_seq_begin_arms, owned_bytes_arms, owned_seq_value_arms, owned_seq_end_arms) =
-        build_owned_arms_(&owned_children, &state_ident);
+        build_owned_arms_(&owned_children, fields, &state_ident);
     seq_begin_arms.extend(owned_seq_begin_arms);
     seq_begin_arms.extend(build_owned_user_begin_arms_(
         &owned_user_children,
@@ -1291,7 +1265,7 @@ fn expand_struct_decode_(
         &state_ident,
     ));
     let array_value_arms = build_array_value_arms_(&array_field_slots, &state_ident);
-    let array_end_arms = build_array_end_arms_(&array_field_slots, &state_ident);
+    let array_end_arms = build_array_end_arms_(&array_field_slots, fields, &state_ident);
     let child_event_arms: Vec<TokenStream2> = children
         .iter()
         .filter(|child| !child.optional)
@@ -1348,6 +1322,12 @@ fn expand_struct_decode_(
             let field_index = child.field_index;
             let child_slot = &child.slot_ident;
             let value_slot = format_ident!("__slot_{}_", field_index);
+            let wrap_output = match child.wrapper {
+                Some(container) => {
+                    container.wrap_expr_(quote! { __output }, child.allocator.as_ref())
+                }
+                None => quote! { __output },
+            };
             quote! {
                 #field_index => {
                     if matches!(__event, TokenEvent::Null) {
@@ -1374,6 +1354,7 @@ fn expand_struct_decode_(
                         };
                         match __child.finish() {
                             ::core::result::Result::Ok(__output) => {
+                                let __output = #wrap_output;
                                 self.#value_slot = ::core::option::Option::Some(
                                     ::core::option::Option::Some(__output),
                                 );
@@ -1409,6 +1390,9 @@ fn expand_struct_decode_(
                         }
                     },
                 },
+                Presence::Optional if optional_map_slot_(field) => quote! {
+                    #field_ident: self.#slot.take(),
+                },
                 Presence::Optional | Presence::Default => quote! {
                     #field_ident: self.#slot.take().unwrap_or_default(),
                 },
@@ -1435,6 +1419,7 @@ fn expand_struct_decode_(
             NestedInnerElem(usize),
             NestedInnerUser(usize),
             MapBegin(usize),
+            MapBeginOrNull(usize),
             MapKey(usize),
             MapLeafValue(usize),
             MapChild(usize),
@@ -1442,6 +1427,7 @@ fn expand_struct_decode_(
             MapNestedElem(usize),
             MapNestedUser(usize),
             ArrayBegin(usize),
+            ArrayBeginOrNull(usize),
             ArrayValue(usize, usize),
             ArrayEnd(usize),
             ArrayUserValue(usize, usize),
@@ -1614,10 +1600,15 @@ fn expand_struct_decode_(
                         _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
                     },
                     (
-                        #state_ident::ArrayBegin(__index),
+                        #state_ident::ArrayBegin(__index)
+                        | #state_ident::ArrayBeginOrNull(__index),
                         TokenEvent::SeqBegin { count },
                     ) => match __index {
                         #(#array_begin_arms)*
+                        _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
+                    },
+                    (#state_ident::ArrayBeginOrNull(__index), TokenEvent::Null) => match __index {
+                        #(#array_null_arms)*
                         _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
                     },
                     (
@@ -1679,10 +1670,15 @@ fn expand_struct_decode_(
                         _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
                     },
                     (
-                        #state_ident::MapBegin(__index),
+                        #state_ident::MapBegin(__index)
+                        | #state_ident::MapBeginOrNull(__index),
                         TokenEvent::MapBegin { .. },
                     ) => match __index {
                         #(#map_begin_arms)*
+                        _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
+                    },
+                    (#state_ident::MapBeginOrNull(__index), TokenEvent::Null) => match __index {
+                        #(#map_null_arms)*
                         _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
                     },
                     (
@@ -1871,6 +1867,13 @@ fn build_field_dispatch_arms_(
                             })
                         }
                     }
+                } else if field.presence == Presence::Optional {
+                    quote! {
+                        #field_index => {
+                            self.state_ = #state_ident::SeqBeginOrNull(#field_index);
+                            ::core::result::Result::Ok(DecodeAction::NeedSeqBeginOrNull)
+                        }
+                    }
                 } else {
                     quote! {
                         #field_index => {
@@ -1880,18 +1883,40 @@ fn build_field_dispatch_arms_(
                     }
                 }
             }
-            WireShape::ArrayLeaf { .. } | WireShape::ArrayUser { .. } => quote! {
-                #field_index => {
-                    self.state_ = #state_ident::ArrayBegin(#field_index);
-                    ::core::result::Result::Ok(DecodeAction::NeedSeqBegin)
+            WireShape::ArrayLeaf { .. } | WireShape::ArrayUser { .. } => {
+                if field.presence == Presence::Optional {
+                    quote! {
+                        #field_index => {
+                            self.state_ = #state_ident::ArrayBeginOrNull(#field_index);
+                            ::core::result::Result::Ok(DecodeAction::NeedSeqBeginOrNull)
+                        }
+                    }
+                } else {
+                    quote! {
+                        #field_index => {
+                            self.state_ = #state_ident::ArrayBegin(#field_index);
+                            ::core::result::Result::Ok(DecodeAction::NeedSeqBegin)
+                        }
+                    }
                 }
-            },
-            WireShape::OwnedSliceUser { .. } => quote! {
-                #field_index => {
-                    self.state_ = #state_ident::SeqBegin(#field_index);
-                    ::core::result::Result::Ok(DecodeAction::NeedSeqBegin)
+            }
+            WireShape::OwnedSliceUser { .. } => {
+                if field.presence == Presence::Optional {
+                    quote! {
+                        #field_index => {
+                            self.state_ = #state_ident::SeqBeginOrNull(#field_index);
+                            ::core::result::Result::Ok(DecodeAction::NeedSeqBeginOrNull)
+                        }
+                    }
+                } else {
+                    quote! {
+                        #field_index => {
+                            self.state_ = #state_ident::SeqBegin(#field_index);
+                            ::core::result::Result::Ok(DecodeAction::NeedSeqBegin)
+                        }
+                    }
                 }
-            },
+            }
             WireShape::SliceLeaf { .. } | WireShape::SliceBytes | WireShape::SliceUser => quote! {
                 #field_index => {
                     ::core::result::Result::Err(TrMessageError::UnexpectedToken)
@@ -1933,12 +1958,23 @@ fn build_field_dispatch_arms_(
             }
             WireShape::MapLeaf { .. }
             | WireShape::MapUser { .. }
-            | WireShape::MapNestedSeq { .. } => quote! {
-                #field_index => {
-                    self.state_ = #state_ident::MapBegin(#field_index);
-                    ::core::result::Result::Ok(DecodeAction::NeedMapBegin)
+            | WireShape::MapNestedSeq { .. } => {
+                if field.presence == Presence::Optional {
+                    quote! {
+                        #field_index => {
+                            self.state_ = #state_ident::MapBeginOrNull(#field_index);
+                            ::core::result::Result::Ok(DecodeAction::NeedMapBeginOrNull)
+                        }
+                    }
+                } else {
+                    quote! {
+                        #field_index => {
+                            self.state_ = #state_ident::MapBegin(#field_index);
+                            ::core::result::Result::Ok(DecodeAction::NeedMapBegin)
+                        }
+                    }
                 }
-            },
+            }
             WireShape::UserType | WireShape::WrappedUser { .. } => {
                 match child_field_slots
                     .iter()
@@ -2056,9 +2092,51 @@ fn build_value_arms_(
                         }
                     }
                 };
-                quote! {
-                    let __value = #convert;
-                    self.#slot = ::core::option::Option::Some(#wrap_expr);
+                if optional && kind != LeafKind::Unit {
+                    let variant = kind.value_variant();
+                    quote! {
+                        self.#slot = match value {
+                            ::abs_denco::message::ValueRef::Null => {
+                                ::core::option::Option::Some(
+                                    ::core::option::Option::None,
+                                )
+                            }
+                            #variant(__payload) => {
+                                let __value =
+                                    ::core::convert::Into::into(__payload);
+                                ::core::option::Option::Some(
+                                    ::core::option::Option::Some(#wrap_expr),
+                                )
+                            }
+                            _ => {
+                                return ::core::result::Result::Err(
+                                    TrMessageError::WrongType,
+                                );
+                            }
+                        };
+                    }
+                } else if optional {
+                    // `Option<Box<()>>` / `Option<Rc<()>>`：wire 只有 null，
+                    // 无法区分 `Some(())` 与 `None`，按 None 处理。
+                    quote! {
+                        self.#slot = match value {
+                            ::abs_denco::message::ValueRef::Null => {
+                                ::core::option::Option::Some(
+                                    ::core::option::Option::None,
+                                )
+                            }
+                            _ => {
+                                return ::core::result::Result::Err(
+                                    TrMessageError::WrongType,
+                                );
+                            }
+                        };
+                    }
+                } else {
+                    quote! {
+                        let __value = #convert;
+                        self.#slot = ::core::option::Option::Some(#wrap_expr);
+                    }
                 }
             }
         };
@@ -2242,8 +2320,16 @@ fn build_seq_null_arms_(
 ) -> Vec<TokenStream2> {
     let mut arms = Vec::new();
     for (field, slot) in fields.iter().zip(slot_idents) {
-        if !matches!(field.wire, WireShape::VecLeaf { .. }) || field.presence != Presence::Optional
-        {
+        if field.presence != Presence::Optional {
+            continue;
+        }
+        let is_seq_wire = match field.wire {
+            WireShape::VecLeaf { .. } => true,
+            WireShape::OwnedSlice { kind, .. } => kind != LeafKind::Bytes,
+            WireShape::OwnedSliceUser { .. } => true,
+            _ => false,
+        };
+        if !is_seq_wire {
             continue;
         }
         let field_index = field.index;
@@ -4180,12 +4266,14 @@ fn build_array_value_arms_(
 /// 生成数组结束分支：把槽里的元素装配成数组并回到字段循环。
 fn build_array_end_arms_(
     arrays: &[(usize, Ident, Type, usize, LeafKind)],
+    fields: &[FieldSchema],
     state_ident: &Ident,
 ) -> Vec<TokenStream2> {
     arrays
         .iter()
         .map(|(field_index, slot, _elem_ty, len, _kind)| {
             let value_slot = format_ident!("__slot_{}_", field_index);
+            let present = optional_container_wrap_(fields, *field_index, quote! { __array });
             quote! {
                 #field_index => {
                     let mut __slots = ::core::mem::replace(
@@ -4201,13 +4289,33 @@ fn build_array_end_arms_(
                         }
                     });
                     let _ = #len;
-                    self.#value_slot = ::core::option::Option::Some(__array);
+                    self.#value_slot = ::core::option::Option::Some(#present);
                     self.state_ = #state_ident::Fields;
                     ::core::result::Result::Ok(DecodeAction::NeedFieldOrEnd)
                 }
             }
         })
         .collect()
+}
+
+/// 把容器值按字段 presence 包一层：`Option<容器>` 槽是 `Option<Option<容器>>`。
+///
+/// `container` 是已构造好的容器值表达式；必填字段原样返回，可选字段返回
+/// `::core::option::Option::Some(container)`（外层 `Some` 由调用处的
+/// `value_slot` 赋值提供）。
+fn optional_container_wrap_(
+    fields: &[FieldSchema],
+    field_index: usize,
+    container: TokenStream2,
+) -> TokenStream2 {
+    let optional = fields
+        .get(field_index)
+        .is_some_and(|field| field.presence == Presence::Optional);
+    if optional {
+        quote! { ::core::option::Option::Some(#container) }
+    } else {
+        container
+    }
 }
 
 /// 生成 owned 切片容器（Box/Rc/Arc<[T],A>）的解码分支。
@@ -4222,6 +4330,7 @@ fn build_owned_arms_(
         LeafKind,
         Type,
     )],
+    fields: &[FieldSchema],
     state_ident: &Ident,
 ) -> (
     Vec<TokenStream2>,
@@ -4236,8 +4345,38 @@ fn build_owned_arms_(
     for (field_index, aux, elem_ty, alloc_tokens, kind_tokens, kind, field_ty) in owned {
         let value_slot = format_ident!("__slot_{}_", field_index);
         if *kind == LeafKind::Bytes {
-            bytes_arms.push(quote! {
-                #field_index => {
+            let present = optional_container_wrap_(fields, *field_index, quote! { __out });
+            let store = if fields
+                .get(*field_index)
+                .is_some_and(|field| field.presence == Presence::Optional)
+            {
+                quote! {
+                    match value {
+                        ::abs_denco::message::ValueRef::Null => {
+                            self.#value_slot = ::core::option::Option::Some(
+                                ::core::option::Option::None,
+                            );
+                        }
+                        ::abs_denco::message::ValueRef::Bytes(__payload) => {
+                            let mut __vec: ::abs_denco::allocator::Vec<
+                                #elem_ty,
+                                #alloc_tokens,
+                            > = ::abs_denco::allocator::Vec::new_in(
+                                <#alloc_tokens as ::core::default::Default>::default(),
+                            );
+                            __vec.extend_from_slice(__payload);
+                            let __out: #field_ty = __vec.into();
+                            self.#value_slot = ::core::option::Option::Some(#present);
+                        }
+                        _ => {
+                            return ::core::result::Result::Err(
+                                TrMessageError::WrongType,
+                            );
+                        }
+                    }
+                }
+            } else {
+                quote! {
                     if kind != ::abs_denco::message::TokenKind::Bytes {
                         return ::core::result::Result::Err(TrMessageError::WrongType);
                     }
@@ -4254,6 +4393,11 @@ fn build_owned_arms_(
                     __vec.extend_from_slice(__payload);
                     let __out: #field_ty = __vec.into();
                     self.#value_slot = ::core::option::Option::Some(__out);
+                }
+            };
+            bytes_arms.push(quote! {
+                #field_index => {
+                    #store
                     self.state_ = #state_ident::Fields;
                     ::core::result::Result::Ok(DecodeAction::NeedFieldOrEnd)
                 }
@@ -4288,6 +4432,7 @@ fn build_owned_arms_(
                 })
             }
         });
+        let present = optional_container_wrap_(fields, *field_index, quote! { __out });
         end_arms.push(quote! {
             #field_index => {
                 let __vec = ::core::mem::replace(
@@ -4297,7 +4442,7 @@ fn build_owned_arms_(
                     ),
                 );
                 let __out: #field_ty = __vec.into();
-                self.#value_slot = ::core::option::Option::Some(__out);
+                self.#value_slot = ::core::option::Option::Some(#present);
                 self.state_ = #state_ident::Fields;
                 ::core::result::Result::Ok(DecodeAction::NeedFieldOrEnd)
             }
@@ -4430,15 +4575,43 @@ fn build_array_user_value_arms_(
         .collect()
 }
 
+/// 数组位置的显式 null 分支（`Option<[T; N]>` 的 None）。
+fn build_array_null_arms_(fields: &[FieldSchema], state_ident: &Ident) -> Vec<TokenStream2> {
+    let mut arms = Vec::new();
+    for field in fields {
+        if field.presence != Presence::Optional
+            || !matches!(
+                field.wire,
+                WireShape::ArrayLeaf { .. } | WireShape::ArrayUser { .. }
+            )
+        {
+            continue;
+        }
+        let field_index = field.index;
+        let value_slot = format_ident!("__slot_{}_", field_index);
+        arms.push(quote! {
+            #field_index => {
+                self.#value_slot =
+                    ::core::option::Option::Some(::core::option::Option::None);
+                self.state_ = #state_ident::Fields;
+                ::core::result::Result::Ok(DecodeAction::NeedFieldOrEnd)
+            }
+        });
+    }
+    arms
+}
+
 /// `[Inner; N]` 的序列尾分支：装配数组并回到字段循环。
 fn build_array_user_end_arms_(
     children: &[(usize, Ident, Type, usize)],
+    fields: &[FieldSchema],
     state_ident: &Ident,
 ) -> Vec<TokenStream2> {
     children
         .iter()
         .map(|(field_index, slot, elem_ty, len)| {
             let value_slot = format_ident!("__slot_{}_", field_index);
+            let present = optional_container_wrap_(fields, *field_index, quote! { __array });
             quote! {
                 #field_index => {
                     let mut __slots = ::core::mem::replace(
@@ -4466,7 +4639,7 @@ fn build_array_user_end_arms_(
                                 );
                             }
                         };
-                    self.#value_slot = ::core::option::Option::Some(__array);
+                    self.#value_slot = ::core::option::Option::Some(#present);
                     self.state_ = #state_ident::Fields;
                     ::core::result::Result::Ok(DecodeAction::NeedFieldOrEnd)
                 }
@@ -4611,6 +4784,7 @@ fn build_owned_user_event_arms_(
 fn build_owned_user_next_arms_(
     children: &[(usize, Ident, Type, TokenStream2, Type, Type)],
     child_slots: &[Ident],
+    fields: &[FieldSchema],
     state_ident: &Ident,
 ) -> Vec<TokenStream2> {
     children
@@ -4620,6 +4794,7 @@ fn build_owned_user_next_arms_(
             |(ordinal, (field_index, accum, _elem_ty, alloc_tokens, field_ty, _user_ty))| {
                 let child_slot = &child_slots[ordinal];
                 let value_slot = format_ident!("__slot_{}_", field_index);
+                let present = optional_container_wrap_(fields, *field_index, quote! { __out });
                 quote! {
                     #field_index => {
                         if matches!(__event, TokenEvent::SeqEnd) {
@@ -4631,7 +4806,7 @@ fn build_owned_user_next_arms_(
                                 ),
                             );
                             let __out: #field_ty = __vec.into();
-                            self.#value_slot = ::core::option::Option::Some(__out);
+                            self.#value_slot = ::core::option::Option::Some(#present);
                             self.state_ = #state_ident::Fields;
                             return ::core::result::Result::Ok(
                                 DecodeAction::NeedFieldOrEnd,
@@ -4691,6 +4866,37 @@ fn build_map_begin_event_arms_(
                 ::core::result::Result::Ok(DecodeAction::NeedEntryOrEnd {
                     key: #key_tokens,
                 })
+            }
+        });
+    }
+    arms
+}
+
+/// 字段是否为「可选自由 map」：可选 map 的槽直接存内层 map，而不是
+/// `Option<map>`，这样解析期间 `self.#slot.as_mut()` 的既有代码无需区分
+/// `Some(Some(map))`。
+fn optional_map_slot_(field: &FieldSchema) -> bool {
+    field.presence == Presence::Optional
+        && matches!(
+            field.wire,
+            WireShape::MapLeaf { .. } | WireShape::MapUser { .. } | WireShape::MapNestedSeq { .. }
+        )
+}
+
+/// 自由 map 位置的显式 null 分支（`Option<map>` 的 None）。
+fn build_map_null_arms_(fields: &[FieldSchema], state_ident: &Ident) -> Vec<TokenStream2> {
+    let mut arms = Vec::new();
+    for field in fields {
+        if !optional_map_slot_(field) {
+            continue;
+        }
+        let field_index = field.index;
+        let slot = format_ident!("__slot_{}_", field_index);
+        arms.push(quote! {
+            #field_index => {
+                self.#slot = ::core::option::Option::None;
+                self.state_ = #state_ident::Fields;
+                ::core::result::Result::Ok(DecodeAction::NeedFieldOrEnd)
             }
         });
     }

@@ -7,7 +7,7 @@
 //! * 属性（rename/alias/tag/default/skip、tag_width、入口改名）生效；
 //! * schema 语义错误（缺字段）由 parser 报 `TrMessageError`。
 
-use std::alloc::Global;
+use std::{alloc::Global, rc::Rc, sync::Arc};
 
 use abs_buff::{SliceBuffRead, SliceBuffWrite};
 use abs_cancel::NonCancellableToken;
@@ -1397,6 +1397,168 @@ fn derive_array_fields_() {
 }
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// P2 缺口：Option<数组> 与 Option<包装容器 / owned 切片>
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 可选容器字段：`Option<[T; N]>` / `Option<Box<T>>` / `Option<Box<[T]>>` 等。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct OptionalContainers {
+    maybe_array: Option<[u64; 2]>,
+    maybe_bytes_array: Option<[u8; 3]>,
+    maybe_box_leaf: Option<Box<u64>>,
+    maybe_box_user: Option<Box<NestedLeaf>>,
+    maybe_arc_bytes: Option<Arc<[u8]>>,
+    maybe_box_slice: Option<Box<[u64]>>,
+    maybe_rc_user_slice: Option<Rc<[NestedLeaf]>>,
+    maybe_vec_user: Option<Vec<NestedLeaf>>,
+}
+
+/// 构造全部为 `Some` 的可选容器样例。
+fn optional_containers_full_() -> OptionalContainers {
+    OptionalContainers {
+        maybe_array: Some([7u64, 8u64]),
+        maybe_bytes_array: Some([1u8, 2u8, 3u8]),
+        maybe_box_leaf: Some(Box::new(9u64)),
+        maybe_box_user: Some(Box::new(NestedLeaf {
+            id: 10u64,
+            name: AbsString::from_str_in("a", Global),
+        })),
+        maybe_arc_bytes: Some(Arc::from(vec![4u8, 5u8])),
+        maybe_box_slice: Some(vec![6u64, 7u64].into_boxed_slice()),
+        maybe_rc_user_slice: Some(Rc::from(vec![NestedLeaf {
+            id: 11u64,
+            name: AbsString::from_str_in("b", Global),
+        }])),
+        maybe_vec_user: Some(vec![NestedLeaf {
+            id: 12u64,
+            name: AbsString::from_str_in("c", Global),
+        }]),
+    }
+}
+
+/// 构造全部为 `None` 的可选容器样例。
+fn optional_containers_empty_() -> OptionalContainers {
+    OptionalContainers {
+        maybe_array: None,
+        maybe_bytes_array: None,
+        maybe_box_leaf: None,
+        maybe_box_user: None,
+        maybe_arc_bytes: None,
+        maybe_box_slice: None,
+        maybe_rc_user_slice: None,
+        maybe_vec_user: None,
+    }
+}
+
+/// 验证 `Option<容器>` 家族的 JSON/MP 往返（Absent 与 Null 两种表示）。
+/// Verify the `Option<container>` family round-trips in JSON/MP (Absent and Null).
+///
+/// - 目标 / Goal：`Option<[T; N]>` 解码复用 `NeedSeqBeginOrNull`（数组头即
+///   seq 头）、`Option<包装容器>` 复用内层 leaf/容器析取、owned 切片复用
+///   `NeedSeqBeginOrNull`；`None` 在 Absent 下省略、Null 下写显式 null。
+///   / `Option<[T; N]>` decoding reuses `NeedSeqBeginOrNull` (array header is a
+///   seq header), wrapped containers reuse the inner leaf/container disjunction,
+///   and owned slices reuse `NeedSeqBeginOrNull`; `None` is omitted under Absent
+///   and written as explicit null under Null.
+/// - 手段 / Method：对全 `Some` 与全 `None` 两个样例分别用 JSON Absent、JSON
+///   Null、MP MapTag Absent 编码，断言 JSON 文本后 1 字节窗口解码回原值。
+///   / Encode the all-`Some` and all-`None` samples with JSON Absent, JSON Null
+///   and MP MapTag Absent, assert the JSON text, then decode back with 1-byte
+///   windows.
+/// - 判定 / Criteria：JSON 文本与声明顺序/表示法一致；三种配置解码结果都等于
+///   原值。
+///   / The JSON text matches declaration order and repr; all three configs decode
+///   back to the original value.
+#[test]
+fn derive_option_containers_() {
+    let full = optional_containers_full_();
+    let empty = optional_containers_empty_();
+
+    // JSON Absent：None 字段省略。
+    let json = json_config_();
+    let full_bytes = {
+        let generator = full.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, OptionalContainers>(&mut encoder)
+    };
+    assert_eq!(
+        full_bytes.as_slice(),
+        concat!(
+            r#"{"maybe_array":[7,8],"maybe_bytes_array":[1,2,3],"maybe_box_leaf":9,"#,
+            r#""maybe_box_user":{"id":10,"name":"a"},"maybe_arc_bytes":[4,5],"#,
+            r#""maybe_box_slice":[6,7],"#,
+            r#""maybe_rc_user_slice":[{"id":11,"name":"b"}],"#,
+            r#""maybe_vec_user":[{"id":12,"name":"c"}]}"#,
+        )
+        .as_bytes()
+    );
+    let parser = OptionalContainers::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded =
+        decode_1byte_::<_, OptionalContainers>(decoder, &full_bytes).expect("全 Some 解码不应失败");
+    assert_eq!(decoded, full);
+
+    let empty_bytes = {
+        let generator = empty.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, OptionalContainers>(&mut encoder)
+    };
+    assert_eq!(empty_bytes.as_slice(), b"{}");
+    let parser = OptionalContainers::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, OptionalContainers>(decoder, &empty_bytes)
+        .expect("全 None 解码不应失败");
+    assert_eq!(decoded, empty);
+
+    // JSON Null：None 字段写显式 null。
+    let json = json_null_config_();
+    let empty_bytes = {
+        let generator = empty.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, OptionalContainers>(&mut encoder)
+    };
+    for key in [
+        "maybe_array",
+        "maybe_bytes_array",
+        "maybe_box_leaf",
+        "maybe_box_user",
+        "maybe_arc_bytes",
+        "maybe_box_slice",
+        "maybe_rc_user_slice",
+        "maybe_vec_user",
+    ] {
+        let needle = format!(r#""{key}":null"#);
+        assert!(
+            empty_bytes
+                .windows(needle.len())
+                .any(|window| window == needle.as_bytes()),
+            "JSON Null 表示下 {key} 应写成 null：{}",
+            String::from_utf8_lossy(&empty_bytes),
+        );
+    }
+    let parser = OptionalContainers::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, OptionalContainers>(decoder, &empty_bytes)
+        .expect("Null 表示的 None 解码不应失败");
+    assert_eq!(decoded, empty);
+
+    // MP MapTag Absent 往返。
+    let mp = mp_map_tag_config_();
+    for value in [full, empty] {
+        let mp_bytes = {
+            let generator = value.denco_encoder(&mp.message);
+            let mut encoder = MpEncoder::new(generator, mp);
+            encode_1byte_::<_, OptionalContainers>(&mut encoder)
+        };
+        let parser = OptionalContainers::denco_decoder(&mp.message);
+        let decoder = MpDecoder::new(parser, mp);
+        let decoded =
+            decode_1byte_::<_, OptionalContainers>(decoder, &mp_bytes).expect("MP 解码不应失败");
+        assert_eq!(decoded, value);
+    }
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 // P2：切片编码（&[T] / &mut [T]）
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
@@ -2116,6 +2278,132 @@ fn derive_btree_map_() {
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
 use std::collections::{HashMap, HashSet};
+
+/// 可选自由 map 字段（`Option<BTreeMap>` / `Option<HashMap>` / 内联序列 value）。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct OptionalMaps {
+    maybe_leaf: Option<BTreeMap<u64, u64>>,
+    maybe_nested: Option<BTreeMap<u64, Vec<u64>>>,
+    maybe_user: Option<HashMap<u64, NestedLeaf>>,
+}
+
+/// 构造全部为 `Some` 的可选 map 样例。
+fn optional_maps_full_() -> OptionalMaps {
+    let mut maybe_leaf = BTreeMap::new();
+    maybe_leaf.insert(1u64, 2u64);
+    let mut maybe_nested = BTreeMap::new();
+    maybe_nested.insert(3u64, vec![4u64, 5u64]);
+    let mut maybe_user = HashMap::new();
+    maybe_user.insert(
+        6u64,
+        NestedLeaf {
+            id: 7u64,
+            name: AbsString::from_str_in("x", Global),
+        },
+    );
+    OptionalMaps {
+        maybe_leaf: Some(maybe_leaf),
+        maybe_nested: Some(maybe_nested),
+        maybe_user: Some(maybe_user),
+    }
+}
+
+/// 构造全部为 `None` 的可选 map 样例。
+fn optional_maps_empty_() -> OptionalMaps {
+    OptionalMaps {
+        maybe_leaf: None,
+        maybe_nested: None,
+        maybe_user: None,
+    }
+}
+
+/// 验证 `Option<map>` 的 JSON/MP 往返（Absent / Null 两种表示）。
+/// Verify `Option<map>` JSON/MP round-trips under Absent and Null.
+///
+/// - 目标 / Goal：解码在字段位置用 `NeedMapBeginOrNull` 区分显式 null 与 map
+///   头；编码方向不需要新动作，`None` 在 Absent 下省略、Null 下写显式 null。
+///   / Decoding distinguishes explicit null from a map header via
+///   `NeedMapBeginOrNull`; encoding needs no new action, and `None` is omitted
+///   under Absent while Null writes explicit null.
+/// - 手段 / Method：对全 `Some` 与全 `None` 两个样例分别用 JSON Absent、JSON
+///   Null、MP MapTag Absent 编码，断言 JSON 文本后 1 字节窗口解码回原值。
+///   / Encode the all-`Some` and all-`None` samples with JSON Absent, JSON Null
+///   and MP MapTag Absent, assert the JSON text, then decode with 1-byte windows.
+/// - 判定 / Criteria：JSON 文本与声明顺序一致；三种配置解码结果等于原值。
+///   / The JSON text matches declaration order; all three configs decode back to
+///   the original value.
+#[test]
+fn derive_option_maps_() {
+    let full = optional_maps_full_();
+    let empty = optional_maps_empty_();
+
+    // JSON Absent：None 字段省略。
+    let json = json_config_();
+    let full_bytes = {
+        let generator = full.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, OptionalMaps>(&mut encoder)
+    };
+    assert_eq!(
+        full_bytes.as_slice(),
+        br#"{"maybe_leaf":{"1":2},"maybe_nested":{"3":[4,5]},"maybe_user":{"6":{"id":7,"name":"x"}}}"#
+    );
+    let parser = OptionalMaps::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded =
+        decode_1byte_::<_, OptionalMaps>(decoder, &full_bytes).expect("全 Some 解码不应失败");
+    assert_eq!(decoded, full);
+
+    let empty_bytes = {
+        let generator = empty.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, OptionalMaps>(&mut encoder)
+    };
+    assert_eq!(empty_bytes.as_slice(), b"{}");
+    let parser = OptionalMaps::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded =
+        decode_1byte_::<_, OptionalMaps>(decoder, &empty_bytes).expect("全 None 解码不应失败");
+    assert_eq!(decoded, empty);
+
+    // JSON Null：None 字段写显式 null。
+    let json = json_null_config_();
+    let empty_bytes = {
+        let generator = empty.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, OptionalMaps>(&mut encoder)
+    };
+    for key in ["maybe_leaf", "maybe_nested", "maybe_user"] {
+        let needle = format!(r#""{key}":null"#);
+        assert!(
+            empty_bytes
+                .windows(needle.len())
+                .any(|window| window == needle.as_bytes()),
+            "JSON Null 表示下 {key} 应写成 null：{}",
+            String::from_utf8_lossy(&empty_bytes),
+        );
+    }
+    let parser = OptionalMaps::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, OptionalMaps>(decoder, &empty_bytes)
+        .expect("Null 表示的 None 解码不应失败");
+    assert_eq!(decoded, empty);
+
+    // MP MapTag Absent 往返。
+    let mp = mp_map_tag_config_();
+    for value in [full, empty] {
+        let mp_bytes = {
+            let generator = value.denco_encoder(&mp.message);
+            let mut encoder = MpEncoder::new(generator, mp);
+            encode_1byte_::<_, OptionalMaps>(&mut encoder)
+        };
+        let parser = OptionalMaps::denco_decoder(&mp.message);
+        let decoder = MpDecoder::new(parser, mp);
+        let decoded =
+            decode_1byte_::<_, OptionalMaps>(decoder, &mp_bytes).expect("MP 解码不应失败");
+        assert_eq!(decoded, value);
+    }
+}
 
 /// 含 std 集合容器的派生结构体（需要 std）。
 #[derive(Debug, PartialEq, Encode, Decode)]

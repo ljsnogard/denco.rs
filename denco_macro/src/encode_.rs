@@ -207,6 +207,8 @@ fn struct_nested_children_(fields: &[FieldSchema]) -> Vec<StructNestedChild> {
 struct StructMapNestedChild {
     field_index: usize,
     field_ident: Ident,
+    /// 字段类型是 `Option<map>`（`None` 在 `OptionRepr::Null` 下写 null）。
+    field_optional: bool,
     /// key 的叶子 kind。
     key: LeafKind,
     /// 内层元素形态。
@@ -242,6 +244,7 @@ fn struct_map_nested_children_(fields: &[FieldSchema]) -> Vec<StructMapNestedChi
         out.push(StructMapNestedChild {
             field_index: field.index,
             field_ident: field.ident.clone(),
+            field_optional: field.presence == Presence::Optional,
             key,
             inner,
             user,
@@ -330,33 +333,16 @@ fn expand_struct_encode_(
     let map_children = struct_map_children_(fields);
     let nested_children = struct_nested_children_(fields);
     let map_nested_children = struct_map_nested_children_(fields);
-    for field in fields {
-        if matches!(
-            field.wire,
-            WireShape::MapLeaf { .. } | WireShape::MapUser { .. } | WireShape::MapNestedSeq { .. }
-        ) && field.presence == Presence::Optional
-        {
-            return Err(Error::new_spanned(
-                &field.ty,
-                "denco derive 暂不支持 Option<BTreeMap<...>> 字段（P2 后段）",
-            ));
-        }
-    }
-    for field in fields {
-        if matches!(field.wire, WireShape::ArrayLeaf { .. }) && field.presence == Presence::Optional
-        {
-            return Err(Error::new_spanned(
-                &field.ty,
-                "denco derive 暂不支持 Option<[T; N]> 字段（P2c 后续）",
-            ));
-        }
-    }
-    let array_children: Vec<(usize, Ident, usize, LeafKind)> = fields
+    let array_children: Vec<(usize, Ident, usize, LeafKind, bool)> = fields
         .iter()
         .filter_map(|field| match field.wire {
-            WireShape::ArrayLeaf { kind, len } => {
-                Some((field.index, field.ident.clone(), len, kind))
-            }
+            WireShape::ArrayLeaf { kind, len } => Some((
+                field.index,
+                field.ident.clone(),
+                len,
+                kind,
+                field.presence == Presence::Optional,
+            )),
             _ => None,
         })
         .collect();
@@ -1290,12 +1276,38 @@ fn build_encode_field_arm_(field: &FieldSchema, state_ident: Ident) -> TokenStre
             }
         }
         WireShape::ArrayLeaf { .. } => {
-            quote! {
-                #index => {
-                    self.state_ = #state_ident::ArrayBegin(#index);
-                    EncodeAction::WriteFieldBegin {
-                        field: #field_ref,
-                        key_width: __tag_width,
+            if field.presence == Presence::Optional {
+                let field_ident = &field.ident;
+                quote! {
+                    #index => {
+                        match __value.#field_ident.as_ref() {
+                            ::core::option::Option::Some(_) => {
+                                self.state_ = #state_ident::ArrayBegin(#index);
+                                EncodeAction::WriteFieldBegin {
+                                    field: #field_ref,
+                                    key_width: __tag_width,
+                                }
+                            }
+                            ::core::option::Option::None => {
+                                self.state_ = #state_ident::Fields(#index + 1usize);
+                                EncodeAction::WriteField {
+                                    field: #field_ref,
+                                    key_width: __tag_width,
+                                    kind: ::abs_denco::message::TokenKind::Unit,
+                                    value: ::abs_denco::message::ValueRef::Null,
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                quote! {
+                    #index => {
+                        self.state_ = #state_ident::ArrayBegin(#index);
+                        EncodeAction::WriteFieldBegin {
+                            field: #field_ref,
+                            key_width: __tag_width,
+                        }
                     }
                 }
             }
@@ -1328,6 +1340,22 @@ fn build_encode_field_arm_(field: &FieldSchema, state_ident: Ident) -> TokenStre
         WireShape::OwnedSlice { kind, .. } => {
             let field_ident = &field.ident;
             if kind == LeafKind::Bytes {
+                let payload = if field.presence == Presence::Optional {
+                    quote! {
+                        match __value.#field_ident.as_ref() {
+                            ::core::option::Option::Some(__inner) => {
+                                ::abs_denco::message::ValueRef::Bytes(&**__inner)
+                            }
+                            ::core::option::Option::None => {
+                                ::abs_denco::message::ValueRef::Null
+                            }
+                        }
+                    }
+                } else {
+                    quote! {
+                        ::abs_denco::message::ValueRef::Bytes(&*__value.#field_ident)
+                    }
+                };
                 quote! {
                     #index => {
                         self.state_ = #state_ident::Fields(#index + 1usize);
@@ -1335,9 +1363,7 @@ fn build_encode_field_arm_(field: &FieldSchema, state_ident: Ident) -> TokenStre
                             field: #field_ref,
                             key_width: __tag_width,
                             kind: ::abs_denco::message::TokenKind::Bytes,
-                            value: ::abs_denco::message::ValueRef::Bytes(
-                                &*__value.#field_ident,
-                            ),
+                            value: #payload,
                         }
                     }
                 }
@@ -1377,6 +1403,16 @@ fn build_encode_field_arm_(field: &FieldSchema, state_ident: Ident) -> TokenStre
             let field_ident = &field.ident;
             let value_expr = if kind == LeafKind::Unit {
                 quote! { ::abs_denco::message::ValueRef::Null }
+            } else if field.presence == Presence::Optional {
+                let payload_expr = leaf_payload_from_ref_(kind, quote! { (&**__inner) });
+                quote! {
+                    match __value.#field_ident.as_ref() {
+                        ::core::option::Option::Some(__inner) => #payload_expr,
+                        ::core::option::Option::None => {
+                            ::abs_denco::message::ValueRef::Null
+                        }
+                    }
+                }
             } else {
                 leaf_payload_from_ref_(kind, quote! { (&*__value.#field_ident) })
             };
@@ -1392,15 +1428,43 @@ fn build_encode_field_arm_(field: &FieldSchema, state_ident: Ident) -> TokenStre
                 }
             }
         }
-        WireShape::WrappedUser { .. } => quote! {
-            #index => {
-                self.state_ = #state_ident::ChildBegin(#index);
-                EncodeAction::WriteFieldBegin {
-                    field: #field_ref,
-                    key_width: __tag_width,
+        WireShape::WrappedUser { .. } => {
+            if field.presence == Presence::Optional {
+                let field_ident = &field.ident;
+                quote! {
+                    #index => {
+                        match __value.#field_ident.as_ref() {
+                            ::core::option::Option::Some(_) => {
+                                self.state_ = #state_ident::ChildBegin(#index);
+                                EncodeAction::WriteFieldBegin {
+                                    field: #field_ref,
+                                    key_width: __tag_width,
+                                }
+                            }
+                            ::core::option::Option::None => {
+                                self.state_ = #state_ident::Fields(#index + 1usize);
+                                EncodeAction::WriteField {
+                                    field: #field_ref,
+                                    key_width: __tag_width,
+                                    kind: ::abs_denco::message::TokenKind::Unit,
+                                    value: ::abs_denco::message::ValueRef::Null,
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                quote! {
+                    #index => {
+                        self.state_ = #state_ident::ChildBegin(#index);
+                        EncodeAction::WriteFieldBegin {
+                            field: #field_ref,
+                            key_width: __tag_width,
+                        }
+                    }
                 }
             }
-        },
+        }
         WireShape::UserType => {
             if field.presence == Presence::Optional {
                 let field_ident = &field.ident;
@@ -3008,12 +3072,12 @@ fn build_vec_child_ack_arms_(vec_children: &[StructVecChild]) -> Vec<TokenStream
 
 /// 数组字段的 `ArrayBegin` 状态（防御：正常由 ack 转 `ArraySeq`）。
 fn build_array_begin_arms_encode_(
-    arrays: &[(usize, Ident, usize, LeafKind)],
+    arrays: &[(usize, Ident, usize, LeafKind, bool)],
     state_ident: &Ident,
 ) -> Vec<TokenStream2> {
     arrays
         .iter()
-        .map(|(field_index, _field_ident, _len, _kind)| {
+        .map(|(field_index, _field_ident, _len, _kind, _optional)| {
             quote! {
                 #field_index => {
                     self.state_ = #state_ident::ArraySeq(#field_index);
@@ -3026,12 +3090,12 @@ fn build_array_begin_arms_encode_(
 
 /// 数组字段的 `ArraySeq` 状态：写 `WriteSeqBegin`。
 fn build_array_seq_arms_encode_(
-    arrays: &[(usize, Ident, usize, LeafKind)],
+    arrays: &[(usize, Ident, usize, LeafKind, bool)],
     state_ident: &Ident,
 ) -> Vec<TokenStream2> {
     arrays
         .iter()
-        .map(|(field_index, _field_ident, len, _kind)| {
+        .map(|(field_index, _field_ident, len, _kind, _optional)| {
             quote! {
                 #field_index => {
                     self.state_ = #state_ident::ArrayStart(#field_index, 0usize);
@@ -3044,20 +3108,35 @@ fn build_array_seq_arms_encode_(
 
 /// 数组字段的 `ArrayStart` 状态：写当前元素或收尾。
 fn build_array_start_arms_encode_(
-    arrays: &[(usize, Ident, usize, LeafKind)],
+    arrays: &[(usize, Ident, usize, LeafKind, bool)],
     state_ident: &Ident,
 ) -> Vec<TokenStream2> {
     arrays
         .iter()
-        .map(|(field_index, field_ident, len, kind)| {
+        .map(|(field_index, field_ident, len, kind, optional)| {
             let kind_tokens = kind.token_kind();
+            // `Option<[T; N]>` 的 Some 分支才进入本状态；数组引用要先从
+            // `Option` 里取出，避免直接对 `Option` 下标。
+            let array_ref = if *optional {
+                quote! {
+                    let __array = match __value.#field_ident.as_ref() {
+                        ::core::option::Option::Some(__array) => __array,
+                        ::core::option::Option::None => {
+                            return ::abs_denco::message::EncodeAction::Done;
+                        }
+                    };
+                }
+            } else {
+                quote! { let __array = (&__value.#field_ident); }
+            };
             let value_expr = if *kind == LeafKind::Unit {
                 quote! { ::abs_denco::message::ValueRef::Null }
             } else {
-                leaf_payload_from_ref_(*kind, quote! { (&__value.#field_ident[__offset]) })
+                leaf_payload_from_ref_(*kind, quote! { (&__array[__offset]) })
             };
             quote! {
                 #field_index => {
+                    #array_ref
                     if __offset < #len {
                         let __value_ref = #value_expr;
                         self.state_ = #state_ident::ArrayNext(#field_index, __offset + 1usize);
@@ -3076,12 +3155,12 @@ fn build_array_start_arms_encode_(
 
 /// 数组字段的 `ArrayNext` 状态：继续下一个元素或收尾。
 fn build_array_next_arms_encode_(
-    arrays: &[(usize, Ident, usize, LeafKind)],
+    arrays: &[(usize, Ident, usize, LeafKind, bool)],
     state_ident: &Ident,
 ) -> Vec<TokenStream2> {
     arrays
         .iter()
-        .map(|(field_index, _field_ident, len, _kind)| {
+        .map(|(field_index, _field_ident, len, _kind, _optional)| {
             quote! {
                 #field_index => {
                     if __offset < #len {
@@ -3098,12 +3177,12 @@ fn build_array_next_arms_encode_(
 
 /// 数组字段的 ack：`FieldBegin` 完成后进入 `ArraySeq`。
 fn build_array_begin_ack_arms_encode_(
-    arrays: &[(usize, Ident, usize, LeafKind)],
+    arrays: &[(usize, Ident, usize, LeafKind, bool)],
     state_ident: &Ident,
 ) -> Vec<TokenStream2> {
     arrays
         .iter()
-        .map(|(field_index, _field_ident, _len, _kind)| {
+        .map(|(field_index, _field_ident, _len, _kind, _optional)| {
             quote! {
                 #field_index => {
                     if matches!(__ack, ::abs_denco::message::EncodeAck::FieldBegin) {
@@ -3140,6 +3219,22 @@ fn build_map_begin_arms_encode_(fields: &[FieldSchema], state_ident: &Ident) -> 
         .collect()
 }
 
+/// 自由 map 字段的 map 引用表达式（可选字段先解出 `&Map`）。
+fn map_ref_expr_(optional: bool, field_ident: &Ident) -> TokenStream2 {
+    if optional {
+        quote! {
+            match __value.#field_ident.as_ref() {
+                ::core::option::Option::Some(__map) => __map,
+                ::core::option::Option::None => {
+                    return ::abs_denco::message::EncodeAction::Done;
+                }
+            }
+        }
+    } else {
+        quote! { (&__value.#field_ident) }
+    }
+}
+
 /// 自由 map 字段：写 map 头并进入 entry 循环。
 fn build_map_seq_arms_encode_(fields: &[FieldSchema], state_ident: &Ident) -> Vec<TokenStream2> {
     fields
@@ -3162,13 +3257,38 @@ fn build_map_seq_arms_encode_(fields: &[FieldSchema], state_ident: &Ident) -> Ve
                 }
                 _ => quote! { #state_ident::MapEntry(#field_index, 0usize) },
             };
-            quote! {
-                #field_index => {
-                    let __len = __value.#field_ident.len();
+            let body = if field.presence == Presence::Optional {
+                quote! {
+                    match __value.#field_ident.as_ref() {
+                        ::core::option::Option::Some(__map) => {
+                            let __len = __map.len();
+                            self.state_ = #next_state;
+                            return ::abs_denco::message::EncodeAction::WriteMapBegin {
+                                count: __len,
+                            };
+                        }
+                        ::core::option::Option::None => {
+                            self.state_ = #state_ident::FieldEnd(#field_index);
+                            return ::abs_denco::message::EncodeAction::WriteValue {
+                                kind: ::abs_denco::message::TokenKind::Unit,
+                                value: ::abs_denco::message::ValueRef::Null,
+                            };
+                        }
+                    }
+                }
+            } else {
+                quote! {
+                    let __map = &__value.#field_ident;
+                    let __len = __map.len();
                     self.state_ = #next_state;
                     return ::abs_denco::message::EncodeAction::WriteMapBegin {
                         count: __len,
                     };
+                }
+            };
+            quote! {
+                #field_index => {
+                    #body
                 }
             }
         })
@@ -3189,6 +3309,7 @@ fn build_map_entry_arms_encode_(
         }
         let field_index = field.index;
         let field_ident = &field.ident;
+        let map_ref = map_ref_expr_(field.presence == Presence::Optional, field_ident);
         match field.wire {
             WireShape::MapLeaf {
                 container: _,
@@ -3205,13 +3326,14 @@ fn build_map_entry_arms_encode_(
                 };
                 arms.push(quote! {
                     #field_index => {
-                        let __len = __value.#field_ident.len();
+                        let __map = #map_ref;
+                        let __len = __map.len();
                         if __entry >= __len {
                             self.state_ = #state_ident::MapEnd(#field_index);
                             continue;
                         }
                         let Some((__key, __entry_value)) =
-                            __value.#field_ident.iter().nth(__entry)
+                            __map.iter().nth(__entry)
                         else {
                             self.state_ = #state_ident::MapEnd(#field_index);
                             continue;
@@ -3240,13 +3362,14 @@ fn build_map_entry_arms_encode_(
                 let factory_slot = &child.factory_slot;
                 arms.push(quote! {
                     #field_index => {
-                        let __len = __value.#field_ident.len();
+                        let __map = #map_ref;
+                        let __len = __map.len();
                         if __entry >= __len {
                             self.state_ = #state_ident::MapEnd(#field_index);
                             continue;
                         }
                         let Some((__key, __entry_value)) =
-                            __value.#field_ident.iter().nth(__entry)
+                            __map.iter().nth(__entry)
                         else {
                             self.state_ = #state_ident::MapEnd(#field_index);
                             continue;
@@ -3647,9 +3770,10 @@ fn build_map_nested_entry_arms_(
             let field_ident = &child.field_ident;
             let key_tokens = child.key.token_kind();
             let key_expr = leaf_payload_from_ref_(child.key, quote! { __key });
+            let map_ref = map_ref_expr_(child.field_optional, field_ident);
             quote! {
                 #field_index => {
-                    let __map = &__value.#field_ident;
+                    let __map = #map_ref;
                     if __entry >= __map.len() {
                         self.state_ = #state_ident::MapEnd(#field_index);
                         continue;
@@ -3679,9 +3803,10 @@ fn build_map_nested_value_arms_(
         .map(|child| {
             let field_index = child.field_index;
             let field_ident = &child.field_ident;
+            let map_ref = map_ref_expr_(child.field_optional, field_ident);
             quote! {
                 #field_index => {
-                    let __map = &__value.#field_ident;
+                    let __map = #map_ref;
                     let Some((_, __inner)) = __map.iter().nth(__entry) else {
                         self.state_ = #state_ident::MapEnd(#field_index);
                         continue;
@@ -3747,9 +3872,10 @@ fn build_map_nested_elem_arms_(
                     }
                 }
             };
+            let map_ref = map_ref_expr_(child.field_optional, field_ident);
             quote! {
                 #field_index => {
-                    let __map = &__value.#field_ident;
+                    let __map = #map_ref;
                     let Some((_, __inner)) = __map.iter().nth(__entry) else {
                         self.state_ = #state_ident::MapNestedAfterInner(#field_index, __entry);
                         return ::abs_denco::message::EncodeAction::WriteSeqEnd;

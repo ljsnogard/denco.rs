@@ -1687,6 +1687,8 @@ pub(crate) fn sequence_user_ty_(ty: &Type) -> Type {
 
 /// 取单值包装容器（`Box<T>` / `Rc<T>` / `Arc<T>`）的元素类型 `T`。
 pub(crate) fn wrapper_inner_ty_(ty: &Type) -> Type {
+    // 可选字段的 `field.ty` 是 `Option<Box<T>>`，先剥掉外层 `Option`。
+    let ty = strip_option_ty_(ty);
     let Type::Path(path) = ty else {
         return ty.clone();
     };
@@ -1706,6 +1708,8 @@ pub(crate) fn wrapper_inner_ty_(ty: &Type) -> Type {
 
 /// 取 `BTreeMap<K, V>` 的 key 类型 `K`。
 pub(crate) fn map_key_ty_(ty: &Type) -> Type {
+    // 可选字段的 `field.ty` 是 `Option<map>`，先剥掉外层 `Option`。
+    let ty = strip_option_ty_(ty);
     let Type::Path(path) = ty else {
         return ty.clone();
     };
@@ -1725,6 +1729,8 @@ pub(crate) fn map_key_ty_(ty: &Type) -> Type {
 
 /// 取 `BTreeMap<K, V>` 的 value 类型 `V`。
 pub(crate) fn map_value_ty_(ty: &Type) -> Type {
+    // 可选字段的 `field.ty` 是 `Option<map>`，先剥掉外层 `Option`。
+    let ty = strip_option_ty_(ty);
     let Type::Path(path) = ty else {
         return ty.clone();
     };
@@ -1745,6 +1751,8 @@ pub(crate) fn map_value_ty_(ty: &Type) -> Type {
 /// 取用户类型序列元素的类型（`Vec<Inner>` / `[Inner; N]` / `Box<[Inner], A>` /
 /// `&[Inner]` 都取到 `Inner`）。
 pub(crate) fn seq_user_elem_ty_(ty: &Type) -> Type {
+    // 可选字段的 `field.ty` 是 `Option<容器>`，先剥掉外层 `Option`。
+    let ty = strip_option_ty_(ty);
     match ty {
         Type::Array(array) => (*array.elem).clone(),
         Type::Reference(reference) => match &*reference.elem {
@@ -1772,6 +1780,8 @@ pub(crate) fn seq_user_elem_ty_(ty: &Type) -> Type {
 /// `allocator` 在 `Box<[T]>` 这类省略 allocator 实参时返回 `None`（生成物用
 /// `Global`）。仅对 `Box<[T], A>` / `Rc<[T], A>` / `Arc<[T], A>` 返回 `Some`。
 pub(crate) fn owned_slice_parts_(ty: &Type) -> Option<(Type, Option<Type>)> {
+    // 可选字段的 `field.ty` 是 `Option<Box<[T]>>`，先剥掉外层 `Option`。
+    let ty = strip_option_ty_(ty);
     let Type::Path(path) = ty else {
         return None;
     };
@@ -1789,6 +1799,31 @@ pub(crate) fn owned_slice_parts_(ty: &Type) -> Option<(Type, Option<Type>)> {
     };
     let allocator = types.next().cloned();
     Some(((*slice.elem).clone(), allocator))
+}
+
+/// 剥掉类型最外层的 `Option<...>`；不是 `Option` 时原样返回。
+///
+/// 只用于生成槽类型/容器构造：可选字段的槽是 `Option<字段类型>`，但容器本身
+/// （`Box<[T]>` 等）由累积缓冲转换时需要非 `Option` 的容器类型。
+pub(crate) fn strip_option_ty_(ty: &Type) -> &Type {
+    let Type::Path(path) = ty else {
+        return ty;
+    };
+    let Some(segment) = path.path.segments.last() else {
+        return ty;
+    };
+    if segment.ident != "Option" {
+        return ty;
+    }
+    let PathArguments::AngleBracketed(args) = &segment.arguments else {
+        return ty;
+    };
+    for arg in &args.args {
+        if let GenericArgument::Type(inner) = arg {
+            return inner;
+        }
+    }
+    ty
 }
 
 /// 取嵌套内联序列（`Vec<Vec<T>>` / `Vec<Option<Vec<T>>>`）的内层元素类型 `T`。
