@@ -5,7 +5,11 @@
 //!
 //! - 私有 `__DencoDecode{Type}` 实现 `TrMessageDecoder<Output = {Type}>`；
 //! - 用户类型上生成 inherent
-//!   `pub fn denco_decoder(&MessageConfig) -> impl TrMessageDecoder<Output = Self>`。
+//!   `pub fn denco_decoder(&MessageConfig) -> impl TrMessageDecoder<Output = Self>`；
+//! - 恰有 1 个 allocator 类型参数的类型额外生成公开
+//!   `pub fn denco_decoder_in(alloc, &MessageConfig)`（P3-2：arena-owned 容器；
+//!   `A: Allocator + Clone`，不要求 `Default`）与隐藏的 provider 入口
+//!   `__denco_decoder_in_`。
 //!
 //! 已落地阶段 D-①（具名 struct 的 leaf / leaf 序列 / leaf Option 字段）、
 //! D-②（enum 的 unit / newtype / tuple / struct 四种 variant）与 D-③（嵌套
@@ -36,6 +40,9 @@ struct DecodeEntryTokens {
     old_where: TokenStream2,
     /// 旧入口方法体。
     old_body: TokenStream2,
+    /// 公开新入口 `denco_decoder_in` 的 tokens（仅「恰 1 个 allocator 参数」时
+    /// 生成；0 / ≥2 个参数时为空）。
+    public_in_entry: TokenStream2,
     /// 隐藏入口方法 tokens（0 个 allocator 参数时为空）。
     hidden_entry: TokenStream2,
     /// trait impl 的 `where` 子句（保守生命周期约束）。
@@ -47,11 +54,17 @@ struct DecodeEntryTokens {
 /// - 旧入口 `denco_decoder(config)`：签名与**有效约束**不变（内部用
 ///   [`DefaultProvider`]）；inherent impl 已放宽为 `A: Allocator`，`A: Default`
 ///   下放到本方法的 `where`；
+/// - 新入口 `denco_decoder_in(alloc, config)`（P3-2，additive）：仅「恰有 1 个
+///   allocator 类型参数」的类型生成；`A: Allocator + Clone`（不要求 `Default`），
+///   有生命周期参数时追加 `A: 'l`；内部用 [`ValueProvider`] 调隐藏入口。0 个参数
+///   的类型没有可接管的 allocator；≥2 个参数的类型无法用一个 arena handle 表达，
+///   均不生成（边界见生成方法的文档注释）；
 /// - 隐藏入口 `__denco_decoder_in_(provider, config)`：每个 allocator 参数一个
-///   `P: AllocProvider<A> + Clone` 泛型，供跨 crate 子机组合与 P3-2 的新公开入口
-///   使用；0 个 allocator 参数的类型不生成它。
+///   `P: AllocProvider<A> + Clone` 泛型，供跨 crate 子机组合与公开新入口使用；
+///   0 个 allocator 参数的类型不生成它。
 ///
 /// [`DefaultProvider`]: ::abs_denco::message::__alloc::DefaultProvider
+/// [`ValueProvider`]: ::abs_denco::message::__alloc::ValueProvider
 fn build_decode_entry_tokens_(
     schema: &TypeSchema,
     decoder_ident: &Ident,
@@ -74,6 +87,7 @@ fn build_decode_entry_tokens_(
             old_body: quote! {
                 #decoder_ident::new_(*config, #(#all_child_ctor_args),*)
             },
+            public_in_entry: quote! {},
             hidden_entry: quote! {},
             trait_impl_where,
         };
@@ -125,9 +139,63 @@ fn build_decode_entry_tokens_(
             )
         }
     };
+    // P3-2：公开 `denco_decoder_in(alloc, config)`，只在恰有 1 个 allocator 类型
+    // 参数时生成。多 allocator 参数的类型无法用「一个 arena handle」表达显式
+    // allocator 实例（需要多个 handle 或多个 provider），按 PLAN §2.7 边界不生成。
+    let public_in_entry = if provider_allocators.len() == 1usize {
+        let allocator = provider_allocators[0usize];
+        let decoder_in_name = format_ident!("{}_in", schema.decoder_name);
+        let public_in_use_args = schema.generic_args_();
+        let mut in_bounds: Vec<TokenStream2> = vec![quote! { #allocator: ::core::clone::Clone }];
+        in_bounds.extend(outlives_bounds.iter().cloned());
+        let in_where = quote! { where #(#in_bounds),* };
+        quote! {
+            /// 构造格式无关的解码 parser，所有容器分配进入调用方给出的 allocator。
+            ///
+            /// 与旧入口 `denco_decoder` 的区别：
+            ///
+            /// - 旧入口保留兼容语义：要求 allocator 类型参数实现
+            ///   `Default`，分配来自 `A::default()`；
+            /// - `denco_decoder_in` **不要求** `Default`，只要求
+            ///   `A: ::core::alloc::Allocator + ::core::clone::Clone`；典型用法是把
+            ///   arena handle（如 `&'a bumpalo::Bump`）作为 `A`，`Vec<T, A>` /
+            ///   `Box<[T], A>` / `abs_str::String<A>` 等容器的分配都落进该 arena。
+            ///
+            /// 能力边界：只有「恰有 1 个 allocator 类型参数」的类型生成该入口。
+            /// 0 个 allocator 参数的类型没有可接管的 allocator；≥2 个参数的类型
+            /// 无法用一个 handle 表达（需分别显式实例化），两者都请使用旧入口
+            /// 或（后续阶段）各自的手工组合。
+            ///
+            /// 类型声明上的约束会被原样转发：若类型写成
+            /// `Foo<A: ::core::alloc::Allocator + ::core::default::Default>`
+            /// （P2 的常见写法），新入口同样受 `A: Default` 限制；要使用
+            /// `&'a Arena` 这类无 `Default` 的 arena handle，请把类型声明写成
+            /// `Foo<A: ::core::alloc::Allocator>`（可另加 `Clone`）。
+            ///
+            /// 生命周期约束：类型声明了生命周期参数时追加 `A: 'l` 的保守约束
+            /// （借用输出 `&'l str` / `&'l [T]` 需要 arena 生命周期覆盖输出引用的
+            /// 生命周期；arena handle 如 `&'l Arena` 天然满足）。
+            #[automatically_derived]
+            pub fn #decoder_in_name(
+                alloc: #allocator,
+                config: &::abs_denco::message::MessageConfig,
+            ) -> impl ::abs_denco::message::TrMessageDecoder<Output = Self>
+                + use<#(#public_in_use_args),*>
+            #in_where
+            {
+                Self::__denco_decoder_in_(
+                    ::abs_denco::message::__alloc::ValueProvider(alloc),
+                    config,
+                )
+            }
+        }
+    } else {
+        quote! {}
+    };
     DecodeEntryTokens {
         old_where,
         old_body,
+        public_in_entry,
         hidden_entry,
         trait_impl_where,
     }
@@ -1552,6 +1620,7 @@ fn expand_struct_decode_(
     let entry_tokens = build_decode_entry_tokens_(schema, &decoder_ident, &all_child_ctor_args);
     let old_entry_where = &entry_tokens.old_where;
     let old_entry_body = &entry_tokens.old_body;
+    let public_in_entry = &entry_tokens.public_in_entry;
     let hidden_entry = &entry_tokens.hidden_entry;
     let trait_impl_where = &entry_tokens.trait_impl_where;
 
@@ -2215,6 +2284,7 @@ fn expand_struct_decode_(
                 #old_entry_body
             }
 
+            #public_in_entry
             #hidden_entry
         }
     })
@@ -4800,6 +4870,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
     let entry_tokens = build_decode_entry_tokens_(schema, &decoder_ident, &all_child_ctor_args);
     let old_entry_where = &entry_tokens.old_where;
     let old_entry_body = &entry_tokens.old_body;
+    let public_in_entry = &entry_tokens.public_in_entry;
     let hidden_entry = &entry_tokens.hidden_entry;
     let trait_impl_where = &entry_tokens.trait_impl_where;
 
@@ -5179,6 +5250,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                 #old_entry_body
             }
 
+            #public_in_entry
             #hidden_entry
         }
 

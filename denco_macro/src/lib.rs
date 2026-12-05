@@ -6,6 +6,9 @@
 //! - [`macro@Decode`]：生成 `__DencoDecode{Type}`（实现
 //!   `abs_denco::message::TrMessageDecoder`）与
 //!   `pub fn denco_decoder(&MessageConfig) -> impl TrMessageDecoder<Output = Self>`；
+//!   若类型**恰有 1 个 allocator 类型参数**，额外生成
+//!   `pub fn denco_decoder_in(alloc, &MessageConfig)`（P3-2：arena-owned 容器，
+//!   `A: Allocator + Clone`、不要求 `Default`；0 个或 ≥2 个参数的类型不生成）；
 //! - [`macro@Encode`]：生成 `__DencoEncode{Type}`（实现
 //!   `abs_denco::message::TrMessageEncoder`）与
 //!   `pub fn denco_encoder(&MessageConfig) -> impl TrMessageEncoder<'_>`。
@@ -34,20 +37,27 @@
 //!   组合（无 `dyn`、无堆分配），子机构造通过用户类型的 `denco_decoder` /
 //!   `denco_encoder` 入口完成，因此生成物始终无需被命名；
 //! - allocator 投影：`Vec<T, A>`、`String<A>`、`Box<T, A>`/owned 切片 allocator
-//!   与 allocator 泛型用户类型 `Foo<A: Allocator + Default>`（解码侧补
-//!   `Default`，编码侧只要求 `Allocator`）；
+//!   与 allocator 泛型用户类型 `Foo<A: Allocator>`：
+//!   - 旧入口 `denco_decoder` 要求 `A: Default`（既有 P2 兼容路径）；
+//!   - 新入口 `denco_decoder_in(alloc, config)` 要求 `A: Clone`、**不**要求
+//!     `Default`，典型用法是把 arena handle（如 `&'a Arena`）作为 `A`；
+//!   - 类型声明上的约束会原样转发：若声明写成 `A: Allocator + Default`，新入口
+//!     同样受 `Default` 限制；
+//!   - 具体 allocator 字段（如 `Vec<u8, MyArena>`，不来自类型参数）仍走
+//!     `Default`，`denco_decoder_in` 不接管；
 //! - `#[denco(default)]` / `#[denco(skip)]`（struct 字段）。
 //!
 //! # 暂不支持
 //!
-//! - enum payload / tuple struct 的容器型元素（`Vec`/数组/切片/map/包装）；
-//! - 更深嵌套容器、内层非 `Vec`、内层元素 `Option`、`Option<map/array>`、
-//!   map 作为序列元素（详见
+//! - tuple struct、union、`where` 子句、非 allocator 的泛型参数；
+//! - enum payload 的数组/借用切片/owned 切片/嵌套内联序列与 payload 位置的
+//!   `Option<容器>`（其余 enum payload 容器已在 P2 支持）；
+//! - 三层及以上嵌套容器、内层容器显式 allocator（`Vec<Vec<T, A>>`）、
+//!   `HashMap`/`HashSet` 的 no_std 等价物（详见
 //!   `dev-notes/2026-12-05-p2-containers-and-allocator.md` §2.4）；
-//! - `&[T]` / `&mut [T]` 的解码（P3 arena/借用输出）；
+//! - `&[T]` / `&mut [T]` / `&str` 的解码（P3 arena/借用输出，进行中）；
 //! - Rc/Arc 与 BTree* 的自定义 allocator（nightly `allocator_ext`/
 //!   `btreemap_alloc`，P3）；
-//! - tuple struct、union、`where` 子句、非 allocator 的泛型参数；
 //! - String 字段须写成路径最后一段为 `String` 的类型（`abs_str::String`）；
 //!   类型别名（如 `use ... as Alias`）在宏看来不是 `String`。
 //!
