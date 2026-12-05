@@ -309,41 +309,34 @@ message 层的 derive 生成物统一通过 `abs_denco::allocator` re-export 引
 - 编码顺序不确定；`BTreeSet` 有序，`HashSet` 无序（测试对 `HashSet` 只断言
   往返相等，不断言 wire 顺序）。
 
-### 2.4 P2 仍缺口（明确留给后续阶段）
+### 2.4 P2 缺口落地状态（2026-12-05 会话更新）
 
-以下组合在 P2 末尾仍不支持，derive 遇到时给出明确编译错误，不是静默降级：
+P2 收尾会话（基线 `a211ed9` 起）已经落地：
 
-- **enum payload 的容器形态**：newtype/tuple variant 元素为
-  `Vec`/数组/切片/owned 切片/map/包装容器（struct variant 字段同样）；P2 只
-  支持 payload 的 leaf 与用户类型（含 `Option<用户类型>`）。需要把字段级容器
-  状态机推广到 payload 位置（P2 后段/P3）。
-- **容器嵌套（已实现一层，见 P2-⑪）**：`Vec<Vec<T>>`、
-  `Vec<Option<Vec<T>>>`、`Option<Vec<Vec<T>>>`、`BTreeMap/HashMap<K, Vec<T>>`
-  已支持（内层 `Vec<T>`，T = leaf 或用户类型，内层 enum 也可）。仍不支持：
-  内层再嵌套（`Vec<Vec<Vec<T>>>`）、内层非 `Vec` 容器、内层元素 Option
-  （`Vec<Vec<Option<T>>>`）、内层显式 allocator（`Vec<Vec<T, A>>`）。
-  实现要点：外层元素位用 `ElemKind::Seq` 让 token 层读内层数组头；每个内层
-  序列在字段槽里维护 `Vec<T>` 累积缓冲，内层结束才推入外层容器；内层用户
-  类型元素惰性创建子机并用 active 标记区分「子机自身 SeqEnd」与「内层序列
-  SeqEnd」。
-- **`Option<容器>` 的 map/数组形态**：
-  - 序列容器（`Option<Vec/VecDeque/LinkedList/BinaryHeap/BTreeSet/HashSet<T>>`）
-    已支持，复用 `NeedSeqBeginOrNull`；
-  - `Option<[T; N]>` **协议上不需要新动作**：数组 begin 仍是 seq begin，复用
-    `NeedSeqBeginOrNull` 即可（parser 收到 `SeqBegin{count}` 后按现有
-    `CountMismatch` 校验长度）；当前只是 derive 在 schema 阶段显式拒绝，缺的是
-    校验/生成，不是动作面；
-  - `Option<BTreeMap/HashMap>` **解码需要新的析取动作**：`NeedMapBegin` 没有
-    null 分支，token 层见到 `null`/nil 会按 map 头解析并报错；需要
-    `NeedMapBeginOrNull`（或给 `NeedMapBegin` 加 `allow_null`，或把现有两个
-    `...OrNull` 合并成 `NeedBeginOrNull { begin }`）。编码方向不需要新动作
-    （`None` 写 `WriteValue{Unit,Null}`/省略，`Some(空 map)` 写
-    `WriteMapBegin{count:0}`，两者已是不同 wire）；
-  - `Option<Box/Rc/Arc<T>>`、`Option<map/array>` 的元素位置（
-    `Vec<Option<map>>`）还需要 `ElemKind` 能表达 map 形态，属下一项。
-- **map 作为序列元素 / map 的 allocator 上下文**：`ElemKind` 没有 `Map` 变体，
-  `Vec<BTreeMap<..>>` 需要动作面扩展；`BTreeMap<K, V, A>` 需要 P3 的
-  allocator/arena 上下文。
+- **`Option<map>` 解码析取**：新增 `DecodeAction::NeedMapBeginOrNull`（提交
+  `f842fd2`），MP/JSON 产品机先 probe nil/null，是则发 `TokenEvent::Null`，
+  否则回退 `NeedMapBegin`。derive 侧（`312f308`）支持
+  `Option<BTreeMap/HashMap>`（value = leaf / 用户类型 / 内联序列）；可选 map
+  的字段槽直接存内层 map，`Option<[T; N]>` / `Option<Box|Rc|Arc<T>>` /
+  `Option<Box|Rc|Arc<[T]>>` 同批落地（复用 `NeedSeqBeginOrNull` 与 leaf-null
+  路径）。
+- **容器嵌套一层**（P2-⑪ `235daa4`）：`Vec<Vec<T>>`、
+  `Vec<Option<Vec<T>>>`、`Option<Vec<Vec<T>>>`、`BTreeMap/HashMap<K, Vec<T>>`。
+
+仍缺口（按交接文档 §4 价值排序推进）：
+
+- **map 作为序列元素**：`Vec<BTreeMap<K, V>>` 需要协议层新增 `ElemKind::Map`
+  （token 层按普通 map 头 push Map 帧；MP 不受 struct layout 影响）；derive
+  侧需要 map 元素的累积/插入状态机。
+- **enum payload 的容器形态**：newtype/tuple variant 元素与 struct variant
+  字段的 `Vec`/map/包装/数组形态；当前只有 newtype 与 struct variant 字段的
+  `Vec<leaf>` 可用，其余组合显式编译错误。需要把字段级容器状态机推广到
+  payload 位置（2 维上下文：variant_index × element/field index）。
+- **容器嵌套深化**：内层再嵌套（`Vec<Vec<Vec<T>>>`）、内层非 `Vec` 容器、
+  内层元素 `Option`（`Vec<Vec<Option<T>>>`）、内层显式 allocator
+  （`Vec<Vec<T, A>>`）、map value 的更深嵌套。
+- **`BTreeMap<K, V, A>` 等容器 allocator 上下文**：需要 P3 的 allocator/arena
+  入口（见 §4.5）。
 - **`HashMap`/`HashSet` 的 no_std 等价物**：P2 只接 std；hashbrown 适配与
   feature 设计留 P3。
 - **重复 key 策略**：map 解码按容器 `insert` 语义（后写覆盖），不应用
@@ -493,6 +486,25 @@ P2 的做法：
 - `Rc/Arc` 自定义 allocator、`BTree*` 自定义 allocator 的 nightly 限制见
   §2.1；P3 由 allocator 上下文供给后一并收口。
 
+### 4.5 P3 入口决策（2026-12-05 会话拍板）
+
+P3（arena/借用与 allocator 上下文）的入口形状已确认，落地留到 P3 阶段：
+
+- **arena / allocator 上下文从 parser 侧进入**：derive 生成
+  `denco_decoder_in(...)` 入口（借用输出形如
+  `denco_decoder_in(&'a Arena, config)`；显式 allocator 泛型/具体 allocator
+  形如 `denco_decoder_in(alloc, config)`）。format wrapper（`MpDecoder` /
+  `JsonDecoder`）形状不变，用户把 parser 交给 wrapper。
+- **保留 `denco_decoder(config)` 兼容入口**：allocator 泛型类型仍同时生成
+  依赖 `A: Default` 的 `denco_decoder` 与依赖 `A: Allocator + Clone` 的
+  `denco_decoder_in`（0.x 阶段不删除旧入口）；P3 实现时由调用方选择。
+- **零拷贝输入借用暂不做**：P3 第一阶段的 `&'a str` / `&'a [T]` 用 arena 拷贝
+  实现（`Vec<T, &'a A>` → `Box<[T], &'a A>` → `Box::leak`，安全 API，无需
+  unsafe）；`TrBorrowingMessageDecoder<'buf>`（保存 feed 切片、直接借输入）留
+  后续阶段。
+- **本轮优先级**：先补齐 P2 剩余缺口（map 作元素、enum payload 容器、嵌套
+  深化），再做 P3。
+
 ## 5. 落地顺序（已完成/待做）
 
 P2 的顺序与状态：
@@ -506,11 +518,11 @@ P2 的顺序与状态：
    P2-⑧ `d0eb24c`、P2-⑩ `0b598ec`）；
 5. ~~P2d：Map key 协议与 Map 容器 + allocator 泛型用户类型~~（Map 协议
    `e477a60`/`74db788`，derive map `bb3f4f1`；allocator 泛型见 P2-⑦）；
-6. **P3**：arena/借用输出与 allocator 上下文（替换 P2 的 `Default` 假设），
-   以及 §2.4 的剩余缺口（enum payload 容器、容器嵌套的更深/非 Vec 形态、
-   `Option<map/array>`、map 作元素、std 集合的 no_std 等价物）。
-   嵌套容器一层已由 P2-⑪ `235daa4` 落地；`Vec<enum>` 的 SeqEnd 歧义由
-   `4866b6d` 修复（新增 `SeqUserAwaitNext` 状态）。
+6. **P2 剩余缺口（本会话）**：`NeedMapBeginOrNull` + `Option<map/array/包装>`
+   （`f842fd2` / `312f308`）、map 作元素（`ElemKind::Map`）、enum payload 容器、
+   容器嵌套深化；随后 **P3**：arena/借用输出与 allocator 上下文（§4.5）替换
+   P2 的 `Default` 假设。嵌套容器一层已由 P2-⑪ `235daa4` 落地；`Vec<enum>` 的
+   SeqEnd 歧义由 `4866b6d` 修复（新增 `SeqUserAwaitNext` 状态）。
 
 已解决/关闭的待定项：
 

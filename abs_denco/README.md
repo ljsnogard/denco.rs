@@ -78,7 +78,7 @@ pub enum TokenEvent<'k> {
 | `NeedSeqBegin` / `NeedSeqBeginOrNull` / `NeedSeqEnd` | 数组 / 序列头、尾；`OrNull` 表示允许 null |
 | `NeedVariantTag { tag_width }` | 按 schema 的 tag 宽度读 union variant 标识 |
 | `NeedFieldOrEnd` | struct 字段位置：key 或 struct 结束 |
-| `NeedMapBegin` / `NeedEntryOrEnd { key }` | 自由 map 头；entry 位置（结束或下一个 key） |
+| `NeedMapBegin` / `NeedMapBeginOrNull` / `NeedEntryOrEnd { key }` | 自由 map 头（`OrNull` 表示允许 null）；entry 位置（结束或下一个 key） |
 | `NeedElemOrEnd { elem: ElemKind, allow_null }` | 元素位置：元素 / 显式 null / 序列结束 |
 | `NeedStructEnd` / `Done` / `SkipValue` | 保留 / 解码完成 / 跳过一个完整值 |
 
@@ -89,6 +89,7 @@ pub enum ElemKind {
     Value(TokenKind),               // 叶子：直接解码该标量
     Struct { key_width: TagWidth }, // 嵌套 struct：token 层 push Struct 帧
     Seq,                            // 嵌套序列 / enum union：push Seq 帧
+    Map,                            // 嵌套自由 map（如 Vec<BTreeMap<..>>）：push Map 帧
 }
 ```
 
@@ -256,16 +257,18 @@ Some(空 map)          -> MP 0x80 / JSON {}
 Some(空 array)        -> MP 0x90 / JSON []
 ```
 
-- **A**：解码到该位置时，parser 需要返回一个“允许 null 的读取请求”。目前已经有
-  `NeedStructBeginOrNull` / `NeedSeqBeginOrNull`：token 层先 probe 格式显式 null，是则发
-  `TokenEvent::Null`，否则按对应 begin 继续。`Option<BTreeMap>` 还缺 map 版本
-  （`NeedMapBeginOrNull`，或给 `NeedMapBegin` 加 `allow_null`，或把两个 `...OrNull` 合并
-  成 `NeedBeginOrNull { begin }`）；没有它，`NeedMapBegin` 在 `0xc0`/`null` 上会直接报格式
-  错误——在 parser 收到任何事件之前。`Option<[T; N]>` 则可复用
-  `NeedSeqBeginOrNull`（parser 用 `SeqBegin { count }` 校验长度），不需要新动作。
+- **A**：解码到该位置时，parser 需要返回一个“允许 null 的读取请求”。目前已有
+  `NeedStructBeginOrNull` / `NeedSeqBeginOrNull` / `NeedMapBeginOrNull`：token 层先 probe
+  格式显式 null，是则发 `TokenEvent::Null`，否则按对应 begin 继续。`Option<[T; N]>` 复用
+  `NeedSeqBeginOrNull`（parser 用 `SeqBegin { count }` 校验长度），不需要新动作；只有
+  `Option<map>` 需要独立的 map 版本，因为 `NeedMapBegin` 在 `0xc0`/`null` 上会直接报格式
+  错误——在 parser 收到任何事件之前。
   **编码方向不需要新动作**：`None` 写 `WriteValue { kind: Unit, value: Null }`（或在
   `OptionRepr::Absent` 下省略），`Some(空 map)` 写 `WriteMapBegin { count: 0 }`，现有
   `EncodeAction` 已能表达。
+- **元素位置的 map**：`Vec<BTreeMap<K, V>>` 的元素形状是自由 map，用
+  `ElemKind::Map` 让 token 层读普通 map 头（MP 不受 struct layout 影响）并 push Map 帧；
+  解析入口仍由 parser 的 `NeedMapBegin` 语义（`MapBegin` 事件后接 `NeedEntryOrEnd`）驱动。
 - **B**：token 层自己就能读到 `null` 或 `ObjectBegin`/`ArrayBegin`，parser 解释成
   None/Some；`...OrNull` 全部消失。
 

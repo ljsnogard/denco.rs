@@ -427,11 +427,16 @@ token 事件只给 `ValueRef<'k>`，因此 token 层必须在「借输入」与�
 9. 元素位置 `ElemKind` 已定（P2-① `2bcff12`）：`NeedElemOrEnd { elem, allow_null }`。
 
 10. 容器型/元素位置 `Option` 析取语义已定：新增 `TokenEvent::Null`、
-   `DecodeAction::NeedStructBeginOrNull` / `NeedSeqBeginOrNull`，以及
+   `DecodeAction::NeedStructBeginOrNull` / `NeedSeqBeginOrNull` /
+   `NeedMapBeginOrNull`（`Option<map>` 用，P2-⑫ `f842fd2`），以及
    `NeedElemOrEnd { kind, allow_null }`（`allow_null=true` 支持
    `Vec<Option<T>>` 元素位置的显式 null）；MP/JSON 产品机均已实现（leaf
    `Option<T>` 仍走 `Value { kind, value: Null }`）。MP `Option<Option<T>>` 的
    `None` vs `Some(None)` 三态仍待定（需要非 nil 的 present-null 表示）。
+
+11. 元素位置的自描述形态 `ElemKind` 新增 `Map` 变体（`Vec<BTreeMap<..>>`
+    的元素是自由 map；token 层按普通 map 头 push Map 帧，MP 不受 struct
+    layout 影响），与 `Struct` / `Seq` 并列。
 
 仍待定（不属于 v0.2 公共 API 定型范围，但需在对应阶段前解决）：
 

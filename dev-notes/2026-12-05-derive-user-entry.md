@@ -241,8 +241,15 @@ driver 即可，driver 用 `machine()` 得到的 `TrDecodeMachine`/`TrEncodeMach
   P3 零拷贝输出（如 `&'a str`）的 `P::Output` 是借用的值、`T` 仍是用户类型：
   届时需要 `MpBorrowingDecoder<P, T>`（或给 `MpDecoder<P, T>` 加第二参数并约束
   `P::Output: Borrow<T>`），本方案不阻碍，但必须新增 wrapper 类型。
-- allocator：未来可加 `Sample::denco_decoder_in(&alloc, config)` 与
-  `MpDecoder::new_in(parser, config, alloc)`；wrapper 的泛型 P 不暴露 allocator。
+- allocator（2026-12-05 拍板，见 `2026-12-05-p2-containers-and-allocator.md`
+  §4.5）：入口放 **parser 侧**——`Sample::denco_decoder_in(&alloc, config)`
+  （借用输出为 `denco_decoder_in(&'a Arena, config)`；allocator 泛型为
+  `denco_decoder_in(alloc, config)`）。**保留**现有 `denco_decoder(config)`
+  兼容入口（依赖 `A: Default`），`denco_decoder_in` 用
+  `A: Allocator + Clone`；format wrapper 形状不变（`MpDecoder::new` 收
+  parser），不新增 `new_in`。零拷贝输入借用（`TrBorrowingMessageDecoder<'buf>`
+  或 `MpBorrowingDecoder<P, T>`）留后续阶段，P3 第一阶段的 `&'a str` /
+  `&'a [T]` 用 arena 拷贝实现。
 
 ## 4. 探针验证（`.tmp`，不提交）
 
