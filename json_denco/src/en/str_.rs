@@ -1,9 +1,6 @@
 use abs_denco::en::{EncodeMachineStatus, TrEncodeMachine, TrEncoder};
 
-use crate::{
-    error_::JsonEncodeError,
-    format_::EncodeFormat,
-};
+use crate::{error_::JsonEncodeError, format_::EncodeFormat};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StrStage {
@@ -73,26 +70,33 @@ impl TrEncodeMachine for StrEncodeMachine<'_, '_> {
                     state.stage_ = StrStage::Body;
                 }
                 StrStage::Body => {
-                    let (consumed, w) = match format
-                        .write_body(&state.value_[state.pos_..], &mut tx[written..])
-                    {
-                        Ok(outcome) => outcome,
-                        Err(err) => {
-                            let written_err = written + err.written_;
-                            return Err(JsonEncodeError::new_(
-                                err.kind_,
-                                written_err,
-                                total_base + written_err,
-                            ));
-                        }
-                    };
+                    let (consumed, w) =
+                        match format.write_body(&state.value_[state.pos_..], &mut tx[written..]) {
+                            Ok(outcome) => outcome,
+                            Err(err) => {
+                                let written_err = written + err.written_;
+                                return Err(JsonEncodeError::new_(
+                                    err.kind_,
+                                    written_err,
+                                    total_base + written_err,
+                                ));
+                            }
+                        };
                     written += w;
                     state.pos_ += consumed;
-                    if state.pos_ == state.value_.len() {
-                        state.stage_ = StrStage::Close;
-                    }
-                    if written == tx.len() || (consumed == 0 && w == 0) {
+                    if written == tx.len() {
+                        // 窗口已满：待写转义留在 format 的 pending 里，下次先冲刷。
                         break;
+                    }
+                    if consumed == 0usize && w == 0usize {
+                        // 输入与 pending 都写完了才会 `(0, 0)`；此时才允许进入
+                        // `Close`，否则窗口末尾的 pending 转义会被丢掉。
+                        if state.pos_ == state.value_.len() {
+                            state.stage_ = StrStage::Close;
+                        } else {
+                            // Body 有空间时一定会消费输入，这里只是防御死循环。
+                            break;
+                        }
                     }
                 }
                 StrStage::Close => {

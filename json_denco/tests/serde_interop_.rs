@@ -25,7 +25,7 @@
 //! 默认关闭：`serde` 生态语义只在条件互操作测试里验证，常规测试面不依赖它：
 //! `cargo test -p json_denco --features serde-interop --test serde_interop_ --offline`
 //!
-//! 已知缺陷用例标了 `#[ignore]`（文件末尾），修复对应缺陷后移除 ignore。
+//! 已知缺陷修复后保留为常规回归（原先的 `#[ignore]` 已移除），不再有忽略用例。
 
 #![cfg(feature = "serde-interop")]
 
@@ -852,30 +852,24 @@ fn json_absent_contrast_() {
     assert_eq!(decoded, value);
 }
 
-/// 记录流式窗口缺陷：字符串以转义字符结尾时，1 字节窗口编码会丢失最后一个转义。
-/// Record a streaming-window defect: a string ending with an escacped character
-/// loses the last escape when encoded through a 1-byte window.
+/// 验证字符串以转义字符结尾时，1 字节窗口编码与整块窗口字节完全一致。
+/// Verify a string ending with an escaped character produces the same bytes
+/// through a 1-byte window as through a full window.
 ///
-/// - 目标 / Goal：这是**缺陷证据**（不是期望行为）：整块窗口 wire 正确，1 字节
-///   窗口会丢掉字符串末尾转义序列（`StrEncoder` 的 pending 转义在 `Close` 阶段
-///   未被冲刷）。
-///   / This is **defect evidence** (not expected behavior): the full-window wire is
-///   correct while the 1-byte window drops the trailing escape sequence (the
-///   `StrEncoder` pending escape is not flushed in the `Close` stage).
+/// - 目标 / Goal：`StrEncoder` 在窗口末尾遇到 pending 转义时先冲刷再进入 `Close`
+///   阶段；1 字节窗口不得丢失字符串末尾的转义序列。
+///   / `StrEncoder` flushes a pending escape before entering `Close`; a 1-byte
+///   window must not drop the trailing escape sequence.
 /// - 手段 / Method：`text = "abc\n"` 分别用整块与 1 字节窗口编码，再交给
 ///   `serde_json` 解码。
-///   / Encode `text = "abc\n"` with a full and a 1-byte window, then decode with
+///   / Encode `text = "abc\n"` with full and 1-byte windows, then decode with
 ///   `serde_json`.
-/// - 判定 / Criteria：整块窗口正确（文本含 `\n` 转义）；1 字节窗口字节不同且
-///   serde 解出的字符串丢掉末尾换行。
-///   / The full window is correct (text contains the `\n` escape); the 1-byte
-///   window differs and serde decodes a string missing the trailing newline.
-// 已知缺陷（2026-12-05 定级，未修复）：JSON 流式窗口在字符串以转义字符
-// 结尾时会丢失末尾转义（`json_denco/src/en/str_.rs` 的 `Close` 未冲刷
-// pending 转义）。修复后移除 ignore，并把断言改为「整块与 1 字节窗口一致」。
+/// - 判定 / Criteria：两种窗口字节完全相同；整块 wire 含 `\n` 转义；serde 解回
+///   `"abc\n"`。
+///   / Both windowed outputs are byte-identical; the wire contains the `\n`
+///   escape; serde decodes `"abc\n"`.
 #[test]
-#[ignore = "已知缺陷：JSON 流式窗口末尾转义丢失（修复后移除 ignore）"]
-fn json_stream_trailing_escape_defect_() {
+fn json_stream_trailing_escape_() {
     let config = json_null_config_();
     let value = Simple {
         text: String::from("abc\n"),
@@ -900,14 +894,9 @@ fn json_stream_trailing_escape_defect_() {
         let mut encoder = JsonEncoder::new(generator, config);
         encode_1byte_::<_, Simple>(&mut encoder)
     };
-    assert_ne!(streamed, full, "缺陷：1 字节窗口产出不同 wire");
-    assert!(
-        String::from_utf8_lossy(&streamed).contains(r#""text":"abc""#),
-        "缺陷：末尾转义序列被丢弃"
-    );
-    let decoded: Simple =
-        serde_json::from_slice(&streamed).expect("缺陷产物仍是合法 JSON，只是值被截断");
-    assert_eq!(decoded.text, "abc", "缺陷：末尾换行丢失");
+    assert_eq!(streamed, full, "1 字节窗口必须与整块窗口字节一致");
+    let decoded: Simple = serde_json::from_slice(&streamed).expect("1 字节窗口产物也应是合法 JSON");
+    assert_eq!(decoded.text, "abc\n", "末尾换行不得丢失");
 }
 
 /// 验证 NaN / ±Inf：denco 拒绝编码，serde_json 改写为 `null`。
