@@ -27,7 +27,7 @@
 //! 默认关闭：`serde` 生态语义只在条件互操作测试里验证，常规测试面不依赖它：
 //! `cargo test -p mp_denco --features serde-interop --test serde_interop_ --offline`
 //!
-//! 已知缺陷用例标了 `#[ignore]`（文件末尾），修复对应缺陷后移除 ignore。
+//! 已知缺陷修复后保留为常规回归（原先的 `#[ignore]` 已移除），不再有忽略用例。
 
 #![cfg(feature = "serde-interop")]
 
@@ -136,11 +136,12 @@ fn hex_(bytes: &[u8]) -> String {
 // 配置
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
-/// MP Array 布局 + `OptionRepr::Null`（对齐 rmp 默认 struct→array 与 `None→nil`）。
-/// MP Array layout + `OptionRepr::Null` (aligned with rmp's struct->array and
-/// `None->nil`).
+/// MP Array 布局默认配置（默认即 `OptionRepr::Null`，对齐 rmp 默认 struct→array
+/// 与 `None→nil`）。
+/// MP Array layout default config (already `OptionRepr::Null`, aligned with
+/// rmp's struct->array and `None->nil`).
 fn mp_array_() -> MpFormatConfig {
-    MpFormatConfig::array_default().with_option_repr(OptionRepr::Null)
+    MpFormatConfig::array_default()
 }
 
 /// MP MapName 布局 + `OptionRepr::Null`（对齐 `rmp_serde::to_vec_named`）。
@@ -814,30 +815,35 @@ fn mp_map_tag_incompatible_() {
     );
 }
 
-/// 验证 `OptionRepr` 差异与 Array+Absent 的缺陷。
-/// Verify the `OptionRepr` divergence and the Array+Absent defect.
+/// 验证 `OptionRepr` 的既有差异（MapName+Absent）与 Array 默认配置的 nil 占位。
+/// Verify the recorded `OptionRepr` divergence (MapName+Absent) and the Array
+/// default nil placeholder.
 ///
-/// - 目标 / Goal：MapName+Absent 省略 None 时 serde 仍可解（缺失 Option→None），
-///   但 denco 不认显式 nil；Array 布局 + `Absent`（`array_default()` 的默认值）
-///   连 denco 自己都无法回解，而 Array+Null 正常。
-///   / When MapName+Absent omits `None` serde still decodes it (missing Option ->
-///   `None`), but denco rejects an explicit nil; Array layout + `Absent` (the
-///   default of `array_default()`) cannot even be decoded by denco itself while
-///   Array+Null works.
-/// - 手段 / Method：对 None 值分别用 MapName+Absent、Array+Absent、Array+Null 编码，
-///   再分别用 denco / rmp 解码。
-///   / Encode a `None` value under MapName+Absent, Array+Absent and Array+Null,
-///   then decode with denco / rmp.
-/// - 判定 / Criteria：MapName+Absent → serde Ok(None)；显式 nil → denco 报错；
-///   Array+Absent → denco 自身报错（缺陷）；Array+Null → 双向正常。
-///   / MapName+Absent -> serde Ok(None); explicit nil -> denco errors;
-///   Array+Absent -> denco itself errors (defect); Array+Null -> both work.
-// 已知缺陷（2026-12-05 定级，未修复）：`MpFormatConfig::array_default()`
-// 的 `option_repr` 是 `Absent`，与设计文档「MP Array = Fixed/Null」矛盾；
-// Array 布局下 `Option` 为 `None` 时省略位置占位，连 denco 自己都无法回解。
-// 修复后移除 ignore（并补 Array+Null 的常规回归）。
+/// - 目标 / Goal：MapName+Absent 省略 `None` 是**既有差异而非缺陷**：serde 仍可解
+///   （缺失 Option→None），denco 不认显式 nil；Array 布局默认配置的
+///   `option_repr` 必须是 `Null`（设计文档「MP Array = Fixed + Null」），`None`
+///   写 nil 占位，denco 自解往返、与 rmp 的 array wire 双向一致。
+///   / MapName+Absent omitting `None` is a **recorded divergence, not a defect**:
+///   serde still decodes it (missing Option -> `None`) while denco rejects an
+///   explicit nil. The Array default config must use `Null` (per the design doc
+///   "MP Array = Fixed + Null"), `None` writes a nil placeholder, and denco
+///   round-trips / interoperates with rmp's array wire in both directions.
+/// - 手段 / Method：先对 None 值用 MapName+Absent 编码、分别用 rmp/denco 解码；
+///   再用 Array 默认配置对 None/Some 两个样本整块编码，与 `rmp_serde::to_vec`
+///   逐字节比较并双向 1 字节窗口解码。
+///   / Encode a `None` value under MapName+Absent and decode with rmp/denco; then
+///   encode `None`/`Some` samples with the Array default, compare byte-wise with
+///   `rmp_serde::to_vec` and cross-decode through 1-byte windows.
+/// - 判定 / Criteria：MapName+Absent → serde Ok(None)；显式 nil → denco 报
+///   `InvalidTag`；Array 默认 → `option_repr == Null`、opt 位置在 None 样本写
+///   `0xc0`、在 Some 样本写正常值，None/Some 两条 wire 都与 rmp 逐字节一致且
+///   双向解码等于原值（MapName+Absent 差异记录保留）。
+///   / MapName+Absent -> serde Ok(None); explicit nil -> denco `InvalidTag`; Array
+///   default -> `option_repr == Null`, the `opt` position holds `0xc0` for the
+///   `None` sample and a normal value for the `Some` sample, both wires match rmp
+///   byte-wise and cross-decode to the original values (the MapName+Absent
+///   divergence record is kept).
 #[test]
-#[ignore = "已知缺陷：array_default() 的 OptionRepr 为 Absent（应为 Null），Array 布局 Option None 无法回解"]
 fn mp_option_repr_divergence_() {
     let value = Simple {
         opt: None,
@@ -865,56 +871,55 @@ fn mp_option_repr_divergence_() {
         MpMessageDecodeKind::Token(mp_denco::MpDecodeKind::InvalidTag)
     );
 
-    // 缺陷：Array 布局 + Absent（`array_default()` 的默认 OptionRepr）会省略
-    // 位置占位，导致连 denco 自己都无法回解。dev-notes 明确记录 Array 默认应为
-    // `NullPlaceholder`，实现却给了 `Absent`。
-    let absent_array = MpFormatConfig::array_default();
-    assert_eq!(absent_array.message.option_repr, OptionRepr::Absent);
-    let denco_absent_array = {
-        let generator = value.denco_encoder(&absent_array.message);
-        let mut encoder = MpEncoder::new(generator, absent_array);
+    // Array 布局默认配置：`None` 必须显式写 nil 占位（0xc0），与 rmp 一致。
+    let array = MpFormatConfig::array_default();
+    assert_eq!(
+        array.message.option_repr,
+        OptionRepr::Null,
+        "Array 默认配置必须是 Null（Fixed + Null）"
+    );
+    let none_sample = Simple {
+        opt: None,
+        ..simple_()
+    };
+    let some_sample = simple_();
+    let encode_array = |sample: &Simple| -> Vec<u8> {
+        let generator = sample.denco_encoder(&array.message);
+        let mut encoder = MpEncoder::new(generator, array);
         encode_full_::<_, Simple>(&mut encoder)
     };
+    let none_wire = encode_array(&none_sample);
+    let some_wire = encode_array(&some_sample);
+    // 两个样本只差 `opt` 一个字段（`None`=nil 1 字节、`Some(7)`=fixint 1 字节），
+    // 因此 wire 等长且只有一个字节不同——该位置就是 `opt` 的 nil 占位。
+    let diff_positions: Vec<usize> = (0usize..none_wire.len())
+        .filter(|index| none_wire[*index] != some_wire[*index])
+        .collect();
     assert_eq!(
-        denco_absent_array[0], 0x9bu8,
-        "Array+Absent 省略了 None 位置"
+        diff_positions.len(),
+        1usize,
+        "None/Some 样本只应差 opt 一个字节"
     );
-    let error = decode_1byte_::<_, Simple>(
-        MpDecoder::new(Simple::denco_decoder(&absent_array.message), absent_array),
-        &denco_absent_array,
-    )
-    .expect_err("缺陷：Array+Absent 连 denco 自己都无法回解");
-    println!("array+absent self error: {:?}", error.kind());
-    let rmp_array_nil = rmp_serde::to_vec(&value).expect("rmp 编码");
-    let error = decode_1byte_::<_, Simple>(
-        MpDecoder::new(Simple::denco_decoder(&absent_array.message), absent_array),
-        &rmp_array_nil,
-    )
-    .expect_err("Array+Absent 不认 nil");
-    assert_eq!(
-        error.kind(),
-        MpMessageDecodeKind::Token(mp_denco::MpDecodeKind::InvalidTag)
-    );
-
-    // 对照：Array+Null 双向正常。
-    let null_array = mp_array_();
-    let denco_null = {
-        let generator = value.denco_encoder(&null_array.message);
-        let mut encoder = MpEncoder::new(generator, null_array);
-        encode_full_::<_, Simple>(&mut encoder)
-    };
-    assert_eq!(
-        rmp_serde::from_slice::<Simple>(&denco_null).expect("rmp 解 Array+Null"),
-        value
-    );
-    assert_eq!(
-        decode_1byte_::<_, Simple>(
-            MpDecoder::new(Simple::denco_decoder(&null_array.message), null_array),
-            &rmp_array_nil
-        )
-        .expect("denco 解 rmp 的 nil 占位"),
-        value
-    );
+    let opt_position = diff_positions[0];
+    assert_eq!(none_wire[opt_position], 0xc0u8, "None 必须写 nil 占位");
+    assert_eq!(some_wire[opt_position], 0x07u8, "Some(7) 必须写 fixint 7");
+    for sample in [none_sample, some_sample] {
+        let denco = encode_array(&sample);
+        let rmp = rmp_serde::to_vec(&sample).expect("rmp 编码不应失败");
+        assert_eq!(denco, rmp, "Array 默认配置必须与 rmp to_vec 逐字节一致");
+        assert_eq!(
+            rmp_serde::from_slice::<Simple>(&denco).expect("serde 解 denco 的 array wire"),
+            sample
+        );
+        assert_eq!(
+            decode_1byte_::<_, Simple>(
+                MpDecoder::new(Simple::denco_decoder(&array.message), array),
+                &rmp
+            )
+            .expect("denco 解 rmp 的 array wire"),
+            sample
+        );
+    }
 }
 
 /// 验证整数/浮点宽度的宽松性：两侧都接受「窄表示装宽目标」，都拒绝越界。

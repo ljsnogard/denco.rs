@@ -56,7 +56,11 @@ impl MpFormatConfig {
     }
 
     /// Array 布局的默认配置：固定顺序（位置 key）、未知/重复报错、
-    /// `Option` 缺省省略。
+    /// `Option` 用 nil 占位。
+    ///
+    /// 位置布局没有字段名，`Option::None` 若省略会让后续位置整体错位，因此默认
+    /// 必须用 nil（`0xc0`）显式占位；这与设计文档「MP Array = Fixed + Null」和
+    /// 主流库默认（rmp `to_vec`、msgpack-cxx `MSGPACK_DEFINE` 等）一致。
     pub const fn array_default() -> Self {
         MpFormatConfig::new(MpStructLayout::Array, array_message_config_())
     }
@@ -80,12 +84,15 @@ const fn map_message_config_() -> MessageConfig {
 }
 
 /// array（位置）布局的默认消息语义配置：字段必须按声明顺序出现。
+///
+/// 位置布局必须用 nil 显式占位 `Option::None`，否则元素个数变化会让位置错位，
+/// 连 denco 自己都无法回解。
 const fn array_message_config_() -> MessageConfig {
     MessageConfig {
         order: OrderPolicy::Fixed,
         unknown: UnknownPolicy::Error,
         duplicate: DuplicatePolicy::Error,
-        option_repr: OptionRepr::Absent,
+        option_repr: OptionRepr::Null,
     }
 }
 
@@ -99,13 +106,17 @@ mod tests_ {
     /// Verify the convenience constructors for all three layouts and
     /// `with_option_repr`.
     ///
-    /// - 目标 / Goal：布局与消息语义组合正确；array 默认固定顺序，map 默认任意顺序。
-    ///   / Layout/message combinations are correct; array defaults to fixed order and
-    ///   maps default to any order.
+    /// - 目标 / Goal：布局与消息语义组合正确；array 默认固定顺序且 `Option` 用
+    ///   nil 占位（`Null`），map 默认任意顺序且 `Option` 缺省省略（`Absent`）。
+    ///   / Layout/message combinations are correct; array defaults to fixed order
+    ///   with nil placeholders (`Null`), maps default to any order with omitted
+    ///   `None` (`Absent`).
     /// - 手段 / Method：分别构造三种默认配置并做属性断言。
     ///   / Construct all three defaults and assert their fields.
-    /// - 判定 / Criteria：layout 与 order 符合预期；替换 option_repr 后其他字段不变。
-    ///   / layout/order match expectations; changing option_repr keeps other fields.
+    /// - 判定 / Criteria：layout 与 order/option_repr 符合预期；替换 option_repr
+    ///   后其他字段不变。
+    ///   / layout, order and option_repr match expectations; changing
+    ///   option_repr keeps other fields.
     #[test]
     fn format_config_constructors_() {
         let map_tag = MpFormatConfig::map_tag_default();
@@ -115,10 +126,13 @@ mod tests_ {
 
         let map_name = MpFormatConfig::map_name_default();
         assert_eq!(map_name.layout, MpStructLayout::MapName);
+        assert_eq!(map_name.message.order, OrderPolicy::Any);
+        assert_eq!(map_name.message.option_repr, OptionRepr::Absent);
 
         let array = MpFormatConfig::array_default();
         assert_eq!(array.layout, MpStructLayout::Array);
         assert_eq!(array.message.order, OrderPolicy::Fixed);
+        assert_eq!(array.message.option_repr, OptionRepr::Null);
 
         let null = map_tag.with_option_repr(OptionRepr::Null);
         assert_eq!(null.layout, MpStructLayout::MapTag);

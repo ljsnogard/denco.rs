@@ -1753,18 +1753,26 @@ fn map_name_layout_roundtrip_() {
 /// - 目标 / Goal：位置布局按声明顺序写值，1 字节窗口同步/真实异步往返一致。
 ///   / Positional layout writes values in declaration order; one-byte sync and
 ///   real async round-trips agree.
-/// - 手段 / Method：用 `MpFormatConfig::array_default()` 编码 Unit 样本并与手写
-///   wire 比较，再同步/异步解码。
-///   / Encode the Unit sample with `MpFormatConfig::array_default()`, compare to
-///   the hand-written wire, then sync/async decode.
+/// - 手段 / Method：手写 `MessageGen` 实现的是 `OptionRepr::Absent`（`opt_` 为
+///   `None` 时少写一个位置），因此本用例显式用
+///   `array_default().with_option_repr(OptionRepr::Absent)` 编码 Unit 样本，与手写
+///   wire 比较，再同步/异步解码；Array+Null 的位置洞语义由
+///   `array_layout_option_null_holes_` 覆盖。
+///   / The hand-written `MessageGen` implements `OptionRepr::Absent` (it omits a
+///   position when `opt_` is `None`), so this case explicitly uses
+///   `array_default().with_option_repr(OptionRepr::Absent)` to encode the Unit
+///   sample, compares with the hand-written wire, then sync/async decodes it;
+///   Array+Null positional holes are covered by
+///   `array_layout_option_null_holes_`.
 /// - 判定 / Criteria：layout 为 `Array`；编码字节等于手写 wire（无 key 字节）；
 ///   解码等于输入。
 ///   / layout is `Array`; bytes equal the hand-written wire (no key bytes);
 ///   decode equals input.
 #[test]
 fn array_layout_roundtrip_() {
-    let config = MpFormatConfig::array_default();
+    let config = MpFormatConfig::array_default().with_option_repr(OptionRepr::Absent);
     assert_eq!(config.layout, MpStructLayout::Array);
+    assert_eq!(config.message.option_repr, OptionRepr::Absent);
     let sample = sample_unit_();
     let bytes = encode_sync_bytes_(&sample, &config).expect("Array 同步编码不应失败");
     assert_eq!(bytes, wire_unit_array_());
