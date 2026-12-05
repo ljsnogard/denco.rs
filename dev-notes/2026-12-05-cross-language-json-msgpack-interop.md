@@ -13,7 +13,7 @@
 
 1. **纯 struct + 标量 + Vec + Option 的 JSON 互操作基本可行**：denco 用 `JsonFormatConfig` 的 `MessageConfig{ order:Any, unknown:Error|Skip, duplicate:Error|Last, option_repr:Null }` 即可与除「bytes/enum/大整数特例」外的 7 个 JSON 库双向互通。
 2. **MP 三种布局各有天然对端**：`Array` ↔ `rmp_serde::to_vec` / `msgpack-cxx MSGPACK_DEFINE` / Go `as_array` / C# `[Key(int)]`；`MapName` ↔ `rmp_serde::to_vec_named` / `MSGPACK_DEFINE_MAP` / Go 默认 struct→map / C# `keyAsPropertyName:true` & Contractless / TS object；**`MapTag` 是 denco 私有布局（FNV tag），没有任何库默认对应**。
-3. **跨语言主要不兼容项**：enum 的 wire 形状、JSON 的 bytes 语义（denco 数字数组 vs Go/C#/Java/TS base64 或对象）、128 位整数（除 rmp-serde 外无原生对端）、Date/time（ext / ISO 字符串 / 数字时间戳）、MapTag。
+3. **跨语言主要不兼容项**：enum 的 wire 形状、JSON 的 bytes 语义（denco 数字数组 vs Go/C#/Java/TS base64 或对象）、128 位整数（除 rmp-serde 外无原生对端）、Date/time（ext / ISO 字符串 / 数字时间戳）、MapTag。enum 已在 2026-12-05 提供 opt-in 的 `MpVariantRepr::NameArray`/`IndexMin`（`array_compat()`/`map_name_compat()`），可与主流库语义互解（见 `2026-12-05-mp-no-tag-compat.md`）。
 4. **denco 自身必须提醒的坑**：① `MpStructLayout::Array` 的 `OptionRepr` 曾是 `Absent`，`None` 字段被省略会让位置数组错位——**已修复**（2026-12-05 提交 `cd2e66f`：`array_default()` 默认改为 `Null`）；② enum 的 MP tag 是 `FNV-1a32(variant_name)&mask`（不是 0..N 序号），字段 tag/枚举 tag 都可用 `#[denco(tag = N)]` 覆盖。
 5. **一个意外的好消息**：`rmp-serde` 的 `u128/i128` 正好编码为 `bin8(16)` 大端（源码 `serialize_u128 → serialize_bytes(&v.to_be_bytes())`），与 denco 的 MP 128 位表示**完全一致**，可双向。
 
@@ -101,7 +101,7 @@
 | --- | --- | --- | --- |
 | `rmp-serde::to_vec`（struct→array） | `MpFormatConfig::array_default().with_option_repr(Null)` | ★ | 双方都按位置；**必须 Null**（Array 布局下 Absent 省略 Optional 字段会导致后续位置错位——denco 编码 count 只数 present 字段）。 |
 | `rmp-serde::to_vec_named`（struct→map str key） | `map_name_default().with_option_repr(Null)` | ★ | 字段名一致；顺序无关。 |
-| `rmp-serde` enum（`{variant_name:[payload]}`） | 无 | ✗/适配 | denco=`[u16 tag,payload]`；tag 语义也不同（名字 vs FNV 整数）。 |
+| `rmp-serde` enum（`{variant_name:[payload]}`） | `array_compat()`/`map_name_compat()`（`MpVariantRepr::NameArray`） | ★语义互解 | denco 默认仍是 `[u16 tag,payload]`（私有布局）；opt-in `NameArray` 的 wire 是 `["V", payload]`，与 rmp 的 `(String, payload)` 元组逐字节一致（rmp 用元组/手写 Deserialize 适配）；`IndexMin` 是 `[最小整数索引, payload]`，需 `#[denco(tag=N)]` 对齐。原生 enum 零配置双向仍需 `NameMap`（H，后续）。 |
 | `rmp-serde` `Vec<u8>`（默认数字数组） | 无（denco 侧 bytes=bin） | 适配 | rmp 侧用 `serde_bytes` 或 `Serializer::with_bytes(BytesMode::ForceAll)` 强制 bin；否则双向都失败。 |
 | `rmp-serde` u128/i128（`bin8(16)` BE） | 默认即可（denco u128 也是 `bin8(16)` BE） | ★ | 罕见的完全一致项，可放心互操作。 |
 | `msgpack-cxx` `MSGPACK_DEFINE`（array） | `array_default().with_option_repr(Null)` | ★ | 要求字段数与顺序一致；C++ enum 是整数 → 用整数判别字段替代 enum。 |
@@ -331,6 +331,7 @@ let mp_tag = MpFormatConfig::map_tag_default().with_option_repr(OptionRepr::Null
 | C++ msgpack-cxx `MSGPACK_DEFINE` / C# MCS `[Key(int)]` / Go `UseArrayEncodedStructs` / rmp `to_vec` | `MpFormatConfig::array_default()`（默认即 `Null`） | 字段顺序=声明顺序；enum→整数域、bytes→bin |
 | C++ `MSGPACK_DEFINE_MAP` / C# `[Key(string)]`/Contractless / Go 默认（加小写 tag）/ Java 手写 str-key / TS object / rmp `to_vec_named` | `map_name_default().with_option_repr(OptionRepr::Null)` | 字段名需一致（Go 需小写 `msgpack` tag） |
 | 需 MapTag | `map_tag_default().with_option_repr(OptionRepr::Null)` + 每字段 `#[denco(tag = N)]` | 对端必须手写固定宽度整数 key map；无默认库支持 |
+| 跨语言 enum（无 MP Tag） | `MpFormatConfig::array_compat()` / `map_name_compat()`（`MpVariantRepr::NameArray`），或 `.with_variant_repr(MpVariantRepr::IndexMin)` + `#[denco(tag = N)]` | 对端手写「数组首元素=variant 名/索引，第二元素=payload」；rmp 侧可用 `(String, payload)` 元组逐字节互解；细节见 `2026-12-05-mp-no-tag-compat.md` |
 | Newtonsoft / Jackson / TS / nlohmann / Go JSON | `JsonFormatConfig::new(MessageConfig { order: Any, unknown: Error|Skip, duplicate: Error|Last, option_repr: Null })` | enum/bytes/128 位需适配；Jackson 未知字段默认报错 |
 | System.Text.Json 默认 | 与其它 JSON 库相同配置（`option_repr: Null`） | **已可直接兼容**（`96e4e70` 修复 `\uXXXX`/代理对/`\r\b\f` 解码）；STJ 属性名大小写敏感、enum/bytes 仍需适配 |
 
