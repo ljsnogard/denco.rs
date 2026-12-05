@@ -208,6 +208,11 @@ pub(crate) struct GenFlags {
 ///   （`BTreeMap<K, Vec<T>>`）走容器子机；外层序列机递归组合内层序列机，
 ///   解码复用父 parser 的 `__NU{n}` / `__NUF{n}` / `__MNU{n}` / `__MNUF{n}`
 ///   用户子机族；`Wire::Map` 子机为本批公共前置（batch 5 继续扩展 map 形态）。
+/// - 批次 5 `map_`：**已翻转（S2c）**，`BTreeMap` / `HashMap`（`MapLeaf` /
+///   `MapUser`）与 `Vec<map>`（`VecMap`）字段走容器子机；map 机 value 分支支持
+///   裸 `Wire::User`（复用父 parser 的 `__CM{n}` / `__CMF{n}`（decode）、
+///   `__GM{n}` / `__GMF{n}`（encode））与 `Vec<map>` 内层用户 value
+///   （`__CVM{n}` / `__CVMF{n}`）。`Vec<map>` 由序列机 child = map 机组合。
 /// - 其余批次：仍为 `false`（S2 后续检查点逐个翻转）。
 ///
 /// 每个批次翻转后必须全量回归（`cargo test --workspace --offline`）并写
@@ -218,7 +223,7 @@ pub(crate) const GEN_FLAGS: GenFlags = GenFlags {
     user_seq_: true,
     borrowed_slice_: true,
     nested_: true,
-    map_: false,
+    map_: true,
     array_wrapper_: false,
     enum_payload_: false,
 };

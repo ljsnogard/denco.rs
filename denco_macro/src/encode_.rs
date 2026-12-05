@@ -431,6 +431,8 @@ fn collect_seq_enc_machines_(
     vec_children: &[StructVecChild],
     nested_children: &[StructNestedChild],
     map_nested_children: &[StructMapNestedChild],
+    map_children: &[StructMapChild],
+    vec_map_children: &[StructVecMapChild],
 ) -> Result<Vec<SeqMachineEnc>> {
     let alloc_ctx = crate::schema_::AllocContext::new_(schema);
     let mut ordinal = 0usize;
@@ -451,12 +453,20 @@ fn collect_seq_enc_machines_(
             matches!(field.wire, WireShape::NestedSeq { .. }) && crate::wire_::GEN_FLAGS.nested_;
         let is_map_nested =
             matches!(field.wire, WireShape::MapNestedSeq { .. }) && crate::wire_::GEN_FLAGS.nested_;
+        let is_map = matches!(
+            field.wire,
+            WireShape::MapLeaf { .. } | WireShape::MapUser { .. }
+        ) && crate::wire_::GEN_FLAGS.map_;
+        let is_vec_map =
+            matches!(field.wire, WireShape::VecMap { .. }) && crate::wire_::GEN_FLAGS.map_;
         if !is_leaf
             && !is_user
             && !is_borrowed_leaf
             && !is_borrowed_user
             && !is_nested
             && !is_map_nested
+            && !is_map
+            && !is_vec_map
         {
             continue;
         }
@@ -510,6 +520,52 @@ fn collect_seq_enc_machines_(
                     Error::new_spanned(
                         &field.ty,
                         "内部错误：map 内联序列字段缺少既有用户 generator 槽信息（batch 4 接线不一致）",
+                    )
+                })?;
+            match child.user.as_ref() {
+                Some(user) => (
+                    Some((
+                        user.generic_ident.clone(),
+                        user.factory_generic_ident.clone(),
+                    )),
+                    Some(user.factory_slot.clone()),
+                ),
+                None => (None, None),
+            }
+        } else if is_map {
+            // `MapUser` 的 value 用户类型子 generator 复用父 parser 的 `__GM{n}` /
+            // `__GMF{n}`（batch 5）；`MapLeaf` 没有用户子 generator。
+            match field.wire {
+                WireShape::MapUser { .. } => {
+                    let child = map_children
+                        .iter()
+                        .find(|child| child.field_index == field.index)
+                        .ok_or_else(|| {
+                            Error::new_spanned(
+                                &field.ty,
+                                "内部错误：MapUser 字段缺少既有用户 generator 槽信息（batch 5 接线不一致）",
+                            )
+                        })?;
+                    (
+                        Some((
+                            child.generic_ident.clone(),
+                            child.factory_generic_ident.clone(),
+                        )),
+                        Some(child.factory_slot.clone()),
+                    )
+                }
+                _ => (None, None),
+            }
+        } else if is_vec_map {
+            // `Vec<map>` 的内层用户类型 value 子 generator 复用父 parser 的
+            // `__CVM{n}` / `__CVMF{n}`（batch 5）。
+            let child = vec_map_children
+                .iter()
+                .find(|child| child.field_index == field.index)
+                .ok_or_else(|| {
+                    Error::new_spanned(
+                        &field.ty,
+                        "内部错误：Vec<map> 字段缺少既有用户 generator 槽信息（batch 5 接线不一致）",
                     )
                 })?;
             match child.user.as_ref() {
@@ -697,14 +753,18 @@ fn expand_struct_encode_(
     let vec_children = struct_vec_children_(fields);
     let nested_children = struct_nested_children_(fields);
     let map_nested_children = struct_map_nested_children_(fields);
-    // 批次 1/2/3/4：`Vec<leaf>` / `Vec<User>` / 借用切片 / 内联嵌套序列 /
-    // map 内联序列走编码容器子机。
+    let map_children = struct_map_children_(fields);
+    let vec_map_children = struct_vec_map_children_(fields);
+    // 批次 1/2/3/4/5：`Vec<leaf>` / `Vec<User>` / 借用切片 / 内联嵌套序列 /
+    // map 内联序列 / 自由 map / `Vec<map>` 走编码容器子机。
     let seq_machines = collect_seq_enc_machines_(
         fields,
         schema,
         &vec_children,
         &nested_children,
         &map_nested_children,
+        &map_children,
+        &vec_map_children,
     )?;
     let seq_machine_definitions: Vec<TokenStream2> = seq_machines
         .iter()
@@ -728,8 +788,6 @@ fn expand_struct_encode_(
     let seq_machine_begin_arms = build_seq_machine_begin_arms_(&seq_machines, &state_ident);
     let seq_machine_active_arms = build_seq_machine_active_arms_(&seq_machines, &state_ident);
     let seq_machine_ack_arms = build_seq_machine_ack_arms_(&seq_machines);
-    let map_children = struct_map_children_(fields);
-    let vec_map_children = struct_vec_map_children_(fields);
     let array_children: Vec<(usize, Ident, usize, LeafKind, bool)> = fields
         .iter()
         .filter_map(|field| match field.wire {

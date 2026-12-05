@@ -1266,16 +1266,61 @@ fn emit_dec_map_machine_(
     for decl in provider.generic_decls_(ctx)? {
         generics.push(decl);
     }
-    let child = emit_dec_machines_(value, &value_ty, ordinal, ctx)?;
-    definitions.extend(child.definitions_.iter().cloned());
-    for decl in child.generics_.iter() {
-        generics.push(decl.clone());
+    // value 子机：用户类型（`BTreeMap<K, Inner>`）复用父 parser 泛型；其它形态
+    // （leaf / 内联序列）递归生成具体机器。与序列机的元素分支同形（batch 5）。
+    struct ChildPlan {
+        ty_: TokenStream2,
+        output_ty_: TokenStream2,
+        factory_ty_: Option<TokenStream2>,
+        child_provider_ty_: Option<TokenStream2>,
+        child_provider_index_: Option<usize>,
+        ctor_: TokenStream2,
+        user_: bool,
     }
-    let child_ty = child.machine_ty_tokens_();
-    let child_output_ty = quote! {
-        <#child_ty as ::abs_denco::message::TrMessageDecoder>::Output
-    };
-    let child_ctor = {
+    let mut child_predicates: Vec<TokenStream2> = Vec::new();
+    let child = if matches!(value.wire_, Wire::User) {
+        let pair_ordinal = *ordinal;
+        *ordinal += 1usize;
+        let (child_ident, factory_ident) = match ctx.user_pair_names_ {
+            Some((child_ident, factory_ident)) => (child_ident.clone(), factory_ident.clone()),
+            None => (
+                format_ident!("__MC{}", pair_ordinal),
+                format_ident!("__MF{}", pair_ordinal),
+            ),
+        };
+        let child_provider_ty = user_child_provider_ty_(&value_ty, ctx)?;
+        for lifetime in lifetimes_of_ty_(&value_ty) {
+            generics.push(lifetime);
+        }
+        generics.push(quote! {
+            #child_ident: ::abs_denco::message::TrMessageDecoder<Output = #value_ty>
+        });
+        generics.push(quote! {
+            #factory_ident: ::core::ops::Fn(
+                &#child_provider_ty,
+                &::abs_denco::message::MessageConfig,
+            ) -> #child_ident
+                + ::core::marker::Copy
+        });
+        ChildPlan {
+            output_ty_: quote! {
+                <#child_ident as ::abs_denco::message::TrMessageDecoder>::Output
+            },
+            ty_: quote! { #child_ident },
+            factory_ty_: Some(quote! { #factory_ident }),
+            child_provider_ty_: user_child_provider_option_(&child_provider_ty),
+            child_provider_index_: child_provider_index_(&value_ty, ctx)?,
+            ctor_: quote! {},
+            user_: true,
+        }
+    } else {
+        let child = emit_dec_machines_(value, &value_ty, ordinal, ctx)?;
+        definitions.extend(child.definitions_.iter().cloned());
+        for decl in child.generics_.iter() {
+            generics.push(decl.clone());
+        }
+        child_predicates.extend(child.predicates_.iter().cloned());
+        let child_ty = child.machine_ty_tokens_();
         let child_provider_expr = if child.needs_provider_() {
             let field = provider_field
                 .as_ref()
@@ -1301,17 +1346,41 @@ fn emit_dec_map_machine_(
         } else {
             quote! { () }
         };
-        child.ctor_call_(
+        let ctor = child.ctor_call_(
             &quote! { self.config_.clone() },
             &child_provider_expr,
             &child_child_provider_expr,
             &child_factory_expr,
-        )
+        );
+        ChildPlan {
+            output_ty_: quote! {
+                <#child_ty as ::abs_denco::message::TrMessageDecoder>::Output
+            },
+            ty_: child_ty,
+            factory_ty_: child.factory_ty_.clone(),
+            child_provider_ty_: child.child_provider_ty_.clone(),
+            child_provider_index_: child_provider_index_for_machine_(&child),
+            ctor_: ctor,
+            user_: false,
+        }
     };
+    let child_ty = child.ty_.clone();
+    let child_output_ty = child.output_ty_.clone();
     let child_factory_ty = child.factory_ty_.clone();
     let child_child_provider_ty = child.child_provider_ty_.clone();
-    let child_provider_index = child_provider_index_for_machine_(&child);
-    let child_predicates = child.predicates_.clone();
+    let child_is_user = child.user_;
+    let child_provider_index = child.child_provider_index_;
+    // value 子机在父机 `on_event` 内的构造表达式。
+    let child_expr = if child_is_user {
+        let provider_expr = if child_child_provider_ty.is_some() {
+            quote! { &self.__child_provider_ }
+        } else {
+            quote! { &() }
+        };
+        quote! { (self.__factory_)(#provider_expr, &self.config_) }
+    } else {
+        child.ctor_.clone()
+    };
     let generics = dedupe_generics_(&generics);
     let args = generic_args_(&generics);
     let path = container.path_tokens_();
@@ -1474,7 +1543,7 @@ fn emit_dec_map_machine_(
                         return ::core::result::Result::Err(TrMessageError::WrongType);
                     }
                     #key_store
-                    let __child = #child_ctor;
+                    let __child = #child_expr;
                     let __action =
                         ::abs_denco::message::TrMessageDecoder::start(&__child);
                     self.child_ = ::core::option::Option::Some(__child);
@@ -2128,6 +2197,7 @@ fn proj_elem_or_end_expr_(allow_null: bool) -> TokenStream2 {
 mod tests_ {
     use zyn::{
         proc_macro2::TokenStream as TokenStream2,
+        quote::format_ident,
         syn::{DeriveInput, Expr, File, Type, parse_str, parse2},
     };
 
@@ -2135,7 +2205,10 @@ mod tests_ {
         DecMachineCtorArgs, DecMachineCtx, emit_dec_machines_, emit_dec_option_field_machine_,
     };
     use crate::{
-        schema_::{AllocContext, AllocatorKind, LeafKind, SeqContainerKind, parse_schema_},
+        schema_::{
+            AllocContext, AllocatorKind, LeafKind, MapContainerKind, SeqContainerKind,
+            parse_schema_,
+        },
         wire_::{BorrowPlan, ElemPosition, ElemSite, Node, Wire},
     };
 
@@ -2183,6 +2256,22 @@ mod tests_ {
             wire_: Wire::Seq {
                 container,
                 elem: Box::new(elem),
+            },
+        }
+    }
+
+    /// 构造「map value 是裸用户类型」的节点（`BTreeMap<String, Inner>`）。
+    /// Build a "bare user-typed map value" node (`BTreeMap<String, Inner>`).
+    fn map_user_node_(container: MapContainerKind) -> Node {
+        Node {
+            site_: site_(AllocatorKind::None, ElemPosition::Field, false),
+            wire_: Wire::Map {
+                container,
+                key: Box::new(leaf_node_(LeafKind::String, ElemPosition::MapKey, false)),
+                value: Box::new(Node {
+                    site_: site_(AllocatorKind::None, ElemPosition::MapValue, false),
+                    wire_: Wire::User,
+                }),
             },
         }
     }
@@ -2605,6 +2694,57 @@ mod tests_ {
         assert!(
             text.to_string().contains(":: core :: option :: Option <"),
             "适配器输出应是 Option<...>"
+        );
+    }
+
+    /// 验证 map value 是裸用户类型时生成用户 value 子机。
+    /// Verify the map machine with a bare user-typed value.
+    ///
+    /// - 目标 / Goal：`BTreeMap<String, Inner>` 的 value 分支复用 `__MC0` / `__MF0`
+    ///   泛型（批次 5），生成物语法合法。
+    ///   / The `BTreeMap<String, Inner>` value branch reuses the `__MC0` / `__MF0`
+    ///   generics (batch 5) and the generated items are syntactically valid.
+    /// - 手段 / Method：构造 map + `Wire::User` value 节点，带
+    ///   `user_pair_names_` 调 `emit_dec_machines_`。
+    ///   / Build a map node with a `Wire::User` value and call
+    ///   `emit_dec_machines_` with `user_pair_names_`.
+    /// - 判定 / Criteria：定义可解析、含 `__MC0` / `__MF0` 泛型、只生成 1 份机器
+    ///   定义（用户子机复用父 parser，不新造定义）。
+    ///   / Definitions parse, mention the `__MC0` / `__MF0` generics, and only one
+    ///   machine definition is emitted (the user submachine is reused).
+    #[test]
+    fn dec_map_user_machine_parses_() {
+        let schema = probe_schema_();
+        let alloc_ctx = AllocContext::new_(&schema);
+        let owner = schema.ident.clone();
+        let tag_width = schema.tag_width.tokens();
+        let child = format_ident!("__MC0");
+        let factory = format_ident!("__MF0");
+        let ctx = DecMachineCtx {
+            owner_ident_: &owner,
+            tag_width_: tag_width,
+            alloc_ctx_: &alloc_ctx,
+            user_pair_names_: Some((&child, &factory)),
+        };
+        let mut ordinal = 0usize;
+        let decl_ty: Type = parse_str("BTreeMap<String, Inner>").expect("类型应可解析");
+        let node = map_user_node_(MapContainerKind::BTreeMap);
+        let tokens = emit_dec_machines_(&node, &decl_ty, &mut ordinal, &ctx)
+            .expect("map 用户 value 应可生成");
+        assert_definitions_parse_(tokens.definitions_());
+        assert_eq!(
+            tokens.definitions_().len(),
+            1usize,
+            "用户 value 不新造子机定义"
+        );
+        let text: TokenStream2 = tokens.definitions_().iter().cloned().collect();
+        let text = text.to_string();
+        assert!(text.contains("__MC0"), "机器应复用 __MC0 泛型：{text}");
+        assert!(text.contains("__MF0"), "机器应复用 __MF0 泛型：{text}");
+        assert!(
+            tokens.machine_ty_tokens_().to_string().contains("_Map"),
+            "机器类型名应含 _Map：{}",
+            tokens.machine_ty_tokens_()
         );
     }
 }

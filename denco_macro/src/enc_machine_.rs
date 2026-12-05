@@ -840,24 +840,73 @@ fn emit_enc_map_machine_(
     for decl in allocator_generic_decls_(&collect_allocator_params_(node, decl_ty, ctx), ctx) {
         generics.push(decl);
     }
-    let child = emit_enc_machines_(value, &value_ty, ordinal, ctx)?;
-    definitions.extend(child.definitions_.iter().cloned());
-    for decl in child.generics_.iter() {
-        generics.push(decl.clone());
+    // value 子 generator：用户类型（`BTreeMap<K, Inner>`）复用父 generator 泛型；
+    // 其它形态（leaf / 内联序列）递归生成具体机器（batch 5）。
+    struct ChildPlan {
+        ty_: TokenStream2,
+        factory_ty_: Option<TokenStream2>,
+        ctor_: TokenStream2,
+        user_: bool,
     }
-    let child_ty = child.machine_ty_tokens_();
-    let child_factory_ty = child.factory_ty_.clone();
-    let child_ctor = {
+    let child = if matches!(value.wire_, Wire::User) {
+        let pair_ordinal = *ordinal;
+        *ordinal += 1usize;
+        let (child_ident, factory_ident) = match ctx.user_pair_names_ {
+            Some((child_ident, factory_ident)) => (child_ident.clone(), factory_ident.clone()),
+            None => (
+                format_ident!("__EC{}", pair_ordinal),
+                format_ident!("__EF{}", pair_ordinal),
+            ),
+        };
+        generics.push(quote! {
+            #child_ident: ::abs_denco::message::TrMessageEncoder<'v>
+        });
+        generics.push(quote! {
+            #factory_ident: ::core::ops::Fn(
+                &'v #value_ty,
+                &::abs_denco::message::MessageConfig,
+            ) -> #child_ident
+                + ::core::marker::Copy
+        });
+        ChildPlan {
+            ty_: quote! { #child_ident },
+            factory_ty_: Some(quote! { #factory_ident }),
+            ctor_: quote! {},
+            user_: true,
+        }
+    } else {
+        let child = emit_enc_machines_(value, &value_ty, ordinal, ctx)?;
+        definitions.extend(child.definitions_.iter().cloned());
+        for decl in child.generics_.iter() {
+            generics.push(decl.clone());
+        }
+        let child_ty = child.machine_ty_tokens_();
         let factory_expr = if child.needs_factory_() {
             quote! { self.__factory_ }
         } else {
             quote! { () }
         };
-        child.ctor_call_(
+        let ctor = child.ctor_call_(
             &quote! { __value },
             &quote! { self.config_.clone() },
             &factory_expr,
-        )
+        );
+        ChildPlan {
+            ty_: child_ty,
+            factory_ty_: child.factory_ty_.clone(),
+            ctor_: ctor,
+            user_: false,
+        }
+    };
+    let child_ty = child.ty_.clone();
+    let child_factory_ty = child.factory_ty_.clone();
+    let child_is_user = child.user_;
+    // value 子 generator 在父机 `next()` 内的构造表达式（`__value` 是
+    // `&'v value_ty`）。
+    let child_create = if child_is_user {
+        quote! { (self.__factory_)(__value, &self.config_) }
+    } else {
+        child.ctor_.clone()
     };
     let generics = dedupe_generics_(&generics);
     let args = generic_args_(&generics);
@@ -967,7 +1016,7 @@ fn emit_enc_map_machine_(
                                 self.state_ = #state_name::End;
                                 return ::abs_denco::message::EncodeAction::WriteMapEnd;
                             };
-                            let __child = #child_ctor;
+                            let __child = #child_create;
                             self.state_ = #state_name::Value(__child);
                             return ::abs_denco::message::EncodeAction::WriteEntryBegin {
                                 kind: #key_tokens,
@@ -1214,12 +1263,16 @@ fn dedupe_generics_(generics: &[TokenStream2]) -> Vec<TokenStream2> {
 mod tests_ {
     use zyn::{
         proc_macro2::TokenStream as TokenStream2,
+        quote::format_ident,
         syn::{Expr, File, Type, parse_str, parse2},
     };
 
     use super::{EncMachineCtorArgs, EncMachineCtx, emit_enc_machines_};
     use crate::{
-        schema_::{AllocContext, AllocatorKind, LeafKind, SeqContainerKind, parse_schema_},
+        schema_::{
+            AllocContext, AllocatorKind, LeafKind, MapContainerKind, SeqContainerKind,
+            parse_schema_,
+        },
         wire_::{BorrowPlan, ElemPosition, ElemSite, Node, Wire},
     };
 
@@ -1251,6 +1304,22 @@ mod tests_ {
             wire_: Wire::Seq {
                 container,
                 elem: Box::new(elem),
+            },
+        }
+    }
+
+    /// 构造「map value 是裸用户类型」的节点（`BTreeMap<String, Inner>`）。
+    /// Build a "bare user-typed map value" node (`BTreeMap<String, Inner>`).
+    fn map_user_node_(container: MapContainerKind) -> Node {
+        Node {
+            site_: site_(ElemPosition::Field, false),
+            wire_: Wire::Map {
+                container,
+                key: Box::new(leaf_node_(LeafKind::String, ElemPosition::MapKey, false)),
+                value: Box::new(Node {
+                    site_: site_(ElemPosition::MapValue, false),
+                    wire_: Wire::User,
+                }),
             },
         }
     }
@@ -1511,5 +1580,57 @@ mod tests_ {
             "嵌套两层序列 + 叶子应有 3 个 generator 定义"
         );
         assert_eq!(ordinal, 3usize, "序号游标应按先序遍历推进 3 次");
+    }
+
+    /// 验证 map value 是裸用户类型时生成用户 value 子 generator。
+    /// Verify the map generator with a bare user-typed value.
+    ///
+    /// - 目标 / Goal：`BTreeMap<String, Inner>` 的 value 分支复用 `__EC0` / `__EF0`
+    ///   泛型（批次 5），生成物语法合法。
+    ///   / The `BTreeMap<String, Inner>` value branch reuses the `__EC0` / `__EF0`
+    ///   generics (batch 5) and the generated items are syntactically valid.
+    /// - 手段 / Method：构造 map + `Wire::User` value 节点，带
+    ///   `user_pair_names_` 调 `emit_enc_machines_`。
+    ///   / Build a map node with a `Wire::User` value and call
+    ///   `emit_enc_machines_` with `user_pair_names_`.
+    /// - 判定 / Criteria：定义可解析、含 `__EC0` / `__EF0` 泛型、只生成 1 份
+    ///   generator 定义（用户子 generator 复用父 generator）。
+    ///   / Definitions parse, mention the `__EC0` / `__EF0` generics, and only one
+    ///   generator definition is emitted (the user subgenerator is reused).
+    #[test]
+    fn enc_map_user_machine_parses_() {
+        let schema = probe_schema_();
+        let alloc_ctx = AllocContext::new_(&schema);
+        let owner = schema.ident.clone();
+        let child = format_ident!("__EC0");
+        let factory = format_ident!("__EF0");
+        let mut ctx = probe_ctx_(&owner, &alloc_ctx);
+        ctx.user_pair_names_ = Some((&child, &factory));
+        let mut ordinal = 0usize;
+        let decl_ty: Type = parse_str("BTreeMap<String, Inner>").expect("类型应可解析");
+        let node = map_user_node_(MapContainerKind::BTreeMap);
+        let tokens = emit_enc_machines_(&node, &decl_ty, &mut ordinal, &ctx)
+            .expect("map 用户 value 应可生成");
+        assert_definitions_parse_(tokens.definitions_());
+        assert_eq!(
+            tokens.definitions_().len(),
+            1usize,
+            "用户 value 不新造 generator 定义"
+        );
+        let text: TokenStream2 = tokens.definitions_().iter().cloned().collect();
+        let text = text.to_string();
+        assert!(
+            text.contains("__EC0"),
+            "generator 应复用 __EC0 泛型：{text}"
+        );
+        assert!(
+            text.contains("__EF0"),
+            "generator 应复用 __EF0 泛型：{text}"
+        );
+        assert!(
+            tokens.machine_ty_tokens_().to_string().contains("_Map"),
+            "generator 类型名应含 _Map：{}",
+            tokens.machine_ty_tokens_()
+        );
     }
 }

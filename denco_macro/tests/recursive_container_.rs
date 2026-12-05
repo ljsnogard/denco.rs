@@ -20,7 +20,7 @@
 use core::marker::PhantomData;
 use std::{
     alloc::Allocator,
-    collections::{BTreeMap, BTreeSet, LinkedList, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, LinkedList, VecDeque},
 };
 
 use abs_buff::{SliceBuffRead, SliceBuffWrite};
@@ -1739,5 +1739,469 @@ fn json_nested_seq_async_matches_sync_() {
     );
     assert_eq!(async_value, sample);
     let async_bytes = encode_async_nested_seq_(&async_value, config);
+    assert_eq!(async_bytes, sync_bytes, "异步编码字节应等于同步编码字节");
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// S2c（batch 5 `map`）：自由 map / `Vec<map>` 字段的可组合容器子机
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 自由 map 的 leaf value 形状（`MapLeaf`）。
+///
+/// 覆盖 `BTreeMap<String, u64>`、整数 key 的 `BTreeMap<u64, String>` 与
+/// `HashMap<String, String>` 三种 map 容器 / key 组合。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct MapLeafRow {
+    /// `BTreeMap<String, u64>`：String key + 整数 value。
+    by_name: BTreeMap<String, u64>,
+    /// `BTreeMap<u64, String>`：整数 key + String value。
+    by_id: BTreeMap<u64, String>,
+    /// `HashMap<String, String>`：hash map（单 entry 保证 wire 顺序确定）。
+    hash: HashMap<String, String>,
+}
+
+/// 自由 map 的用户类型 value（`MapUser` 的内层类型）。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct MapUserInner {
+    /// 标量字段。
+    id: u64,
+    /// 字符串字段。
+    name: String,
+}
+
+/// 自由 map 的用户类型 value 形状（`MapUser`）与可选自由 map。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct MapUserRow {
+    /// `BTreeMap<String, Inner>`：value 是已派生用户类型（复用用户子机）。
+    by_name: BTreeMap<String, MapUserInner>,
+    /// `Option<BTreeMap<String, u64>>`：字段位置容器 Option（`or_null()`）。
+    maybe_count: Option<BTreeMap<String, u64>>,
+}
+
+/// `Vec<map>` / `Vec<Option<map>>` / `Option<Vec<map>>` 形状（`VecMap`）。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct VecMapRow {
+    /// `Vec<BTreeMap<String, u64>>`：序列机 child = map 机。
+    rows: Vec<BTreeMap<String, u64>>,
+    /// `Vec<Option<BTreeMap<String, u64>>>`：元素位置显式 null（`allow_null`）。
+    maybe_rows: Vec<Option<BTreeMap<String, u64>>>,
+    /// `Option<Vec<BTreeMap<String, u64>>>`：字段位置容器 Option。
+    maybe_field: Option<Vec<BTreeMap<String, u64>>>,
+}
+
+/// arena allocator 的 map value 用户类型（key 与 value 都用 arena `String`）。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct MapArenaInner<A: Allocator> {
+    /// arena 字符串字段。
+    name: abs_str::String<A>,
+}
+
+/// arena allocator 的 map 形状：key 是 `String<A>`、value 是 `Inner<A>`。
+///
+/// 只能经新入口 `denco_decoder_in(alloc, config)` 解码（`&Bump` 没有 `Default`）。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct MapArenaRow<A: Allocator> {
+    /// `BTreeMap<String<A>, Inner<A>>`：key leaf 与用户 value 共用 arena provider。
+    by_name: BTreeMap<abs_str::String<A>, MapArenaInner<A>>,
+}
+
+/// 具体 allocator 的 map key 形状（key 是 `abs_str::String<Global>`）。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct MapConcreteKeyRow {
+    /// `BTreeMap<String<Global>, u64>`：key leaf 用具体 `Global` allocator。
+    by_name: BTreeMap<abs_str::String<Global>, u64>,
+}
+
+/// 构造 leaf value map 样本。
+fn map_leaf_sample_() -> MapLeafRow {
+    MapLeafRow {
+        by_name: BTreeMap::from([("a".to_string(), 1u64), ("b".to_string(), 2u64)]),
+        by_id: BTreeMap::from([(2u64, "two".to_string()), (10u64, "ten".to_string())]),
+        hash: HashMap::from([("k".to_string(), "v".to_string())]),
+    }
+}
+
+/// leaf value map 样本的期望紧凑 JSON（`BTreeMap` 按 key 排序）。
+fn map_leaf_json_() -> &'static [u8] {
+    br#"{"by_name":{"a":1,"b":2},"by_id":{"2":"two","10":"ten"},"hash":{"k":"v"}}"#
+}
+
+/// 构造用户类型 value map 样本。
+fn map_user_sample_() -> MapUserRow {
+    MapUserRow {
+        by_name: BTreeMap::from([
+            (
+                "a".to_string(),
+                MapUserInner {
+                    id: 1u64,
+                    name: "x".to_string(),
+                },
+            ),
+            (
+                "b".to_string(),
+                MapUserInner {
+                    id: 2u64,
+                    name: "y".to_string(),
+                },
+            ),
+        ]),
+        maybe_count: Some(BTreeMap::from([("c".to_string(), 3u64)])),
+    }
+}
+
+/// 用户类型 value map 样本的期望紧凑 JSON（`BTreeMap` 按 key 排序）。
+fn map_user_json_() -> &'static [u8] {
+    br#"{"by_name":{"a":{"id":1,"name":"x"},"b":{"id":2,"name":"y"}},"maybe_count":{"c":3}}"#
+}
+
+/// 构造 `Vec<map>` 系列样本（含元素位置 null 与字段位置 Some）。
+fn vec_map_sample_() -> VecMapRow {
+    VecMapRow {
+        rows: vec![
+            BTreeMap::from([("a".to_string(), 1u64), ("b".to_string(), 2u64)]),
+            BTreeMap::new(),
+        ],
+        maybe_rows: vec![Some(BTreeMap::from([("c".to_string(), 3u64)])), None],
+        maybe_field: Some(vec![BTreeMap::from([("d".to_string(), 4u64)])]),
+    }
+}
+
+/// `Vec<map>` 系列样本的期望紧凑 JSON（`BTreeMap` 按 key 排序）。
+fn vec_map_json_() -> &'static [u8] {
+    br#"{"rows":[{"a":1,"b":2},{}],"maybe_rows":[{"c":3},null],"maybe_field":[{"d":4}]}"#
+}
+
+/// 验证 JSON 整块窗口的自由 map 编解码往返与精确 wire。
+/// Verify JSON full-block free-map round-trip and exact wire.
+///
+/// - 目标 / Goal：`MapLeaf`（`BTreeMap<String,u64>` / `BTreeMap<u64,String>` /
+///   `HashMap<String,String>`）经 map 子机编码后的 JSON 与既有扁平实现 wire
+///   完全一致，并能解回原值。
+///   / The JSON wire of the `MapLeaf` shapes, produced through the map
+///   submachine, equals the existing flat-impl wire and decodes back.
+/// - 手段 / Method：JSON 整块编码 → 与期望字面量逐字节比较；再 1 字节窗口解码
+///   断言值。
+///   / Encode in one block, compare byte-wise with the expected literal, then
+///   decode through a 1-byte window and assert the value.
+/// - 判定 / Criteria：字节等于紧凑 JSON 字面量；解码值等于样本值。
+///   / Bytes equal the compact JSON literal; the decoded value equals the sample.
+#[test]
+fn json_map_whole_block_() {
+    let sample = map_leaf_sample_();
+    let config = JsonFormatConfig::compact_default();
+    let mut encoder = JsonEncoder::new(sample.denco_encoder(&config.message), config);
+    let bytes = encode_all_::<_, MapLeafRow>(&mut encoder);
+    assert_eq!(bytes.as_slice(), map_leaf_json_());
+    let decoder = JsonDecoder::new(MapLeafRow::denco_decoder(&config.message), config);
+    let decoded = decode_1byte_::<_, MapLeafRow>(decoder, &bytes).expect("map JSON 解码不应失败");
+    assert_eq!(decoded, sample);
+}
+
+/// 验证 JSON 1 字节窗口的自由 map 往返（与整块 wire 一致）。
+/// Verify JSON 1-byte-window free-map round-trip (wire equals full block).
+///
+/// - 目标 / Goal：map 子机在最小输入/输出窗口下与整块行为一致。
+///   / The map submachine behaves identically under the smallest windows.
+/// - 手段 / Method：1 字节窗口编码与解码 `MapLeafRow`。
+///   / Encode and decode `MapLeafRow` with 1-byte windows.
+/// - 判定 / Criteria：编码字节等于整块 wire；解码值等于样本值。
+///   / Encoded bytes equal the full-block wire; decoded value equals the sample.
+#[test]
+fn json_map_1byte_() {
+    let sample = map_leaf_sample_();
+    let config = JsonFormatConfig::compact_default();
+    let mut encoder = JsonEncoder::new(sample.denco_encoder(&config.message), config);
+    let bytes = encode_1byte_::<_, MapLeafRow>(&mut encoder);
+    assert_eq!(bytes.as_slice(), map_leaf_json_());
+    let decoder = JsonDecoder::new(MapLeafRow::denco_decoder(&config.message), config);
+    let decoded = decode_1byte_::<_, MapLeafRow>(decoder, &bytes).expect("map JSON 解码不应失败");
+    assert_eq!(decoded, sample);
+}
+
+/// 验证 JSON 整块窗口的用户类型 value map 与可选自由 map。
+/// Verify JSON full-block user-value maps and optional free maps.
+///
+/// - 目标 / Goal：`MapUser` 的 value 用户类型子机与字段位置
+///   `Option<BTreeMap<...>>`（`or_null()` 适配器）的 wire 与既有扁平实现一致。
+///   / The user-value submachine of `MapUser` and the field-position
+///   `Option<BTreeMap<...>>` (`or_null()` adapter) match the existing flat wire.
+/// - 手段 / Method：JSON 整块编码 → 与期望字面量比较；1 字节窗口解码断言值。
+///   / Encode in one block and compare with the expected literal; decode through
+///   a 1-byte window and assert the value.
+/// - 判定 / Criteria：字节等于紧凑 JSON 字面量；解码值等于样本值。
+///   / Bytes equal the compact JSON literal; the decoded value equals the sample.
+#[test]
+fn json_map_user_whole_block_() {
+    let sample = map_user_sample_();
+    let config = JsonFormatConfig::compact_default();
+    let mut encoder = JsonEncoder::new(sample.denco_encoder(&config.message), config);
+    let bytes = encode_all_::<_, MapUserRow>(&mut encoder);
+    assert_eq!(bytes.as_slice(), map_user_json_());
+    let decoder = JsonDecoder::new(MapUserRow::denco_decoder(&config.message), config);
+    let decoded =
+        decode_1byte_::<_, MapUserRow>(decoder, &bytes).expect("用户 value map JSON 解码不应失败");
+    assert_eq!(decoded, sample);
+}
+
+/// 验证字段位置 `Option<map>` 为 `None` 时写显式 null 并可解回。
+/// Verify a field-position `Option<map>` `None` writes an explicit null and
+/// decodes back.
+///
+/// - 目标 / Goal：字段位置容器 Option 用 `NeedMapBeginOrNull` 与
+///   `TokenEvent::Null`，产出的 wire 是 JSON `null`。
+///   / Field-position container Option uses `NeedMapBeginOrNull` +
+///   `TokenEvent::Null`, producing JSON `null`.
+/// - 手段 / Method：`OptionRepr::Null` 配置下把 `maybe_count` 设为 `None`，
+///   1 字节窗口编解码。
+///   / With `OptionRepr::Null`, set `maybe_count = None` and round-trip with a
+///   1-byte window.
+/// - 判定 / Criteria：wire 含 `"maybe_count":null`；解码回 `None`。
+///   / The wire contains `"maybe_count":null`; decoding returns `None`.
+#[test]
+fn json_map_optional_null_() {
+    let mut sample = map_user_sample_();
+    sample.maybe_count = None;
+    let config = JsonFormatConfig::new(null_repr_config_());
+    let mut encoder = JsonEncoder::new(sample.denco_encoder(&config.message), config);
+    let bytes = encode_1byte_::<_, MapUserRow>(&mut encoder);
+    let text = String::from_utf8(bytes.clone()).expect("JSON 应是 UTF-8");
+    assert!(
+        text.contains("\"maybe_count\":null"),
+        "字段位置 Option<map> 的 None 应写 null：{text}"
+    );
+    let decoder = JsonDecoder::new(MapUserRow::denco_decoder(&config.message), config);
+    let decoded =
+        decode_1byte_::<_, MapUserRow>(decoder, &bytes).expect("可选 map JSON 解码不应失败");
+    assert_eq!(decoded, sample);
+}
+
+/// 验证 JSON 整块窗口的 `Vec<map>` 系列编解码往返与精确 wire。
+/// Verify JSON full-block `Vec<map>` round-trip and exact wire.
+///
+/// - 目标 / Goal：`Vec<BTreeMap>` / `Vec<Option<BTreeMap>>` /
+///   `Option<Vec<BTreeMap>>` 由序列机 child = map 机组合后，JSON 与既有扁平
+///   实现 wire 一致（元素位置 `None` 为显式 null）。
+///   / The listed `Vec<map>` shapes, produced by composing the sequence
+///   submachine with the map submachine, equal the existing flat JSON wire
+///   (`None` elements are explicit nulls).
+/// - 手段 / Method：整块 JSON 编码 → 与期望字面量逐字节比较；1 字节窗口解码。
+///   / Encode in one block and compare byte-wise with the expected literal;
+///   decode through a 1-byte window.
+/// - 判定 / Criteria：字节等于紧凑 JSON 字面量；解码值等于样本值。
+///   / Bytes equal the compact JSON literal; the decoded value equals the sample.
+#[test]
+fn json_vec_map_whole_block_() {
+    let sample = vec_map_sample_();
+    let config = JsonFormatConfig::compact_default();
+    let mut encoder = JsonEncoder::new(sample.denco_encoder(&config.message), config);
+    let bytes = encode_all_::<_, VecMapRow>(&mut encoder);
+    assert_eq!(bytes.as_slice(), vec_map_json_());
+    let decoder = JsonDecoder::new(VecMapRow::denco_decoder(&config.message), config);
+    let decoded =
+        decode_1byte_::<_, VecMapRow>(decoder, &bytes).expect("Vec<map> JSON 解码不应失败");
+    assert_eq!(decoded, sample);
+}
+
+/// 验证 MP MapTag 布局的整块与 1 字节窗口往返（自由 map）。
+/// Verify MP MapTag layout full-block and 1-byte-window round-trips (free maps).
+///
+/// - 目标 / Goal：`MapLeaf` 在 MP MapTag 布局下与旧 wire 一致。
+///   / `MapLeaf` matches the old wire under the MP MapTag layout.
+/// - 手段 / Method：分别用整块与 1 字节窗口编码，再 1 字节窗口解码。
+///   / Encode with full-block and 1-byte windows, then decode with a 1-byte
+///   window.
+/// - 判定 / Criteria：两种窗口的编码字节一致；解码值等于样本值。
+///   / Both window encodings are identical; the decoded value equals the sample.
+#[test]
+fn mp_map_tag_map_() {
+    let sample = map_leaf_sample_();
+    let config = MpFormatConfig::map_tag_default();
+    let whole = {
+        let mut encoder = MpEncoder::new(sample.denco_encoder(&config.message), config);
+        encode_all_::<_, MapLeafRow>(&mut encoder)
+    };
+    let one_byte = {
+        let mut encoder = MpEncoder::new(sample.denco_encoder(&config.message), config);
+        encode_1byte_::<_, MapLeafRow>(&mut encoder)
+    };
+    assert_eq!(whole, one_byte, "整块与 1 字节窗口的 MP wire 必须一致");
+    let decoder = MpDecoder::new(MapLeafRow::denco_decoder(&config.message), config);
+    let decoded = decode_1byte_::<_, MapLeafRow>(decoder, &whole).expect("map MP 解码不应失败");
+    assert_eq!(decoded, sample);
+}
+
+/// 验证 MP MapName 布局的用户类型 value map 往返。
+/// Verify the MP MapName layout round-trip for user-value maps.
+///
+/// - 目标 / Goal：字段名 key 的 MP 布局与 `MapUser` 子机兼容。
+///   / The name-keyed MP layout is compatible with the `MapUser` submachine.
+/// - 手段 / Method：`MpFormatConfig::map_name_compat()` 1 字节窗口编码 + 解码；
+///   再用解码值重编码。
+///   / Encode/decode with `MpFormatConfig::map_name_compat()` and a 1-byte
+///   window; re-encode the decoded value.
+/// - 判定 / Criteria：解码值等于样本值；重编码字节等于首轮编码。
+///   / The decoded value equals the sample; re-encoding equals the first
+///   encoding.
+#[test]
+fn mp_map_name_map_() {
+    let sample = map_user_sample_();
+    let config = MpFormatConfig::map_name_compat();
+    let bytes = {
+        let mut encoder = MpEncoder::new(sample.denco_encoder(&config.message), config);
+        encode_1byte_::<_, MapUserRow>(&mut encoder)
+    };
+    let decoder = MpDecoder::new(MapUserRow::denco_decoder(&config.message), config);
+    let decoded =
+        decode_1byte_::<_, MapUserRow>(decoder, &bytes).expect("用户 value map MP 解码不应失败");
+    assert_eq!(decoded, sample);
+    let mut encoder = MpEncoder::new(decoded.denco_encoder(&config.message), config);
+    let again = encode_1byte_::<_, MapUserRow>(&mut encoder);
+    assert_eq!(again, bytes, "重编码字节必须一致");
+}
+
+/// 验证 MP Array 布局的 `Vec<map>` 往返（nil 占位 + 元素 null）。
+/// Verify the MP Array layout round-trip for `Vec<map>` (nil placeholders and
+/// null elements).
+///
+/// - 目标 / Goal：`Option<Vec<map>>` 字段的 `None` 在 Array 布局用 nil 占位，
+///   `Vec<Option<map>>` 的元素 `None` 也写 nil，均能解回。
+///   / The `None` of an `Option<Vec<map>>` field and the `None` elements of
+///   `Vec<Option<map>>` both use nil in the Array layout and decode back.
+/// - 手段 / Method：`array_compat` 1 字节窗口编码 → 解码；`maybe_field = None`
+///   与 `maybe_rows` 含 `None` 的样本都覆盖。
+///   / Encode and decode with `array_compat` and a 1-byte window; both a
+///   `maybe_field = None` sample and a `maybe_rows` sample containing `None`
+///   are covered.
+/// - 判定 / Criteria：两种样本的解码值都等于原值。
+///   / Both samples decode back to their original values.
+#[test]
+fn mp_array_map_() {
+    let config = MpFormatConfig::array_compat();
+    let sample = vec_map_sample_();
+    let bytes = {
+        let mut encoder = MpEncoder::new(sample.denco_encoder(&config.message), config);
+        encode_1byte_::<_, VecMapRow>(&mut encoder)
+    };
+    let decoder = MpDecoder::new(VecMapRow::denco_decoder(&config.message), config);
+    let decoded =
+        decode_1byte_::<_, VecMapRow>(decoder, &bytes).expect("Vec<map> MP Array 解码不应失败");
+    assert_eq!(decoded, sample);
+
+    let mut none_sample = vec_map_sample_();
+    none_sample.maybe_field = None;
+    none_sample.maybe_rows = vec![None, None];
+    let bytes = {
+        let mut encoder = MpEncoder::new(none_sample.denco_encoder(&config.message), config);
+        encode_1byte_::<_, VecMapRow>(&mut encoder)
+    };
+    let decoder = MpDecoder::new(VecMapRow::denco_decoder(&config.message), config);
+    let decoded =
+        decode_1byte_::<_, VecMapRow>(decoder, &bytes).expect("Vec<map> MP Array 解码不应失败");
+    assert_eq!(decoded, none_sample);
+}
+
+/// 验证 arena allocator 的 map key / value 分配进调用方 arena。
+/// Verify the map key / value with arena allocators allocate into the caller
+/// arena.
+///
+/// - 目标 / Goal：`BTreeMap<String<A>, Inner<A>>` 的 key leaf 与用户 value
+///   子机共用同一 arena provider；解码后借用语义正确、重编码字节一致。
+///   / The key leaf and user-value submachine of `BTreeMap<String<A>, Inner<A>>`
+///   share the same arena provider; after decoding, re-encoding matches the
+///   input.
+/// - 手段 / Method：`A = &Bump`，`denco_decoder_in(&bump, config)` 1 字节窗口
+///   解码；断言值、`allocated_bytes()` 增长，再 1 字节窗口重编码。
+///   / With `A = &Bump`, decode via `denco_decoder_in` and a 1-byte window;
+///   assert values and arena growth, then re-encode with a 1-byte window.
+/// - 判定 / Criteria：值正确、arena 有分配、重编码字节等于输入。
+///   / Values are correct, the arena grew, and re-encoding equals the input.
+#[test]
+fn json_map_arena_allocator_() {
+    let bump = Bump::new();
+    let config = JsonFormatConfig::compact_default();
+    let bytes = br#"{"by_name":{"a":{"name":"x"},"b":{"name":"y"}}}"#;
+    let parser = MapArenaRow::<&Bump>::denco_decoder_in(&bump, &config.message);
+    let decoder = JsonDecoder::new(parser, config);
+    let decoded =
+        decode_1byte_::<_, MapArenaRow<&Bump>>(decoder, bytes).expect("map arena 解码不应失败");
+    assert_eq!(decoded.by_name.len(), 2usize);
+    assert_eq!(&*decoded.by_name["a"].name, "x");
+    assert_eq!(&*decoded.by_name["b"].name, "y");
+    assert!(
+        bump.allocated_bytes() > 0usize,
+        "arena 应有分配（map key 与 value 的 String）"
+    );
+    let mut encoder = JsonEncoder::new(decoded.denco_encoder(&config.message), config);
+    let again = encode_1byte_::<_, MapArenaRow<&Bump>>(&mut encoder);
+    assert_eq!(again.as_slice(), bytes, "map arena 重编码字节应一致");
+}
+
+/// 验证 map key 使用具体 allocator（`String<Global>`）时的往返。
+/// Verify map-key round-trips when the key uses a concrete allocator
+/// (`String<Global>`).
+///
+/// - 目标 / Goal：key leaf 的 allocator 是具体类型（`Global`）时，map 子机仍用
+///   `Default::default()` 取得 allocator，wire 与默认 `String` key 一致。
+///   / When the key leaf allocator is a concrete type (`Global`), the map
+///   submachine still obtains it via `Default::default()` and the wire matches
+///   the default `String` key.
+/// - 手段 / Method：1 字节窗口编码 `MapConcreteKeyRow`，断言 JSON 字面量，再
+///   解码并重编码对比字节。
+///   / Encode `MapConcreteKeyRow` with a 1-byte window, assert the JSON literal,
+///   then decode and re-encode to compare bytes.
+/// - 判定 / Criteria：编码字节等于紧凑 JSON 字面量；解码值正确；重编码一致。
+///   / Encoded bytes equal the compact JSON literal; the decoded value is
+///   correct; re-encoding matches.
+#[test]
+fn json_map_concrete_allocator_key_() {
+    let sample = MapConcreteKeyRow {
+        by_name: BTreeMap::from([
+            (abs_str::String::from_str_in("a", Global), 1u64),
+            (abs_str::String::from_str_in("b", Global), 2u64),
+        ]),
+    };
+    let config = JsonFormatConfig::compact_default();
+    let mut encoder = JsonEncoder::new(sample.denco_encoder(&config.message), config);
+    let bytes = encode_1byte_::<_, MapConcreteKeyRow>(&mut encoder);
+    assert_eq!(bytes.as_slice(), br#"{"by_name":{"a":1,"b":2}}"#);
+    let decoder = JsonDecoder::new(MapConcreteKeyRow::denco_decoder(&config.message), config);
+    let decoded = decode_1byte_::<_, MapConcreteKeyRow>(decoder, &bytes)
+        .expect("具体 allocator key 的 map 解码不应失败");
+    assert_eq!(decoded, sample);
+    let mut encoder = JsonEncoder::new(decoded.denco_encoder(&config.message), config);
+    let again = encode_1byte_::<_, MapConcreteKeyRow>(&mut encoder);
+    assert_eq!(again, bytes, "重编码字节必须一致");
+}
+
+/// 验证异步驱动与同步结果一致（`Vec<map>`）。
+/// Verify the async driver matches the sync result (`Vec<map>`).
+///
+/// - 目标 / Goal：map / 序列组合子机不依赖驱动方式；异步解码/编码与同步一致。
+///   / The composed map / sequence submachines are driver-agnostic; async
+///   decoding/encoding matches the sync bytes.
+/// - 手段 / Method：同一 JSON 输入分别走同步整块与真实异步驱动解码；再用异步
+///   编码器编码，与同步编码字节对比。
+///   / Decode the same JSON input via the sync full-block driver and the real
+///   async driver; then encode asynchronously and compare with the sync bytes.
+/// - 判定 / Criteria：两种驱动的解码值相同；异步编码字节等于同步编码字节。
+///   / Both drivers yield the same value; async encoding equals the sync bytes.
+#[test]
+fn json_map_async_matches_sync_() {
+    let sample = vec_map_sample_();
+    let config = JsonFormatConfig::compact_default();
+    let sync_bytes = {
+        let mut encoder = JsonEncoder::new(sample.denco_encoder(&config.message), config);
+        encode_all_::<_, VecMapRow>(&mut encoder)
+    };
+    let async_value = decode_async_json_(
+        VecMapRow::denco_decoder(&config.message),
+        JsonFormatConfig::compact_default(),
+        &sync_bytes,
+    );
+    assert_eq!(async_value, sample);
+    let async_bytes = encode_async_json_::<VecMapRow, _>(JsonEncoder::new(
+        async_value.denco_encoder(&config.message),
+        config,
+    ));
     assert_eq!(async_bytes, sync_bytes, "异步编码字节应等于同步编码字节");
 }

@@ -866,6 +866,25 @@ struct SeqMachineDec {
     map_slot_: bool,
 }
 
+/// 各批次形态「父 parser 既有用户子机槽」的收集结果集合。
+///
+/// 批次 1–5 逐批增加形态后，收集器参数会持续膨胀；集中成一个结构体传入
+/// （避免 `clippy::too_many_arguments`，也便于后续批次按需扩展）。
+struct SeqMachineChildren<'a> {
+    /// `Vec<User>` / 借用用户切片 / `Vec<map>` 内层用户的既有子机槽。
+    vec_children_: &'a [StructVecChildDec],
+    /// 借用用户切片的既有子机槽。
+    borrowed_user_slices_: &'a [BorrowedUserSliceDec],
+    /// 内联嵌套序列的内层用户元素子机槽。
+    nested_children_: &'a [StructNestedChildDec],
+    /// map 内联序列的内层用户元素子机槽。
+    map_nested_children_: &'a [StructMapNestedChildDec],
+    /// 自由 map 用户类型 value 的既有子机槽。
+    map_children_: &'a [StructMapChildDec],
+    /// `Vec<map>` 内层用户类型 value 的既有子机槽。
+    vec_map_children_: &'a [StructVecMapChildDec],
+}
+
 /// 生成 `Vec<leaf>` / `Vec<User>` / 借用切片字段的解码容器子机。
 ///
 /// 批次 1 `VecLeaf` 覆盖 `Vec` / `VecDeque` / `LinkedList` / `BinaryHeap` /
@@ -877,10 +896,7 @@ fn collect_seq_machines_(
     fields: &[FieldSchema],
     schema: &TypeSchema,
     alloc_ctx: &AllocContext,
-    vec_children: &[StructVecChildDec],
-    borrowed_user_slices: &[BorrowedUserSliceDec],
-    nested_children: &[StructNestedChildDec],
-    map_nested_children: &[StructMapNestedChildDec],
+    children: &SeqMachineChildren<'_>,
 ) -> Result<Vec<SeqMachineDec>> {
     let mut ordinal = 0usize;
     let mut machines: Vec<SeqMachineDec> = Vec::new();
@@ -892,6 +908,7 @@ fn collect_seq_machines_(
         // 批次 2：`Vec<User>` / `Vec<Option<User>>`（复用父 parser 的用户子机族）。
         // 批次 3：借用切片（leaf / user 元素，累积后 leak）。
         // 批次 4：内联嵌套序列 / map 内联序列（外层容器机递归组合内层容器机）。
+        // 批次 5：自由 map（`MapLeaf` / `MapUser`）与 `Vec<map>`。
         let is_leaf =
             matches!(field.wire, WireShape::VecLeaf { .. }) && crate::wire_::GEN_FLAGS.leaf_seq_;
         let is_user =
@@ -904,18 +921,27 @@ fn collect_seq_machines_(
             matches!(field.wire, WireShape::NestedSeq { .. }) && crate::wire_::GEN_FLAGS.nested_;
         let is_map_nested =
             matches!(field.wire, WireShape::MapNestedSeq { .. }) && crate::wire_::GEN_FLAGS.nested_;
+        let is_map = matches!(
+            field.wire,
+            WireShape::MapLeaf { .. } | WireShape::MapUser { .. }
+        ) && crate::wire_::GEN_FLAGS.map_;
+        let is_vec_map =
+            matches!(field.wire, WireShape::VecMap { .. }) && crate::wire_::GEN_FLAGS.map_;
         if !is_leaf
             && !is_user
             && !is_borrowed_leaf
             && !is_borrowed_user
             && !is_nested
             && !is_map_nested
+            && !is_map
+            && !is_vec_map
         {
             continue;
         }
         // 解析该字段复用的父 parser 用户子机泛型对与工厂槽（内层用户元素）。
         let (pair, factory_slot) = if is_user {
-            let child = vec_children
+            let child = children
+                .vec_children_
                 .iter()
                 .find(|child| child.field_index == field.index)
                 .ok_or_else(|| {
@@ -932,7 +958,8 @@ fn collect_seq_machines_(
                 Some(child.factory_slot.clone()),
             )
         } else if is_borrowed_user {
-            let child = borrowed_user_slices
+            let child = children
+                .borrowed_user_slices_
                 .iter()
                 .find(|child| child.field_index == field.index)
                 .ok_or_else(|| {
@@ -946,7 +973,8 @@ fn collect_seq_machines_(
                 Some(child.factory_slot.clone()),
             )
         } else if is_nested {
-            let child = nested_children
+            let child = children
+                .nested_children_
                 .iter()
                 .find(|child| child.field_index == field.index)
                 .ok_or_else(|| {
@@ -966,13 +994,61 @@ fn collect_seq_machines_(
                 None => (None, None),
             }
         } else if is_map_nested {
-            let child = map_nested_children
+            let child = children
+                .map_nested_children_
                 .iter()
                 .find(|child| child.field_index == field.index)
                 .ok_or_else(|| {
                     Error::new_spanned(
                         &field.ty,
                         "内部错误：map 内联序列字段缺少既有用户子机槽信息（batch 4 接线不一致）",
+                    )
+                })?;
+            match child.user.as_ref() {
+                Some(user) => (
+                    Some((
+                        user.generic_ident.clone(),
+                        user.factory_generic_ident.clone(),
+                    )),
+                    Some(user.factory_slot.clone()),
+                ),
+                None => (None, None),
+            }
+        } else if is_map {
+            // `MapUser` 的 value 用户类型子机复用父 parser 的 `__CM{n}` /
+            // `__CMF{n}`（batch 5）；`MapLeaf` 没有用户子机。
+            match field.wire {
+                WireShape::MapUser { .. } => {
+                    let child = children.map_children_
+                        .iter()
+                        .find(|child| child.field_index == field.index)
+                        .ok_or_else(|| {
+                            Error::new_spanned(
+                                &field.ty,
+                                "内部错误：MapUser 字段缺少既有用户子机槽信息（batch 5 接线不一致）",
+                            )
+                        })?;
+                    (
+                        Some((
+                            child.generic_ident.clone(),
+                            child.factory_generic_ident.clone(),
+                        )),
+                        Some(child.factory_slot.clone()),
+                    )
+                }
+                _ => (None, None),
+            }
+        } else if is_vec_map {
+            // `Vec<map>` 的内层用户类型 value 子机复用父 parser 的 `__CVM{n}` /
+            // `__CVMF{n}`（batch 5）；leaf value 没有用户子机。
+            let child = children
+                .vec_map_children_
+                .iter()
+                .find(|child| child.field_index == field.index)
+                .ok_or_else(|| {
+                    Error::new_spanned(
+                        &field.ty,
+                        "内部错误：Vec<map> 字段缺少既有用户子机槽信息（batch 5 接线不一致）",
                     )
                 })?;
             match child.user.as_ref() {
@@ -1194,17 +1270,20 @@ fn expand_struct_decode_(
     let borrowed_user_slices = struct_borrowed_user_slices_decode_(fields);
     let nested_children = struct_nested_children_decode_(fields);
     let map_nested_children = struct_map_nested_children_decode_(fields);
-    // 批次 1/2/3/4：`Vec<leaf>` / `Vec<User>` / 借用切片 / 内联嵌套序列 /
-    // map 内联序列走可组合容器子机；旧扁平 arm 保留在对应 flag 关闭分支。
-    let seq_machines = collect_seq_machines_(
-        fields,
-        schema,
-        &alloc_ctx,
-        &vec_children,
-        &borrowed_user_slices,
-        &nested_children,
-        &map_nested_children,
-    )?;
+    let map_children = struct_map_children_decode_(fields);
+    let vec_map_children = struct_vec_map_children_decode_(fields);
+    // 批次 1/2/3/4/5：`Vec<leaf>` / `Vec<User>` / 借用切片 / 内联嵌套序列 /
+    // map 内联序列 / 自由 map / `Vec<map>` 走可组合容器子机；旧扁平 arm
+    // 保留在对应 flag 关闭分支。
+    let machine_children = SeqMachineChildren {
+        vec_children_: &vec_children,
+        borrowed_user_slices_: &borrowed_user_slices,
+        nested_children_: &nested_children,
+        map_nested_children_: &map_nested_children,
+        map_children_: &map_children,
+        vec_map_children_: &vec_map_children,
+    };
+    let seq_machines = collect_seq_machines_(fields, schema, &alloc_ctx, &machine_children)?;
     let seq_machine_definitions: Vec<TokenStream2> = seq_machines
         .iter()
         .flat_map(|machine| machine.definitions_.iter().cloned())
@@ -1224,8 +1303,6 @@ fn expand_struct_decode_(
             quote! { #slot: ::core::option::Option::None, }
         })
         .collect();
-    let map_children = struct_map_children_decode_(fields);
-    let vec_map_children = struct_vec_map_children_decode_(fields);
     for field in fields {
         // `&mut [T]` 没有 `Default` 值（`&[T]` / `&str` 有），因此
         // `#[denco(default)]` 对可变借用切片无法生成缺省值。
