@@ -835,6 +835,9 @@ pub(crate) struct FieldSchema {
     /// 容器 allocator 的类型来源（`Vec<T, A>` / `Vec<u8, A>` / owned 切片容器
     /// 的第二个实参）；见 [`AllocatorKind`]。
     pub allocator: AllocatorKind,
+    /// 内层容器的 allocator（P3-5d：`Vec<Vec<T, A>>` / `BTreeMap<K, Vec<T, A>>`
+    /// 的内层显式 allocator；非嵌套容器为 `None`）。
+    pub inner_allocator: Option<AllocatorKind>,
     /// 字段在声明顺序中的下标。
     pub index: usize,
 }
@@ -1495,6 +1498,13 @@ struct AnalyzedType {
     /// allocator（解码侧经隐藏 provider 取值），`Concrete(ty)` 表示具体 allocator
     /// （解码侧继续用 `<ty as Default>::default()`）。
     allocator: AllocatorKind,
+    /// 内层容器的 allocator（P3-5d：嵌套内联序列 `Vec<Vec<T, A>>` /
+    /// `BTreeMap<K, Vec<T, A>>` 的内层显式 allocator）。
+    ///
+    /// 与外层 `allocator` 分开保存：`WireShape` 需要保持 `Copy`，而
+    /// [`AllocatorKind::Concrete`] 含 `syn::Type`（非 `Copy`），故放在分析结果上、
+    /// 由 [`FieldSchema::inner_allocator`] 透传给生成器。
+    pub(crate) inner_allocator: Option<AllocatorKind>,
 }
 
 impl AnalyzedType {
@@ -1504,6 +1514,7 @@ impl AnalyzedType {
             optional: false,
             wire,
             allocator: AllocatorKind::None,
+            inner_allocator: None,
         }
     }
 }
@@ -1636,6 +1647,8 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
             optional: true,
             wire: inner_analyzed.wire,
             allocator: inner_analyzed.allocator,
+            // P3-5d：`Option<Vec<Vec<T, A>>>` 的内层 allocator 随内层分析结果透传。
+            inner_allocator: inner_analyzed.inner_allocator.clone(),
         });
     }
     // 序列 / 集合容器：`Vec<T> / VecDeque<T> / LinkedList<T> / BinaryHeap<T> /
@@ -1676,6 +1689,7 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                 optional: false,
                 wire: WireShape::Leaf(LeafKind::Bytes),
                 allocator,
+                inner_allocator: None,
             });
         }
         let element = analyze_type_(first, type_params)?;
@@ -1697,6 +1711,7 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                     elem_optional: element.optional,
                 },
                 allocator,
+                inner_allocator: None,
             });
         }
         if element.wire.is_borrowed_() {
@@ -1714,12 +1729,6 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                 kind,
                 elem_optional: inner_elem_optional,
             } => {
-                if !element.allocator.is_none_() {
-                    return Err(Error::new_spanned(
-                        ty,
-                        "denco derive 暂不支持内层序列的显式 allocator（如 Vec<Vec<T, A>>）",
-                    ));
-                }
                 if inner_container.is_set_() && inner_elem_optional {
                     return Err(Error::new_spanned(
                         ty,
@@ -1736,18 +1745,13 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                         inner: NestedInnerElem::Leaf(kind),
                     },
                     allocator,
+                    inner_allocator: Some(element.allocator.clone()),
                 });
             }
             WireShape::VecUser {
                 container: inner_container,
                 elem_optional: inner_elem_optional,
             } => {
-                if !element.allocator.is_none_() {
-                    return Err(Error::new_spanned(
-                        ty,
-                        "denco derive 暂不支持内层序列的显式 allocator（如 Vec<Vec<Inner, A>>）",
-                    ));
-                }
                 if inner_container.is_set_() && inner_elem_optional {
                     return Err(Error::new_spanned(
                         ty,
@@ -1764,6 +1768,7 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                         inner: NestedInnerElem::User,
                     },
                     allocator,
+                    inner_allocator: Some(element.allocator.clone()),
                 });
             }
             _ => {}
@@ -1811,6 +1816,7 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                     value,
                 },
                 allocator,
+                inner_allocator: None,
             });
         }
         let wire = match (element.optional, element.wire) {
@@ -1839,6 +1845,7 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
             optional: false,
             wire,
             allocator,
+            inner_allocator: None,
         });
     }
     // 自由 map 容器 `BTreeMap<K, V>` / `HashMap<K, V, S>`（P2 只支持默认
@@ -1894,49 +1901,47 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                 kind,
                 elem_optional: inner_elem_optional,
             } => {
-                if !value.allocator.is_none_() {
-                    return Err(Error::new_spanned(
-                        value_ty,
-                        "denco derive 暂不支持 map 内联序列的显式 allocator（如 BTreeMap<K, Vec<T, A>>）",
-                    ));
-                }
                 if inner_container.is_set_() && inner_elem_optional {
                     return Err(Error::new_spanned(
                         value_ty,
                         "denco derive 暂不支持集合作为 map 内联序列的内层容器时元素再为 Option<...>",
                     ));
                 }
-                return Ok(AnalyzedType::plain_(WireShape::MapNestedSeq {
-                    container,
-                    key,
-                    inner_container,
-                    inner_elem_optional,
-                    inner: NestedInnerElem::Leaf(kind),
-                }));
+                return Ok(AnalyzedType {
+                    optional: false,
+                    wire: WireShape::MapNestedSeq {
+                        container,
+                        key,
+                        inner_container,
+                        inner_elem_optional,
+                        inner: NestedInnerElem::Leaf(kind),
+                    },
+                    allocator: AllocatorKind::None,
+                    inner_allocator: Some(value.allocator.clone()),
+                });
             }
             WireShape::VecUser {
                 container: inner_container,
                 elem_optional: inner_elem_optional,
             } => {
-                if !value.allocator.is_none_() {
-                    return Err(Error::new_spanned(
-                        value_ty,
-                        "denco derive 暂不支持 map 内联序列的显式 allocator（如 BTreeMap<K, Vec<Inner, A>>）",
-                    ));
-                }
                 if inner_container.is_set_() && inner_elem_optional {
                     return Err(Error::new_spanned(
                         value_ty,
                         "denco derive 暂不支持集合作为 map 内联序列的内层容器时元素再为 Option<...>",
                     ));
                 }
-                return Ok(AnalyzedType::plain_(WireShape::MapNestedSeq {
-                    container,
-                    key,
-                    inner_container,
-                    inner_elem_optional,
-                    inner: NestedInnerElem::User,
-                }));
+                return Ok(AnalyzedType {
+                    optional: false,
+                    wire: WireShape::MapNestedSeq {
+                        container,
+                        key,
+                        inner_container,
+                        inner_elem_optional,
+                        inner: NestedInnerElem::User,
+                    },
+                    allocator: AllocatorKind::None,
+                    inner_allocator: Some(value.allocator.clone()),
+                });
             }
             _ => {}
         }
@@ -1999,6 +2004,7 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                         elem,
                     },
                     allocator,
+                    inner_allocator: None,
                 });
             }
             if inner.wire.is_borrowed_() {
@@ -2024,6 +2030,7 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                 optional: false,
                 wire,
                 allocator,
+                inner_allocator: None,
             });
         };
         let wire = if is_u8_(&slice.elem) {
@@ -2040,6 +2047,7 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
             optional: false,
             wire,
             allocator,
+            inner_allocator: None,
         });
     }
     // 标量 / String（`abs_str::String<A>` 也走 leaf；其 allocator 实参记录成
@@ -2061,6 +2069,7 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                 optional: false,
                 wire: WireShape::Leaf(kind),
                 allocator,
+                inner_allocator: None,
             });
         }
         return Ok(AnalyzedType::plain_(WireShape::Leaf(kind)));
@@ -2164,6 +2173,7 @@ fn struct_schema_(
             presence,
             wire: analyzed.wire,
             allocator: analyzed.allocator,
+            inner_allocator: analyzed.inner_allocator,
             index,
         });
     }

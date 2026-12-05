@@ -535,12 +535,15 @@ P3-2 `a823430`、P3-3/4 `9cd7dc7`）：`denco_decoder_in(alloc, config)` 仅对
   `Concrete→Default`）投影；同型同 ident 时两次 `provider.alloc()` 天然得到
   同一 arena（`A = &'a Arena` 时的句柄副本），不同型各取各 provider，具体类型
   继续 `Default`。因此「内外层是否共用 handle」无需决策。
-- **但该能力本轮未落地**：`Vec<Vec<T, A>>` / `Vec<Vec<Inner, A>>` 与 map
-  内联序列的显式 allocator 仍显式拒绝（`schema_.rs` 的「内层序列的显式
-  allocator」报错），属 P3-5d 残留；原因是 P3-5 会话资源优先投入借用位置与
-  enum 质量收口。落地时只需给 `NestedSeq`/`MapNestedSeq` 增
-  `inner_allocator` 字段并改内层容器构造表达式（复用现有 `AllocatorKind`），
-  无新抽象。
+- **该能力已落地**（2026-12-06 P3-5d）：`Vec<Vec<T, A>>` / `Vec<Vec<Inner, A>>` /
+  `BTreeMap<K, Vec<T, A>>` / `Option<Vec<Vec<T, A>>>` 的内层容器按自己的
+  allocator 构造（复用现有 `AllocatorKind`，无新抽象）。实现要点：`WireShape`
+  保持 `Copy`，内层 allocator 经 `AnalyzedType.inner_allocator` →
+  `FieldSchema.inner_allocator` 透传；`Option` 包装层必须透传（否则内层退化为
+  `Global`）；内层累积槽声明带 allocator 类型实参、初始化/取走用
+  `new_in`/`replace`（`Vec<T, A>` 无 `Default`，不能用 `mem::take`）。测试见
+  `denco_macro/tests/nested_alloc_.rs`。仍拒绝：`Vec<map>` 的 map allocator、
+  集合容器的 allocator 参数。
 - **残留限制不变**：三层及以上嵌套容器仍拒绝（见 §2.4）；`Rc`/`Arc` 与
   `BTree*` 的自定义 allocator 依赖 nightly `allocator_ext`/`btreemap_alloc`，
   仍属 P3 后续；`HashMap`/`HashSet` 的 no_std 等价物不新增（见

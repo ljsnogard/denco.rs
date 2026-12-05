@@ -77,6 +77,11 @@
 //!   - provider 每次 `alloc()` 在 `A = &'a Arena` 时返回同一 arena 的句柄副本，
 //!     因此同一类型内的所有分配点（含子机与内层容器）天然共用同一 arena，无需
 //!     额外机制；
+//!   - **嵌套内层容器可显式 allocator**（P3-5d）：`Vec<Vec<T, A>, A>`（内层
+//!     `A` 与 arena 同源）、`Vec<Vec<T, Global>, A>`（内层具体 allocator 用
+//!     `Default` 构造）、`BTreeMap<K, Vec<T, A>>` 与 `Option<Vec<Vec<T, A>>>`
+//!     均已支持；`Vec<map>`（map 作序列元素）的 map allocator 与集合容器
+//!     （`BTreeSet`/`HashSet`）的 allocator 参数仍不支持；
 //! - `#[denco(default)]` / `#[denco(skip)]`（struct 字段）。
 //!
 //! # 暂不支持
@@ -87,9 +92,10 @@
 //!   **`Option<容器>` payload**（三态语义未定）；**用户类型元素的数组/owned
 //!   切片**（`[Inner; N]` / `Box<[Inner]>`）；借用 `BTreeSet` 等集合；
 //!   `&mut [T]` 的 `#[denco(default)]`；
-//! - 三层及以上嵌套容器、内层容器显式 allocator（`Vec<Vec<T, A>>`，结论已定但
-//!   未落地：同型 provider 天然同 arena，无需共用 handle 决策。见
-//!   `dev-notes/2026-12-01-v0.2-sans-io-and-allocator.md` §8.7 A3 与
+//! - 三层及以上嵌套容器（`Vec<Vec<Vec<T>>>`）；
+//! - `Vec<map>`（map 作序列元素）的 map allocator 参数、集合容器
+//!   （`BTreeSet`/`HashSet`）的 allocator 参数（内层容器显式 allocator 已支持，
+//!   见 `dev-notes/2026-12-01-v0.2-sans-io-and-allocator.md` §8.7 A3 与
 //!   `2026-12-05-p2-containers-and-allocator.md` §4.5）；
 //! - `HashMap`/`HashSet` 的 no_std 等价物（`BTreeMap`/`BTreeSet` 是 no_std
 //!   替代；注意 `HashMap` 迭代顺序随机、wire 不稳定）；

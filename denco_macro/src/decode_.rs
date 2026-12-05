@@ -661,6 +661,9 @@ struct StructNestedChildDec {
     inner_elem_ty: Type,
     /// 外层容器的 allocator 类型。
     allocator: AllocatorKind,
+    /// 内层容器的 allocator 类型（P3-5d：`Vec<Vec<T, A>>` 等的内层显式
+    /// allocator；`AllocatorKind::None` 表示 Global）。
+    inner_allocator: AllocatorKind,
     /// 内层用户类型元素的子机槽（内层为 leaf 时为 `None`）。
     user: Option<StructNestedUserDec>,
 }
@@ -704,6 +707,7 @@ fn struct_nested_children_decode_(fields: &[FieldSchema]) -> Vec<StructNestedChi
             inner,
             inner_elem_ty: crate::schema_::nested_seq_inner_elem_ty_(&field.ty),
             allocator: field.allocator.clone(),
+            inner_allocator: field.inner_allocator.clone().unwrap_or(AllocatorKind::None),
             user,
         });
     }
@@ -726,6 +730,9 @@ struct StructMapNestedChildDec {
     inner: crate::schema_::NestedInnerElem,
     /// 内层元素的 Rust 类型 `T`。
     inner_elem_ty: Type,
+    /// 内层容器的 allocator 类型（P3-5d：`BTreeMap<K, Vec<T, A>>` 的内层显式
+    /// allocator；`AllocatorKind::None` 表示 Global）。
+    inner_allocator: AllocatorKind,
     /// 内层用户类型元素的子机槽。
     user: Option<StructNestedUserDec>,
 }
@@ -767,6 +774,7 @@ fn struct_map_nested_children_decode_(fields: &[FieldSchema]) -> Vec<StructMapNe
             inner_elem_optional,
             inner,
             inner_elem_ty: crate::schema_::map_nested_inner_elem_ty_(&field.ty),
+            inner_allocator: field.inner_allocator.clone().unwrap_or(AllocatorKind::None),
             user,
         });
     }
@@ -1464,30 +1472,43 @@ fn expand_struct_decode_(
         .collect();
     // 内层累积缓冲槽：按内层容器种类投影，每次内层序列头重置、内层结束时取走。
     // 内层累积槽的元素类型：内层元素是 `Option<...>` 时槽元素也是 `Option`。
-    let mut inner_slots: Vec<(usize, crate::schema_::SeqContainerKind, Type, bool)> =
-        nested_children
-            .iter()
-            .map(|child| {
-                (
-                    child.field_index,
-                    child.inner_container,
-                    child.inner_elem_ty.clone(),
-                    child.inner_elem_optional,
-                )
-            })
-            .collect();
+    let mut inner_slots: Vec<(
+        usize,
+        crate::schema_::SeqContainerKind,
+        Type,
+        bool,
+        AllocatorKind,
+    )> = nested_children
+        .iter()
+        .map(|child| {
+            (
+                child.field_index,
+                child.inner_container,
+                child.inner_elem_ty.clone(),
+                child.inner_elem_optional,
+                child.inner_allocator.clone(),
+            )
+        })
+        .collect();
     inner_slots.extend(map_nested_children.iter().map(|child| {
         (
             child.field_index,
             child.inner_container,
             child.inner_elem_ty.clone(),
             child.inner_elem_optional,
+            child.inner_allocator.clone(),
         )
     }));
     let nested_inner_slot_decls: Vec<TokenStream2> = inner_slots
         .iter()
         .map(
-            |(field_index, inner_container, inner_elem_ty, inner_elem_optional)| {
+            |(
+                field_index,
+                inner_container,
+                inner_elem_ty,
+                inner_elem_optional,
+                inner_allocator,
+            )| {
                 let accum = format_ident!("__nested_inner_{}_", field_index);
                 let path = inner_container.path_tokens_();
                 let slot_elem_ty = if *inner_elem_optional {
@@ -1495,17 +1516,31 @@ fn expand_struct_decode_(
                 } else {
                     quote! { #inner_elem_ty }
                 };
+                // P3-5d：内层容器带显式 allocator 时槽也要带 allocator 类型实参
+                // （集合容器不支持 allocator，故 `None` 分支保持单参数形式）。
+                let container_ty = if inner_allocator.is_none_() {
+                    quote! { #path<#slot_elem_ty> }
+                } else {
+                    let alloc_ty = inner_allocator.type_tokens_();
+                    quote! { #path<#slot_elem_ty, #alloc_ty> }
+                };
                 quote! {
-                    #accum: #path<#slot_elem_ty>,
+                    #accum: #container_ty,
                 }
             },
         )
         .collect();
     let nested_inner_slot_inits: Vec<TokenStream2> = inner_slots
         .iter()
-        .map(|(field_index, inner_container, _, _)| {
+        .map(|(field_index, inner_container, _, _, inner_allocator)| {
             let accum = format_ident!("__nested_inner_{}_", field_index);
-            let new_expr = inner_container.new_expr_(&AllocatorKind::None);
+            let new_expr = if inner_allocator.is_none_() {
+                inner_container.new_expr_(&AllocatorKind::None)
+            } else {
+                let path = inner_container.path_tokens_();
+                let alloc_expr = inner_allocator.alloc_value_new_();
+                quote! { #path::new_in(#alloc_expr) }
+            };
             quote! {
                 #accum: #new_expr,
             }
@@ -9659,7 +9694,7 @@ fn build_nested_outer_arms_(
                     );
                 }
             };
-            let inner_new_expr = child.inner_container.new_expr_(&AllocatorKind::None);
+            let inner_new_expr = child.inner_container.new_expr_(&child.inner_allocator);
             let inner_elem_optional = child.inner_elem_optional;
             let inner_begin = match child.inner {
                 crate::schema_::NestedInnerElem::Leaf(kind) => {
@@ -9751,6 +9786,14 @@ fn build_nested_inner_leaf_arms_(
             let field_index = child.field_index;
             let slot = &slot_idents[field_index];
             let accum = format_ident!("__nested_inner_{}_", field_index);
+            // P3-5d：内层容器可能带显式 allocator，取走累积时需重新构造空容器。
+            let inner_new_expr = if child.inner_allocator.is_none_() {
+                child.inner_container.new_expr_(&AllocatorKind::None)
+            } else {
+                let path = child.inner_container.path_tokens_();
+                let alloc_expr = child.inner_allocator.alloc_value_self_();
+                quote! { #path::new_in(#alloc_expr) }
+            };
             let kind_tokens = kind.token_kind();
             let elem_optional = child.elem_optional;
             let inner_elem_optional = child.inner_elem_optional;
@@ -9796,7 +9839,7 @@ fn build_nested_inner_leaf_arms_(
             Some(quote! {
                 #field_index => {
                     if matches!(__event, TokenEvent::SeqEnd) {
-                        let __inner_vec = ::core::mem::take(&mut self.#accum);
+                        let __inner_vec = ::core::mem::replace(&mut self.#accum, #inner_new_expr);
                         match self.#slot.as_mut() {
                             #slot_pattern => {
                                 #push_inner
@@ -9853,6 +9896,14 @@ fn build_nested_inner_user_arms_(
             let field_index = child.field_index;
             let slot = format_ident!("__slot_{}_", field_index);
             let accum = format_ident!("__nested_inner_{}_", field_index);
+            // P3-5d：内层容器可能带显式 allocator，取走累积时需重新构造空容器。
+            let inner_new_expr = if child.inner_allocator.is_none_() {
+                child.inner_container.new_expr_(&AllocatorKind::None)
+            } else {
+                let path = child.inner_container.path_tokens_();
+                let alloc_expr = child.inner_allocator.alloc_value_self_();
+                quote! { #path::new_in(#alloc_expr) }
+            };
             let user_slot = &user.slot;
             let active_slot = &user.active_slot;
             let helper_ident = format_ident!("__denco_nested_elem_field_{}", field_index);
@@ -9900,7 +9951,7 @@ fn build_nested_inner_user_arms_(
                     #null_arm
                     if matches!(__event, TokenEvent::SeqEnd) && !self.#active_slot {
                         let _ = self.#user_slot.take();
-                        let __inner_vec = ::core::mem::take(&mut self.#accum);
+                        let __inner_vec = ::core::mem::replace(&mut self.#accum, #inner_new_expr);
                         match self.#slot.as_mut() {
                             #slot_pattern => {
                                 #push_inner
@@ -9965,7 +10016,7 @@ fn build_map_nested_begin_arms_(
         .map(|child| {
             let field_index = child.field_index;
             let accum = format_ident!("__nested_inner_{}_", field_index);
-            let inner_new_expr = child.inner_container.new_expr_(&AllocatorKind::None);
+            let inner_new_expr = child.inner_container.new_expr_(&child.inner_allocator);
             let inner_elem_optional = child.inner_elem_optional;
             let inner_begin = match child.inner {
                 crate::schema_::NestedInnerElem::Leaf(kind) => {
@@ -10040,6 +10091,14 @@ fn build_map_nested_elem_arms_(
             let slot = &slot_idents[field_index];
             let key_slot = format_ident!("__map_key_{}_", field_index);
             let accum = format_ident!("__nested_inner_{}_", field_index);
+            // P3-5d：内层容器可能带显式 allocator，取走累积时需重新构造空容器。
+            let inner_new_expr = if child.inner_allocator.is_none_() {
+                child.inner_container.new_expr_(&AllocatorKind::None)
+            } else {
+                let path = child.inner_container.path_tokens_();
+                let alloc_expr = child.inner_allocator.alloc_value_self_();
+                quote! { #path::new_in(#alloc_expr) }
+            };
             let kind_tokens = kind.token_kind();
             let key_tokens = child.key.token_kind();
             let insert = child.container.insert_stmt_(
@@ -10075,7 +10134,7 @@ fn build_map_nested_elem_arms_(
             Some(quote! {
                 #field_index => {
                     if matches!(__event, TokenEvent::SeqEnd) {
-                        let __inner_vec = ::core::mem::take(&mut self.#accum);
+                        let __inner_vec = ::core::mem::replace(&mut self.#accum, #inner_new_expr);
                         let __key = match self.#key_slot.take() {
                             ::core::option::Option::Some(__key) => __key,
                             ::core::option::Option::None => {
@@ -10138,6 +10197,14 @@ fn build_map_nested_user_arms_(
             let slot = format_ident!("__slot_{}_", field_index);
             let key_slot = format_ident!("__map_key_{}_", field_index);
             let accum = format_ident!("__nested_inner_{}_", field_index);
+            // P3-5d：内层容器可能带显式 allocator，取走累积时需重新构造空容器。
+            let inner_new_expr = if child.inner_allocator.is_none_() {
+                child.inner_container.new_expr_(&AllocatorKind::None)
+            } else {
+                let path = child.inner_container.path_tokens_();
+                let alloc_expr = child.inner_allocator.alloc_value_self_();
+                quote! { #path::new_in(#alloc_expr) }
+            };
             let user_slot = &user.slot;
             let active_slot = &user.active_slot;
             let key_tokens = child.key.token_kind();
@@ -10179,7 +10246,7 @@ fn build_map_nested_user_arms_(
                     #null_arm
                     if matches!(__event, TokenEvent::SeqEnd) && !self.#active_slot {
                         let _ = self.#user_slot.take();
-                        let __inner_vec = ::core::mem::take(&mut self.#accum);
+                        let __inner_vec = ::core::mem::replace(&mut self.#accum, #inner_new_expr);
                         let __key = match self.#key_slot.take() {
                             ::core::option::Option::Some(__key) => __key,
                             ::core::option::Option::None => {
