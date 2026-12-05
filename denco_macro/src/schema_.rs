@@ -554,6 +554,33 @@ pub(crate) enum OwnedSliceContainer {
     Arc,
 }
 
+/// 嵌套位置上的借用 leaf 形态（P3-5b）。
+///
+/// 只覆盖「即时拷贝」类借用 leaf（`&'a str` / `&'a [u8]` / `&'a mut [u8]`）：
+/// 解码用 `copy_str_in` / `copy_bytes_in` / `copy_slice_mut_in` 直接拷贝进 arena，
+/// 不需要累积缓冲。`&'a [T]`（非 u8，元素为序列）作为容器/数组/包装元素需要
+/// 每个元素单独累积，属后续阶段（schema 仍拒绝）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BorrowedLeaf {
+    /// `&'a str`。
+    Str,
+    /// `&'a [u8]` / `&'a mut [u8]`。
+    Bytes {
+        /// 是否为 `&'a mut [u8]`。
+        mutable: bool,
+    },
+}
+
+impl BorrowedLeaf {
+    /// wire 上的 leaf kind（String / Bytes）。
+    pub(crate) fn leaf_kind_(self) -> LeafKind {
+        match self {
+            BorrowedLeaf::Str => LeafKind::String,
+            BorrowedLeaf::Bytes { .. } => LeafKind::Bytes,
+        }
+    }
+}
+
 /// 序列元素的自由 map value 形态（`Vec<BTreeMap<K, V>>` 的 `V`）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MapElemValue {
@@ -658,6 +685,35 @@ pub(crate) enum WireShape {
     /// 借用字符串 `&'a str`：wire 上是 String leaf；解码（P3-3）用
     /// `copy_str_in` 即时拷贝到 arena。
     BorrowedStr,
+    /// 序列元素是借用 leaf（`Vec<&'a str>` / `Vec<Option<&'a str>>` /
+    /// `Vec<&'a [u8]>` / `Vec<&'a mut [u8]>`）。
+    ///
+    /// wire 与 `Vec<String>` / `Vec<Vec<u8>>` 一致（元素按 String / Bytes leaf）；
+    /// 解码时每个元素用 arena 拷贝（容器自身的 allocator 与 arena allocator 是
+    /// 两个独立概念）。P3-5b。
+    VecBorrowedLeaf {
+        /// 容器种类。
+        container: SeqContainerKind,
+        /// 元素的借用 leaf 形态。
+        elem: BorrowedLeaf,
+        /// 元素是否 `Option<借用 leaf>`（元素位置接受显式 null）。
+        elem_optional: bool,
+    },
+    /// 定长数组元素是借用 leaf（`[&'a str; N]` / `[&'a mut [u8]; N]`）。P3-5b。
+    ArrayBorrowedLeaf {
+        /// 元素的借用 leaf 形态。
+        elem: BorrowedLeaf,
+        /// 数组长度（要求字面量）。
+        len: usize,
+    },
+    /// 单值包装容器内部是借用 leaf（`Box<&'a str>` / `Arc<&'a [u8]>`）。
+    /// P3-5b。
+    WrappedBorrowedLeaf {
+        /// 包装容器种类。
+        container: WrapperKind,
+        /// 元素的借用 leaf 形态。
+        elem: BorrowedLeaf,
+    },
     /// owned 切片容器 `Box<[T], A>` / `Rc<[T], A>` / `Arc<[T], A>`（元素 leaf；
     /// `T = u8` 时映射 Bytes）。
     OwnedSlice {
@@ -740,6 +796,9 @@ impl WireShape {
                 | WireShape::BorrowedBytes { .. }
                 | WireShape::BorrowedSliceLeaf { .. }
                 | WireShape::SliceUser { .. }
+                | WireShape::VecBorrowedLeaf { .. }
+                | WireShape::ArrayBorrowedLeaf { .. }
+                | WireShape::WrappedBorrowedLeaf { .. }
         )
     }
 }
@@ -1328,6 +1387,23 @@ fn is_phantom_data_(ty: &Type) -> bool {
     matches!(path_last_ident_(ty), Some(ident) if ident == "PhantomData")
 }
 
+/// 解析定长数组长度（只接受整数字面量）。
+fn array_len_(len: &zyn::syn::Expr) -> Result<usize> {
+    match len {
+        zyn::syn::Expr::Lit(lit) => match &lit.lit {
+            zyn::syn::Lit::Int(int) => Ok(int.base10_parse::<usize>()?),
+            _ => Err(Error::new_spanned(
+                len,
+                "denco derive 的数组长度只支持整数字面量",
+            )),
+        },
+        _ => Err(Error::new_spanned(
+            len,
+            "denco derive 的数组长度只支持整数字面量",
+        )),
+    }
+}
+
 /// 借用字段是否声明为可变引用（`&'a mut ...`；入参可带外层 `Option`）。
 pub(crate) fn borrowed_mutable_(ty: &Type) -> bool {
     match strip_option_ty_(ty) {
@@ -1354,6 +1430,19 @@ pub(crate) fn struct_has_borrowed_(struct_schema: &StructSchema) -> bool {
         .fields
         .iter()
         .any(|field| field.presence != Presence::Skipped && field.wire.is_borrowed_())
+}
+
+/// 把「借用 leaf」wire 形态（`BorrowedStr` / `BorrowedBytes`）转成
+/// [`BorrowedLeaf`]；其它形态返回 `None`。
+///
+/// P3-5b 的嵌套位置（容器元素 / 数组元素 / 包装内部）用它识别可即时拷贝的
+/// 借用元素；`&'a [T]` / `&'a [Inner]`（元素为序列）不属于本 helper 的范围。
+pub(crate) fn borrowed_leaf_from_wire_(wire: WireShape) -> Option<BorrowedLeaf> {
+    match wire {
+        WireShape::BorrowedStr => Some(BorrowedLeaf::Str),
+        WireShape::BorrowedBytes { mutable } => Some(BorrowedLeaf::Bytes { mutable }),
+        _ => None,
+    }
 }
 
 /// 借用切片类型 `&'l [T]` / `&'l mut [T]`（可带外层 `Option`）的声明生命周期
@@ -1435,7 +1524,7 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
     {
         return Ok(AnalyzedType::plain_(WireShape::Leaf(LeafKind::Unit)));
     }
-    // 定长数组 `[T; N]`（元素 leaf；用户类型元素属 P2c 后续）。
+    // 定长数组 `[T; N]`（元素 leaf / 用户类型 / P3-5b 借用 leaf）。
     if let Type::Array(array) = ty {
         let element = analyze_type_(&array.elem, type_params)?;
         if element.optional {
@@ -1444,42 +1533,30 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                 "denco derive 暂不支持 Option<...> 作为数组元素",
             ));
         }
+        let len = array_len_(&array.len)?;
+        // P3-5b：借用 leaf 元素（`&'a str` / `&'a [u8]` / `&'a mut [u8]`）
+        // 即时拷贝到 arena，数组本身是定长槽。
+        if let Some(elem) = borrowed_leaf_from_wire_(element.wire) {
+            return Ok(AnalyzedType::plain_(WireShape::ArrayBorrowedLeaf {
+                elem,
+                len,
+            }));
+        }
         if element.wire.is_borrowed_() {
             return Err(Error::new_spanned(
                 ty,
-                "denco derive 暂不支持数组元素位置的借用类型（属 P3-5；P3 只在 struct 字段支持借用输出）",
+                "denco derive 暂不支持数组元素位置的借用切片（`&[T]` / `&[Inner]` 作为数组元素留后续阶段；`&'a str` / `&'a [u8]` 已支持）",
             ));
         }
         let wire = match element.wire {
-            WireShape::Leaf(kind) => WireShape::ArrayLeaf { kind, len: 0usize },
-            WireShape::UserType => WireShape::ArrayUser { len: 0usize },
+            WireShape::Leaf(kind) => WireShape::ArrayLeaf { kind, len },
+            WireShape::UserType => WireShape::ArrayUser { len },
             _ => {
                 return Err(Error::new_spanned(
                     ty,
                     "denco derive 暂不支持嵌套容器作为数组元素",
                 ));
             }
-        };
-        let len = match &array.len {
-            zyn::syn::Expr::Lit(lit) => match &lit.lit {
-                zyn::syn::Lit::Int(int) => int.base10_parse::<usize>()?,
-                _ => {
-                    return Err(Error::new_spanned(
-                        &array.len,
-                        "denco derive 的数组长度只支持整数字面量",
-                    ));
-                }
-            },
-            _ => {
-                return Err(Error::new_spanned(
-                    &array.len,
-                    "denco derive 的数组长度只支持整数字面量",
-                ));
-            }
-        };
-        let wire = match wire {
-            WireShape::ArrayLeaf { kind, .. } => WireShape::ArrayLeaf { kind, len },
-            _ => WireShape::ArrayUser { len },
         };
         return Ok(AnalyzedType::plain_(wire));
     }
@@ -1602,16 +1679,30 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
             });
         }
         let element = analyze_type_(first, type_params)?;
-        if element.wire.is_borrowed_() {
-            return Err(Error::new_spanned(
-                ty,
-                "denco derive 暂不支持容器元素位置的借用类型（&'a str / &'a [T] 属 P3-5；P3 只在 struct 字段支持借用输出）",
-            ));
-        }
         if container.is_set_() && element.optional {
             return Err(Error::new_spanned(
                 ty,
                 "denco derive 暂不支持 Option<...> 作为集合元素",
+            ));
+        }
+        // P3-5b：容器元素是借用 leaf（`Vec<&'a str>` / `Vec<Option<&'a str>>` /
+        // `Vec<&'a [u8]>`）。wire 与 `Vec<String>` / `Vec<Vec<u8>>` 一致，元素在
+        // 解码时用 arena 拷贝；容器 allocator 与 arena allocator 相互独立。
+        if let Some(elem) = borrowed_leaf_from_wire_(element.wire) {
+            return Ok(AnalyzedType {
+                optional: false,
+                wire: WireShape::VecBorrowedLeaf {
+                    container,
+                    elem,
+                    elem_optional: element.optional,
+                },
+                allocator,
+            });
+        }
+        if element.wire.is_borrowed_() {
+            return Err(Error::new_spanned(
+                ty,
+                "denco derive 暂不支持容器元素位置的借用切片（`&[T]` / `&[Inner]` 作为容器元素留后续阶段；`&'a str` / `&'a [u8]` 已支持）",
             ));
         }
         // 嵌套容器：外层序列的元素是一层内联 `Vec<T>`（`Vec<Vec<T>>` /
@@ -1793,7 +1884,7 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
         if value.wire.is_borrowed_() {
             return Err(Error::new_spanned(
                 value_ty,
-                "denco derive 暂不支持 map value 位置的借用类型（属 P3-5；P3 只在 struct 字段支持借用输出）",
+                "denco derive 暂不支持 map value 位置的借用类型（map 内借用的后续阶段；struct 字段 / 容器元素 / 数组元素 / 包装内部已支持）",
             ));
         }
         // 嵌套容器：map value 是一层内联 `Vec<T>`（`BTreeMap<K, Vec<T>>`）。
@@ -1898,10 +1989,22 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                     "denco derive 暂不支持 Option<...> 作为包装容器元素",
                 ));
             }
+            // P3-5b：包装内部是借用 leaf（`Box<&'a str>` / `Arc<&'a [u8]>`）。
+            // 内部借用值先即时拷贝进 arena，再由包装容器自身的 allocator 装箱。
+            if let Some(elem) = borrowed_leaf_from_wire_(inner.wire) {
+                return Ok(AnalyzedType {
+                    optional: false,
+                    wire: WireShape::WrappedBorrowedLeaf {
+                        container: wrapper,
+                        elem,
+                    },
+                    allocator,
+                });
+            }
             if inner.wire.is_borrowed_() {
                 return Err(Error::new_spanned(
                     ty,
-                    "denco derive 暂不支持包装容器内部的借用类型（属 P3-5）",
+                    "denco derive 暂不支持包装容器内部的借用切片（`Box<&[T]>` 等留后续阶段；`Box<&'a str>` / `Arc<&'a [u8]>` 已支持）",
                 ));
             }
             let wire = match inner.wire {

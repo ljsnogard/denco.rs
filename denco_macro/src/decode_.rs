@@ -22,8 +22,8 @@ use zyn::{
 };
 
 use crate::schema_::{
-    self, AllocContext, AllocatorKind, EnumSchema, FieldSchema, LeafKind, Presence, StructSchema,
-    TypeSchema, TypeShape, VariantShape, WireShape,
+    self, AllocContext, AllocatorKind, BorrowedLeaf, EnumSchema, FieldSchema, LeafKind, Presence,
+    StructSchema, TypeSchema, TypeShape, VariantShape, WireShape,
 };
 
 /// 生成解码侧代码（trait impl + inherent 入口）。
@@ -836,6 +836,16 @@ fn expand_struct_decode_(
                 let elem_ty = (*array.elem).clone();
                 let slot = format_ident!("__array_{}_", field.index);
                 Some((field.index, slot, elem_ty, len, kind))
+            }
+            // P3-5b：数组元素是借用 leaf（`[&'a str; N]` / `[&'a mut [u8]; N]`），
+            // 槽类型是 `[Option<&'a str>; N]`，元素值在 value 分支做 arena 拷贝。
+            WireShape::ArrayBorrowedLeaf { elem, len } => {
+                let Type::Array(array) = crate::schema_::strip_option_ty_(&field.ty) else {
+                    return None;
+                };
+                let elem_ty = (*array.elem).clone();
+                let slot = format_ident!("__array_{}_", field.index);
+                Some((field.index, slot, elem_ty, len, elem.leaf_kind_()))
             }
             _ => None,
         })
@@ -2700,11 +2710,18 @@ fn build_field_dispatch_arms_(
                     }
                 }
             }
-            WireShape::VecLeaf {
-                container: _,
-                kind,
-                elem_optional,
-            } => {
+            WireShape::WrappedBorrowedLeaf { elem, .. } => {
+                let kind_tokens = elem.leaf_kind_().token_kind();
+                quote! {
+                    #field_index => {
+                        self.state_ = #state_ident::Value(#field_index);
+                        ::core::result::Result::Ok(
+                            DecodeAction::NeedValue { kind: #kind_tokens },
+                        )
+                    }
+                }
+            }
+            WireShape::VecLeaf { .. } | WireShape::VecBorrowedLeaf { .. } => {
                 if field.presence == Presence::Optional {
                     quote! {
                         #field_index => {
@@ -2713,7 +2730,6 @@ fn build_field_dispatch_arms_(
                         }
                     }
                 } else {
-                    let _ = (kind, elem_optional);
                     quote! {
                         #field_index => {
                             self.state_ = #state_ident::SeqBegin(#field_index);
@@ -2748,7 +2764,9 @@ fn build_field_dispatch_arms_(
                     }
                 }
             }
-            WireShape::ArrayLeaf { .. } | WireShape::ArrayUser { .. } => {
+            WireShape::ArrayLeaf { .. }
+            | WireShape::ArrayUser { .. }
+            | WireShape::ArrayBorrowedLeaf { .. } => {
                 if field.presence == Presence::Optional {
                     quote! {
                         #field_index => {
@@ -3018,6 +3036,59 @@ fn build_borrowed_leaf_store_(
     }
 }
 
+/// 生成「把 `ValueRef` 载荷即时拷贝进 arena」的 `(Variant, 表达式)`。
+///
+/// P3-5b：容器元素 / 数组元素 / 包装内部的借用 leaf 共用本 helper；返回值用于
+/// 构造 `ValueRef` 的 match 变体与拷贝表达式（`copy_str_in` / `copy_bytes_in` /
+/// `copy_slice_mut_in`）。调用方保证类型含恰 1 个 allocator 参数（arena）。
+fn borrowed_leaf_value_expr_(
+    elem: BorrowedLeaf,
+    payload: TokenStream2,
+    alloc_ctx: &AllocContext,
+) -> (TokenStream2, TokenStream2) {
+    let allocator = alloc_ctx
+        .borrowed_allocator_kind_()
+        .expect("含借用字段的类型必须恰好 1 个 allocator 参数");
+    let alloc_expr = allocator.alloc_value_self_();
+    match elem {
+        BorrowedLeaf::Str => (
+            quote! { ::abs_denco::message::ValueRef::String },
+            quote! { ::abs_denco::message::copy_str_in(#payload, #alloc_expr) },
+        ),
+        BorrowedLeaf::Bytes { mutable: true } => (
+            quote! { ::abs_denco::message::ValueRef::Bytes },
+            quote! {
+                ::abs_denco::message::copy_slice_mut_in::<u8, _>(#payload, #alloc_expr)
+            },
+        ),
+        BorrowedLeaf::Bytes { mutable: false } => (
+            quote! { ::abs_denco::message::ValueRef::Bytes },
+            quote! { ::abs_denco::message::copy_bytes_in(#payload, #alloc_expr) },
+        ),
+    }
+}
+
+/// 数组元素值的构造表达式：元素声明类型是借用引用时用 arena 拷贝（P3-5b），
+/// 否则沿用 owned leaf 构造（`leaf_value_expr_`）。
+fn array_elem_value_expr_(
+    kind: LeafKind,
+    elem_ty: &Type,
+    alloc_ctx: &AllocContext,
+) -> TokenStream2 {
+    if let Type::Reference(_) = crate::schema_::strip_option_ty_(elem_ty) {
+        let borrowed = match kind {
+            LeafKind::String => BorrowedLeaf::Str,
+            LeafKind::Bytes => BorrowedLeaf::Bytes {
+                mutable: crate::schema_::borrowed_mutable_(elem_ty),
+            },
+            _ => unreachable!("借用元素只能是 str / bytes"),
+        };
+        let (_, value_expr) = borrowed_leaf_value_expr_(borrowed, quote! { __payload }, alloc_ctx);
+        return value_expr;
+    }
+    leaf_value_expr_(kind, elem_ty, quote! { __payload }, alloc_ctx)
+}
+
 /// 生成叶子值解码分支：校验 kind、把 `ValueRef` 转成字段类型并落槽。
 fn build_value_arms_(
     fields: &[FieldSchema],
@@ -3036,6 +3107,55 @@ fn build_value_arms_(
             WireShape::BorrowedStr | WireShape::BorrowedBytes { .. }
         ) {
             let store = build_borrowed_leaf_store_(field, slot, alloc_ctx);
+            arms.push(quote! {
+                #field_index => {
+                    #store
+                    self.state_ = #state_ident::Fields;
+                    ::core::result::Result::Ok(DecodeAction::NeedFieldOrEnd)
+                }
+            });
+            continue;
+        }
+        if let WireShape::WrappedBorrowedLeaf { container, elem } = field.wire {
+            // P3-5b：包装内部是借用 leaf——先把内部值即时拷贝进 arena，再由
+            // 包装容器自身的 allocator 装箱（`Box<&'a str>` 的包装 allocator 与
+            // arena allocator 相互独立）。
+            let kind_tokens = elem.leaf_kind_().token_kind();
+            let (variant, value_expr) =
+                borrowed_leaf_value_expr_(elem, quote! { __payload }, alloc_ctx);
+            let wrap_expr = container.wrap_expr_(quote! { __inner_value }, &field.allocator);
+            let optional = field.presence == Presence::Optional;
+            let store = if optional {
+                quote! {
+                    self.#slot = match value {
+                        ::abs_denco::message::ValueRef::Null => {
+                            ::core::option::Option::Some(::core::option::Option::None)
+                        }
+                        #variant(__payload) => {
+                            let __inner_value = #value_expr;
+                            ::core::option::Option::Some(
+                                ::core::option::Option::Some(#wrap_expr),
+                            )
+                        }
+                        _ => {
+                            return ::core::result::Result::Err(TrMessageError::WrongType);
+                        }
+                    };
+                }
+            } else {
+                quote! {
+                    self.#slot = match value {
+                        #variant(__payload) => {
+                            let __inner_value = #value_expr;
+                            ::core::option::Option::Some(#wrap_expr)
+                        }
+                        _ => {
+                            return ::core::result::Result::Err(TrMessageError::WrongType);
+                        }
+                    };
+                }
+            };
+            let _ = kind_tokens;
             arms.push(quote! {
                 #field_index => {
                     #store
@@ -3283,19 +3403,24 @@ fn build_seq_begin_arms_(
 ) -> Vec<TokenStream2> {
     let mut arms = Vec::new();
     for (field, slot) in fields.iter().zip(slot_idents) {
-        let WireShape::VecLeaf {
-            container,
-            kind,
-            elem_optional,
-        } = field.wire
-        else {
-            continue;
+        let (container, kind_tokens, elem_optional) = match field.wire {
+            WireShape::VecLeaf {
+                container,
+                kind,
+                elem_optional,
+            } => (container, kind.token_kind(), elem_optional),
+            // P3-5b：容器元素是借用 leaf，wire 与 owned 元素一致。
+            WireShape::VecBorrowedLeaf {
+                container,
+                elem,
+                elem_optional,
+            } => (container, elem.leaf_kind_().token_kind(), elem_optional),
+            _ => continue,
         };
         if field.presence == Presence::Skipped {
             continue;
         }
         let field_index = field.index;
-        let kind_tokens = kind.token_kind();
         let optional = field.presence == Presence::Optional;
         let new_expr = container.new_expr_(&field.allocator);
         let alloc = if optional {
@@ -3335,7 +3460,7 @@ fn build_seq_null_arms_(
             continue;
         }
         let is_seq_wire = match field.wire {
-            WireShape::VecLeaf { .. } => true,
+            WireShape::VecLeaf { .. } | WireShape::VecBorrowedLeaf { .. } => true,
             WireShape::OwnedSlice { kind, .. } => kind != LeafKind::Bytes,
             WireShape::OwnedSliceUser { .. } => true,
             _ => false,
@@ -3363,13 +3488,19 @@ fn build_seq_value_arms_(
 ) -> Vec<TokenStream2> {
     let mut arms = Vec::new();
     for (field, slot) in fields.iter().zip(slot_idents) {
-        let WireShape::VecLeaf {
-            container,
-            kind,
-            elem_optional,
-        } = field.wire
-        else {
-            continue;
+        let (container, kind, elem_optional, borrowed) = match field.wire {
+            WireShape::VecLeaf {
+                container,
+                kind,
+                elem_optional,
+            } => (container, kind, elem_optional, None),
+            // P3-5b：容器元素是借用 leaf，元素值即时拷贝进 arena。
+            WireShape::VecBorrowedLeaf {
+                container,
+                elem,
+                elem_optional,
+            } => (container, elem.leaf_kind_(), elem_optional, Some(elem)),
+            _ => continue,
         };
         if field.presence == Presence::Skipped {
             continue;
@@ -3378,12 +3509,17 @@ fn build_seq_value_arms_(
         let kind_tokens = kind.token_kind();
         let optional = field.presence == Presence::Optional;
         let variant = kind.value_variant();
-        let value_expr = leaf_value_expr_(
-            kind,
-            &crate::schema_::sequence_elem_decl_ty_(&field.ty),
-            quote! { __payload },
-            alloc_ctx,
-        );
+        let value_expr = match borrowed {
+            Some(borrowed) => {
+                borrowed_leaf_value_expr_(borrowed, quote! { __payload }, alloc_ctx).1
+            }
+            None => leaf_value_expr_(
+                kind,
+                &crate::schema_::sequence_elem_decl_ty_(&field.ty),
+                quote! { __payload },
+                alloc_ctx,
+            ),
+        };
         let push_pattern = if optional {
             quote! { ::core::option::Option::Some(::core::option::Option::Some(__vec)) }
         } else {
@@ -3469,7 +3605,12 @@ fn build_seq_end_arms_(
 ) -> Vec<TokenStream2> {
     let mut arms = Vec::new();
     for field in fields {
-        if field.presence == Presence::Skipped || !matches!(field.wire, WireShape::VecLeaf { .. }) {
+        if field.presence == Presence::Skipped
+            || !matches!(
+                field.wire,
+                WireShape::VecLeaf { .. } | WireShape::VecBorrowedLeaf { .. }
+            )
+        {
             continue;
         }
         let field_index = field.index;
@@ -3772,6 +3913,9 @@ fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> 
             | WireShape::OwnedSliceUser { .. }
             | WireShape::NestedSeq { .. }
             | WireShape::VecMap { .. }
+            | WireShape::VecBorrowedLeaf { .. }
+            | WireShape::ArrayBorrowedLeaf { .. }
+            | WireShape::WrappedBorrowedLeaf { .. }
             | WireShape::MapNestedSeq { .. } => {
                 return Err(Error::new_spanned(
                     site.ty,
@@ -4162,7 +4306,10 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     #slot: ::core::option::Option::None,
                 });
                 match element.wire {
-                    WireShape::BorrowedStr => {
+                    WireShape::BorrowedStr
+                    | WireShape::VecBorrowedLeaf { .. }
+                    | WireShape::ArrayBorrowedLeaf { .. }
+                    | WireShape::WrappedBorrowedLeaf { .. } => {
                         return Err(Error::new_spanned(
                             element_ty,
                             "denco derive 暂不支持 enum payload 的借用类型（属 P3-5；P3 只在 struct 字段支持）",
@@ -4521,6 +4668,9 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         | WireShape::BorrowedBytes { .. }
                         | WireShape::SliceUser { .. }
                         | WireShape::OwnedSlice { .. }
+                        | WireShape::VecBorrowedLeaf { .. }
+                        | WireShape::ArrayBorrowedLeaf { .. }
+                        | WireShape::WrappedBorrowedLeaf { .. }
                         | WireShape::OwnedSliceUser { .. }
                         | WireShape::NestedSeq { .. }
                         | WireShape::VecMap { .. }
@@ -4580,7 +4730,10 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                 for (element_index, element) in elements.iter().enumerate() {
                     let advance = advance_code(element_index);
                     match element.wire {
-                        WireShape::BorrowedStr => {
+                        WireShape::BorrowedStr
+                        | WireShape::VecBorrowedLeaf { .. }
+                        | WireShape::ArrayBorrowedLeaf { .. }
+                        | WireShape::WrappedBorrowedLeaf { .. } => {
                             return Err(Error::new_spanned(
                                 &element.ty,
                                 "denco derive 暂不支持 enum payload 的借用类型（属 P3-5；P3 只在 struct 字段支持）",
@@ -4770,7 +4923,10 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     let field_index = field.index;
                     let slot = format_ident!("__slot_struct_{}_{}_", variant_index, field_index);
                     match field.wire {
-                        WireShape::BorrowedStr => {
+                        WireShape::BorrowedStr
+                        | WireShape::VecBorrowedLeaf { .. }
+                        | WireShape::ArrayBorrowedLeaf { .. }
+                        | WireShape::WrappedBorrowedLeaf { .. } => {
                             return Err(Error::new_spanned(
                                 &field.ty,
                                 "denco derive 暂不支持 enum struct variant 字段的借用类型（属 P3-5；P3 只在顶层 struct 字段支持）",
@@ -6749,7 +6905,8 @@ fn build_array_value_arms_(
     let mut arms = Vec::new();
     for (field_index, slot, elem_ty, len, kind) in arrays {
         let kind_tokens = kind.token_kind();
-        let value_expr = leaf_value_expr_(*kind, elem_ty, quote! { __payload }, alloc_ctx);
+        // P3-5b：借用数组元素（元素声明类型是引用）用 arena 拷贝。
+        let value_expr = array_elem_value_expr_(*kind, elem_ty, alloc_ctx);
         let conversion = if *kind == LeafKind::Unit {
             quote! {
                 match value {
@@ -6816,9 +6973,21 @@ fn build_array_end_arms_(
 ) -> Vec<TokenStream2> {
     arrays
         .iter()
-        .map(|(field_index, slot, _elem_ty, len, _kind)| {
+        .map(|(field_index, slot, elem_ty, len, _kind)| {
             let value_slot = format_ident!("__slot_{}_", field_index);
             let present = optional_container_wrap_(fields, *field_index, quote! { __array });
+            // 借用 `&'a mut [u8]` 元素没有 `Default` 值：正常情况下每个位置都会被
+            // 请求并填充（wire count 必须恰为 N），缺失只可能来自 token 层违约，
+            // 因此用 `unreachable!` 兜底而不是 panic 在 `Default` 上（共享借用
+            // `&'a str` / `&'a [u8]` 仍走 `Default::default()`）。
+            let empty_fallback = if matches!(
+                crate::schema_::strip_option_ty_(elem_ty),
+                Type::Reference(reference) if reference.mutability.is_some()
+            ) {
+                quote! { ::core::unreachable!("denco derive: 数组借用元素槽未填充") }
+            } else {
+                quote! { ::core::default::Default::default() }
+            };
             quote! {
                 #field_index => {
                     let mut __slots = ::core::mem::replace(
@@ -6829,7 +6998,7 @@ fn build_array_end_arms_(
                         match __slots[__i].take() {
                             ::core::option::Option::Some(__value) => __value,
                             ::core::option::Option::None => {
-                                ::core::default::Default::default()
+                                #empty_fallback
                             }
                         }
                     });
@@ -7464,7 +7633,9 @@ fn build_array_null_arms_(fields: &[FieldSchema], state_ident: &Ident) -> Vec<To
         if field.presence != Presence::Optional
             || !matches!(
                 field.wire,
-                WireShape::ArrayLeaf { .. } | WireShape::ArrayUser { .. }
+                WireShape::ArrayLeaf { .. }
+                    | WireShape::ArrayUser { .. }
+                    | WireShape::ArrayBorrowedLeaf { .. }
             )
         {
             continue;
