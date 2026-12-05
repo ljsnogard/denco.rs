@@ -2192,10 +2192,14 @@ fn enum_schema_(
                             "denco derive 暂不支持 Option<...> 作为 enum payload 元素",
                         ));
                     }
-                    if analyzed.wire.is_borrowed_() {
+                    // P3-5c：newtype/tuple payload 元素放开「借用 leaf」
+                    // （`&'a str` / `&'a [u8]`）；借用切片 / 借用容器仍留后续阶段。
+                    if analyzed.wire.is_borrowed_()
+                        && borrowed_leaf_from_wire_(analyzed.wire).is_none()
+                    {
                         return Err(Error::new_spanned(
                             &field.ty,
-                            "denco derive 暂不支持 enum payload 的借用类型（&'a str / &'a [T] 属 P3-5；P3 只在 struct 字段支持）",
+                            "denco derive 暂不支持 enum payload 的借用切片/借用容器（留后续阶段；`&'a str` / `&'a [u8]` payload 已支持）",
                         ));
                     }
                     elements.push(PayloadElement {
@@ -2221,11 +2225,18 @@ fn enum_schema_(
             Fields::Named(named) => {
                 let schema =
                     struct_schema_(&Fields::Named(named.clone()), width, owner, type_params)?;
-                if struct_has_borrowed_(&schema) {
-                    return Err(Error::new_spanned(
-                        variant,
-                        "denco derive 暂不支持 enum struct variant 字段的借用类型（属 P3-5；P3 只在顶层 struct 字段支持）",
-                    ));
+                // P3-5c：struct variant 字段放开「借用 leaf」（`V { text: &'a str }`
+                // 与 `Option<&'a str>`）；借用切片 / 借用容器仍留后续阶段。
+                for field in &schema.fields {
+                    if field.presence != Presence::Skipped
+                        && field.wire.is_borrowed_()
+                        && borrowed_leaf_from_wire_(field.wire).is_none()
+                    {
+                        return Err(Error::new_spanned(
+                            &field.ty,
+                            "denco derive 暂不支持 enum struct variant 字段的借用切片/借用容器（留后续阶段；`&'a str` / `&'a [u8]` 已支持）",
+                        ));
+                    }
                 }
                 VariantShape::Struct(schema)
             }

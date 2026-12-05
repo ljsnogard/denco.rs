@@ -23,7 +23,7 @@ use zyn::{
 
 use crate::schema_::{
     self, AllocContext, AllocatorKind, BorrowedLeaf, EnumSchema, FieldSchema, LeafKind, Presence,
-    StructSchema, TypeSchema, TypeShape, VariantShape, WireShape,
+    StructSchema, TypeSchema, TypeShape, VariantShape, WireShape, borrowed_leaf_from_wire_,
 };
 
 /// 生成解码侧代码（trait impl + inherent 入口）。
@@ -3068,6 +3068,27 @@ fn borrowed_leaf_value_expr_(
     }
 }
 
+/// 生成「把借用 leaf payload 即时拷贝进 arena 并落入 `Option<槽>`」的语句。
+///
+/// 用于 enum payload 元素（newtype / tuple 元素）——payload 位置没有字段
+/// presence 语义，一律必填；struct variant 字段走 [`build_borrowed_leaf_store_`]
+/// 以保留 `Option` 语义。
+fn borrowed_leaf_payload_store_expr_(
+    elem: BorrowedLeaf,
+    slot: &Ident,
+    alloc_ctx: &AllocContext,
+) -> TokenStream2 {
+    let (variant, value_expr) = borrowed_leaf_value_expr_(elem, quote! { __payload }, alloc_ctx);
+    quote! {
+        self.#slot = match value {
+            #variant(__payload) => ::core::option::Option::Some(#value_expr),
+            _ => {
+                return ::core::result::Result::Err(TrMessageError::WrongType);
+            }
+        };
+    }
+}
+
 /// 数组元素值的构造表达式：元素声明类型是借用引用时用 arena 拷贝（P3-5b），
 /// 否则沿用 owned leaf 构造（`leaf_value_expr_`）。
 fn array_elem_value_expr_(
@@ -3905,9 +3926,7 @@ fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> 
             WireShape::WrappedUser { .. } => crate::schema_::wrapper_inner_ty_(site.ty),
             WireShape::ArrayLeaf { .. }
             | WireShape::ArrayUser { .. }
-            | WireShape::BorrowedStr
             | WireShape::BorrowedSliceLeaf { .. }
-            | WireShape::BorrowedBytes { .. }
             | WireShape::SliceUser { .. }
             | WireShape::OwnedSlice { .. }
             | WireShape::OwnedSliceUser { .. }
@@ -3927,6 +3946,8 @@ fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> 
             | WireShape::VecUser { .. }
             | WireShape::MapLeaf { .. }
             | WireShape::MapUser { .. }
+            | WireShape::BorrowedStr
+            | WireShape::BorrowedBytes { .. }
             | WireShape::WrappedLeaf { .. } => continue,
         };
         let ordinal = children.len();
@@ -4306,13 +4327,52 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     #slot: ::core::option::Option::None,
                 });
                 match element.wire {
-                    WireShape::BorrowedStr
-                    | WireShape::VecBorrowedLeaf { .. }
+                    // P3-5c：newtype payload 是可即时拷贝的借用 leaf（`V(&'a str)` /
+                    // `V(&'a [u8])`），payload 槽是 enum parser 的槽。
+                    WireShape::BorrowedStr | WireShape::BorrowedBytes { .. } => {
+                        let elem = borrowed_leaf_from_wire_(element.wire)
+                            .expect("借用 leaf 形态必须可识别");
+                        let kind_tokens = elem.leaf_kind_().token_kind();
+                        payload_begin_arms.push(quote! {
+                            #variant_index => {
+                                self.state_ = #state_ident::PayloadValue(#variant_index);
+                                ::core::result::Result::Ok(DecodeAction::NeedValue {
+                                    kind: #kind_tokens,
+                                })
+                            }
+                        });
+                        let store = borrowed_leaf_payload_store_expr_(elem, &slot, &alloc_ctx);
+                        payload_value_arms.push(quote! {
+                            #variant_index => {
+                                if kind != #kind_tokens {
+                                    return ::core::result::Result::Err(
+                                        TrMessageError::WrongType,
+                                    );
+                                }
+                                #store
+                                self.output_ = ::core::option::Option::Some(
+                                    #ident::#variant_ident(
+                                        match self.#slot.take() {
+                                            ::core::option::Option::Some(__value) => __value,
+                                            ::core::option::Option::None => {
+                                                return ::core::result::Result::Err(
+                                                    TrMessageError::UnexpectedToken,
+                                                );
+                                            }
+                                        },
+                                    ),
+                                );
+                                self.state_ = #state_ident::UnionEnd;
+                                ::core::result::Result::Ok(DecodeAction::NeedEnumEnd)
+                            }
+                        });
+                    }
+                    WireShape::VecBorrowedLeaf { .. }
                     | WireShape::ArrayBorrowedLeaf { .. }
                     | WireShape::WrappedBorrowedLeaf { .. } => {
                         return Err(Error::new_spanned(
                             element_ty,
-                            "denco derive 暂不支持 enum payload 的借用类型（属 P3-5；P3 只在 struct 字段支持）",
+                            "denco derive 暂不支持 enum payload 的借用容器（`Vec<&'a str>` 等 payload 留后续阶段；`&'a str` / `&'a [u8]` payload 已支持）",
                         ));
                     }
                     WireShape::Leaf(kind) => {
@@ -4524,7 +4584,6 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     WireShape::ArrayLeaf { .. }
                     | WireShape::ArrayUser { .. }
                     | WireShape::BorrowedSliceLeaf { .. }
-                    | WireShape::BorrowedBytes { .. }
                     | WireShape::SliceUser { .. }
                     | WireShape::OwnedSlice { .. }
                     | WireShape::OwnedSliceUser { .. }
@@ -4533,7 +4592,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     | WireShape::MapNestedSeq { .. } => {
                         return Err(Error::new_spanned(
                             element_ty,
-                            "denco derive 暂不支持 enum payload 为固定数组/切片/owned 切片/嵌套序列/map 序列（当前 payload 容器支持 Vec/序列容器、自由 map 与 Box/Rc/Arc 包装容器）",
+                            "denco derive 暂不支持 enum payload 为固定数组/切片/owned 切片/嵌套序列/map 序列（当前 payload 容器支持 Vec/序列容器、自由 map 与 Box/Rc/Arc 包装容器；P3-5c 的 leaf 借用已支持）",
                         ));
                     }
                     WireShape::UserType | WireShape::WrappedUser { .. } => {
@@ -4641,11 +4700,20 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 };
                             }
                         }
-                        WireShape::BorrowedStr => quote! {
-                            ::abs_denco::message::DecodeAction::NeedValue {
-                                kind: ::abs_denco::message::TokenKind::Unit,
+                        WireShape::BorrowedStr | WireShape::BorrowedBytes { .. } => {
+                            let elem = borrowed_leaf_from_wire_(element.wire)
+                                .expect("借用 leaf 形态必须可识别");
+                            let kind_tokens = elem.leaf_kind_().token_kind();
+                            quote! {
+                                self.state_ = #state_ident::TupleValue(
+                                    #variant_index,
+                                    #element_index,
+                                );
+                                return ::core::result::Result::Ok(DecodeAction::NeedValue {
+                                    kind: #kind_tokens,
+                                });
                             }
-                        },
+                        }
                         WireShape::VecLeaf { .. } | WireShape::VecUser { .. } => {
                             let ordinal = enum_payload_vec_ordinal_(&vec_children, context)
                                 .expect("序列容器子机必须存在");
@@ -4665,7 +4733,6 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         WireShape::ArrayLeaf { .. }
                         | WireShape::ArrayUser { .. }
                         | WireShape::BorrowedSliceLeaf { .. }
-                        | WireShape::BorrowedBytes { .. }
                         | WireShape::SliceUser { .. }
                         | WireShape::OwnedSlice { .. }
                         | WireShape::VecBorrowedLeaf { .. }
@@ -4730,13 +4797,32 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                 for (element_index, element) in elements.iter().enumerate() {
                     let advance = advance_code(element_index);
                     match element.wire {
-                        WireShape::BorrowedStr
-                        | WireShape::VecBorrowedLeaf { .. }
+                        // P3-5c：tuple payload 元素是可即时拷贝的借用 leaf。
+                        WireShape::BorrowedStr | WireShape::BorrowedBytes { .. } => {
+                            let elem = borrowed_leaf_from_wire_(element.wire)
+                                .expect("借用 leaf 形态必须可识别");
+                            let kind_tokens = elem.leaf_kind_().token_kind();
+                            let slot =
+                                format_ident!("__slot_tuple_{}_{}_", variant_index, element_index);
+                            let store = borrowed_leaf_payload_store_expr_(elem, &slot, &alloc_ctx);
+                            value_element_arms.push(quote! {
+                                #element_index => {
+                                    if kind != #kind_tokens {
+                                        return ::core::result::Result::Err(
+                                            TrMessageError::WrongType,
+                                        );
+                                    }
+                                    #store
+                                    #advance
+                                }
+                            });
+                        }
+                        WireShape::VecBorrowedLeaf { .. }
                         | WireShape::ArrayBorrowedLeaf { .. }
                         | WireShape::WrappedBorrowedLeaf { .. } => {
                             return Err(Error::new_spanned(
                                 &element.ty,
-                                "denco derive 暂不支持 enum payload 的借用类型（属 P3-5；P3 只在 struct 字段支持）",
+                                "denco derive 暂不支持 enum payload 的借用容器（`Vec<&'a str>` 等 payload 留后续阶段；`&'a str` / `&'a [u8]` payload 已支持）",
                             ));
                         }
                         WireShape::Leaf(kind) => {
@@ -4854,7 +4940,6 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         WireShape::ArrayLeaf { .. }
                         | WireShape::ArrayUser { .. }
                         | WireShape::BorrowedSliceLeaf { .. }
-                        | WireShape::BorrowedBytes { .. }
                         | WireShape::SliceUser { .. }
                         | WireShape::OwnedSlice { .. }
                         | WireShape::OwnedSliceUser { .. }
@@ -4923,13 +5008,43 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     let field_index = field.index;
                     let slot = format_ident!("__slot_struct_{}_{}_", variant_index, field_index);
                     match field.wire {
-                        WireShape::BorrowedStr
-                        | WireShape::VecBorrowedLeaf { .. }
+                        // P3-5c：struct variant 字段是可即时拷贝的借用 leaf
+                        // （`V { text: &'a str }`，含 `Option<&'a str>`）。
+                        WireShape::BorrowedStr | WireShape::BorrowedBytes { .. } => {
+                            let elem = borrowed_leaf_from_wire_(field.wire)
+                                .expect("借用 leaf 形态必须可识别");
+                            let kind_tokens = elem.leaf_kind_().token_kind();
+                            field_dispatch.push(quote! {
+                                #field_index => {
+                                    self.state_ = #state_ident::StructValue(
+                                        #variant_index,
+                                        #field_index,
+                                    );
+                                    ::core::result::Result::Ok(DecodeAction::NeedValue {
+                                        kind: #kind_tokens,
+                                    })
+                                }
+                            });
+                            let store = build_borrowed_leaf_store_(field, &slot, &alloc_ctx);
+                            struct_value_arms.push(quote! {
+                                (#variant_index, #field_index) => {
+                                    if kind != #kind_tokens {
+                                        return ::core::result::Result::Err(
+                                            TrMessageError::WrongType,
+                                        );
+                                    }
+                                    #store
+                                    self.state_ = #state_ident::StructFields(#variant_index);
+                                    ::core::result::Result::Ok(DecodeAction::NeedFieldOrEnd)
+                                }
+                            });
+                        }
+                        WireShape::VecBorrowedLeaf { .. }
                         | WireShape::ArrayBorrowedLeaf { .. }
                         | WireShape::WrappedBorrowedLeaf { .. } => {
                             return Err(Error::new_spanned(
                                 &field.ty,
-                                "denco derive 暂不支持 enum struct variant 字段的借用类型（属 P3-5；P3 只在顶层 struct 字段支持）",
+                                "denco derive 暂不支持 enum struct variant 字段的借用容器（`Vec<&'a str>` 等字段留后续阶段；`&'a str` / `&'a [u8]` 已支持）",
                             ));
                         }
                         WireShape::Leaf(kind) => {
@@ -5178,7 +5293,6 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         WireShape::ArrayLeaf { .. }
                         | WireShape::ArrayUser { .. }
                         | WireShape::BorrowedSliceLeaf { .. }
-                        | WireShape::BorrowedBytes { .. }
                         | WireShape::SliceUser { .. }
                         | WireShape::OwnedSlice { .. }
                         | WireShape::OwnedSliceUser { .. }
@@ -5187,7 +5301,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         | WireShape::MapNestedSeq { .. } => {
                             return Err(Error::new_spanned(
                                 &field.ty,
-                                "denco derive 暂不支持 struct variant 字段为固定数组/切片/owned 切片/嵌套序列/map 序列（当前 payload 容器支持 Vec/序列容器、自由 map 与 Box/Rc/Arc 包装容器）",
+                                "denco derive 暂不支持 struct variant 字段为固定数组/切片/owned 切片/嵌套序列/map 序列（当前 payload 容器支持 Vec/序列容器、自由 map 与 Box/Rc/Arc 包装容器；P3-5c 的 leaf 借用已支持）",
                             ));
                         }
                         WireShape::UserType | WireShape::WrappedUser { .. } => {
