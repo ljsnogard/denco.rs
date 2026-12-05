@@ -501,27 +501,122 @@ fn array_child_error_uses_absolute_offset_() {
 /// path.
 ///
 /// - 测试目标 / Goal：owned `StrDecoder` 走 sink 路径，能处理 `\n`、`\t`、
-///   `\"`、`\\` 转义；编码器也写出对应转义。
-///   / The owned decoder handles escaped content via the sink path, and the
-///   encoder emits the corresponding escapes.
+///   `\r`、`\b`、`\f`、`\"`、`\\` 转义；编码器也写出对应转义。
+///   / The owned decoder handles `\n`, `\t`, `\r`, `\b`, `\f`, `\"` and `\\`
+///   escapes via the sink path, and the encoder emits the corresponding escapes.
 /// - 测试手段 / Method：用 1 字节输出/输入编码再解码含控制字符的字符串。
 ///   / Encode and decode a string with control characters using one-byte buffers.
-/// - 判定标准 / Criteria：解码结果等于原字符串。
-///   / The decoded text equals the original.
+/// - 判定标准 / Criteria：编码字节与手写转义一致，解码结果等于原字符串。
+///   / The encoded bytes equal the hand-written escapes and the decoded text
+///   equals the original.
 #[test]
 fn string_escapes_round_trip_sink_() {
-    let text = "a\nb\t\"c\\d";
+    let text = "a\nb\t\"c\\d\re\u{8}f\u{c}g";
     let mut encoder = StrEncoder::new(text);
     let encoded = encode_to_vec_(&mut encoder).unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(
         encoded.as_slice(),
-        b"\"a\\nb\\t\\\"c\\\\d\"",
+        b"\"a\\nb\\t\\\"c\\\\d\\re\\bf\\fg\"",
         "format-layer 必须写出 JSON 转义"
     );
 
     let decoded =
         decode_from_slice_(StrDecoder::new(), &encoded).unwrap_or_else(|err| panic!("{err}"));
     assert_eq!(&*decoded, text);
+}
+
+/// 验证 sink 路径解码 `\uXXXX`（含 UTF-16 代理对）与 `\/`，且 1 字节窗口下
+/// 任意切分都能正确解码。
+/// Verify the sink path decodes `\uXXXX` (including UTF-16 surrogate pairs) and
+/// `\/`, and stays correct under arbitrary one-byte-window splits.
+///
+/// - 测试目标 / Goal：`\u0041`、CJK、emoji 代理对、`\/` 都能在 1 字节输入窗口
+///   下解出正确文本（转义序列跨 feed 拆分也不能丢字节）。
+///   / `\u0041`, CJK, emoji surrogate pairs and `\/` decode correctly through a
+///   1-byte input window (escape sequences split across feeds must not lose
+///   bytes).
+/// - 测试手段 / Method：对手写 wire 先用 1 字节窗口同步解码、再整块窗口单次
+///   feed 解码；最后对含 `\r\b\f` 的字符串做 1 字节窗口编码 + 1 字节窗口解码
+///   往返。
+///   / Sync-decode hand-written wires through a 1-byte window and then through a
+///   single full-window feed; finally round-trip a string containing `\r\b\f`
+///   through one-byte encode/decode windows.
+/// - 判定 / Criteria：解码文本与期望完全相等；往返结果等于原字符串。
+///   / Decoded text equals the expectation; the round trip equals the original.
+#[test]
+fn string_unicode_escapes_sink_() {
+    let cases: [(&[u8], &str); 4] = [
+        (br#""\u0041""#, "A"),
+        (br#""\u4e2d\u6587""#, "中文"),
+        (br#""\ud83d\ude00""#, "😀"),
+        (br#""a\/b""#, "a/b"),
+    ];
+    for (wire, expected) in cases {
+        let decoded = decode_from_slice_(StrDecoder::new(), wire)
+            .unwrap_or_else(|err| panic!("{:?} 解码不应失败：{err}", wire));
+        assert_eq!(&*decoded, expected);
+    }
+
+    // 整块窗口（单次 feed，含多条转义与代理对）也必须正确。
+    let mut decoder = StrDecoder::new();
+    {
+        let mut machine = decoder.machine();
+        let status = machine
+            .feed(br#""\u4e2d\u6587\ud83d\ude00""#)
+            .expect("整块窗口解码不应失败");
+        assert!(matches!(status, DecodeMachineStatus::Success { .. }));
+    }
+    let Ok(text) = decoder.try_into_output() else {
+        panic!("Success 后必须能取走输出");
+    };
+    assert_eq!(&*text, "中文😀");
+
+    // 1 字节窗口编码 `\r`/`\b`/`\f` 后再 1 字节窗口解回。
+    let text = "a\rb\u{8}c\u{c}d";
+    let mut encoder = StrEncoder::new(text);
+    let encoded = encode_to_vec_(&mut encoder).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(encoded.as_slice(), b"\"a\\rb\\bc\\fd\"");
+    let decoded =
+        decode_from_slice_(StrDecoder::new(), &encoded).unwrap_or_else(|err| panic!("{err}"));
+    assert_eq!(&*decoded, text);
+}
+
+/// 验证 `\uXXXX` 的错误路径：非法 hex、孤立代理项都复用既有错误种类并给出
+/// 准确 read/sum 偏移。
+/// Verify `\uXXXX` error paths: invalid hex and lone surrogates reuse existing
+/// error kinds with accurate read/sum offsets.
+///
+/// - 测试目标 / Goal：不新增公开错误变体；非法 hex 与孤立/错误代理项报
+///   `InvalidSyntax`，偏移指向检测到非法的那个字节。
+///   / No new public error variants; invalid hex and lone/mismatched surrogates
+///   report `InvalidSyntax` positioned at the byte where the violation is
+///   detected.
+/// - 测试手段 / Method：用 1 字节窗口解码 `"\u00G1"`、`"\ude00"`、
+///   `"\ud83dX"`、`"\ud83d\u0041"` 四条非法 wire。
+///   / Decode four invalid wires through a 1-byte window: `"\u00G1"`,
+///   `"\ude00"`, `"\ud83dX"` and `"\ud83d\u0041"`.
+/// - 判定 / Criteria：种类为 `InvalidSyntax`；`read() == 0`（每段只有一个
+///   字节），`sum()` 分别等于 5、6、7、12。
+///   / The kind is `InvalidSyntax`; `read() == 0` (one byte per feed) and `sum()`
+///   is 5, 6, 7 and 12 respectively.
+#[test]
+fn string_unicode_escape_errors_sink_() {
+    let cases: [(&[u8], usize); 4] = [
+        (br#""\u00G1""#, 5usize),
+        (br#""\ude00""#, 6usize),
+        (br#""\ud83dX""#, 7usize),
+        (br#""\ud83d\u0041""#, 12usize),
+    ];
+    for (wire, expected_sum) in cases {
+        match decode_from_slice_(StrDecoder::new(), wire) {
+            Err(DriveError::Machine(err)) => {
+                assert_eq!(err.kind(), JsonDecodeKind::InvalidSyntax, "wire = {wire:?}");
+                assert_eq!(err.read(), 0usize, "wire = {wire:?}");
+                assert_eq!(err.sum(), expected_sum, "wire = {wire:?}");
+            }
+            other => panic!("期望 InvalidSyntax，实际 {other:?}，wire = {wire:?}"),
+        }
+    }
 }
 
 /// 验证 borrowing 解码器的 span 路径拒绝带转义的字符串。

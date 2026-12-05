@@ -9,6 +9,18 @@ use abs_denco::{de::TrDecodeError, en::TrEncodeError};
 pub enum MpEncodeKind {
     /// 长度超出 MessagePack 的 32 位长度字段。
     LengthOverflow,
+    /// 自由 map 的 key kind 不受协议支持。
+    ///
+    /// `String` 与整数 kind 之外的叶子类型（bool / char / float / unit /
+    /// `Bytes`）不能作为 map key；该错误在 key 写出前报出（尚未写出任何字节）。
+    UnsupportedMapKey,
+    /// enum 表示含 `Auto` 轴，不能用于编码。
+    ///
+    /// `Auto`（[`MpEnumWrap::Auto`](crate::message::MpEnumWrap::Auto) /
+    /// [`MpEnumIdentity::Auto`](crate::message::MpEnumIdentity::Auto)）只允许解码：
+    /// 编码侧没有足够信息选择具体 wire，必须显式给出具体维度。该错误在 enum 头
+    /// 写出前报出（尚未写出任何字节），避免静默退化成默认表示。
+    UnsupportedEnumAuto,
 }
 
 /// MessagePack 编码错误：携带失败前已写出的字节数。
@@ -78,6 +90,18 @@ pub enum MpDecodeKind {
     LengthOverflow,
     /// 字符串不是合法 UTF-8。
     InvalidUtf8,
+    /// 数值 token 形态合法，但值落在目标 Rust 类型范围之外。
+    ///
+    /// 例如 `u8` 目标收到 `uint16` 的 300、`i8` 目标收到 `uint8` 的 200、
+    /// `f32` 目标收到超出 `f32` 范围的有限 `f64`。错误的 `read` / `sum` 指向
+    /// 已完成解析的数字末尾（便于驱动定位）。
+    OutOfRange,
+    /// `char` 目标的字符串不是恰好一个 Unicode 标量。
+    ///
+    /// 空字符串或多标量字符串都报此错误；非法 UTF-8 仍报
+    /// [`MpDecodeKind::InvalidUtf8`]。错误的 `read` / `sum` 指向字符串 token
+    /// 结束处（校验发生在解码完成之后）。
+    InvalidChar,
     /// 借用型 decoder 的 span 路径要求完整 token 在一次 `feed` 中出现。
     NotContiguous,
 }

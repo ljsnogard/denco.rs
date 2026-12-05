@@ -211,8 +211,46 @@ fn escape_for_(byte: u8) -> Option<[u8; 2]> {
         b'\\' => Some(*b"\\\\"),
         b'\n' => Some(*b"\\n"),
         b'\t' => Some(*b"\\t"),
+        b'\r' => Some(*b"\\r"),
+        0x08u8 => Some(*b"\\b"),
+        0x0cu8 => Some(*b"\\f"),
         _ => None,
     }
+}
+
+/// 短转义（`\` 后单个字符）对应的解码字节；`\u` 与非法转义返回 `None`。
+fn short_escape_(byte: u8) -> Option<u8> {
+    match byte {
+        b'"' => Some(b'"'),
+        b'\\' => Some(b'\\'),
+        b'/' => Some(b'/'),
+        b'n' => Some(b'\n'),
+        b't' => Some(b'\t'),
+        b'r' => Some(b'\r'),
+        b'b' => Some(0x08u8),
+        b'f' => Some(0x0cu8),
+        _ => None,
+    }
+}
+
+/// 十六进制数字字符（大小写均可）的数值。
+fn hex_value_(byte: u8) -> Option<u32> {
+    match byte {
+        b'0'..=b'9' => Some(u32::from(byte - b'0')),
+        b'a'..=b'f' => Some(u32::from(byte - b'a') + 10u32),
+        b'A'..=b'F' => Some(u32::from(byte - b'A') + 10u32),
+        _ => None,
+    }
+}
+
+/// 把一个 Unicode 标量以 UTF-8 追加到 `out`；非法标量返回 `false`。
+fn push_scalar_<A: Allocator>(out: &mut Vec<u8, A>, scalar: u32) -> bool {
+    let Some(character) = char::from_u32(scalar) else {
+        return false;
+    };
+    let mut buffer = [0u8; 4usize];
+    out.extend_from_slice(character.encode_utf8(&mut buffer).as_bytes());
+    true
 }
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
@@ -224,6 +262,25 @@ enum StrStage {
     Open,
     Body,
     Escape,
+    /// 正在收集 `\uXXXX` 的十六进制数字：已收 `digits_` 个、当前码点 `code_`。
+    UnicodeHex {
+        code_: u32,
+        digits_: u8,
+    },
+    /// 已收到高位代理 `high_`，等待代理对第二个转义的 `\`。
+    LowSurrogateSlash {
+        high_: u32,
+    },
+    /// 已收到高位代理与 `\`，等待第二个转义的 `u`。
+    LowSurrogateU {
+        high_: u32,
+    },
+    /// 正在收集低位代理的十六进制数字（`high_` 是已收到的高位代理）。
+    LowSurrogateHex {
+        high_: u32,
+        code_: u32,
+        digits_: u8,
+    },
     Done,
 }
 
@@ -379,6 +436,41 @@ impl DecodeFormat {
         Ok(NumScan::NeedMore { read, needed: 1 })
     }
 
+    /// 构造一个「当前窗口第 `read` 个字节」的解码错误。
+    ///
+    /// `read` 是本次 `feed` 内的相对下标，`sum` 是自解码开始以来的绝对偏移。
+    fn error_at_(&self, kind: JsonDecodeKind, read: usize, base: usize) -> JsonDecodeError {
+        JsonDecodeError::new_(kind, read, base + self.consumed_ + read)
+    }
+
+    /// 首个 `\uXXXX` 收满后按码点推进状态。
+    ///
+    /// 普通标量直接以 UTF-8 落码；高位代理进入代理对子状态；孤立低位代理报
+    /// `InvalidSyntax`（不新增公开错误种类，复用既有 `InvalidSyntax`）。
+    fn finish_unicode_<A: Allocator>(
+        &mut self,
+        code: u32,
+        out: &mut Vec<u8, A>,
+        read: usize,
+        base: usize,
+    ) -> Result<(), JsonDecodeError> {
+        match code {
+            0xD800u32..=0xDBFFu32 => {
+                self.stage_ = StrStage::LowSurrogateSlash { high_: code };
+                Ok(())
+            }
+            0xDC00u32..=0xDFFFu32 => Err(self.error_at_(JsonDecodeKind::InvalidSyntax, read, base)),
+            _ => {
+                if push_scalar_(out, code) {
+                    self.stage_ = StrStage::Body;
+                    Ok(())
+                } else {
+                    Err(self.error_at_(JsonDecodeKind::InvalidSyntax, read, base))
+                }
+            }
+        }
+    }
+
     /// sink 路径：把反转义后的字节写进 `out`。
     pub(crate) fn read_str_into<A: Allocator>(
         &mut self,
@@ -444,23 +536,109 @@ impl DecodeFormat {
                 },
                 StrStage::Escape => match rx.get(read) {
                     Some(&byte) => {
-                        let decoded = match byte {
-                            b'"' => b'"',
-                            b'\\' => b'\\',
-                            b'n' => b'\n',
-                            b't' => b'\t',
-                            _ => {
-                                return Err(JsonDecodeError::new_(
-                                    JsonDecodeKind::UnsupportedEscape,
-                                    read,
-                                    base + self.consumed_ + read,
+                        if let Some(decoded) = short_escape_(byte) {
+                            out.push(decoded);
+                            read += 1;
+                            self.stage_ = StrStage::Body;
+                        } else if byte == b'u' {
+                            read += 1;
+                            self.stage_ = StrStage::UnicodeHex {
+                                code_: 0u32,
+                                digits_: 0u8,
+                            };
+                        } else {
+                            return Err(self.error_at_(
+                                JsonDecodeKind::UnsupportedEscape,
+                                read,
+                                base,
+                            ));
+                        }
+                    }
+                    None => break,
+                },
+                StrStage::UnicodeHex { code_, digits_ } => match rx.get(read) {
+                    Some(&byte) => match hex_value_(byte) {
+                        Some(value) => {
+                            read += 1;
+                            let code = (code_ << 4u32) | value;
+                            if digits_ + 1u8 < 4u8 {
+                                self.stage_ = StrStage::UnicodeHex {
+                                    code_: code,
+                                    digits_: digits_ + 1u8,
+                                };
+                            } else {
+                                self.finish_unicode_(code, out, read - 1usize, base)?;
+                            }
+                        }
+                        None => {
+                            return Err(self.error_at_(JsonDecodeKind::InvalidSyntax, read, base));
+                        }
+                    },
+                    None => break,
+                },
+                StrStage::LowSurrogateSlash { high_ } => match rx.get(read) {
+                    Some(&b'\\') => {
+                        read += 1;
+                        self.stage_ = StrStage::LowSurrogateU { high_ };
+                    }
+                    Some(_) => {
+                        return Err(self.error_at_(JsonDecodeKind::InvalidSyntax, read, base));
+                    }
+                    None => break,
+                },
+                StrStage::LowSurrogateU { high_ } => match rx.get(read) {
+                    Some(&b'u') => {
+                        read += 1;
+                        self.stage_ = StrStage::LowSurrogateHex {
+                            high_,
+                            code_: 0u32,
+                            digits_: 0u8,
+                        };
+                    }
+                    Some(_) => {
+                        return Err(self.error_at_(JsonDecodeKind::InvalidSyntax, read, base));
+                    }
+                    None => break,
+                },
+                StrStage::LowSurrogateHex {
+                    high_,
+                    code_,
+                    digits_,
+                } => match rx.get(read) {
+                    Some(&byte) => match hex_value_(byte) {
+                        Some(value) => {
+                            read += 1;
+                            let code = (code_ << 4u32) | value;
+                            if digits_ + 1u8 < 4u8 {
+                                self.stage_ = StrStage::LowSurrogateHex {
+                                    high_,
+                                    code_: code,
+                                    digits_: digits_ + 1u8,
+                                };
+                            } else if (0xDC00u32..=0xDFFFu32).contains(&code) {
+                                let scalar =
+                                    0x1_0000u32 + ((high_ & 0x3FFu32) << 10u32) + (code & 0x3FFu32);
+                                if push_scalar_(out, scalar) {
+                                    self.stage_ = StrStage::Body;
+                                } else {
+                                    return Err(self.error_at_(
+                                        JsonDecodeKind::InvalidSyntax,
+                                        read - 1usize,
+                                        base,
+                                    ));
+                                }
+                            } else {
+                                return Err(self.error_at_(
+                                    JsonDecodeKind::InvalidSyntax,
+                                    read - 1usize,
+                                    base,
                                 ));
                             }
-                        };
-                        out.push(decoded);
-                        read += 1;
-                        self.stage_ = StrStage::Body;
-                    }
+                        }
+                        None => {
+                            return Err(self.error_at_(JsonDecodeKind::InvalidSyntax, read, base));
+                        }
+                    },
                     None => break,
                 },
                 StrStage::Done => {
@@ -475,8 +653,10 @@ impl DecodeFormat {
         self.consumed_ += read;
         let needed = match self.stage_ {
             StrStage::Open | StrStage::Escape => 1,
-            StrStage::Body => 0,
-            StrStage::Done => 0,
+            StrStage::UnicodeHex { digits_, .. } => 4usize - usize::from(digits_),
+            StrStage::LowSurrogateSlash { .. } | StrStage::LowSurrogateU { .. } => 1,
+            StrStage::LowSurrogateHex { digits_, .. } => 4usize - usize::from(digits_),
+            StrStage::Body | StrStage::Done => 0,
         };
         Ok(StrScan::NeedMore { read, needed })
     }

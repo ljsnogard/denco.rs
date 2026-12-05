@@ -1,0 +1,5 @@
+error: denco derive 暂不支持 enum payload 为固定数组/切片/owned 切片/嵌套序列/map 序列（当前 payload 容器支持 Vec/序列容器、自由 map 与 Box/Rc/Arc 包装容器）
+  --> tests/ui/enum_payload_array_user_.rs:10:11
+   |
+10 |     Fixed([Inner; 2]),
+   |           ^^^^^^^^^^

@@ -25,19 +25,72 @@ cow = []
 # 并隐含 `alloc-collections`（与 serde 的 `std => alloc` 一致）。
 std = ["alloc-collections"]
 
-# `abs_str::String<A>` 的编解码实现。解码时 allocator 由 `TrAllocSource` 从
-# decoder 的 arena 投影：`String<Global>` 与普通 `String` 等价，
-# `String<&'alloc A>` 借用 decoder 的 arena。默认开启。
-str_alloc = ["dep:abs_str"]
+# 旧 feature 名保留以兼容下游 `features = [...]` 写法；v0.2 的 message 层不
+# 依赖这些 feature（`abs_denco` 只依赖 core + alloc），因此它们都是空集。
+str_alloc = []
+
+# == D0 驱动层（默认全关；默认构建仍是 no_std core，不拉 tokio/compio/buffex） ==
+# S1：同步 `std::io::{Read,Write}` 驱动（stdio / 阻塞 UDS / 内存设备）。
+# 隐含既有 `std` feature（`driver-std` 需要 `std::io`）。
+driver-std = ["std"]
+
+# S2：泛型 over `abs_buff` trait 的 sans-io 异步驱动 + `block_on`。
+# **不隐含 `std`**（驱动只用 core + abs_buff + abs_cancel）；需要 nightly
+# （abs_buff 的 nightly features + gen_mcf2 生成物用 impl_trait_in_assoc_type）。
+driver-buffex = ["dep:abs_buff", "dep:abs_cancel", "dep:gen_mcf2"]
+
+# S3：tokio 独立驱动（直接对 `tokio::io::AsyncRead/AsyncWrite` 写驱动循环，
+# **不经 abs_buff / 适配器**，因此本 feature 的依赖树不含 abs_buff）。
+driver-tokio = ["std", "dep:tokio", "dep:abs_cancel", "dep:gen_mcf2"]
+
+# S4：compio 独立驱动（直接对 `compio::io::AsyncRead/AsyncWrite` 写驱动循环，
+# **不经 abs_buff / 适配器**，因此本 feature 的依赖树不含 abs_buff）。
+driver-compio = ["std", "dep:compio", "dep:abs_cancel", "dep:gen_mcf2"]
+
+# S5：umbrella feature = 四种后端全开（demo/集成测试方便；**不加入 default**）。
+# 库用户建议按需启用细粒度 feature，避免把两个 runtime 都拉进依赖图。
+driver = ["driver-std", "driver-tokio", "driver-compio", "driver-buffex"]
 
 [dependencies]
-abs_cancel = { git = "https://gitee.com/lino_snsalias/cancel_rs.git" }
-abs_mm = { git = "https://gitee.com/lino_snsalias/abs_mm.git", branch = "dev/0.3.0" }
-abs_str = { git = "https://gitee.com/lino_snsalias/abs_str-rs.git", default-features = false, features = ["str_alloc"], optional = true }
-gen_mcf2 = { git = "https://gitee.com/lino_snsalias/cancel_rs.git" }
+abs_buff = { git = "https://gitee.com/lino_snsalias/buffex.rs.git", optional = true }
+abs_cancel = { git = "https://gitee.com/lino_snsalias/cancel_rs.git", optional = true }
+gen_mcf2 = { git = "https://gitee.com/lino_snsalias/cancel_rs.git", optional = true }
+# 驱动自身只用到 tokio::io::{AsyncRead, AsyncWrite} trait；运行时/设备由用户 crate 提供。
+tokio = { version = "1", default-features = false, features = ["io-util"], optional = true }
+# 驱动自身只用到 compio::io::{AsyncRead, AsyncWrite} trait。
+compio = { version = "0.19.*", features = ["io"], optional = true }
 
 [dev-dependencies]
-abs_buff = { git = "https://gitee.com/lino_snsalias/buffex.rs.git" }
+# D0 驱动集成测试用（S3+）：tokio 测试运行时与 duplex、取消源。
+cantok_rs = { git = "https://gitee.com/lino_snsalias/cancel_rs.git" }
+tokio = { version = "1", features = ["macros", "rt", "io-util", "time"] }
+# S4 测试：compio 运行时/测试宏 + UnixStream（compio 无内存 duplex，UDS 作设备）。
+compio = { version = "0.19.*", features = ["macros", "runtime", "io", "net", "time"] }
+
+# D0 S1：同步 std::io 驱动的集成测试。默认不跑（required-features 未满足时
+# 测试目标被跳过），因此 `cargo test --workspace` 的默认目标数不增。
+[[test]]
+name = "driver_stdio_"
+path = "tests/driver_stdio_.rs"
+required-features = ["driver-std"]
+
+# D0 S2：泛型 abs_buff 驱动的集成测试；默认不跑。
+[[test]]
+name = "driver_buffex_"
+path = "tests/driver_buffex_.rs"
+required-features = ["driver-buffex"]
+
+# D0 S3：tokio 便捷层的集成测试；默认不跑。
+[[test]]
+name = "driver_tokio_"
+path = "tests/driver_tokio_.rs"
+required-features = ["driver-tokio"]
+
+# D0 S4：compio 便捷层的集成测试；默认不跑。
+[[test]]
+name = "driver_compio_"
+path = "tests/driver_compio_.rs"
+required-features = ["driver-compio"]
 
 [package.metadata.docs.rs]
 all-features = true

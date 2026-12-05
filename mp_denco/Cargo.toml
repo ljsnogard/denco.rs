@@ -9,6 +9,12 @@ license.workspace = true
 abs_denco = { path = "../abs_denco" }
 abs_str = { git = "https://gitee.com/lino_snsalias/abs_str-rs.git", default-features = false, features = ["str_alloc"] }
 
+[features]
+# 仅供测试：启用后运行 `tests/serde_interop_.rs` 中与 `rmp-serde`（rmp） 的 wire
+# 互操作条件测试。默认关闭，避免把 serde 生态语义带入常规测试面；测试依赖仍
+# 放在 `[dev-dependencies]`。
+serde-interop = []
+
 [dev-dependencies]
 abs_buff = { git = "https://gitee.com/lino_snsalias/buffex.rs.git" }
 anylr = { git = "https://gitee.com/lino_snsalias/anylr.rs.git", branch = "dev/0.2.0" }
@@ -36,3 +42,15 @@ tokio = { version = "1", features = [
     "io-util",
     "time",
 ] }
+
+# C2 基准（自写 `std::time` harness，无第三方基准依赖）：`harness = false` 时
+# cargo 不再生成默认的 libtest main，两个 bench 文件各自提供 `main`。
+# 运行：`cargo bench -p mp_denco --offline --bench window_` /
+# `cargo bench -p mp_denco --offline --bench enum_auto_`
+[[bench]]
+name = "window_"
+harness = false
+
+[[bench]]
+name = "enum_auto_"
+harness = false

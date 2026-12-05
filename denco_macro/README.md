@@ -1,133 +1,91 @@
 # denco_macro
 
-`denco_macro` 为 `abs_denco` 提供两个派生宏：
+`denco_macro` 提供两个格式无关的派生宏：
 
-- `#[derive(TrEncodable)]`：生成 `abs_denco::ser::TrEncodable` 实现；
-- `#[derive(TrDecodable)]`：生成 `abs_denco::de::TrDecodable` 实现。
+- `#[derive(Encode)]`：生成私有 `__DencoEncode{Type}`（实现
+  `abs_denco::message::TrMessageEncoder`）与 inherent 入口
+  `denco_encoder(&MessageConfig) -> impl TrMessageEncoder<'_>`；
+- `#[derive(Decode)]`：生成私有 `__DencoDecode{Type}`（实现
+  `abs_denco::message::TrMessageDecoder`）与 inherent 入口
+  `denco_decoder(&MessageConfig) -> impl TrMessageDecoder<Output = Self>`。
 
-宏内部使用 [`zyn`](https://crates.io/crates/zyn) 的 `#[zyn::derive]`、模板与元素设施，
-生成代码的 future 类型复用 `gen_mcf2::gen_may_cancel_future`，因此与手写实现保持
-相同的取消语义。
+生成物只依赖 `abs_denco::message` 的语义动作/事件，不出现 JSON / MessagePack
+类型；具体格式由 format crate 的 wrapper（`MpDecoder`/`MpEncoder`/`JsonDecoder`/
+`JsonEncoder`）与驱动决定。设计背景见 `dev-notes/2026-12-05-derive-user-entry.md`
+与 `dev-notes/2026-12-04-derive-sans-io.md`。
 
 ## 依赖
-
-派生代码会引用以下 crate，使用者的 `Cargo.toml` 中需要有它们：
 
 ```toml
 [dependencies]
 abs_denco = { path = "../abs_denco" }
-abs_cancel = { git = "https://gitee.com/lino_snsalias/cancel_rs.git" }
-gen_mcf2 = { git = "https://gitee.com/lino_snsalias/cancel_rs.git" }
+abs_str = { git = "https://gitee.com/lino_snsalias/abs_str-rs.git", default-features = false, features = ["str_alloc"] }
 denco_macro = { path = "../denco_macro" }
+json_denco = { path = "../json_denco" }   # 或 mp_denco
 ```
 
-`gen_mcf2` 会生成以 `abs_cancel::...` 书写的代码，`abs_cancel` 也必须作为直接依赖
-出现在使用者 crate 中。
+生成代码引用 `::abs_denco`，因此 `abs_denco` 必须以这个名字作为直接依赖。
 
 ## 基本用法
 
 ```rust
-use denco_macro::{TrDecodable, TrEncodable};
+use abs_str::String;
+use core::alloc::Global;
+use denco_macro::{Decode, Encode};
 
-#[derive(Debug, PartialEq, TrEncodable, TrDecodable)]
-struct Record {
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct Sample {
     id: u64,
-    name: String,
+    name: String<Global>,
+    tags: Vec<u64>,
 }
 
-#[derive(Debug, PartialEq, TrEncodable, TrDecodable)]
-enum Shape {
-    Empty,
-    Number(u64),
-    Pair(u64, String),
-    Named { left: u64, right: String },
-}
+let config = mp_denco::message::MpFormatConfig::map_tag_default().message;
+let sample = Sample { /* ... */ };
+
+let generator = sample.denco_encoder(&config);
+let parser = Sample::denco_decoder(&config);
+// generator / parser 交给 mp_denco::message::{MpEncoder, MpDecoder} 与驱动。
 ```
 
-生成结果与手写实现一致：
+## 支持的类型
 
-- 命名字段结构体编码为结构体（MessagePack 下是命名映射）；
-- 元组结构体编码为 tuple struct；
-- newtype 结构体编码为 newtype struct；
-- 枚举采用外部标签表示：unit 变体是变体名，newtype 变体是 `{variant: value}`，
-  tuple 变体是 `{variant: [fields...]}`，struct 变体是
-  `{variant: {field: value, ...}}`；
-- 解码命名字段结构体时同时接受映射与位置数组；
-- 未知字段返回 `Error::unknown_field`，缺失字段返回 `Error::missing_field`。
+- 标量：`u8`..`u128`、`i8`..`i128`、`f32`/`f64`、`bool`、`char`、`()`、
+  `abs_str::String<A>`（字段类型的路径末段必须是 `String`，类型别名不支持）；
+- `Option<leaf>` / `Option<用户类型>`（容器型 Option 用 `...OrNull` 析取）；
+- 序列：`Vec<T>`（`T = u8` 时映射 Bytes）、`Vec<Option<T>>`、
+  `Vec<用户类型>` / `Vec<Option<用户类型>>`，以及 `VecDeque`/`LinkedList`/
+  `BinaryHeap`/`BTreeSet`/`HashSet`（leaf 或用户类型元素）；
+- 自由 map：`BTreeMap<K, V>` / `HashMap<K, V>`（K = String 或整数，V = leaf 或
+  用户类型）；
+- 数组/切片：`[T; N]`（leaf / 用户类型）、`&[T]` / `&mut [T]`（只编码）、
+  `Box<[T], A>` / `Rc<[T], A>` / `Arc<[T], A>`（leaf / 用户类型）；
+- 包装：`Box<T>` / `Box<T, A>` / `Rc<T>` / `Arc<T>`（leaf / 用户类型）；
+- 嵌套容器一层：`Vec<Vec<T>>`、`Vec<Option<Vec<T>>>`、`Option<Vec<Vec<T>>>`、
+  `BTreeMap/HashMap<K, Vec<T>>`；
+- 嵌套用户类型（struct 字段与 enum payload，静态子机组合、无 `dyn`）；
+- allocator 投影：`Vec<T, A>`、`String<A>`、`Box<T, A>`、owned 切片 allocator
+  与 allocator 泛型用户类型 `Foo<A: Allocator + Default>`（解码侧补
+  `Default`，编码侧只需 `Allocator`；`where` 子句暂不支持）。
 
-字段类型只需要自己实现 `TrEncodable` / `TrDecodable`；派生宏不会为基本类型
-自动生成实现。
+## 属性
 
-## 辅助属性
+类型级：`#[denco(tag_width = "u16"|"u32")]`（默认 u16）、
+`#[denco(decoder = "...")]` / `#[denco(encoder = "...")]`（入口改名）。
 
-### 类型级
+字段/variant 级：`rename`、`alias`（可重复）、`tag`（显式 tag）、`default`、
+`skip`。详见 crate 文档。
 
-| 属性 | 说明 |
-| --- | --- |
-| `#[denco(rename = "...")]` | 修改结构体/枚举的编码名 |
-| `#[denco(rename_all = "snake_case")]` | 批量重命名字段或枚举变体；支持 `lowercase`、`UPPERCASE`、`PascalCase`、`camelCase`、`snake_case`、`SCREAMING_SNAKE_CASE`、`kebab-case`、`SCREAMING-KEBAB-CASE` |
-| `#[denco(transparent)]` | 仅用于单字段 newtype 结构体：直接编码/解码内部值 |
+## 当前限制
 
-### 字段级
-
-| 属性 | 说明 |
-| --- | --- |
-| `#[denco(rename = "...")]` | 修改字段的编码名 |
-| `#[denco(alias = "...")]` | 解码时额外接受的字段名；可重复 |
-| `#[denco(skip)]` | 编码和解码都跳过；解码时使用 `Default::default()` |
-| `#[denco(skip_encoding)]` / `#[denco(skip_serializing)]` | 只跳过编码 |
-| `#[denco(skip_decoding)]` / `#[denco(skip_deserializing)]` | 只跳过解码；解码时使用默认值 |
-| `#[denco(default)]` | 映射缺字段时使用 `Default::default()` |
-
-`Option<T>` 字段在映射中缺失时默认得到 `None`（若字段类型本身有
-`TrDecodable` 实现）。
-
-### 变体级
-
-| 属性 | 说明 |
-| --- | --- |
-| `#[denco(rename = "...")]` | 修改变体名 |
-| `#[denco(alias = "...")]` | 解码时额外接受的变体名；可重复 |
-
-## 示例：重命名与默认值
-
-```rust
-use denco_macro::{TrDecodable, TrEncodable};
-
-#[derive(Debug, PartialEq, TrEncodable, TrDecodable)]
-#[denco(rename_all = "snake_case")]
-struct Config {
-    #[denco(rename = "identifier")]
-    user_id: u64,
-    #[denco(skip)]
-    cache: u64,
-    #[denco(default)]
-    retries: u64,
-}
-```
-
-编码后的键是 `identifier` 与 `retries`；`cache` 不会被编码，解码时取
-`Default::default()`；映射缺少 `retries` 时同样取默认值。
-
-## 生成代码的组织
-
-派生宏会在当前模块生成一组私有的辅助类型与函数，名称以
-`__DencoEncode{类型名}` / `__DencoDecode{类型名}` 为前缀。它们不会进入公开 API；
-关联类型里引用的是这些私有 future，因此使用者无需手动命名它们。
-
-## 已知限制
-
-- 暂不支持带生命周期参数的类型；借用型解码请手写实现。
-- 不支持 union。
-- 暂不支持跳过元组结构体或元组变体的单个字段；这类字段的位置语义会改变。
-- 暂不支持自定义 `#[denco(default = "path")]` 函数、`flatten`、`with` 等 serde
-  高级属性。
-- 辅助属性名固定为 `denco`；同一个类型同时派生两个宏时复用同一组属性。
-- 生成代码依赖 `gen_mcf2` 的 `#[gen_may_cancel_future]`，使用者需要让
-  `gen_mcf2` 与 `abs_cancel` 在作用域中可用。
-
-## 测试
-
-`denco_macro/tests/derive_.rs` 覆盖 unit/newtype/tuple/named 结构体、四种枚举
-变体、泛型、`rename_all`、`skip`、`default`、`alias`、`transparent`、空结构体，
-以及派生编码与 `rmp-serde` 命名字节的一致性。
+- enum payload / tuple struct 的容器型元素（`Vec`/数组/切片/map/包装）暂不支持；
+- 更深嵌套容器、内层非 `Vec`、内层元素 `Option`、`Option<map/array>`、
+  map 作为序列元素暂不支持（详见
+  `dev-notes/2026-12-05-p2-containers-and-allocator.md` §2.4）；
+- `&[T]` / `&mut [T]` 解码与 arena/借用输出属 P3；
+- Rc/Arc 与 BTree* 的自定义 allocator 受 nightly `allocator_ext`/
+  `btreemap_alloc` 限制（P3 收口）；
+- `HashMap`/`HashSet` 生成物直接引用 `::std::collections`，使用它们的 crate
+  需要 std；
+- 字段类型识别基于路径末段（类型别名、`std::string::String` 不支持，字符串
+  必须用 `abs_str::String<A>`）。

@@ -118,6 +118,7 @@ allocator 约定），不归 machine。
 
 - 已实现类型：`u64`、`str`、`[u8]`、`[u64]`；JSON/MP 的 token 语法由各自
   format-layer 负责。
-- 未实现：`i64`、`bool`、`f64`、`nil`、map、用户自定义类型 derive。
+- 未实现：`i64`、`bool`、`f64`、`nil`、map、用户自定义类型 derive。用户类型层
+  derive 的当前设计见 `2026-12-04-derive-sans-io.md`；本文的字节层约定仍有效。
 - `[u8]` / `[u64]` 的模式 3 borrowing decoder 未实现。
 - 用户类型/容器层的 allocator 投影（一个结构体混用多种分配器）仍是开放问题。

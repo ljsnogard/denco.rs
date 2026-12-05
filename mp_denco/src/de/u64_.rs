@@ -19,6 +19,18 @@ impl U64Decoder {
             format_: DecodeFormat::new_(),
         }
     }
+
+    /// 已完成解码时返回累计值；未完成时返回 `None`。
+    ///
+    /// 供消息层复用 `u64` 的 fixint/uint8/16/32/64 扫描逻辑：`u8`/`u16`/`u32`
+    /// 目标在扫描完成后取原值并按目标类型做范围检查。
+    pub(crate) fn value_(&self) -> Option<u64> {
+        if self.format_.num_done_() {
+            Some(self.format_.num_value_())
+        } else {
+            None
+        }
+    }
 }
 
 impl Default for U64Decoder {
