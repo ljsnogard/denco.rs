@@ -424,7 +424,7 @@ struct SeqMachineEnc {
     kind_tokens_: TokenStream2,
 }
 
-/// 生成 `Vec<leaf>` / `Vec<User>` 字段的编码容器子机（CP2/CP3 批次）。
+/// 生成 `Vec<leaf>` / `Vec<User>` / 借用切片字段的编码容器子机（CP2/CP3/S2b）。
 fn collect_seq_enc_machines_(
     fields: &[FieldSchema],
     schema: &TypeSchema,
@@ -441,17 +441,24 @@ fn collect_seq_enc_machines_(
             matches!(field.wire, WireShape::VecLeaf { .. }) && crate::wire_::GEN_FLAGS.leaf_seq_;
         let is_user =
             matches!(field.wire, WireShape::VecUser { .. }) && crate::wire_::GEN_FLAGS.user_seq_;
-        if !is_leaf && !is_user {
+        let is_borrowed_leaf = matches!(field.wire, WireShape::BorrowedSliceLeaf { .. })
+            && crate::wire_::GEN_FLAGS.borrowed_slice_;
+        let is_borrowed_user = matches!(field.wire, WireShape::SliceUser { .. })
+            && crate::wire_::GEN_FLAGS.borrowed_slice_;
+        if !is_leaf && !is_user && !is_borrowed_leaf && !is_borrowed_user {
             continue;
         }
         let mut factory_expr = quote! { () };
         let mut kind = crate::schema_::LeafKind::Unit;
-        let ctx = if is_leaf {
-            if let WireShape::VecLeaf {
-                kind: field_kind, ..
-            } = field.wire
-            {
-                kind = field_kind;
+        let ctx = if is_leaf || is_borrowed_leaf {
+            match field.wire {
+                WireShape::VecLeaf {
+                    kind: field_kind, ..
+                } => kind = field_kind,
+                WireShape::BorrowedSliceLeaf {
+                    kind: field_kind, ..
+                } => kind = field_kind,
+                _ => {}
             }
             crate::enc_machine_::EncMachineCtx {
                 owner_ident_: &schema.ident,
@@ -466,7 +473,7 @@ fn collect_seq_enc_machines_(
                 .ok_or_else(|| {
                     Error::new_spanned(
                         &field.ty,
-                        "内部错误：Vec<User> 字段缺少既有用户 generator 槽信息（CP3 接线不一致）",
+                        "内部错误：Vec<User> / 借用用户切片字段缺少既有用户 generator 槽信息（接线不一致）",
                     )
                 })?;
             let factory_slot = &child.factory_slot;
@@ -1785,11 +1792,31 @@ fn build_encode_field_arm_(
         }
         WireShape::VecUser { .. }
         | WireShape::ArrayUser { .. }
-        | WireShape::OwnedSliceUser { .. }
-        | WireShape::SliceUser { .. } => {
+        | WireShape::OwnedSliceUser { .. } => {
             quote! {
                 #index => {
                     self.state_ = #state_ident::VecBegin(#index);
+                    EncodeAction::WriteFieldBegin {
+                        field: #field_ref,
+                        key_width: __tag_width,
+                    }
+                }
+            }
+        }
+        WireShape::SliceUser { .. } => {
+            // S2b batch 3：借用用户切片改走编码容器子机（`SliceLike` 数据源）；
+            // 旧扁平 `VecBegin` 路径在 `GEN_FLAGS.borrowed_slice_` 关闭时保留。
+            let next_state = if seq_machines
+                .iter()
+                .any(|machine| machine.field_index_ == index)
+            {
+                quote! { #state_ident::MachineBegin(#index) }
+            } else {
+                quote! { #state_ident::VecBegin(#index) }
+            };
+            quote! {
+                #index => {
+                    self.state_ = #next_state;
                     EncodeAction::WriteFieldBegin {
                         field: #field_ref,
                         key_width: __tag_width,
@@ -1834,15 +1861,27 @@ fn build_encode_field_arm_(
                 }
             }
         }
-        WireShape::BorrowedSliceLeaf { .. } => quote! {
-            #index => {
-                self.state_ = #state_ident::FieldBegin(#index);
-                EncodeAction::WriteFieldBegin {
-                    field: #field_ref,
-                    key_width: __tag_width,
+        WireShape::BorrowedSliceLeaf { .. } => {
+            // S2b batch 3：借用 leaf 切片改走编码容器子机；旧扁平
+            // `FieldBegin` / `SeqElem` 路径在 flag 关闭时保留。
+            let next_state = if seq_machines
+                .iter()
+                .any(|machine| machine.field_index_ == index)
+            {
+                quote! { #state_ident::MachineBegin(#index) }
+            } else {
+                quote! { #state_ident::FieldBegin(#index) }
+            };
+            quote! {
+                #index => {
+                    self.state_ = #next_state;
+                    EncodeAction::WriteFieldBegin {
+                        field: #field_ref,
+                        key_width: __tag_width,
+                    }
                 }
             }
-        },
+        }
         WireShape::BorrowedBytes { .. } => {
             let field_ident = &field.ident;
             let payload = if field.presence == Presence::Optional {

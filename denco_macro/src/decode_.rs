@@ -862,16 +862,19 @@ struct SeqMachineDec {
     ctor_: TokenStream2,
 }
 
-/// 生成 `Vec<leaf>` 字段的解码容器子机（CP2 batch 1）。
+/// 生成 `Vec<leaf>` / `Vec<User>` / 借用切片字段的解码容器子机。
 ///
-/// `WireShape::VecLeaf` 覆盖 `Vec` / `VecDeque` / `LinkedList` / `BinaryHeap` /
+/// 批次 1 `VecLeaf` 覆盖 `Vec` / `VecDeque` / `LinkedList` / `BinaryHeap` /
 /// `BTreeSet` / `HashSet` × `Global` / allocator 参数 / 具体 allocator；
 /// `Vec<u8>` 属 Bytes 单值（`WireShape::Leaf(Bytes)`），不在此列。
+/// 批次 3 `BorrowedSliceLeaf` / `SliceUser` 覆盖 `&'l [T]` / `&'l mut [T]` /
+/// `&'l [Inner]` / `&'l mut [Inner]`（累积后 `Box::leak`）。
 fn collect_seq_machines_(
     fields: &[FieldSchema],
     schema: &TypeSchema,
     alloc_ctx: &AllocContext,
     vec_children: &[StructVecChildDec],
+    borrowed_user_slices: &[BorrowedUserSliceDec],
 ) -> Result<Vec<SeqMachineDec>> {
     let mut ordinal = 0usize;
     let mut machines: Vec<SeqMachineDec> = Vec::new();
@@ -881,35 +884,22 @@ fn collect_seq_machines_(
         }
         // 批次 1：`Vec<leaf>` / `Vec<Option<leaf>>`（元素是具体叶子子机）。
         // 批次 2：`Vec<User>` / `Vec<Option<User>>`（复用父 parser 的用户子机族）。
+        // 批次 3：借用切片（leaf / user 元素，累积后 leak）。
         let is_leaf =
             matches!(field.wire, WireShape::VecLeaf { .. }) && crate::wire_::GEN_FLAGS.leaf_seq_;
         let is_user =
             matches!(field.wire, WireShape::VecUser { .. }) && crate::wire_::GEN_FLAGS.user_seq_;
-        if !is_leaf && !is_user {
+        let is_borrowed_leaf = matches!(field.wire, WireShape::BorrowedSliceLeaf { .. })
+            && crate::wire_::GEN_FLAGS.borrowed_slice_;
+        let is_borrowed_user = matches!(field.wire, WireShape::SliceUser { .. })
+            && crate::wire_::GEN_FLAGS.borrowed_slice_;
+        if !is_leaf && !is_user && !is_borrowed_leaf && !is_borrowed_user {
             continue;
         }
         let mut ctor_provider = quote! { () };
         let mut ctor_child_provider = quote! { () };
         let mut ctor_factory = quote! { () };
-        let tokens = if is_leaf {
-            let ctx = crate::dec_machine_::DecMachineCtx {
-                owner_ident_: &schema.ident,
-                tag_width_: schema.tag_width.tokens(),
-                alloc_ctx_: alloc_ctx,
-                user_pair_names_: None,
-            };
-            let tokens = crate::dec_machine_::emit_dec_machines_(
-                &field.node,
-                &field.ty,
-                &mut ordinal,
-                &ctx,
-            )?;
-            if let Some(index) = tokens.provider_index_() {
-                let field_ident = schema_::provider_field_ident_(index);
-                ctor_provider = quote! { self.#field_ident.clone() };
-            }
-            tokens
-        } else {
+        let tokens = if is_user {
             let child = vec_children
                 .iter()
                 .find(|child| child.field_index == field.index)
@@ -943,6 +933,59 @@ fn collect_seq_machines_(
             }
             let factory_slot = &child.factory_slot;
             ctor_factory = quote! { self.#factory_slot };
+            tokens
+        } else if is_borrowed_user {
+            let child = borrowed_user_slices
+                .iter()
+                .find(|child| child.field_index == field.index)
+                .ok_or_else(|| {
+                    Error::new_spanned(
+                        &field.ty,
+                        "内部错误：借用用户切片字段缺少既有用户子机槽信息（batch 3 接线不一致）",
+                    )
+                })?;
+            let ctx = crate::dec_machine_::DecMachineCtx {
+                owner_ident_: &schema.ident,
+                tag_width_: schema.tag_width.tokens(),
+                alloc_ctx_: alloc_ctx,
+                user_pair_names_: Some((&child.child_generic, &child.factory_generic)),
+            };
+            let tokens = crate::dec_machine_::emit_dec_machines_(
+                &field.node,
+                &field.ty,
+                &mut ordinal,
+                &ctx,
+            )?;
+            if let Some(index) = tokens.provider_index_() {
+                let field_ident = schema_::provider_field_ident_(index);
+                ctor_provider = quote! { self.#field_ident.clone() };
+            }
+            if let Some(index) = tokens.child_provider_index_() {
+                let field_ident = schema_::provider_field_ident_(index);
+                ctor_child_provider = quote! { self.#field_ident.clone() };
+            }
+            let factory_slot = &child.factory_slot;
+            ctor_factory = quote! { self.#factory_slot };
+            tokens
+        } else {
+            // 批次 1 `VecLeaf` 与批次 3 `BorrowedSliceLeaf`：元素都是具体叶子
+            // 子机，不需要复用父 parser 的用户子机泛型。
+            let ctx = crate::dec_machine_::DecMachineCtx {
+                owner_ident_: &schema.ident,
+                tag_width_: schema.tag_width.tokens(),
+                alloc_ctx_: alloc_ctx,
+                user_pair_names_: None,
+            };
+            let tokens = crate::dec_machine_::emit_dec_machines_(
+                &field.node,
+                &field.ty,
+                &mut ordinal,
+                &ctx,
+            )?;
+            if let Some(index) = tokens.provider_index_() {
+                let field_ident = schema_::provider_field_ident_(index);
+                ctor_provider = quote! { self.#field_ident.clone() };
+            }
             tokens
         };
         let ctor = tokens.machine_ctor_expr_(&crate::dec_machine_::DecMachineCtorArgs {
@@ -1116,9 +1159,17 @@ fn expand_struct_decode_(
     }
     let children = struct_children_decode_(fields)?;
     let vec_children = struct_vec_children_decode_(fields);
-    // CP2 batch 1 + CP3 batch 2：`Vec<leaf>` / `Vec<User>`（含元素位置 Option）
-    // 走可组合容器子机；旧扁平 arm 保留在对应 flag 关闭分支。
-    let seq_machines = collect_seq_machines_(fields, schema, &alloc_ctx, &vec_children)?;
+    let borrowed_slices = struct_borrowed_slices_decode_(fields);
+    let borrowed_user_slices = struct_borrowed_user_slices_decode_(fields);
+    // CP2 batch 1 + CP3 batch 2 + S2b batch 3：`Vec<leaf>` / `Vec<User>` / 借用切片
+    // （含元素位置 Option）走可组合容器子机；旧扁平 arm 保留在对应 flag 关闭分支。
+    let seq_machines = collect_seq_machines_(
+        fields,
+        schema,
+        &alloc_ctx,
+        &vec_children,
+        &borrowed_user_slices,
+    )?;
     let seq_machine_definitions: Vec<TokenStream2> = seq_machines
         .iter()
         .flat_map(|machine| machine.definitions_.iter().cloned())
@@ -1142,8 +1193,6 @@ fn expand_struct_decode_(
     let nested_children = struct_nested_children_decode_(fields);
     let map_nested_children = struct_map_nested_children_decode_(fields);
     let vec_map_children = struct_vec_map_children_decode_(fields);
-    let borrowed_slices = struct_borrowed_slices_decode_(fields);
-    let borrowed_user_slices = struct_borrowed_user_slices_decode_(fields);
     for field in fields {
         // `&mut [T]` 没有 `Default` 值（`&[T]` / `&str` 有），因此
         // `#[denco(default)]` 对可变借用切片无法生成缺省值。

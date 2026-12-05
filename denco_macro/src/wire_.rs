@@ -200,6 +200,9 @@ pub(crate) struct GenFlags {
 ///   在关闭分支，可整批回退。
 /// - 批次 2 `user_seq_`：**已翻转（S2a CP3）**，`Vec<User>` / `Vec<Option<User>>`
 ///   字段走容器子机（复用父 parser 的用户子机族 `__CV{n}` / `__CVF{n}`）。
+/// - 批次 3 `borrowed_slice_`：**已翻转（S2b CP1）**，`&'l [T]` / `&'l mut [T]` /
+///   `&'l [Inner]` / `&'l mut [Inner]` 字段走切片容器子机（累积 + `Box::leak`），
+///   解码复用父 parser 的 `__BU{n}` / `__BUF{n}` 用户子机族。
 /// - 其余批次：仍为 `false`（S2 后续检查点逐个翻转）。
 ///
 /// 每个批次翻转后必须全量回归（`cargo test --workspace --offline`）并写
@@ -208,7 +211,7 @@ pub(crate) struct GenFlags {
 pub(crate) const GEN_FLAGS: GenFlags = GenFlags {
     leaf_seq_: true,
     user_seq_: true,
-    borrowed_slice_: false,
+    borrowed_slice_: true,
     nested_: false,
     map_: false,
     array_wrapper_: false,

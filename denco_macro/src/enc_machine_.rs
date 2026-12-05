@@ -156,8 +156,8 @@ impl EncMachineTokens {
 ///
 /// # Errors
 ///
-/// CP1 覆盖 `Leaf` / owned `Bytes` / `Seq` / `Set` 及其递归组合；借用叶子与
-/// 借用切片、map、数组、owned 切片、包装、enum payload 在对应批次接入前返回
+/// 覆盖 `Leaf` / owned `Bytes` / `Seq` / `Set` / 借用切片 `Slice` 及其递归组合；
+/// 借用叶子与 map、数组、owned 切片、包装、enum payload 在对应批次接入前返回
 /// 错误（调用方保证只在对应 flag 打开时调用）。
 pub(crate) fn emit_enc_machines_(
     node: &Node,
@@ -180,8 +180,10 @@ pub(crate) fn emit_enc_machines_(
         Wire::Seq { container, elem } | Wire::Set { container, elem } => {
             emit_enc_seq_machine_(*container, node, elem, &decl_ty, ordinal, ctx)
         }
+        Wire::Slice { mutable, elem } => {
+            emit_enc_slice_machine_(*mutable, node, elem, &decl_ty, ordinal, ctx)
+        }
         Wire::Str
-        | Wire::Slice { .. }
         | Wire::Array { .. }
         | Wire::Map { .. }
         | Wire::Wrapper { .. }
@@ -553,6 +555,248 @@ fn emit_enc_seq_machine_(
 }
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 借用切片 generator（batch 3 `borrowed_slice`）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 生成借用切片 generator（`&'l [T]` / `&'l mut [T]` / `&'l [Inner]` / ...）。
+///
+/// 编码侧只是按序列把已有切片写出（`SliceLike` 语义）：`count = len()`，
+/// 逐元素 `WriteValue`（leaf 元素）或子 generator（用户类型元素），最后
+/// `WriteSeqEnd`；数据源始终是 `&'v &'l [E]`，不产生任何分配。
+fn emit_enc_slice_machine_(
+    _mutable: bool,
+    node: &Node,
+    elem: &Node,
+    decl_ty: &Type,
+    ordinal: &mut usize,
+    ctx: &EncMachineCtx<'_>,
+) -> Result<EncMachineTokens> {
+    let elem_decl_ty = schema_::borrowed_slice_elem_ty_(decl_ty);
+    let mut definitions: Vec<TokenStream2> = Vec::new();
+    let mut generics: Vec<TokenStream2> = vec![quote! { 'v }];
+    for lifetime in extra_lifetimes_(decl_ty, &elem_decl_ty) {
+        generics.push(lifetime);
+    }
+    for decl in allocator_generic_decls_(&collect_allocator_params_(node, decl_ty, ctx), ctx) {
+        generics.push(decl);
+    }
+    struct ChildPlan {
+        ty_: TokenStream2,
+        factory_ty_: Option<TokenStream2>,
+        ctor_: TokenStream2,
+        user_: bool,
+    }
+    let child = if matches!(elem.wire_, Wire::User) {
+        let pair_ordinal = *ordinal;
+        *ordinal += 1usize;
+        let (child_ident, factory_ident) = match ctx.user_pair_names_ {
+            Some((child_ident, factory_ident)) => (child_ident.clone(), factory_ident.clone()),
+            None => (
+                format_ident!("__EC{}", pair_ordinal),
+                format_ident!("__EF{}", pair_ordinal),
+            ),
+        };
+        generics.push(quote! {
+            #child_ident: ::abs_denco::message::TrMessageEncoder<'v>
+        });
+        generics.push(quote! {
+            #factory_ident: ::core::ops::Fn(
+                &'v #elem_decl_ty,
+                &::abs_denco::message::MessageConfig,
+            ) -> #child_ident
+                + ::core::marker::Copy
+        });
+        ChildPlan {
+            ty_: quote! { #child_ident },
+            factory_ty_: Some(quote! { #factory_ident }),
+            ctor_: quote! {},
+            user_: true,
+        }
+    } else {
+        let child = emit_enc_machines_(elem, &elem_decl_ty, ordinal, ctx)?;
+        definitions.extend(child.definitions_.iter().cloned());
+        for decl in child.generics_.iter() {
+            generics.push(decl.clone());
+        }
+        let child_ty = child.machine_ty_tokens_();
+        let factory_expr = if child.needs_factory_() {
+            quote! { self.__factory_ }
+        } else {
+            quote! { () }
+        };
+        let ctor = child.ctor_call_(
+            &quote! { __elem_ref },
+            &quote! { self.config_.clone() },
+            &factory_expr,
+        );
+        ChildPlan {
+            ty_: child_ty,
+            factory_ty_: child.factory_ty_.clone(),
+            ctor_: ctor,
+            user_: false,
+        }
+    };
+    let child_ty_local = child.ty_.clone();
+    let child_factory_ty = child.factory_ty_.clone();
+    let child_is_user = child.user_;
+    let generics = dedupe_generics_(&generics);
+    let args = generic_args_(&generics);
+    let data_ty = quote! { &'v #decl_ty };
+    let state_name = enc_state_name_(ctx, *ordinal);
+    let child_create = if child_is_user {
+        quote! { (self.__factory_)(__elem_ref, &self.config_) }
+    } else {
+        child.ctor_.clone()
+    };
+    let factory_field = child_factory_ty
+        .as_ref()
+        .map(|ty| quote! { __factory_: #ty, });
+    let factory_param = match &child_factory_ty {
+        Some(ty) => quote! { factory: #ty, },
+        None => quote! { _factory: (), },
+    };
+    let factory_init = child_factory_ty
+        .as_ref()
+        .map(|_| quote! { __factory_: factory, });
+    let tag_width = &ctx.tag_width_;
+    let ordinal_value = *ordinal;
+    *ordinal += 1usize;
+    let name = enc_machine_name_(ctx, ordinal_value, "_Slice");
+    let definition = quote! {
+        /// denco 内部：借用切片编码 generator 的状态机状态。
+        #[allow(non_camel_case_types)]
+        enum #state_name<__DencoEncChild> {
+            /// 尚未发 `WriteSeqBegin`。
+            Start,
+            /// 该写下一个元素（偏移在 `offset_`）。
+            Next,
+            /// 当前元素子 generator 已激活。
+            Child(__DencoEncChild),
+            /// 已发 `WriteSeqEnd`，等待 ack 后收尾。
+            End,
+        }
+
+        /// denco 内部：借用切片编码 generator（S2 可组合容器子机）。
+        #[allow(non_camel_case_types)]
+        struct #name<#(#generics),*>
+        where
+            #decl_ty: 'v,
+        {
+            data_: #data_ty,
+            config_: ::abs_denco::message::MessageConfig,
+            #factory_field
+            state_: #state_name<#child_ty_local>,
+            offset_: usize,
+            done_: bool,
+        }
+
+        impl<#(#generics),*> #name<#(#args),*>
+        where
+            #decl_ty: 'v,
+        {
+            /// 构造借用切片 generator。
+            fn new_(
+                data: #data_ty,
+                config: ::abs_denco::message::MessageConfig,
+                #factory_param
+            ) -> Self {
+                Self {
+                    data_: data,
+                    config_: config,
+                    #factory_init
+                    state_: #state_name::Start,
+                    offset_: 0usize,
+                    done_: false,
+                }
+            }
+
+            /// 取当前激活元素子 generator 的可变引用。
+            fn __denco_child_mut_(
+                &mut self,
+            ) -> ::core::option::Option<&mut #child_ty_local> {
+                match &mut self.state_ {
+                    #state_name::Child(__child) => ::core::option::Option::Some(__child),
+                    _ => ::core::option::Option::None,
+                }
+            }
+        }
+
+        impl<#(#generics),*> ::abs_denco::message::TrMessageEncoder<'v> for #name<#(#args),*>
+        where
+            #decl_ty: 'v,
+        {
+            const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
+
+            fn next(&mut self) -> ::abs_denco::message::EncodeAction<'v> {
+                loop {
+                    match &mut self.state_ {
+                        #state_name::Start => {
+                            self.state_ = #state_name::Next;
+                            let __data: #data_ty = self.data_;
+                            return ::abs_denco::message::EncodeAction::WriteSeqBegin {
+                                count: __data.len(),
+                            };
+                        }
+                        #state_name::Next => {
+                            let __offset = self.offset_;
+                            let __data: #data_ty = self.data_;
+                            if __offset >= __data.len() {
+                                self.state_ = #state_name::End;
+                                return ::abs_denco::message::EncodeAction::WriteSeqEnd;
+                            }
+                            let __elem_ref: &'v #elem_decl_ty = &(*__data)[__offset];
+                            let __child = #child_create;
+                            self.state_ = #state_name::Child(__child);
+                        }
+                        #state_name::Child(_) => {
+                            let __action = match self.__denco_child_mut_() {
+                                ::core::option::Option::Some(__child) => {
+                                    ::abs_denco::message::TrMessageEncoder::next(__child)
+                                }
+                                ::core::option::Option::None => {
+                                    self.done_ = true;
+                                    return ::abs_denco::message::EncodeAction::Done;
+                                }
+                            };
+                            if !matches!(
+                                __action,
+                                ::abs_denco::message::EncodeAction::Done
+                            ) {
+                                return __action;
+                            }
+                            self.offset_ += 1usize;
+                            self.state_ = #state_name::Next;
+                        }
+                        #state_name::End => {
+                            self.done_ = true;
+                            return ::abs_denco::message::EncodeAction::Done;
+                        }
+                    }
+                }
+            }
+
+            fn ack(&mut self, ack: ::abs_denco::message::EncodeAck) {
+                match &mut self.state_ {
+                    #state_name::Child(__child) => {
+                        ::abs_denco::message::TrMessageEncoder::ack(__child, ack)
+                    }
+                    _ => {}
+                }
+            }
+        }
+    };
+    definitions.push(definition);
+    Ok(EncMachineTokens {
+        definitions_: definitions,
+        ident_: name,
+        args_: args,
+        generics_: generics,
+        data_ty_: data_ty,
+        factory_ty_: child_factory_ty,
+    })
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 // allocator 参数泛型收集
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
@@ -590,6 +834,10 @@ fn collect_allocator_params_into_(
         Wire::Bytes { .. } => {}
         Wire::Seq { elem, .. } | Wire::Set { elem, .. } => {
             let elem_ty = schema_::sequence_elem_decl_ty_(decl_ty);
+            collect_allocator_params_into_(elem, &elem_ty, ctx, out);
+        }
+        Wire::Slice { elem, .. } => {
+            let elem_ty = schema_::borrowed_slice_elem_ty_(decl_ty);
             collect_allocator_params_into_(elem, &elem_ty, ctx, out);
         }
         Wire::User => {

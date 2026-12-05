@@ -965,3 +965,466 @@ fn json_user_seq_async_matches_sync_() {
     ));
     assert_eq!(async_bytes, sync_bytes, "异步编码字节应等于同步编码字节");
 }
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// S2b CP1（batch 3 borrowed_slice）被测类型
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 借用用户切片的元素类型（wire 上是普通 struct）。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct SliceRowInner {
+    /// 标量字段。
+    id: u64,
+    /// 字符串字段。
+    name: String,
+}
+
+/// `&'a [u64]` / `&'a mut [u16]` / `Option<&'a [u64]>` 的借用切片形状。
+///
+/// 借用切片在解码侧累积进 `Vec<T, A>`，`SeqEnd` 后 `into_boxed_slice()` →
+/// `Box::leak` 得到 `&'a [T]` / `&'a mut [T]`（arena 语义）。
+#[derive(Encode, Decode)]
+struct BorrowedSliceRow<'a, A: Allocator> {
+    /// 共享借用切片（leaf 元素）。
+    nums: &'a [u64],
+    /// 可变借用切片（leaf 元素）。
+    muts: &'a mut [u16],
+    /// 字段位置 `Option<&'a [u64]>`（`or_null()` 适配器）。
+    maybe_nums: Option<&'a [u64]>,
+    /// allocator 参数 witness。
+    #[denco(skip)]
+    _alloc: PhantomData<A>,
+}
+
+/// `&'a [Inner]` / `&'a mut [Inner]` 的借用用户切片形状。
+#[derive(Encode, Decode)]
+struct BorrowedUserSliceRow<'a, A: Allocator> {
+    /// 共享用户类型借用切片。
+    inners: &'a [SliceRowInner],
+    /// 可变用户类型借用切片。
+    mut_inners: &'a mut [SliceRowInner],
+    /// allocator 参数 witness。
+    #[denco(skip)]
+    _alloc: PhantomData<A>,
+}
+
+/// 空借用切片 + `#[denco(default)]` 借用切片的边界形状。
+#[derive(Encode, Decode)]
+struct BorrowedSliceDefaultRow<'a, A: Allocator> {
+    /// 空借用切片。
+    nums: &'a [u64],
+    /// 缺省借用切片（字段缺失时取 `Default::default()` 的空切片）。
+    #[denco(default)]
+    default_nums: &'a [u64],
+    /// 字段位置 Option 借用切片。
+    maybe: Option<&'a [u64]>,
+    /// allocator 参数 witness。
+    #[denco(skip)]
+    _alloc: PhantomData<A>,
+}
+
+/// 构造 `&[leaf]` 样本（数据用 `Box::leak` 得到 `'static` 借用）。
+fn borrowed_slice_sample_() -> BorrowedSliceRow<'static, Global> {
+    let muts: &'static mut [u16] = Box::leak(vec![3u16, 4u16].into_boxed_slice());
+    BorrowedSliceRow {
+        nums: &[1u64, 2],
+        muts,
+        maybe_nums: Some(&[5u64]),
+        _alloc: PhantomData,
+    }
+}
+
+/// `&[leaf]` 样本的期望紧凑 JSON（声明顺序）。
+fn borrowed_slice_json_() -> &'static [u8] {
+    br#"{"nums":[1,2],"muts":[3,4],"maybe_nums":[5]}"#
+}
+
+/// 构造 `&[Inner]` 样本。
+fn borrowed_user_slice_sample_() -> BorrowedUserSliceRow<'static, Global> {
+    let inners: &'static mut [SliceRowInner] = Box::leak(
+        vec![SliceRowInner {
+            id: 1u64,
+            name: "a".to_string(),
+        }]
+        .into_boxed_slice(),
+    );
+    let mut_inners: &'static mut [SliceRowInner] = Box::leak(
+        vec![SliceRowInner {
+            id: 2u64,
+            name: "b".to_string(),
+        }]
+        .into_boxed_slice(),
+    );
+    BorrowedUserSliceRow {
+        inners,
+        mut_inners,
+        _alloc: PhantomData,
+    }
+}
+
+/// `&[Inner]` 样本的期望紧凑 JSON（声明顺序）。
+fn borrowed_user_slice_json_() -> &'static [u8] {
+    br#"{"inners":[{"id":1,"name":"a"}],"mut_inners":[{"id":2,"name":"b"}]}"#
+}
+
+/// 异步编码借用切片样本（`T` 由具体生命周期类型给出）。
+fn encode_async_borrowed_slice_<'a>(
+    value: &BorrowedSliceRow<'a, &'a Bump>,
+    config: JsonFormatConfig,
+) -> Vec<u8> {
+    encode_async_json_::<BorrowedSliceRow<'a, &'a Bump>, _>(JsonEncoder::new(
+        value.denco_encoder(&config.message),
+        config,
+    ))
+}
+
+/// 异步解码借用切片样本（`A = &'a Bump`）。
+fn decode_async_borrowed_slice_<'a>(
+    bump: &'a Bump,
+    config: JsonFormatConfig,
+    bytes: &[u8],
+) -> BorrowedSliceRow<'a, &'a Bump> {
+    let parser = BorrowedSliceRow::<&'a Bump>::denco_decoder_in(bump, &config.message);
+    decode_async_json_(parser, config, bytes)
+}
+
+/// 验证 JSON 整块窗口的借用切片编解码往返与精确 wire。
+/// Verify JSON full-block borrowed-slice round-trip and exact wire.
+///
+/// - 目标 / Goal：`&'a [u64]` / `&'a mut [u16]` / `Option<&'a [u64]>` /
+///   `&'a [Inner]` / `&'a mut [Inner]` 字段经切片容器子机编码后的 JSON 与既有
+///   扁平实现 wire 一致，并能解回原值。
+///   / The JSON wire of every borrowed-slice field produced through the slice
+///   container submachine equals the existing flat-impl wire and decodes back.
+/// - 手段 / Method：`Global` 借用值整块 JSON 编码 → 与期望字面量逐字节比较；
+///   fresh `Bump` 上经 `denco_decoder_in` 整块解码后逐字段断言。
+///   / Encode a `Global` borrowed value with a full-block JSON window, compare
+///   byte-wise with the expected literals, then decode on a fresh `Bump` via
+///   `denco_decoder_in` and assert field by field.
+/// - 判定 / Criteria：字节等于紧凑 JSON 字面量；解码值等于样本值。
+///   / Bytes equal the compact JSON literals; decoded values equal the samples.
+#[test]
+fn json_borrowed_slice_whole_block_() {
+    let config = JsonFormatConfig::compact_default();
+    let value = borrowed_slice_sample_();
+    let bytes = {
+        let mut encoder = JsonEncoder::new(value.denco_encoder(&config.message), config);
+        encode_all_::<_, BorrowedSliceRow<'static, Global>>(&mut encoder)
+    };
+    assert_eq!(bytes.as_slice(), borrowed_slice_json_());
+    let bump = Bump::new();
+    let parser = BorrowedSliceRow::<&Bump>::denco_decoder_in(&bump, &config.message);
+    let decoder = JsonDecoder::new(parser, config);
+    let decoded = decode_all_::<_, BorrowedSliceRow<&Bump>>(decoder, &bytes)
+        .expect("借用切片 JSON 解码不应失败");
+    assert_eq!(decoded.nums, &[1u64, 2]);
+    assert_eq!(decoded.muts, &[3u16, 4]);
+    assert_eq!(decoded.maybe_nums, Some(&[5u64][..]));
+
+    let user_value = borrowed_user_slice_sample_();
+    let user_bytes = {
+        let mut encoder = JsonEncoder::new(user_value.denco_encoder(&config.message), config);
+        encode_all_::<_, BorrowedUserSliceRow<'static, Global>>(&mut encoder)
+    };
+    assert_eq!(user_bytes.as_slice(), borrowed_user_slice_json_());
+    let bump = Bump::new();
+    let parser = BorrowedUserSliceRow::<&Bump>::denco_decoder_in(&bump, &config.message);
+    let decoder = JsonDecoder::new(parser, config);
+    let decoded = decode_all_::<_, BorrowedUserSliceRow<&Bump>>(decoder, &user_bytes)
+        .expect("借用用户切片 JSON 解码不应失败");
+    assert_eq!(
+        decoded.inners,
+        &[SliceRowInner {
+            id: 1u64,
+            name: "a".to_string()
+        }]
+    );
+    assert_eq!(
+        decoded.mut_inners,
+        &[SliceRowInner {
+            id: 2u64,
+            name: "b".to_string()
+        }]
+    );
+}
+
+/// 验证 JSON 1 字节窗口的借用切片往返（与整块 wire 一致）。
+/// Verify JSON 1-byte-window borrowed-slice round-trips (wire equals full block).
+///
+/// - 目标 / Goal：切片容器子机在最小输入/输出窗口下与整块行为一致。
+///   / Slice container submachines behave identically under the smallest windows.
+/// - 手段 / Method：1 字节窗口编码 `BorrowedSliceRow` / `BorrowedUserSliceRow`，
+///   再 1 字节窗口解码。
+///   / Encode with 1-byte windows and decode with 1-byte windows.
+/// - 判定 / Criteria：编码字节等于整块 wire；解码值逐字段等于样本值。
+///   / Encoded bytes equal the full-block wire; decoded fields equal the samples.
+#[test]
+fn json_borrowed_slice_1byte_() {
+    let config = JsonFormatConfig::compact_default();
+    let value = borrowed_slice_sample_();
+    let bytes = {
+        let mut encoder = JsonEncoder::new(value.denco_encoder(&config.message), config);
+        encode_1byte_::<_, BorrowedSliceRow<'static, Global>>(&mut encoder)
+    };
+    assert_eq!(bytes.as_slice(), borrowed_slice_json_());
+    let bump = Bump::new();
+    let parser = BorrowedSliceRow::<&Bump>::denco_decoder_in(&bump, &config.message);
+    let decoder = JsonDecoder::new(parser, config);
+    let decoded = decode_1byte_::<_, BorrowedSliceRow<&Bump>>(decoder, &bytes)
+        .expect("借用切片 1 字节 JSON 解码不应失败");
+    assert_eq!(decoded.nums, &[1u64, 2]);
+    assert_eq!(decoded.muts, &[3u16, 4]);
+
+    let user_bytes = {
+        let value = borrowed_user_slice_sample_();
+        let mut encoder = JsonEncoder::new(value.denco_encoder(&config.message), config);
+        encode_1byte_::<_, BorrowedUserSliceRow<'static, Global>>(&mut encoder)
+    };
+    let bump = Bump::new();
+    let parser = BorrowedUserSliceRow::<&Bump>::denco_decoder_in(&bump, &config.message);
+    let decoder = JsonDecoder::new(parser, config);
+    let decoded = decode_1byte_::<_, BorrowedUserSliceRow<&Bump>>(decoder, &user_bytes)
+        .expect("借用用户切片 1 字节 JSON 解码不应失败");
+    assert_eq!(decoded.inners[0].id, 1u64);
+    assert_eq!(decoded.inners[0].name, "a");
+    assert_eq!(decoded.mut_inners[0].id, 2u64);
+    assert_eq!(decoded.mut_inners[0].name, "b");
+}
+
+/// 验证 MP MapTag 布局的整块与 1 字节窗口往返。
+/// Verify MP MapTag layout full-block and 1-byte-window round-trips.
+///
+/// - 目标 / Goal：借用切片在 MP MapTag 布局下与旧 wire 一致。
+///   / Borrowed slices match the old wire under MP MapTag layout.
+/// - 手段 / Method：分别用整块与 1 字节窗口编码，再 1 字节窗口解码。
+///   / Encode with full-block and 1-byte windows, then decode with 1-byte windows.
+/// - 判定 / Criteria：两种窗口的编码字节一致；解码值逐字段等于样本值。
+///   / Both window encodings are identical; decoded fields equal the samples.
+#[test]
+fn mp_map_tag_borrowed_slice_() {
+    let config = MpFormatConfig::map_tag_default();
+    let value = borrowed_slice_sample_();
+    let whole = {
+        let mut encoder = MpEncoder::new(value.denco_encoder(&config.message), config);
+        encode_all_::<_, BorrowedSliceRow<'static, Global>>(&mut encoder)
+    };
+    let one_byte = {
+        let mut encoder = MpEncoder::new(value.denco_encoder(&config.message), config);
+        encode_1byte_::<_, BorrowedSliceRow<'static, Global>>(&mut encoder)
+    };
+    assert_eq!(whole, one_byte, "整块与 1 字节窗口的 MP wire 必须一致");
+    let bump = Bump::new();
+    let parser = BorrowedSliceRow::<&Bump>::denco_decoder_in(&bump, &config.message);
+    let decoder = MpDecoder::new(parser, config);
+    let decoded = decode_1byte_::<_, BorrowedSliceRow<&Bump>>(decoder, &whole)
+        .expect("借用切片 MP 解码不应失败");
+    assert_eq!(decoded.nums, &[1u64, 2]);
+    assert_eq!(decoded.muts, &[3u16, 4]);
+
+    let user_value = borrowed_user_slice_sample_();
+    let user_whole = {
+        let mut encoder = MpEncoder::new(user_value.denco_encoder(&config.message), config);
+        encode_1byte_::<_, BorrowedUserSliceRow<'static, Global>>(&mut encoder)
+    };
+    let bump = Bump::new();
+    let parser = BorrowedUserSliceRow::<&Bump>::denco_decoder_in(&bump, &config.message);
+    let decoder = MpDecoder::new(parser, config);
+    let decoded = decode_1byte_::<_, BorrowedUserSliceRow<&Bump>>(decoder, &user_whole)
+        .expect("借用用户切片 MP 解码不应失败");
+    assert_eq!(decoded.inners[0].id, 1u64);
+    assert_eq!(decoded.mut_inners[0].id, 2u64);
+}
+
+/// 验证 MP Array 布局（位置 key + nil 占位）的往返。
+/// Verify the MP Array layout (positional keys + nil placeholders) round-trip.
+///
+/// - 目标 / Goal：字段位置 `Option<&'a [u64]>` 的 `None` 在 Array 布局下用 nil
+///   占位且可解回。
+///   / A `None` field-position `Option<&'a [u64]>` uses a nil placeholder under
+///   the Array layout and decodes back.
+/// - 手段 / Method：`maybe_nums = None` 的样本 1 字节窗口编码 → 1 字节窗口解码。
+///   / Encode a sample with `maybe_nums = None` in a 1-byte window and decode it.
+/// - 判定 / Criteria：解码值逐字段等于样本值（`maybe_nums` 为 `None`）。
+///   / Decoded fields equal the sample (`maybe_nums` is `None`).
+#[test]
+fn mp_array_borrowed_slice_() {
+    let config = MpFormatConfig::array_compat();
+    let muts: &'static mut [u16] = Box::leak(vec![7u16].into_boxed_slice());
+    let value: BorrowedSliceRow<'static, Global> = BorrowedSliceRow {
+        nums: &[1u64],
+        muts,
+        maybe_nums: None,
+        _alloc: PhantomData,
+    };
+    let bytes = {
+        let mut encoder = MpEncoder::new(value.denco_encoder(&config.message), config);
+        encode_1byte_::<_, BorrowedSliceRow<'static, Global>>(&mut encoder)
+    };
+    let bump = Bump::new();
+    let parser = BorrowedSliceRow::<&Bump>::denco_decoder_in(&bump, &config.message);
+    let decoder = MpDecoder::new(parser, config);
+    let decoded = decode_1byte_::<_, BorrowedSliceRow<&Bump>>(decoder, &bytes)
+        .expect("借用切片 MP Array 解码不应失败");
+    assert_eq!(decoded.nums, &[1u64]);
+    assert_eq!(decoded.muts, &[7u16]);
+    assert_eq!(decoded.maybe_nums, None);
+}
+
+/// 验证 `A = &'a Bump` 的借用切片分配进入 arena 且可重编码。
+/// Verify `A = &'a Bump` borrowed-slice allocation lands in the arena and re-encodes.
+///
+/// - 目标 / Goal：切片容器子机把累积缓冲分配进调用方 arena（`denco_decoder_in`），
+///   借用输出活到 arena 生命周期，重编码字节与输入一致。
+///   / Slice submachines allocate their accumulation buffers into the caller's
+///   arena via `denco_decoder_in`; borrowed outputs live as long as the arena and
+///   re-encoding matches the input.
+/// - 手段 / Method：1 字节窗口解码到 fresh `Bump`；断言 `allocated_bytes()` 增长；
+///   再用 arena 借用的解码值 1 字节窗口重编码。
+///   / Decode with a 1-byte window into a fresh `Bump`; assert
+///   `allocated_bytes()` grew; re-encode the decoded value with a 1-byte window.
+/// - 判定 / Criteria：字段值正确、arena 有分配、重编码字节等于输入。
+///   / Fields are correct, the arena grew, and re-encoding equals the input.
+#[test]
+fn json_borrowed_slice_arena_allocator_() {
+    let bump = Bump::new();
+    let config = JsonFormatConfig::compact_default();
+    let bytes = borrowed_slice_json_();
+    let parser = BorrowedSliceRow::<&Bump>::denco_decoder_in(&bump, &config.message);
+    let decoder = JsonDecoder::new(parser, config);
+    let decoded = decode_1byte_::<_, BorrowedSliceRow<&Bump>>(decoder, bytes)
+        .expect("arena 借用切片解码不应失败");
+    assert_eq!(decoded.nums, &[1u64, 2]);
+    assert_eq!(decoded.muts, &[3u16, 4]);
+    assert!(
+        bump.allocated_bytes() > 0usize,
+        "arena 应有分配（借用切片累积缓冲）"
+    );
+    let mut encoder = JsonEncoder::new(decoded.denco_encoder(&config.message), config);
+    let again = encode_1byte_::<_, BorrowedSliceRow<&Bump>>(&mut encoder);
+    assert_eq!(again.as_slice(), bytes, "arena 借用切片重编码字节应一致");
+}
+
+/// 验证空借用切片与 `#[denco(default)]` 借用切片的语义不变。
+/// Verify empty borrowed slices and `#[denco(default)]` borrowed-slice semantics.
+///
+/// - 目标 / Goal：空切片产出 `[]`（`into_boxed_slice` 空分配），缺省字段在 wire
+///   缺失时取 `Default::default()` 的空切片，`Option` 的 `None` 仍写 null。
+///   / Empty slices encode as `[]` (empty `into_boxed_slice` allocation); missing
+///   default fields use the empty `Default::default()` slice; `Option` `None`
+///   still writes null.
+/// - 手段 / Method：`OptionRepr::Null` 配置下编码空样本，再解码只有 `nums` 的
+///   JSON，断言缺省字段为空切片。
+///   / Encode the empty sample with `OptionRepr::Null`; then decode a JSON with
+///   only `nums` and assert the default field is the empty slice.
+/// - 判定 / Criteria：编码字节含 `[]` / `null`；缺省字段解码为空切片。
+///   / Encoded bytes contain `[]` / `null`; the default field decodes to an empty
+///   slice.
+#[test]
+fn json_borrowed_slice_empty_and_default_() {
+    let config = JsonFormatConfig::new(null_repr_config_());
+    let empty: &'static [u64] = &[];
+    let value: BorrowedSliceDefaultRow<'static, Global> = BorrowedSliceDefaultRow {
+        nums: empty,
+        default_nums: empty,
+        maybe: None,
+        _alloc: PhantomData,
+    };
+    let bytes = {
+        let mut encoder = JsonEncoder::new(value.denco_encoder(&config.message), config);
+        encode_1byte_::<_, BorrowedSliceDefaultRow<'static, Global>>(&mut encoder)
+    };
+    let text = String::from_utf8(bytes.clone()).expect("JSON 应是 UTF-8");
+    assert_eq!(text, r#"{"nums":[],"default_nums":[],"maybe":null}"#);
+    let bump = Bump::new();
+    let parser = BorrowedSliceDefaultRow::<&Bump>::denco_decoder_in(&bump, &config.message);
+    let decoder = JsonDecoder::new(parser, config);
+    let decoded: BorrowedSliceDefaultRow<&Bump> =
+        decode_1byte_::<_, BorrowedSliceDefaultRow<&Bump>>(decoder, br#"{"nums":[9]}"#)
+            .expect("缺省借用切片解码不应失败");
+    assert_eq!(decoded.nums, &[9u64]);
+    assert!(decoded.default_nums.is_empty(), "缺省字段应为空切片");
+    assert_eq!(decoded.maybe, None);
+}
+
+/// 验证异步驱动与同步结果一致（借用切片）。
+/// Verify the async driver matches the sync result (borrowed slices).
+///
+/// - 目标 / Goal：切片容器子机不依赖驱动方式；异步解码/编码与同步字节一致。
+///   / Slice container submachines are driver-agnostic; async decode/encode
+///   matches the sync bytes.
+/// - 手段 / Method：同一 JSON 输入分别走同步整块与真实异步驱动解码；再用异步
+///   编码器编码，与同步编码字节对比。
+///   / Decode the same JSON input via the sync full-block driver and the real
+///   async driver; then encode asynchronously and compare with the sync bytes.
+/// - 判定 / Criteria：两种驱动的解码值相同；异步编码字节等于同步编码字节。
+///   / Both drivers yield the same value; async encoding equals the sync bytes.
+#[test]
+fn json_borrowed_slice_async_matches_sync_() {
+    let config = JsonFormatConfig::compact_default();
+    let sync_bytes = borrowed_slice_json_();
+    let bump = Bump::new();
+    let parser = BorrowedSliceRow::<&Bump>::denco_decoder_in(&bump, &config.message);
+    let decoder = JsonDecoder::new(parser, config);
+    let sync_value = decode_1byte_::<_, BorrowedSliceRow<&Bump>>(decoder, sync_bytes)
+        .expect("同步借用切片解码不应失败");
+    let async_value = decode_async_borrowed_slice_(&bump, config, sync_bytes);
+    assert_eq!(async_value.nums, sync_value.nums);
+    assert_eq!(async_value.muts, sync_value.muts);
+    assert_eq!(async_value.maybe_nums, sync_value.maybe_nums);
+    let async_bytes = encode_async_borrowed_slice_(&async_value, config);
+    assert_eq!(
+        async_bytes.as_slice(),
+        sync_bytes,
+        "异步编码字节应等于同步 wire"
+    );
+}
+
+/// 验证 `&'a [String<A>]`（元素 leaf 自身也分配）的借用切片往返。
+/// Verify the `&'a [String<A>]` borrowed slice (element itself allocates).
+///
+/// - 目标 / Goal：借用切片的元素是 `String<A>` 时，元素子机用同一个 provider 把
+///   字符串写入调用方 arena，切片本身再 `Box::leak`；wire 与 `Vec<String>` 一致。
+///   / When the borrowed-slice element is `String<A>`, the element submachine uses
+///   the same provider to write strings into the caller arena, and the slice is
+///   then `Box::leak`ed; the wire matches `Vec<String>`.
+/// - 手段 / Method：`A = &'a Bump` 的 `&'a [String<A>]` 经 `denco_decoder_in`
+///   1 字节窗口解码；断言借用字符串、arena 增长，再重编码比对字节。
+///   / Decode a `&'a [String<A>]` with `A = &'a Bump` via `denco_decoder_in` and a
+///   1-byte window; assert strings and arena growth, then re-encode.
+/// - 判定 / Criteria：字符串内容正确、arena 有分配、重编码字节等于输入。
+///   / Strings are correct, the arena grew, and re-encoding equals the input.
+#[test]
+fn json_borrowed_string_slice_arena_() {
+    let bump = Bump::new();
+    let config = JsonFormatConfig::compact_default();
+    let bytes = br#"{"texts":["x","y"]}"#;
+    let parser = BorrowedStringSliceRow::<&Bump>::denco_decoder_in(&bump, &config.message);
+    let decoder = JsonDecoder::new(parser, config);
+    let decoded = decode_1byte_::<_, BorrowedStringSliceRow<&Bump>>(decoder, bytes)
+        .expect("String 借用切片解码不应失败");
+    assert_eq!(
+        decoded
+            .texts
+            .iter()
+            .map(AsRef::<str>::as_ref)
+            .collect::<Vec<&str>>(),
+        vec!["x", "y"]
+    );
+    assert!(
+        bump.allocated_bytes() > 0usize,
+        "arena 应有分配（元素字符串与切片缓冲）"
+    );
+    let mut encoder = JsonEncoder::new(decoded.denco_encoder(&config.message), config);
+    let again = encode_1byte_::<_, BorrowedStringSliceRow<&Bump>>(&mut encoder);
+    assert_eq!(again.as_slice(), bytes, "String 借用切片重编码字节应一致");
+}
+
+/// `&'a [String<A>]`：借用切片的元素 leaf 自身也用 arena。
+#[derive(Encode, Decode)]
+struct BorrowedStringSliceRow<'a, A: Allocator> {
+    /// 元素为 `abs_str::String<A>` 的共享借用切片。
+    texts: &'a [abs_str::String<A>],
+    /// allocator 参数 witness。
+    #[denco(skip)]
+    _alloc: PhantomData<A>,
+}
