@@ -215,8 +215,11 @@ impl AllocContext {
     ///
     /// 无 allocator 实参（`Inner`）返回空，调用方继续走旧的
     /// `<Inner>::denco_decoder(config)`。
+    ///
+    /// P3-5a 起忽略生命周期实参（`Inner<'a, A>` → `[0]`），使带借用字段的
+    /// 用户类型可以作为借用切片的元素（子机走隐藏 provider 入口）。
     pub(crate) fn child_provider_indices_(&self, user_ty: &Type) -> Vec<usize> {
-        let Some(args) = path_type_args_(user_ty) else {
+        let Some(args) = path_type_args_types_(user_ty) else {
             return Vec::new();
         };
         args.iter()
@@ -668,8 +671,15 @@ pub(crate) enum WireShape {
         /// 容器种类。
         container: OwnedSliceContainer,
     },
-    /// 借入切片 `&[T]` / `&mut [T]`，元素是已派生用户类型（只支持编码）。
-    SliceUser,
+    /// 借入切片 `&[T]` / `&mut [T]`，元素是已派生用户类型。
+    ///
+    /// 编码复用序列写出（P2 已支持）；解码（P3-5a）复用 `Vec<Inner, A>` 子机，
+    /// `SeqEnd` 后 `into_boxed_slice() → Box::leak` 得到 `&'a [Inner]` /
+    /// `&'a mut [Inner]`。命名生命周期与 allocator 参数约束见 `analyze_type_`。
+    SliceUser {
+        /// 是否为 `&'a mut [Inner]`。
+        mutable: bool,
+    },
     /// 单值包装容器，内部是 leaf（`Box<T>` / `Rc<T>` / `Arc<T>`）。
     WrappedLeaf {
         /// 包装容器种类。
@@ -718,13 +728,18 @@ pub(crate) enum WireShape {
 }
 
 impl WireShape {
-    /// 是否是借用输出形态（`&'a str` / `&'a [u8]` / `&'a [T]` / `&'a mut [T]`）。
+    /// 是否是借用输出形态（`&'a str` / `&'a [u8]` / `&'a [T]` / `&'a mut [T]` /
+    /// `&'a [Inner]` / `&'a mut [Inner]`）。
+    ///
+    /// 含借用形态的类型在解码侧必须恰好声明 1 个 allocator 类型参数作为 arena，
+    /// 并生成 `A: 'l` 约束；`SliceUser`（用户类型元素借用切片）自 P3-5a 起纳入。
     pub(crate) fn is_borrowed_(&self) -> bool {
         matches!(
             self,
             WireShape::BorrowedStr
                 | WireShape::BorrowedBytes { .. }
                 | WireShape::BorrowedSliceLeaf { .. }
+                | WireShape::SliceUser { .. }
         )
     }
 }
@@ -1280,6 +1295,29 @@ fn path_type_args_(ty: &Type) -> Option<Vec<&Type>> {
     Some(out)
 }
 
+/// 取路径类型最后一段的类型实参，**忽略生命周期实参**。
+///
+/// 与 [`path_type_args_`] 的区别：允许 `Inner<'a, A>` 这类「生命周期参数 +
+/// allocator 参数」组合（P3-5a 的 `&'a [Inner<'a, A>]` 借用切片元素需要）。
+/// 遇到其它非类型实参（const 等）仍返回 `None`，保持「暂不支持带非类型泛型
+/// 实参的类型」的清晰报错。
+fn path_type_args_types_(ty: &Type) -> Option<Vec<&Type>> {
+    let Type::Path(path) = ty else { return None };
+    let segment = path.path.segments.last()?;
+    let PathArguments::AngleBracketed(args) = &segment.arguments else {
+        return Some(Vec::new());
+    };
+    let mut out = Vec::new();
+    for arg in &args.args {
+        match arg {
+            GenericArgument::Type(ty) => out.push(ty),
+            GenericArgument::Lifetime(_) => {}
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
 /// 判断类型是否为 `u8`。
 fn is_u8_(ty: &Type) -> bool {
     matches!(path_last_ident_(ty), Some(ident) if ident == "u8")
@@ -1316,6 +1354,23 @@ pub(crate) fn struct_has_borrowed_(struct_schema: &StructSchema) -> bool {
         .fields
         .iter()
         .any(|field| field.presence != Presence::Skipped && field.wire.is_borrowed_())
+}
+
+/// 借用切片类型 `&'l [T]` / `&'l mut [T]`（可带外层 `Option`）的声明生命周期
+/// 与元素类型：返回 `(lifetime, T)`；不是借用切片时返回 `None`。
+///
+/// 供 P3-5a 生成 `T: 'l` 约束（`Box::leak` 要求 `Box<[T], A>: 'l`，即
+/// `T: 'l` 且 `A: 'l`；后者由 [`TypeSchema::allocator_outlives_bounds_`] 提供）。
+pub(crate) fn borrowed_slice_ty_parts_(ty: &Type) -> Option<(&zyn::syn::Lifetime, &Type)> {
+    let ty = strip_option_ty_(ty);
+    let Type::Reference(reference) = ty else {
+        return None;
+    };
+    let lifetime = reference.lifetime.as_ref()?;
+    let Type::Slice(slice) = &*reference.elem else {
+        return None;
+    };
+    Some((lifetime, &slice.elem))
 }
 
 /// 把简单路径类型识别成 leaf kind。
@@ -1454,9 +1509,9 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
             }
             let wire = match element.wire {
                 WireShape::Leaf(kind) => WireShape::BorrowedSliceLeaf { kind, mutable },
-                // 用户类型元素切片：编码继续支持（P2 已支持）；解码属 P3-5，
-                // 由 `expand_decode_`/`expand_struct_decode_` 给出清晰错误。
-                WireShape::UserType => WireShape::SliceUser,
+                // 用户类型元素切片：编码与解码都支持（解码 P3-5a 起复用
+                // `Vec<Inner, A>` 子机 + `Box::leak`）。
+                WireShape::UserType => WireShape::SliceUser { mutable },
                 _ => {
                     return Err(Error::new_spanned(
                         ty,
@@ -1486,7 +1541,7 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
             "denco derive 不支持该类型；支持标量、String、Vec<leaf>、Vec<Option<leaf>>、Option<leaf> 与已派生用户类型",
         ));
     };
-    let args = path_type_args_(ty)
+    let args = path_type_args_types_(ty)
         .ok_or_else(|| Error::new_spanned(ty, "denco derive 暂不支持带非类型泛型实参的类型"))?;
     // Option<T>：外层 optional；allocator 信息从内层继承。
     if ident == "Option" {

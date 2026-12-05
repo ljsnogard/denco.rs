@@ -381,7 +381,7 @@ fn struct_vec_children_(fields: &[FieldSchema]) -> Vec<StructVecChild> {
             } => (UserSeqAccess::Container(container), elem_optional),
             WireShape::ArrayUser { .. }
             | WireShape::OwnedSliceUser { .. }
-            | WireShape::SliceUser => (UserSeqAccess::SliceLike, false),
+            | WireShape::SliceUser { .. } => (UserSeqAccess::SliceLike, false),
             _ => continue,
         };
         let ordinal = children.len();
@@ -1493,7 +1493,7 @@ fn build_encode_field_arm_(field: &FieldSchema, state_ident: Ident) -> TokenStre
         WireShape::VecUser { .. }
         | WireShape::ArrayUser { .. }
         | WireShape::OwnedSliceUser { .. }
-        | WireShape::SliceUser => {
+        | WireShape::SliceUser { .. } => {
             quote! {
                 #index => {
                     self.state_ = #state_ident::VecBegin(#index);
@@ -1773,7 +1773,7 @@ fn field_kind_tokens_(field: &FieldSchema) -> TokenStream2 {
         | WireShape::VecUser { .. }
         | WireShape::ArrayUser { .. }
         | WireShape::OwnedSliceUser { .. }
-        | WireShape::SliceUser
+        | WireShape::SliceUser { .. }
         | WireShape::MapLeaf { .. }
         | WireShape::MapUser { .. }
         | WireShape::NestedSeq { .. }
@@ -2021,7 +2021,7 @@ fn build_encode_field_end_arm_(field: &FieldSchema, state_ident: Ident) -> Optio
         field.wire,
         WireShape::VecLeaf { .. }
             | WireShape::BorrowedSliceLeaf { .. }
-            | WireShape::SliceUser
+            | WireShape::SliceUser { .. }
             | WireShape::VecUser { .. }
             | WireShape::ArrayLeaf { .. }
             | WireShape::ArrayUser { .. }
@@ -2338,7 +2338,7 @@ fn enum_children_(enum_schema: &EnumSchema) -> Result<Vec<EnumChild>> {
             | WireShape::BorrowedStr
             | WireShape::BorrowedSliceLeaf { .. }
             | WireShape::BorrowedBytes { .. }
-            | WireShape::SliceUser
+            | WireShape::SliceUser { .. }
             | WireShape::OwnedSlice { .. }
             | WireShape::OwnedSliceUser { .. }
             | WireShape::NestedSeq { .. }
@@ -2823,7 +2823,7 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                 }
                 WireShape::ArrayUser { .. }
                 | WireShape::OwnedSliceUser { .. }
-                | WireShape::SliceUser
+                | WireShape::SliceUser { .. }
                 | WireShape::NestedSeq { .. }
                 | WireShape::VecMap { .. }
                 | WireShape::MapNestedSeq { .. } => {
@@ -3036,7 +3036,7 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         | WireShape::ArrayUser { .. }
                         | WireShape::BorrowedSliceLeaf { .. }
                         | WireShape::BorrowedBytes { .. }
-                        | WireShape::SliceUser
+                        | WireShape::SliceUser { .. }
                         | WireShape::OwnedSlice { .. }
                         | WireShape::OwnedSliceUser { .. }
                         | WireShape::NestedSeq { .. }
@@ -3385,7 +3385,7 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         | WireShape::ArrayUser { .. }
                         | WireShape::BorrowedSliceLeaf { .. }
                         | WireShape::BorrowedBytes { .. }
-                        | WireShape::SliceUser
+                        | WireShape::SliceUser { .. }
                         | WireShape::OwnedSlice { .. }
                         | WireShape::OwnedSliceUser { .. }
                         | WireShape::NestedSeq { .. }

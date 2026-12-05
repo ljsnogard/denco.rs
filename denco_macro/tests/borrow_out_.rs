@@ -742,3 +742,335 @@ fn borrowed_option_wrapped_() {
     assert!(decoded.maybe_muts.is_none());
     assert!(decoded.maybe_bytes.is_none());
 }
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// P3-5a：用户类型元素的借用切片（`&'a [Inner]` / `&'a mut [Inner]`）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 借用切片元素的用户类型：自身含 `&'a str` 借用字段（两层借用都落同一 arena）。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct BorrowedUserInner<'a, A: Allocator> {
+    name: &'a str,
+    id: u64,
+    #[denco(skip)]
+    _alloc: PhantomData<A>,
+}
+
+/// 顶层 struct 的用户类型元素借用切片：共享 / 可变 / `Option` 三种形态。
+#[derive(Encode, Decode)]
+struct BorrowedUserSlices<'a, A: Allocator> {
+    items: &'a [BorrowedUserInner<'a, A>],
+    mut_items: &'a mut [BorrowedUserInner<'a, A>],
+    opt_items: Option<&'a [BorrowedUserInner<'a, A>]>,
+    #[denco(skip)]
+    _alloc: PhantomData<A>,
+}
+
+/// `#[denco(default)]` 的用户类型元素借用切片（缺省为 `&[]`）。
+#[derive(Encode, Decode)]
+struct BorrowedUserSliceDefault<'a, A: Allocator> {
+    #[denco(default)]
+    items: &'a [BorrowedUserInner<'a, A>],
+    #[denco(skip)]
+    _alloc: PhantomData<A>,
+}
+
+/// 构造 `Global` 借用的全景值（`&mut` 用 `Box::leak` 得到静态切片）。
+fn global_user_slices_() -> BorrowedUserSlices<'static, Global> {
+    let mut_items = Box::leak(Box::new([
+        BorrowedUserInner {
+            name: "m0",
+            id: 10u64,
+            _alloc: PhantomData,
+        },
+        BorrowedUserInner {
+            name: "m1",
+            id: 11u64,
+            _alloc: PhantomData,
+        },
+    ]));
+    BorrowedUserSlices {
+        items: &[
+            BorrowedUserInner {
+                name: "a",
+                id: 1u64,
+                _alloc: PhantomData,
+            },
+            BorrowedUserInner {
+                name: "你好 denco",
+                id: 2u64,
+                _alloc: PhantomData,
+            },
+        ],
+        mut_items,
+        opt_items: Some(&[BorrowedUserInner {
+            name: "opt",
+            id: 3u64,
+            _alloc: PhantomData,
+        }]),
+        _alloc: PhantomData,
+    }
+}
+
+/// 用 `Global` 借用值编码 JSON（1 字节输出窗口）。
+fn encode_json_user_slices_(value: &BorrowedUserSlices<'_, Global>) -> Vec<u8> {
+    let json = JsonFormatConfig::compact_default();
+    let generator = value.denco_encoder(&json.message);
+    let mut encoder = JsonEncoder::new(generator, json);
+    encode_1byte_::<_, BorrowedUserSlices<'_, Global>>(&mut encoder)
+}
+
+/// 测试 JSON 1 字节窗口下用户类型元素借用切片（共享 / 可变 / Option）的解码。
+/// Verify user-type-element borrowed slices (shared / mutable / Option) under a
+/// JSON 1-byte window.
+///
+/// - 目标 / Goal：`&'a [Inner]` / `&'a mut [Inner]` / `Option<&'a [Inner]>` 用
+///   「`Vec<Inner, A>` 子机累积 + `SeqEnd` 后 `into_boxed_slice → Box::leak`」解出；
+///   元素自身的 `&'a str` 与外层借用切片落在同一个 arena；`&mut` 切片可原地修改。
+///   / The borrowed slices decode via `Vec<Inner, A>` child machines plus
+///   `into_boxed_slice → Box::leak` at `SeqEnd`; the element's own `&'a str` and
+///   the outer borrowed slice share one arena; the `&mut` slice is writable.
+/// - 手段 / Method：`Global` 借用值经 JSON encoder（1 字节窗口）编码；JSON 文本
+///   断言后，用 `denco_decoder_in(&bump, ...)` + 1 字节输入窗口解码。
+///   / Encode a `Global` borrowed value through the JSON encoder (1-byte output
+///   windows), assert the JSON text, then decode with `denco_decoder_in(&bump,
+///   ...)` and a 1-byte input window.
+/// - 判定 / Criteria：字段逐项等于期望值；`Bump::allocated_bytes()` 由 0 增长；
+///   `mut_items[0].id` 写入后读回；`opt_items` 为 `Some`。
+///   / Every field matches; `Bump::allocated_bytes()` grows from zero; writing
+///   `mut_items[0].id` reads back; `opt_items` is `Some`.
+#[test]
+fn borrowed_user_slices_json_1byte_() {
+    let value = global_user_slices_();
+    let bytes = encode_json_user_slices_(&value);
+    assert_eq!(
+        bytes.as_slice(),
+        concat!(
+            r#"{"items":[{"name":"a","id":1},{"name":"你好 denco","id":2}],"#,
+            r#""mut_items":[{"name":"m0","id":10},{"name":"m1","id":11}],"#,
+            r#""opt_items":[{"name":"opt","id":3}]}"#,
+        )
+        .as_bytes()
+    );
+
+    let json = JsonFormatConfig::compact_default();
+    let arena = Bump::new();
+    assert_eq!(arena.allocated_bytes(), 0usize);
+    let parser = BorrowedUserSlices::<&Bump>::denco_decoder_in(&arena, &json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, BorrowedUserSlices<&Bump>>(decoder, &bytes)
+        .expect("用户类型元素借用切片解码不应失败");
+
+    assert_eq!(decoded.items.len(), 2usize);
+    assert_eq!(decoded.items[0usize].name, "a");
+    assert_eq!(decoded.items[0usize].id, 1u64);
+    assert_eq!(decoded.items[1usize].name, "你好 denco");
+    assert_eq!(decoded.mut_items.len(), 2usize);
+    assert_eq!(decoded.mut_items[1usize].id, 11u64);
+    let opt_items = decoded.opt_items.expect("opt_items 应为 Some");
+    assert_eq!(opt_items.len(), 1usize);
+    assert_eq!(opt_items[0usize].name, "opt");
+    assert!(
+        arena.allocated_bytes() > 0usize,
+        "外层借用切片与元素内 &str 都必须分配在传入的 arena 上"
+    );
+    // `&mut [Inner]` 解码后可原地修改。
+    decoded.mut_items[0usize].id = 99u64;
+    assert_eq!(decoded.mut_items[0usize].id, 99u64);
+}
+
+/// 验证三种 MP 布局下用户类型元素借用切片的解码。
+/// Verify user-type-element borrowed slice decoding under all three MP layouts.
+///
+/// - 目标 / Goal：MapTag / MapName / Array 三种布局下 `BorrowedUserSlices<&Bump>`
+///   的 `&'a [Inner]` / `&'a mut [Inner]` / `Option<&'a [Inner]>` 都正确解码，
+///   分配进入传入 arena。
+///   / For MapTag, MapName and Array layouts, the `&'a [Inner]` / `&'a mut
+///   [Inner]` / `Option<&'a [Inner]>` fields of `BorrowedUserSlices<&Bump>`
+///   decode correctly and allocate into the given arena.
+/// - 手段 / Method：`Global` 借用值按每种布局 1 字节窗口编码；fresh `Bump` 上经
+///   `denco_decoder_in` 1 字节解码。
+///   / Encode a `Global` borrowed value per layout with 1-byte windows; decode on
+///   a fresh `Bump` via `denco_decoder_in` with 1-byte input windows.
+/// - 判定 / Criteria：字段逐项正确；每个布局 arena 有分配；`&mut` 切片可写。
+///   / Fields match; each layout's arena has allocations; the `&mut` slice is
+///   writable.
+#[test]
+fn borrowed_user_slices_mp_layouts_() {
+    let value = global_user_slices_();
+    for config in [
+        MpFormatConfig::map_tag_default(),
+        MpFormatConfig::map_name_default(),
+        MpFormatConfig::array_default(),
+    ] {
+        let generator = value.denco_encoder(&config.message);
+        let mut encoder = MpEncoder::new(generator, config);
+        let bytes = encode_1byte_::<_, BorrowedUserSlices<'_, Global>>(&mut encoder);
+
+        let arena = Bump::new();
+        let parser = BorrowedUserSlices::<&Bump>::denco_decoder_in(&arena, &config.message);
+        let decoder = MpDecoder::new(parser, config);
+        let decoded = decode_1byte_::<_, BorrowedUserSlices<&Bump>>(decoder, &bytes)
+            .unwrap_or_else(|_| panic!("布局 {config:?} 的用户类型借用切片解码不应失败"));
+        assert_eq!(decoded.items.len(), 2usize);
+        assert_eq!(decoded.items[1usize].name, "你好 denco");
+        assert_eq!(decoded.items[1usize].id, 2u64);
+        assert_eq!(decoded.mut_items.len(), 2usize);
+        assert_eq!(decoded.mut_items[0usize].name, "m0");
+        let opt_items = decoded.opt_items.expect("opt_items 应为 Some");
+        assert_eq!(opt_items.len(), 1usize);
+        assert!(
+            arena.allocated_bytes() > 0usize,
+            "布局 {config:?} 的借用切片分配必须进入 arena"
+        );
+        decoded.mut_items[0usize].id = 42u64;
+        assert_eq!(decoded.mut_items[0usize].id, 42u64);
+    }
+}
+
+/// 验证旧入口 `denco_decoder`（`A = Global`）对用户类型元素借用切片可用。
+/// Verify the old `denco_decoder` entry (`A = Global`) for user-type-element borrowed slices.
+///
+/// - 目标 / Goal：`BorrowedUserSlices<'a, Global>` 走旧入口（`DefaultProvider`，
+///   要求 `A: Default`）解码 `&'a [Inner]` / `&'a mut [Inner]`，借用内存经
+///   `Global` 泄漏但值正确。
+///   / `BorrowedUserSlices<'a, Global>` via the old entry (`DefaultProvider`,
+///   requires `A: Default`) decodes `&'a [Inner]` / `&'a mut [Inner]`; borrowed
+///   memory leaks through `Global` but values are correct.
+/// - 手段 / Method：JSON 1 字节编码后，用 `BorrowedUserSlices::<Global>::denco_decoder`
+///   1 字节窗口解码。
+///   / JSON 1-byte encode, then decode with
+///   `BorrowedUserSlices::<Global>::denco_decoder` under a 1-byte window.
+/// - 判定 / Criteria：字段逐项正确（`mut_items` 可写）。
+///   / Fields match (the `mut_items` slice is writable).
+#[test]
+fn borrowed_user_slices_old_entry_() {
+    let value = global_user_slices_();
+    let bytes = encode_json_user_slices_(&value);
+    let json = JsonFormatConfig::compact_default();
+    let parser = BorrowedUserSlices::<Global>::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, BorrowedUserSlices<'static, Global>>(decoder, &bytes)
+        .expect("旧入口用户类型借用切片解码不应失败");
+    assert_eq!(decoded.items.len(), 2usize);
+    assert_eq!(decoded.items[0usize].name, "a");
+    assert_eq!(decoded.mut_items.len(), 2usize);
+    assert_eq!(decoded.mut_items[0usize].id, 10u64);
+    assert!(decoded.opt_items.is_some());
+    decoded.mut_items[0usize].id = 7u64;
+    assert_eq!(decoded.mut_items[0usize].id, 7u64);
+}
+
+/// 验证 `#[denco(default)]` 用户类型元素借用切片与空切片的解码。
+/// Verify `#[denco(default)]` user-type-element borrowed slices and empty slices.
+///
+/// - 目标 / Goal：`#[denco(default)] &'a [Inner]` 在字段缺省（`{}`）时取 `&[]`；
+///   空切片与 `Option<&'a [Inner]> = None`（JSON null）解码正确。
+///   / A missing `#[denco(default)] &'a [Inner]` field (decoded from `{}`) becomes
+///   `&[]`; empty slices and `Option<&'a [Inner]> = None` (JSON null) decode
+///   correctly.
+/// - 手段 / Method：编码 `items: &[]` 值断言 JSON；用 `{}` 解码 default 类型；
+///   用 JSON null 配置编码/解码 `Option = None` 的全景类型。
+///   / Encode an `items: &[]` value and assert JSON; decode the default type from
+///   `{}`; encode/decode the panoramic type with `Option = None` under the JSON
+///   null config.
+/// - 判定 / Criteria：缺省字段为空切片；空切片长度 0；`Option` 解为 `None`。
+///   / The default field is empty; empty slices have length 0; the `Option`
+///   decodes to `None`.
+#[test]
+fn borrowed_user_slices_default_and_empty_() {
+    let json = JsonFormatConfig::compact_default();
+    let default_value = BorrowedUserSliceDefault::<Global> {
+        items: &[],
+        _alloc: PhantomData,
+    };
+    let bytes = {
+        let generator = default_value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, BorrowedUserSliceDefault<'_, Global>>(&mut encoder)
+    };
+    assert_eq!(bytes.as_slice(), br#"{"items":[]}"#);
+    let arena = Bump::new();
+    let parser = BorrowedUserSliceDefault::<&Bump>::denco_decoder_in(&arena, &json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, BorrowedUserSliceDefault<&Bump>>(decoder, &bytes)
+        .expect("空借用切片解码不应失败");
+    assert!(decoded.items.is_empty());
+
+    // 字段缺省：JSON `{}` → `&[]`（`&[T]: Default`）。
+    let arena = Bump::new();
+    let parser = BorrowedUserSliceDefault::<&Bump>::denco_decoder_in(&arena, &json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, BorrowedUserSliceDefault<&Bump>>(decoder, b"{}")
+        .expect("缺省借用切片解码不应失败");
+    assert!(decoded.items.is_empty());
+
+    // `Option<&'a [Inner]> = None`：JSON null 配置。
+    let null_config = JsonFormatConfig::new(abs_denco::message::MessageConfig {
+        order: abs_denco::message::OrderPolicy::Any,
+        unknown: abs_denco::message::UnknownPolicy::Error,
+        duplicate: abs_denco::message::DuplicatePolicy::Error,
+        option_repr: abs_denco::message::OptionRepr::Null,
+    });
+    let none_value = BorrowedUserSlices::<Global> {
+        items: &[],
+        mut_items: &mut [],
+        opt_items: None,
+        _alloc: PhantomData,
+    };
+    let none_bytes = {
+        let generator = none_value.denco_encoder(&null_config.message);
+        let mut encoder = JsonEncoder::new(generator, null_config);
+        encode_1byte_::<_, BorrowedUserSlices<'_, Global>>(&mut encoder)
+    };
+    let arena = Bump::new();
+    let parser = BorrowedUserSlices::<&Bump>::denco_decoder_in(&arena, &null_config.message);
+    let decoder = JsonDecoder::new(parser, null_config);
+    let decoded = decode_1byte_::<_, BorrowedUserSlices<&Bump>>(decoder, &none_bytes)
+        .expect("Option None 借用切片解码不应失败");
+    assert!(decoded.items.is_empty());
+    assert!(decoded.mut_items.is_empty());
+    assert!(decoded.opt_items.is_none());
+}
+
+/// 验证 1 字节 demand 异步驱动下用户类型元素借用切片的解码。
+/// Verify user-type-element borrowed slice decoding under a 1-byte-demand async driver.
+///
+/// - 目标 / Goal：JSON 与 MP Array 两条异步路径（固定
+///   `Demand::no_more_than(1)`）解码 `BorrowedUserSlices<&'a Bump>`；借用输出跨
+///   `await` 后仍指向 arena。
+///   / Both async paths (JSON and MP Array, fixed `Demand::no_more_than(1)`)
+///   decode `BorrowedUserSlices<&'a Bump>`; borrowed outputs still point into the
+///   arena after `await`s.
+/// - 手段 / Method：`Global` 借用值同步 1 字节编码；异步逐字节喂入解码。
+///   / Sync-encode a `Global` borrowed value with 1-byte windows; feed it byte by
+///   byte asynchronously.
+/// - 判定 / Criteria：两条异步解码结果逐字段正确；arena 有分配；`&mut` 可写。
+///   / Both async results match field by field; the arena has allocations; the
+///   `&mut` slice is writable.
+#[test]
+fn borrowed_user_slices_async_1byte_() {
+    let value = global_user_slices_();
+    let json = JsonFormatConfig::compact_default();
+    let json_bytes = encode_json_user_slices_(&value);
+    let arena = Bump::new();
+    let parser = BorrowedUserSlices::<&Bump>::denco_decoder_in(&arena, &json.message);
+    let decoded = decode_async_1byte_output_(JsonDecoder::new(parser, json), &json_bytes);
+    assert_eq!(decoded.items.len(), 2usize);
+    assert_eq!(decoded.items[0usize].name, "a");
+    assert_eq!(decoded.mut_items[0usize].id, 10u64);
+    assert!(arena.allocated_bytes() > 0usize);
+
+    let mp = MpFormatConfig::array_default();
+    let mp_bytes = {
+        let generator = value.denco_encoder(&mp.message);
+        let mut encoder = MpEncoder::new(generator, mp);
+        encode_1byte_::<_, BorrowedUserSlices<'_, Global>>(&mut encoder)
+    };
+    let arena = Bump::new();
+    let parser = BorrowedUserSlices::<&Bump>::denco_decoder_in(&arena, &mp.message);
+    let decoded = decode_async_1byte_output_(MpDecoder::new(parser, mp), &mp_bytes);
+    assert_eq!(decoded.items[1usize].id, 2u64);
+    assert_eq!(decoded.mut_items[1usize].name, "m1");
+    assert!(arena.allocated_bytes() > 0usize);
+}

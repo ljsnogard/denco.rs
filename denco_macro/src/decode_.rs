@@ -80,13 +80,17 @@ fn build_decode_entry_tokens_(
     schema: &TypeSchema,
     decoder_ident: &Ident,
     all_child_ctor_args: &[TokenStream2],
+    extra_bounds: &[TokenStream2],
 ) -> DecodeEntryTokens {
     let provider_allocators: Vec<&Ident> = schema.allocator_params_();
     let provider_generic_idents: Vec<Ident> = schema.decode_provider_args_();
     let provider_param_idents: Vec<Ident> = (0usize..provider_allocators.len())
         .map(schema_::provider_param_ident_)
         .collect();
-    let outlives_bounds = schema.allocator_outlives_bounds_();
+    // 保守的 allocator 生命周期约束 + 调用方追加的额外约束（如 P3-5a 借用切片
+    // 元素的 `T: 'l`）。二者都进入 trait impl 与三个入口的 where 子句。
+    let mut outlives_bounds = schema.allocator_outlives_bounds_();
+    outlives_bounds.extend(extra_bounds.iter().cloned());
     let trait_impl_where = if outlives_bounds.is_empty() {
         quote! {}
     } else {
@@ -583,6 +587,60 @@ fn struct_borrowed_slices_decode_(fields: &[FieldSchema]) -> Vec<BorrowedSliceDe
     out
 }
 
+/// struct 的借用切片字段（`&'a [Inner]` / `&'a mut [Inner]`，元素为已派生
+/// 用户类型）解码信息。
+///
+/// 复用 `Vec<Inner, A>` 子机：累积到 `Vec<Inner, A>`，`SeqEnd` 后
+/// `into_boxed_slice() → Box::leak` 得到 `&'a [Inner]` / `&'a mut [Inner]`
+/// （arena 语义，全部安全代码）。状态机复用 `SeqUser` / `SeqUserAwaitNext`
+/// （与 `Vec<Inner>` 字段共用状态变体，push 目标与 SeqEnd 收尾不同）。
+struct BorrowedUserSliceDec {
+    /// 字段下标。
+    field_index: usize,
+    /// 累积缓冲槽（`Vec<Inner, A>`）。
+    accum: Ident,
+    /// 元素用户类型 `Inner`（来自 `&'a [Inner]` 的切片元素；已剥外层 Option）。
+    elem_ty: Type,
+    /// 子机槽。
+    child_slot: Ident,
+    /// 子机泛型参数（`__BU{ordinal}`）。
+    child_generic: Ident,
+    /// 子机工厂槽。
+    factory_slot: Ident,
+    /// 子机工厂泛型参数（`__BUF{ordinal}`）。
+    factory_generic: Ident,
+    /// 字段是否为 `&'a mut [Inner]`。
+    mutable: bool,
+    /// 字段是否为 `Option<&'a [Inner]>`。
+    optional: bool,
+}
+
+/// 收集 struct 的借用切片字段（元素为用户类型）。
+fn struct_borrowed_user_slices_decode_(fields: &[FieldSchema]) -> Vec<BorrowedUserSliceDec> {
+    let mut out = Vec::new();
+    for field in fields {
+        let WireShape::SliceUser { mutable } = field.wire else {
+            continue;
+        };
+        if field.presence == Presence::Skipped {
+            continue;
+        }
+        let ordinal = out.len();
+        out.push(BorrowedUserSliceDec {
+            field_index: field.index,
+            accum: format_ident!("__borrowed_user_{}_", field.index),
+            elem_ty: crate::schema_::borrowed_slice_elem_ty_(&field.ty),
+            child_slot: format_ident!("__child_bu_{}_", ordinal),
+            child_generic: format_ident!("__BU{}", ordinal),
+            factory_slot: format_ident!("__child_bu_factory_{}_", ordinal),
+            factory_generic: format_ident!("__BUF{}", ordinal),
+            mutable,
+            optional: field.presence == Presence::Optional,
+        });
+    }
+    out
+}
+
 /// struct 的嵌套内联序列字段（`Vec<Vec<T>>` / `Vec<Option<Vec<T>>>` 等，内层
 /// 容器与内层元素 `Option` 均已参数化）解码信息。
 struct StructNestedChildDec {
@@ -752,17 +810,14 @@ fn expand_struct_decode_(
     let map_nested_children = struct_map_nested_children_decode_(fields);
     let vec_map_children = struct_vec_map_children_decode_(fields);
     let borrowed_slices = struct_borrowed_slices_decode_(fields);
+    let borrowed_user_slices = struct_borrowed_user_slices_decode_(fields);
     for field in fields {
-        if matches!(field.wire, WireShape::SliceUser) {
-            return Err(Error::new_spanned(
-                &field.ty,
-                "denco derive 暂不支持用户类型元素的借用切片解码（`&[Inner]` / `&mut [Inner]` 属 P3-5；P3 支持叶子元素）",
-            ));
-        }
         // `&mut [T]` 没有 `Default` 值（`&[T]` / `&str` 有），因此
         // `#[denco(default)]` 对可变借用切片无法生成缺省值。
-        if matches!(field.wire, WireShape::BorrowedSliceLeaf { .. })
-            && field.presence == Presence::Default
+        if matches!(
+            field.wire,
+            WireShape::BorrowedSliceLeaf { .. } | WireShape::SliceUser { .. }
+        ) && field.presence == Presence::Default
             && crate::schema_::borrowed_mutable_(&field.ty)
         {
             return Err(Error::new_spanned(
@@ -963,6 +1018,8 @@ fn expand_struct_decode_(
         .iter()
         .map(|child| build_vec_elem_helper_(child, &state_ident))
         .collect();
+    let borrowed_user_slice_helpers: Vec<TokenStream2> =
+        build_borrowed_user_slice_elem_helpers_(&borrowed_user_slices);
     // `[Inner; N]` 的固定 arity 子机：每个位置惰性创建一个子机。
     let array_user_generic_params: Vec<TokenStream2> = array_user_children
         .iter()
@@ -1566,6 +1623,102 @@ fn expand_struct_decode_(
             }
         })
         .collect();
+    let borrowed_user_slice_generic_params: Vec<TokenStream2> = borrowed_user_slices
+        .iter()
+        .map(|child| {
+            let generic = &child.child_generic;
+            let elem_ty = &child.elem_ty;
+            quote! {
+                #generic: ::abs_denco::message::TrMessageDecoder<Output = #elem_ty>
+            }
+        })
+        .collect();
+    let borrowed_user_slice_factory_generic_params: Vec<TokenStream2> = borrowed_user_slices
+        .iter()
+        .map(|child| {
+            let factory_generic = &child.factory_generic;
+            let generic = &child.child_generic;
+            quote! {
+                #factory_generic: ::core::ops::Fn(
+                    &::abs_denco::message::MessageConfig,
+                ) -> #generic
+            }
+        })
+        .collect();
+    let borrowed_user_slice_generic_idents: Vec<&Ident> = borrowed_user_slices
+        .iter()
+        .map(|child| &child.child_generic)
+        .collect();
+    let borrowed_user_slice_factory_generic_idents: Vec<&Ident> = borrowed_user_slices
+        .iter()
+        .map(|child| &child.factory_generic)
+        .collect();
+    let borrowed_user_slice_child_decls: Vec<TokenStream2> = borrowed_user_slices
+        .iter()
+        .map(|child| {
+            let slot = &child.child_slot;
+            let generic = &child.child_generic;
+            let factory_slot = &child.factory_slot;
+            let factory_generic = &child.factory_generic;
+            quote! {
+                #slot: ::core::option::Option<#generic>,
+                #factory_slot: #factory_generic,
+            }
+        })
+        .collect();
+    let borrowed_user_slice_child_params: Vec<TokenStream2> = borrowed_user_slices
+        .iter()
+        .map(|child| {
+            let factory_slot = &child.factory_slot;
+            let factory_generic = &child.factory_generic;
+            quote! { #factory_slot: #factory_generic }
+        })
+        .collect();
+    let borrowed_user_slice_child_inits: Vec<TokenStream2> = borrowed_user_slices
+        .iter()
+        .map(|child| {
+            let slot = &child.child_slot;
+            let factory_slot = &child.factory_slot;
+            quote! {
+                #slot: ::core::option::Option::None,
+                #factory_slot,
+            }
+        })
+        .collect();
+    let borrowed_user_slice_ctor_args: Vec<TokenStream2> = borrowed_user_slices
+        .iter()
+        .map(|child| {
+            let elem_ty = &child.elem_ty;
+            child_factory_expr_(elem_ty, &alloc_ctx)
+        })
+        .collect();
+    let borrowed_user_slice_accum_decls: Vec<TokenStream2> = borrowed_user_slices
+        .iter()
+        .map(|child| {
+            let alloc_kind = alloc_ctx
+                .borrowed_allocator_kind_()
+                .expect("含借用字段的类型必须恰好 1 个 allocator 参数");
+            let alloc_ty = alloc_kind.type_tokens_();
+            let accum = &child.accum;
+            let elem_ty = &child.elem_ty;
+            quote! {
+                #accum: ::abs_denco::allocator::Vec<#elem_ty, #alloc_ty>,
+            }
+        })
+        .collect();
+    let borrowed_user_slice_accum_inits: Vec<TokenStream2> = borrowed_user_slices
+        .iter()
+        .map(|child| {
+            let alloc_kind = alloc_ctx
+                .borrowed_allocator_kind_()
+                .expect("含借用字段的类型必须恰好 1 个 allocator 参数");
+            let alloc_expr = alloc_kind.alloc_value_new_();
+            let accum = &child.accum;
+            quote! {
+                #accum: ::abs_denco::allocator::Vec::new_in(#alloc_expr),
+            }
+        })
+        .collect();
     let all_generic_params: Vec<TokenStream2> = generic_params
         .iter()
         .chain(vec_generic_params.iter())
@@ -1582,6 +1735,8 @@ fn expand_struct_decode_(
         .chain(map_nested_user_factory_generic_params.iter())
         .chain(vec_map_generic_params.iter())
         .chain(vec_map_factory_generic_params.iter())
+        .chain(borrowed_user_slice_generic_params.iter())
+        .chain(borrowed_user_slice_factory_generic_params.iter())
         .cloned()
         .collect();
     let all_generic_idents: Vec<&Ident> = generic_idents
@@ -1601,6 +1756,8 @@ fn expand_struct_decode_(
         .chain(map_nested_user_factory_generic_idents.iter().copied())
         .chain(vec_map_generic_idents.iter().copied())
         .chain(vec_map_factory_generic_idents.iter().copied())
+        .chain(borrowed_user_slice_generic_idents.iter().copied())
+        .chain(borrowed_user_slice_factory_generic_idents.iter().copied())
         .collect();
     let all_child_decls: Vec<TokenStream2> = child_decls
         .iter()
@@ -1611,6 +1768,7 @@ fn expand_struct_decode_(
         .chain(nested_user_child_decls.iter())
         .chain(map_nested_user_child_decls.iter())
         .chain(vec_map_child_decls.iter())
+        .chain(borrowed_user_slice_child_decls.iter())
         .cloned()
         .collect();
     let all_child_params: Vec<TokenStream2> = child_params
@@ -1622,6 +1780,7 @@ fn expand_struct_decode_(
         .chain(nested_user_child_params.iter())
         .chain(map_nested_user_child_params.iter())
         .chain(vec_map_child_params.iter())
+        .chain(borrowed_user_slice_child_params.iter())
         .cloned()
         .collect();
     let all_child_inits: Vec<TokenStream2> = child_inits
@@ -1633,6 +1792,7 @@ fn expand_struct_decode_(
         .chain(nested_user_child_inits.iter())
         .chain(map_nested_user_child_inits.iter())
         .chain(vec_map_child_inits.iter())
+        .chain(borrowed_user_slice_child_inits.iter())
         .cloned()
         .collect();
     let owned_slot_decls: Vec<TokenStream2> = owned_children
@@ -1705,6 +1865,7 @@ fn expand_struct_decode_(
         .chain(nested_user_child_ctor_args.iter())
         .chain(map_nested_user_child_ctor_args.iter())
         .chain(vec_map_child_ctor_args.iter())
+        .chain(borrowed_user_slice_ctor_args.iter())
         .cloned()
         .collect();
     let child_field_slots: Vec<(usize, Ident, bool)> = children
@@ -1732,7 +1893,25 @@ fn expand_struct_decode_(
         .collect();
     let entry_impl_params = schema.decode_entry_impl_params_();
     let old_entry_doc = old_entry_doc_tokens_(schema);
-    let entry_tokens = build_decode_entry_tokens_(schema, &decoder_ident, &all_child_ctor_args);
+    // P3-5a：借用切片的元素类型必须比字段声明生命周期活得久。`Box::leak` 要求
+    // `Box<[T], A>: 'l`，即 `T: 'l` 且 `A: 'l`；后者由
+    // `allocator_outlives_bounds_` 提供，前者按元素声明类型显式生成（仅
+    // 用户类型元素 `SliceUser`；leaf 元素的 `T: 'l` 平凡，无需生成）。
+    let borrowed_elem_bounds: Vec<TokenStream2> = borrowed_user_slices
+        .iter()
+        .filter_map(|child| {
+            let ty = &fields.get(child.field_index)?.ty;
+            let (lifetime, _) = crate::schema_::borrowed_slice_ty_parts_(ty)?;
+            let elem_ty = &child.elem_ty;
+            Some(quote! { #elem_ty: #lifetime })
+        })
+        .collect();
+    let entry_tokens = build_decode_entry_tokens_(
+        schema,
+        &decoder_ident,
+        &all_child_ctor_args,
+        &borrowed_elem_bounds,
+    );
     let old_entry_where = &entry_tokens.old_where;
     let old_entry_body = &entry_tokens.old_body;
     let public_in_entry = &entry_tokens.public_in_entry;
@@ -1822,12 +2001,21 @@ fn expand_struct_decode_(
         &owned_user_factory_slots,
         &state_ident,
     ));
+    seq_user_arms.extend(build_borrowed_user_slice_user_arms_(
+        &borrowed_user_slices,
+        &state_ident,
+    ));
     let mut seq_user_next_arms = build_vec_seq_user_next_arms_(&vec_children, &state_ident);
     seq_user_next_arms.extend(build_owned_user_next_arms_(
         &owned_user_children,
         &owned_user_child_slots,
         fields,
         &state_ident,
+    ));
+    seq_user_next_arms.extend(build_borrowed_user_slice_next_arms_(
+        &borrowed_user_slices,
+        &state_ident,
+        &alloc_ctx,
     ));
     let mut array_begin_arms = build_array_begin_arms_(&array_field_slots, &state_ident);
     array_begin_arms.extend(build_array_user_begin_arms_(
@@ -1873,6 +2061,15 @@ fn expand_struct_decode_(
     ));
     seq_null_arms.extend(build_borrowed_slice_null_arms_(
         &borrowed_slices,
+        &state_ident,
+    ));
+    seq_begin_arms.extend(build_borrowed_user_slice_begin_arms_(
+        &borrowed_user_slices,
+        &state_ident,
+        &alloc_ctx,
+    ));
+    seq_null_arms.extend(build_borrowed_user_slice_null_arms_(
+        &borrowed_user_slices,
         &state_ident,
     ));
     owned_seq_value_arms.extend(build_borrowed_slice_value_arms_(
@@ -2100,6 +2297,7 @@ fn expand_struct_decode_(
             #(#array_user_slot_decls)*
             #(#owned_slot_decls)*
             #(#borrowed_slice_slot_decls)*
+            #(#borrowed_user_slice_accum_decls)*
             #(#owned_user_accum_decls)*
             #(#map_key_decls)*
             #(#vec_map_slot_decls)*
@@ -2125,6 +2323,7 @@ fn expand_struct_decode_(
                     #(#array_user_slot_inits)*
                     #(#owned_slot_inits)*
                     #(#borrowed_slice_slot_inits)*
+                    #(#borrowed_user_slice_accum_inits)*
                     #(#owned_user_accum_inits)*
                     #(#map_key_inits)*
                     #(#vec_map_slot_inits)*
@@ -2135,6 +2334,7 @@ fn expand_struct_decode_(
             }
 
             #(#vec_elem_helpers)*
+            #(#borrowed_user_slice_helpers)*
             #(#nested_user_helpers)*
             #(#map_nested_user_helpers)*
         }
@@ -2615,11 +2815,25 @@ fn build_field_dispatch_arms_(
                     }
                 }
             }
-            WireShape::SliceUser => quote! {
-                #field_index => {
-                    ::core::result::Result::Err(TrMessageError::UnexpectedToken)
+            WireShape::SliceUser { .. } => {
+                // P3-5a：用户类型元素借用切片解码（复用 `SeqUser` 状态与
+                // `Vec<Inner, A>` 子机），字段位置与 leaf 借用切片同形。
+                if field.presence == Presence::Optional {
+                    quote! {
+                        #field_index => {
+                            self.state_ = #state_ident::SeqBeginOrNull(#field_index);
+                            ::core::result::Result::Ok(DecodeAction::NeedSeqBeginOrNull)
+                        }
+                    }
+                } else {
+                    quote! {
+                        #field_index => {
+                            self.state_ = #state_ident::SeqBegin(#field_index);
+                            ::core::result::Result::Ok(DecodeAction::NeedSeqBegin)
+                        }
+                    }
                 }
-            },
+            }
             WireShape::VecUser { .. } => {
                 if field.presence == Presence::Optional {
                     quote! {
@@ -3553,7 +3767,7 @@ fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> 
             | WireShape::BorrowedStr
             | WireShape::BorrowedSliceLeaf { .. }
             | WireShape::BorrowedBytes { .. }
-            | WireShape::SliceUser
+            | WireShape::SliceUser { .. }
             | WireShape::OwnedSlice { .. }
             | WireShape::OwnedSliceUser { .. }
             | WireShape::NestedSeq { .. }
@@ -4164,7 +4378,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     | WireShape::ArrayUser { .. }
                     | WireShape::BorrowedSliceLeaf { .. }
                     | WireShape::BorrowedBytes { .. }
-                    | WireShape::SliceUser
+                    | WireShape::SliceUser { .. }
                     | WireShape::OwnedSlice { .. }
                     | WireShape::OwnedSliceUser { .. }
                     | WireShape::NestedSeq { .. }
@@ -4305,7 +4519,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         | WireShape::ArrayUser { .. }
                         | WireShape::BorrowedSliceLeaf { .. }
                         | WireShape::BorrowedBytes { .. }
-                        | WireShape::SliceUser
+                        | WireShape::SliceUser { .. }
                         | WireShape::OwnedSlice { .. }
                         | WireShape::OwnedSliceUser { .. }
                         | WireShape::NestedSeq { .. }
@@ -4488,7 +4702,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         | WireShape::ArrayUser { .. }
                         | WireShape::BorrowedSliceLeaf { .. }
                         | WireShape::BorrowedBytes { .. }
-                        | WireShape::SliceUser
+                        | WireShape::SliceUser { .. }
                         | WireShape::OwnedSlice { .. }
                         | WireShape::OwnedSliceUser { .. }
                         | WireShape::NestedSeq { .. }
@@ -4809,7 +5023,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         | WireShape::ArrayUser { .. }
                         | WireShape::BorrowedSliceLeaf { .. }
                         | WireShape::BorrowedBytes { .. }
-                        | WireShape::SliceUser
+                        | WireShape::SliceUser { .. }
                         | WireShape::OwnedSlice { .. }
                         | WireShape::OwnedSliceUser { .. }
                         | WireShape::NestedSeq { .. }
@@ -5112,7 +5326,8 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         .collect();
     let entry_impl_params = schema.decode_entry_impl_params_();
     let old_entry_doc = old_entry_doc_tokens_(schema);
-    let entry_tokens = build_decode_entry_tokens_(schema, &decoder_ident, &all_child_ctor_args);
+    let entry_tokens =
+        build_decode_entry_tokens_(schema, &decoder_ident, &all_child_ctor_args, &[]);
     let old_entry_where = &entry_tokens.old_where;
     let old_entry_body = &entry_tokens.old_body;
     let public_in_entry = &entry_tokens.public_in_entry;
@@ -6909,6 +7124,209 @@ fn build_borrowed_slice_end_arms_(
                     self.#slot = ::core::option::Option::Some(#wrapped);
                     self.state_ = #state_ident::Fields;
                     ::core::result::Result::Ok(DecodeAction::NeedFieldOrEnd)
+                }
+            }
+        })
+        .collect()
+}
+
+/// 生成借用切片（`&'a [Inner]` / `&'a mut [Inner]`）的「请求下一个元素」helper
+/// 方法：创建子机并返回元素形态动作。
+///
+/// 与 `build_vec_elem_helper_` 同形；元素是用户类型（非 Option），元素位置
+/// 不接受显式 null，因此 `allow_null` 恒为 `false`。
+fn build_borrowed_user_slice_elem_helpers_(children: &[BorrowedUserSliceDec]) -> Vec<TokenStream2> {
+    children
+        .iter()
+        .map(|child| {
+            let helper_ident = format_ident!("__denco_bu_elem_field_{}", child.field_index);
+            let child_slot = &child.child_slot;
+            let factory_slot = &child.factory_slot;
+            quote! {
+                fn #helper_ident(
+                    &mut self,
+                ) -> ::core::result::Result<
+                    ::abs_denco::message::DecodeAction,
+                    ::abs_denco::message::TrMessageError,
+                > {
+                    self.#child_slot =
+                        ::core::option::Option::Some((self.#factory_slot)(&self.config_));
+                    let Some(__child) = self.#child_slot.as_ref() else {
+                        return ::core::result::Result::Err(
+                            ::abs_denco::message::TrMessageError::UnexpectedToken,
+                        );
+                    };
+                    let Some(__elem) = __child.start().elem_kind() else {
+                        return ::core::result::Result::Err(
+                            ::abs_denco::message::TrMessageError::UnexpectedToken,
+                        );
+                    };
+                    ::core::result::Result::Ok(
+                        ::abs_denco::message::DecodeAction::NeedElemOrEnd {
+                            elem: __elem,
+                            allow_null: false,
+                        },
+                    )
+                }
+            }
+        })
+        .collect()
+}
+
+/// 生成借用切片的序列头分支：重置累积缓冲并请求首元素。
+fn build_borrowed_user_slice_begin_arms_(
+    children: &[BorrowedUserSliceDec],
+    state_ident: &Ident,
+    alloc_ctx: &AllocContext,
+) -> Vec<TokenStream2> {
+    children
+        .iter()
+        .map(|child| {
+            let field_index = child.field_index;
+            let accum = &child.accum;
+            let helper_ident = format_ident!("__denco_bu_elem_field_{}", field_index);
+            let alloc_kind = alloc_ctx
+                .borrowed_allocator_kind_()
+                .expect("含借用字段的类型必须恰好 1 个 allocator 参数");
+            let alloc_expr = alloc_kind.alloc_value_self_();
+            quote! {
+                #field_index => {
+                    self.#accum = ::abs_denco::allocator::Vec::new_in(#alloc_expr);
+                    let __action = self.#helper_ident()?;
+                    self.state_ = #state_ident::SeqUserAwaitNext(#field_index);
+                    ::core::result::Result::Ok(__action)
+                }
+            }
+        })
+        .collect()
+}
+
+/// 生成 `Option<&'a [Inner]>` / `Option<&'a mut [Inner]>` 字段的显式 null 分支。
+fn build_borrowed_user_slice_null_arms_(
+    children: &[BorrowedUserSliceDec],
+    state_ident: &Ident,
+) -> Vec<TokenStream2> {
+    children
+        .iter()
+        .filter(|child| child.optional)
+        .map(|child| {
+            let field_index = child.field_index;
+            let slot = format_ident!("__slot_{}_", field_index);
+            quote! {
+                #field_index => {
+                    self.#slot = ::core::option::Option::Some(::core::option::Option::None);
+                    self.state_ = #state_ident::Fields;
+                    ::core::result::Result::Ok(DecodeAction::NeedFieldOrEnd)
+                }
+            }
+        })
+        .collect()
+}
+
+/// 生成借用切片的元素事件分支：路由子机，Done 后 push 累积缓冲并重建子机。
+fn build_borrowed_user_slice_user_arms_(
+    children: &[BorrowedUserSliceDec],
+    state_ident: &Ident,
+) -> Vec<TokenStream2> {
+    children
+        .iter()
+        .map(|child| {
+            let field_index = child.field_index;
+            let accum = &child.accum;
+            let child_slot = &child.child_slot;
+            let helper_ident = format_ident!("__denco_bu_elem_field_{}", field_index);
+            quote! {
+                #field_index => {
+                    let __action = match self.#child_slot.as_mut() {
+                        ::core::option::Option::Some(__child) => __child.on_event(__event)?,
+                        ::core::option::Option::None => {
+                            return ::core::result::Result::Err(
+                                TrMessageError::UnexpectedToken,
+                            );
+                        }
+                    };
+                    if matches!(__action, DecodeAction::Done) {
+                        let Some(__child) = self.#child_slot.take() else {
+                            return ::core::result::Result::Err(
+                                TrMessageError::UnexpectedToken,
+                            );
+                        };
+                        let __output = match __child.finish() {
+                            ::core::result::Result::Ok(__output) => __output,
+                            ::core::result::Result::Err(_) => {
+                                return ::core::result::Result::Err(
+                                    TrMessageError::UnexpectedToken,
+                                );
+                            }
+                        };
+                        self.#accum.push(__output);
+                        let __action = self.#helper_ident()?;
+                        self.state_ = #state_ident::SeqUserAwaitNext(#field_index);
+                        return ::core::result::Result::Ok(__action);
+                    }
+                    ::core::result::Result::Ok(__action)
+                }
+            }
+        })
+        .collect()
+}
+
+/// 生成借用切片的 `SeqUserAwaitNext` 分支：`SeqEnd` 时把累积缓冲
+/// `into_boxed_slice() → Box::leak` 写入 `&'a [Inner]` / `&'a mut [Inner]` 槽；
+/// 其它事件路由给子机并回到 `SeqUser`。
+fn build_borrowed_user_slice_next_arms_(
+    children: &[BorrowedUserSliceDec],
+    state_ident: &Ident,
+    alloc_ctx: &AllocContext,
+) -> Vec<TokenStream2> {
+    children
+        .iter()
+        .map(|child| {
+            let field_index = child.field_index;
+            let slot = format_ident!("__slot_{}_", field_index);
+            let accum = &child.accum;
+            let child_slot = &child.child_slot;
+            let elem_ty = &child.elem_ty;
+            let alloc_kind = alloc_ctx
+                .borrowed_allocator_kind_()
+                .expect("含借用字段的类型必须恰好 1 个 allocator 参数");
+            let alloc_ty = alloc_kind.type_tokens_();
+            let alloc_expr = alloc_kind.alloc_value_self_();
+            let leaked_expr = if child.mutable {
+                quote! { __leaked }
+            } else {
+                quote! { &*__leaked }
+            };
+            let wrapped = if child.optional {
+                quote! { ::core::option::Option::Some(#leaked_expr) }
+            } else {
+                leaked_expr
+            };
+            quote! {
+                #field_index => {
+                    if matches!(__event, TokenEvent::SeqEnd) {
+                        let _ = self.#child_slot.take();
+                        let __vec = ::core::mem::replace(
+                            &mut self.#accum,
+                            ::abs_denco::allocator::Vec::new_in(#alloc_expr),
+                        );
+                        let __boxed: ::abs_denco::allocator::Box<[#elem_ty], #alloc_ty> =
+                            __vec.into_boxed_slice();
+                        let __leaked = ::abs_denco::allocator::Box::leak(__boxed);
+                        self.#slot = ::core::option::Option::Some(#wrapped);
+                        self.state_ = #state_ident::Fields;
+                        return ::core::result::Result::Ok(DecodeAction::NeedFieldOrEnd);
+                    }
+                    let __action = match self.#child_slot.as_mut() {
+                        ::core::option::Option::Some(__child) => __child.on_event(__event)?,
+                        ::core::option::Option::None => {
+                            return ::core::result::Result::Err(
+                                TrMessageError::UnexpectedToken,
+                            );
+                        }
+                    };
+                    self.state_ = #state_ident::SeqUser(#field_index);
+                    ::core::result::Result::Ok(__action)
                 }
             }
         })
