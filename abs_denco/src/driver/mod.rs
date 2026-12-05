@@ -16,7 +16,7 @@
 //! | `driver-std` | `sync`：同步 `std::io::{Read,Write}`（stdio / 阻塞 UDS / 内存设备） | `std` | 否 |
 //! | `driver-buffex` | `buffex`：泛型 over `abs_buff` trait 的 sans-io 异步驱动（`decode`/`encode`/`block_on`，**no_std**） | `abs_buff`、`abs_cancel`、`gen_mcf2` | 是 |
 //! | `driver-tokio` | `tokio`：tokio 异步设备便捷层（`decode`/`encode`/`encode_close`） | `driver-buffex`、`std`、`tokio`、`buffex_tokio_adapt` | 是 |
-//! | `driver-compio` | `compio`：compio 异步设备便捷层（**待 S4**） | `driver-buffex`、`std` | 是 |
+//! | `driver-compio` | `compio`：compio 异步设备便捷层（`decode`/`encode`/`encode_close`，构造需在 compio runtime 内） | `driver-buffex`、`std`、`compio`、`buffex_compio_adapt` | 是 |
 //! | `driver` | umbrella：以上全部（**待 S4**） | 全部 | 是 |
 //!
 //! # 与 runtime 的关系
@@ -56,6 +56,9 @@ mod error_;
 
 #[cfg(feature = "driver-buffex")]
 mod buffex_;
+
+#[cfg(feature = "driver-compio")]
+mod compio_;
 
 #[cfg(feature = "driver-std")]
 mod sync_;
@@ -100,6 +103,28 @@ pub mod tokio {
         DEFAULT_RING_CAP, adapt, buffered_read, buffered_write, decode, encode, encode_close,
     };
     pub use super::tokio_::{ProducerError, ReadIoError, WriteIoError};
+}
+
+/// compio 便捷驱动（feature = `driver-compio`）。
+///
+/// 内部复用 [`buffex`]（泛型 `abs_buff` 驱动）+ `buffex_compio_adapt`：调用方只给
+/// 「compio 设备 + 环容量 + 取消令牌」，适配器与收尾（flush/close）由本模块负责。
+/// **适配器构造即 spawn 后台泵**，因此必须在运行中的 compio runtime 内调用，否则
+/// 返回 `InitError::NotInRuntime`；设备需 `'static`。本模块自身不 spawn 上层任务，
+/// future 不是 `Send`、绑定本线程 runtime。取消语义与 [`buffex`] 一致（AGENTS #4）。
+///
+/// 高级逃生口：[`compio::buffered_read`] / [`compio::buffered_write`] 自行构造适配器，
+/// [`compio::adapt`] 暴露底层适配器（可用 `take_error` 取设备原始 `io::Error`）。
+///
+/// **命名提示**：模块名与 `compio` crate 同名，建议别名导入
+/// `use abs_denco::driver::compio as compio_driver;`。
+#[cfg(feature = "driver-compio")]
+pub mod compio {
+    pub use super::compio_::{AdapterInitError, AllocConfig, ConsumerError, ProducerError};
+    pub use super::compio_::{CancelledToken, NonCancellableToken, ReadIoError, WriteIoError};
+    pub use super::compio_::{
+        DEFAULT_RING_CAP, adapt, buffered_read, buffered_write, decode, encode, encode_close,
+    };
 }
 
 /// 同步 `std::io` 驱动（feature = `driver-std`）。

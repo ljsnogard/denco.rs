@@ -43,18 +43,27 @@ driver-buffex = ["dep:abs_buff", "dep:abs_cancel", "dep:gen_mcf2"]
 # 隐含 `std` 与 `driver-buffex`。
 driver-tokio = ["std", "driver-buffex", "dep:tokio", "dep:buffex_tokio_adapt"]
 
+# S4：compio 便捷层（内部复用 driver-buffex + buffex_compio_adapt）。
+# 隐含 `std` 与 `driver-buffex`；适配器构造即 spawn 后台泵，需在 compio runtime 内。
+driver-compio = ["std", "driver-buffex", "dep:compio", "dep:buffex_compio_adapt"]
+
 [dependencies]
 abs_buff = { git = "https://gitee.com/lino_snsalias/buffex.rs.git", optional = true }
 abs_cancel = { git = "https://gitee.com/lino_snsalias/cancel_rs.git", optional = true }
 gen_mcf2 = { git = "https://gitee.com/lino_snsalias/cancel_rs.git", optional = true }
 buffex_tokio_adapt = { git = "https://gitee.com/lino_snsalias/buffex.rs.git", optional = true }
+buffex_compio_adapt = { git = "https://gitee.com/lino_snsalias/buffex.rs.git", optional = true }
 # 驱动自身只用到 tokio::io::{AsyncRead, AsyncWrite} trait；运行时/设备由用户 crate 提供。
 tokio = { version = "1", default-features = false, features = ["io-util"], optional = true }
+# 驱动自身只用到 compio::io::{AsyncRead, AsyncWrite} trait（与 buffex_compio_adapt 同源 0.19.*）。
+compio = { version = "0.19.*", features = ["io"], optional = true }
 
 [dev-dependencies]
 # D0 驱动集成测试用（S3+）：tokio 测试运行时与 duplex、取消源。
 cantok_rs = { git = "https://gitee.com/lino_snsalias/cancel_rs.git" }
 tokio = { version = "1", features = ["macros", "rt", "io-util", "time"] }
+# S4 测试：compio 运行时/测试宏 + UnixStream（compio 无内存 duplex，UDS 作设备）。
+compio = { version = "0.19.*", features = ["macros", "runtime", "io", "net", "time"] }
 
 # D0 S1：同步 std::io 驱动的集成测试。默认不跑（required-features 未满足时
 # 测试目标被跳过），因此 `cargo test --workspace` 的默认目标数不增。
@@ -74,6 +83,12 @@ required-features = ["driver-buffex"]
 name = "driver_tokio_"
 path = "tests/driver_tokio_.rs"
 required-features = ["driver-tokio"]
+
+# D0 S4：compio 便捷层的集成测试；默认不跑。
+[[test]]
+name = "driver_compio_"
+path = "tests/driver_compio_.rs"
+required-features = ["driver-compio"]
 
 [package.metadata.docs.rs]
 all-features = true

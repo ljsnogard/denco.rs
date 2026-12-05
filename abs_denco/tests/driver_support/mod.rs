@@ -11,7 +11,15 @@
 //! 里用），因此允许本测试支持模块内存在「当前 target 未使用」的项。
 #![allow(dead_code)]
 
-use std::{io, path::PathBuf, time::Duration};
+use std::{
+    io,
+    path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
+    time::Duration,
+};
+
+/// 给同一进程内并行运行的测试分配互不相同的 socket 路径编号。
+static NEXT_SOCK_ID_: AtomicUsize = AtomicUsize::new(0usize);
 
 use abs_denco::{
     de::{DecodeMachineStatus, TrDecodeError, TrDecodeMachine, TrDecoder},
@@ -287,9 +295,12 @@ pub struct SockGuard {
 }
 
 impl SockGuard {
-    /// 占用一个以 `tag` 区分的临时 socket 路径（`/tmp` 下，短于 UDS 路径上限）。
+    /// 占用一个以 `tag` 区分、进程内编号唯一的临时 socket 路径
+    /// （`/tmp` 下，短于 UDS 路径上限）。
     pub fn new_(tag: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("denco-d0-{tag}-{}.sock", std::process::id()));
+        let id = NEXT_SOCK_ID_.fetch_add(1usize, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("denco-d0-{tag}-{}-{id}.sock", std::process::id()));
         let _ = std::fs::remove_file(&path);
         Self { path_: path }
     }
