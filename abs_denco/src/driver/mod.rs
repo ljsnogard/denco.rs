@@ -15,7 +15,7 @@
 //! | --- | --- | --- | --- |
 //! | `driver-std` | `sync`：同步 `std::io::{Read,Write}`（stdio / 阻塞 UDS / 内存设备） | `std` | 否 |
 //! | `driver-buffex` | `buffex`：泛型 over `abs_buff` trait 的 sans-io 异步驱动（`decode`/`encode`/`block_on`，**no_std**） | `abs_buff`、`abs_cancel`、`gen_mcf2` | 是 |
-//! | `driver-tokio` | `tokio`：tokio 异步设备便捷层（**待 S3**） | `driver-buffex`、`std` | 是 |
+//! | `driver-tokio` | `tokio`：tokio 异步设备便捷层（`decode`/`encode`/`encode_close`） | `driver-buffex`、`std`、`tokio`、`buffex_tokio_adapt` | 是 |
 //! | `driver-compio` | `compio`：compio 异步设备便捷层（**待 S4**） | `driver-buffex`、`std` | 是 |
 //! | `driver` | umbrella：以上全部（**待 S4**） | 全部 | 是 |
 //!
@@ -60,6 +60,9 @@ mod buffex_;
 #[cfg(feature = "driver-std")]
 mod sync_;
 
+#[cfg(feature = "driver-tokio")]
+mod tokio_;
+
 pub use error_::{DriverError, InitError};
 
 /// 泛型 `abs_buff` 设备驱动（feature = `driver-buffex`，**no_std**）。
@@ -79,6 +82,24 @@ pub mod buffex {
     pub use abs_cancel::{CancelledToken, NonCancellableToken, TrCancellationToken, TrMayCancel};
 
     pub use super::buffex_::{block_on, decode, encode};
+}
+
+/// tokio 便捷驱动（feature = `driver-tokio`）。
+///
+/// 内部复用 [`buffex`]（泛型 `abs_buff` 驱动）+ `buffex_tokio_adapt`：调用方只给
+/// 「tokio 设备 + 环容量 + 取消令牌」，适配器与收尾（flush/close）由本模块负责。
+/// 不 spawn 任务；future 不是 `Send`（不能 `tokio::spawn`），单连接顺序处理即可。
+/// 取消语义与 [`buffex`] 一致（AGENTS #4）。
+///
+/// 高级逃生口：[`tokio::buffered_read`] / [`tokio::buffered_write`] 自行构造适配器，
+/// [`tokio::adapt`] 暴露底层适配器（可用 `take_error` 取设备原始 `io::Error`）。
+#[cfg(feature = "driver-tokio")]
+pub mod tokio {
+    pub use super::tokio_::{AllocConfig, CancelledToken, ConsumerError, NonCancellableToken};
+    pub use super::tokio_::{
+        DEFAULT_RING_CAP, adapt, buffered_read, buffered_write, decode, encode, encode_close,
+    };
+    pub use super::tokio_::{ProducerError, ReadIoError, WriteIoError};
 }
 
 /// 同步 `std::io` 驱动（feature = `driver-std`）。
