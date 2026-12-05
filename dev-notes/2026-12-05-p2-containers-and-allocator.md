@@ -525,6 +525,28 @@ P3-2 `a823430`、P3-3/4 `9cd7dc7`）：`denco_decoder_in(alloc, config)` 仅对
 用 arena 拷贝实现（安全 `Box::leak`），零拷贝输入借用仍留后续。详见
 `2026-12-01-v0.2-sans-io-and-allocator.md` §8.6。
 
+**2026-12-06 P3-5 回填（内层容器显式 allocator 的结论与残留）**：P3-5 收尾把
+借用输出的各个嵌套位置补齐（容器元素/数组元素/包装内部/enum payload，含
+`&'a [Inner]`），详见 `2026-12-01-v0.2-sans-io-and-allocator.md` §8.7。与本节
+直接相关的结论：
+
+- **内层容器显式 allocator（`Vec<Vec<T, A>>` 等）不构成新的 allocator 抽象**：
+  分配点统一经 `AllocatorKind`（`None→Global` / `Param(A)→provider` /
+  `Concrete→Default`）投影；同型同 ident 时两次 `provider.alloc()` 天然得到
+  同一 arena（`A = &'a Arena` 时的句柄副本），不同型各取各 provider，具体类型
+  继续 `Default`。因此「内外层是否共用 handle」无需决策。
+- **但该能力本轮未落地**：`Vec<Vec<T, A>>` / `Vec<Vec<Inner, A>>` 与 map
+  内联序列的显式 allocator 仍显式拒绝（`schema_.rs` 的「内层序列的显式
+  allocator」报错），属 P3-5d 残留；原因是 P3-5 会话资源优先投入借用位置与
+  enum 质量收口。落地时只需给 `NestedSeq`/`MapNestedSeq` 增
+  `inner_allocator` 字段并改内层容器构造表达式（复用现有 `AllocatorKind`），
+  无新抽象。
+- **残留限制不变**：三层及以上嵌套容器仍拒绝（见 §2.4）；`Rc`/`Arc` 与
+  `BTree*` 的自定义 allocator 依赖 nightly `allocator_ext`/`btreemap_alloc`，
+  仍属 P3 后续；`HashMap`/`HashSet` 的 no_std 等价物不新增（见
+  `2026-12-05-enum-quality-and-tooling.md` 的 C3 讨论与 `denco_macro/src/lib.rs`
+  的 crate 文档）。
+
 ## 5. 落地顺序（已完成/待做）
 
 P2 的顺序与状态：

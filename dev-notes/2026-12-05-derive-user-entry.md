@@ -375,6 +375,12 @@ opaque 类型，父机无法命名，因此改为：
 
 ### 6.3 支持范围与限制（对外承诺）
 
+> **2026-12-06 P3-5 更新**：借用输出已从「仅顶层 struct 字段」扩展到容器元素、
+> 数组元素、`Box`/`Rc`/`Arc` 包装内部与 enum payload（含 `&'a [Inner]`），以及
+> enum payload 的固定数组/owned 切片（leaf 元素）；能力边界与因果见
+> `2026-12-01-v0.2-sans-io-and-allocator.md` §8.7。下方「暂不支持」列表中与
+> 借用相关的旧条目已被该节取代。
+
 - 支持：具名 struct；enum 的 unit/newtype/tuple/struct variant；
   struct 字段、enum newtype payload、tuple 元素、struct variant 字段为另一个
   已派生用户类型（嵌套深度不限，已测两层与跨模块）。
@@ -394,11 +400,20 @@ opaque 类型，父机无法命名，因此改为：
     均支持（实现见 `2026-12-05-p2-containers-and-allocator.md` §3）。
   - `Vec<用户类型>` / `Vec<Option<用户类型>>`：P2c（ElemKind + 每元素子机，含
     元素位置容器 null）。
-- 暂不支持（编译期明确报错或文档化）：
-  - 切片解码（`&[T]` / `&mut [T]`）与数组/切片的用户类型元素；`Option<[T; N]>`；
+- 暂不支持（编译期明确报错或文档化，2026-12-06 P3-5 更新）：
+  - 借用输出的剩余边界：map value 位置的借用；借用容器（`Vec<&'a str>` 作为
+    容器元素/payload，即「每元素一份借用容器」）；`Option<容器>` payload；
+    `[Inner; N]` / `Box<[Inner]>`（用户类型元素的数组/owned 切片）；
+    借用 `BTreeSet` 等集合；
+  - 内层容器显式 allocator（`Vec<Vec<T, A>>` 等，P3-5d 残留；结论已定、未落地，
+    见 `2026-12-05-p2-containers-and-allocator.md` §4.5）；
+  - `Output = &'a mut T` 原地构造（P4 候选，见
+    `2026-12-01-v0.2-sans-io-and-allocator.md` §8.7 A4）；
+  - 三层及以上嵌套容器（`Vec<Vec<Vec<T>>>`）；
+  - `Option<[T; N]>`；
   - 类型/const 泛型参数（只允许生命周期参数）；
-  - `Vec<用户类型>`（P2 `ElemKind`）；
-  - tuple variant 元素为 `Vec`；
+  - tuple variant 元素为 `Vec`（newtype/tuple payload 的固定数组/owned 切片
+    仅在 leaf 元素时支持）；
   - 泛型用户类型、tuple struct、union、字段数 > 64（seen 位图）。
 - 字段类型识别基于**路径最后一段**：`String` 必须写成路径末段为 `String`
   的类型；`use abs_str::String as Alias` 这种别名在宏看来不是 `String`

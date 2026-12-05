@@ -26,28 +26,38 @@
 //!   `Vec<Option<用户类型>>`、`VecDeque`/`LinkedList`/`BinaryHeap`/`BTreeSet`/
 //!   `HashSet`（leaf 或用户类型元素）；
 //! - 自由 map：`BTreeMap<K, V>` / `HashMap<K, V>`（K = String 或整数，
-//!   V = leaf 或用户类型）；
+//!   V = leaf 或用户类型）；map value 位置的借用输出暂不支持（见下）；
 //! - 数组/切片：`[T; N]`（leaf / 用户类型）、
 //!   `Box<[T], A>`/`Rc<[T], A>`/`Arc<[T], A>`（leaf / 用户类型）；
-//! - **arena 借用输出**（P3-3/P3-4）：`&'a str`、`&'a [u8]` / `&'a mut [u8]`、
-//!   `&'a [T]` / `&'a mut [T]`（`T` 为 leaf）以及它们的 `Option<...>` 包装；
-//!   编码直接借出（`&str`→String、`&[u8]`→Bytes、`&[T]`→序列），解码把值拷贝进
-//!   arena：
-//!   - `&'a str` / `&'a [u8]` 用 `copy_str_in` / `copy_bytes_in` 即时拷贝；
-//!   - `&'a [T]` / `&'a mut [T]` 增量累积到 `Vec<T, A>` 后
+//! - **arena 借用输出**（P3-3/P3-4/P3-5）：解码把值拷贝进调用方 arena
+//!   （不是零拷贝输入借用），编码直接借出：
+//!   - 支持的位置：struct 字段；**容器元素**（`Vec<&'a str>` /
+//!     `Vec<Option<&'a str>>` / `Vec<&'a [u8]>` / `Vec<&'a mut [u8]>`）；
+//!     **定长数组元素**（`[&'a str; N]` / `[&'a mut [u8]; N]`）；
+//!     **`Box`/`Rc`/`Arc` 包装内部**（`Box<&'a str>` / `Arc<&'a [u8]>`）；
+//!     **enum payload**（newtype/tuple payload 与 struct variant 字段的借用
+//!     leaf 与借用切片 `&'a [T]`，以及 `&'a [Inner]` / `&'a mut [Inner]`）；
+//!   - 借用形态：`&'a str`、`&'a [u8]` / `&'a mut [u8]`、`&'a [T]` /
+//!     `&'a mut [T]`（`T` 为 leaf）、`&'a [Inner]` / `&'a mut [Inner]`，以及
+//!     它们的 `Option<...>` 包装（`Option<&'a [Inner]>` 亦支持）；
+//!   - 拷贝策略：`&'a str` / `&'a [u8]` 用 `copy_str_in` / `copy_bytes_in`
+//!     即时拷贝；`&'a [T]` / `&'a [Inner]` 增量累积到 `Vec<_, A>` 后
 //!     `into_boxed_slice() → Box::leak`（永久泄漏、arena 生命周期内有效，
-//!     `&mut [T]` 返回后仍可原地修改）；
-//!   - **约束**：借用字段必须写**命名生命周期**；类型必须**恰好声明 1 个
-//!     allocator 类型参数**作为 arena（如 `Foo<'a, A: Allocator>`），解码时用
-//!     `denco_decoder_in(alloc, config)`（`A: Allocator + Clone`）；
+//!     `&mut` 切片返回后仍可原地修改）；
+//!   - **约束**（由生成物强制）：借用必须写**命名生命周期**；类型必须**恰好
+//!     声明 1 个 allocator 类型参数**作为 arena（如 `Foo<'a, A: Allocator>`），
+//!     解码时用 `denco_decoder_in(alloc, config)`（`A: Allocator + Clone`）；
+//!     借用-only 的 struct 需 `#[denco(skip)] _alloc: PhantomData<A>` 占住
+//!     allocator 参数（`PhantomData` 特判为无 wire 字段）；**enum 没有字段级
+//!     witness**，纯借用 enum 的 `A` 必须出现在某个 payload 中（否则用户类型
+//!     本身 E0392，derive 无法修复）；
 //!   - 旧入口 `denco_decoder` 也生成（要求 `A: Default + 'a`），借用内存经
 //!     `A::default()` 分配的 arena 泄漏；生产环境建议用 `_in`，旧入口主要保留
 //!     兼容性（`A = Global` 时可用但会永久泄漏）；
-//!   - 只有借用字段的类型用
-//!     `#[denco(skip)] _alloc: core::marker::PhantomData<A>` 占住 allocator 参数
-//!     （`PhantomData` 作为 skip 字段被特判为无 wire 字段）；
-//!   - 借用输出目前只支持**顶层 struct 字段**；enum payload、容器元素/数组元素/
-//!     包装容器内部的借用类型属 P3-5（derive 给出清晰编译错误）；
+//!   - `&'a mut [T]` 不支持 `#[denco(default)]`（`&mut [T]` 没有 `Default` 值）；
+//! - **enum payload 容器**（P3-5c）：借用 leaf / 借用切片 / `&'a [Inner]`（见上），
+//!   以及固定数组 `[T; N]` 与 owned 切片 `Box<[T], A>`/`Rc<[T], A>`/
+//!   `Arc<[T], A>`（**仅 leaf 元素**，`Box<[u8]>` 映射 Bytes 单值）；
 //! - 包装：`Box<T>`/`Box<T, A>`/`Rc<T>`/`Arc<T>`（leaf / 用户类型）；
 //! - 嵌套容器一层：`Vec<Vec<T>>`、`Vec<Option<Vec<T>>>`、
 //!   `Option<Vec<Vec<T>>>`、`BTreeMap/HashMap<K, Vec<T>>`；
@@ -64,28 +74,32 @@
 //!     同样受 `Default` 限制；
 //!   - 具体 allocator 字段（如 `Vec<u8, MyArena>`，不来自类型参数）仍走
 //!     `Default`，`denco_decoder_in` 不接管；
+//!   - provider 每次 `alloc()` 在 `A = &'a Arena` 时返回同一 arena 的句柄副本，
+//!     因此同一类型内的所有分配点（含子机与内层容器）天然共用同一 arena，无需
+//!     额外机制；
 //! - `#[denco(default)]` / `#[denco(skip)]`（struct 字段）。
 //!
 //! # 暂不支持
 //!
 //! - tuple struct、union、`where` 子句、非 allocator 的泛型参数；
-//! - enum payload 的数组/借用切片/owned 切片/嵌套内联序列与 payload 位置的
-//!   `Option<容器>`（其余 enum payload 容器已在 P2 支持）；
-//! - 三层及以上嵌套容器、内层容器显式 allocator（`Vec<Vec<T, A>>`）、
-//!   `HashMap`/`HashSet` 的 no_std 等价物（详见
-//!   `dev-notes/2026-12-05-p2-containers-and-allocator.md` §2.4）；
-//! - 借用输出的其余位置（P3-5）：enum payload、容器元素/数组元素/包装容器内部、
-//!   `&[用户类型]` / `&mut [用户类型]`（叶子元素切片已支持）、`&mut [T]` 的
-//!   `#[denco(default)]`（`&mut [T]` 没有 `Default` 值）；
+//! - 借用输出的剩余边界：**map value 位置的借用**；**借用容器**
+//!   （`Vec<&'a str>` 作为容器元素/payload，即「每元素一份借用容器」）；
+//!   **`Option<容器>` payload**（三态语义未定）；**用户类型元素的数组/owned
+//!   切片**（`[Inner; N]` / `Box<[Inner]>`）；借用 `BTreeSet` 等集合；
+//!   `&mut [T]` 的 `#[denco(default)]`；
+//! - 三层及以上嵌套容器、内层容器显式 allocator（`Vec<Vec<T, A>>`，结论已定但
+//!   未落地：同型 provider 天然同 arena，无需共用 handle 决策。见
+//!   `dev-notes/2026-12-01-v0.2-sans-io-and-allocator.md` §8.7 A3 与
+//!   `2026-12-05-p2-containers-and-allocator.md` §4.5）；
+//! - `HashMap`/`HashSet` 的 no_std 等价物（`BTreeMap`/`BTreeSet` 是 no_std
+//!   替代；注意 `HashMap` 迭代顺序随机、wire 不稳定）；
+//! - `Output = &'a mut T` 原地构造（placement + 部分初始化 drop guard +
+//!   unsafe 论证；与 sink/零拷贝输入借用一起作为 P4 候选，见
+//!   `dev-notes/2026-12-01-v0.2-sans-io-and-allocator.md` §8.7 A4）；
 //! - Rc/Arc 与 BTree* 的自定义 allocator（nightly `allocator_ext`/
-//!   `btreemap_alloc`，P3）；
+//!   `btreemap_alloc`，P3 后续）；
 //! - String 字段须写成路径最后一段为 `String` 的类型（`abs_str::String`）；
 //!   类型别名（如 `use ... as Alias`）在宏看来不是 `String`。
-//!
-//! 数值范围检查、wire 映射由格式 crate 的 token 层负责；本 crate 只产出
-//! `abs_denco::message` 的语义动作/事件。
-//!
-//! 生成物最多 64 个字段（seen 位图）。
 //!
 //! # 属性
 //!
