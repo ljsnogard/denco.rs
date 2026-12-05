@@ -18,6 +18,8 @@ use zyn::{
     },
 };
 
+use crate::wire_::{ElemPosition, Node, node_from_flat_, project_flat_, same_allocator_kind_};
+
 /// 类型级 tag 宽度（与 `abs_denco::message::TagWidth` 对应）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SchemaTagWidth {
@@ -838,6 +840,13 @@ pub(crate) struct FieldSchema {
     /// 内层容器的 allocator（P3-5d：`Vec<Vec<T, A>>` / `BTreeMap<K, Vec<T, A>>`
     /// 的内层显式 allocator；非嵌套容器为 `None`）。
     pub inner_allocator: Option<AllocatorKind>,
+    /// 递归 wire 树（S1 起是内部单一表示；`decode_` / `encode_` 在 S1 仍消费
+    /// 上面的扁平 [`WireShape`] 投影，行为零变化）。
+    ///
+    /// S1 只写入并经 [`analyzed_node_`] 断言与扁平投影一致；S2 起子机生成器从
+    /// 该树取位置 / allocator / 借用语义。
+    #[allow(dead_code)]
+    pub node: Node,
     /// 字段在声明顺序中的下标。
     pub index: usize,
 }
@@ -856,6 +865,11 @@ pub(crate) struct PayloadElement {
     pub wire: WireShape,
     /// 容器 allocator 的类型来源（同 [`FieldSchema::allocator`]）。
     pub allocator: AllocatorKind,
+    /// 递归 wire 树（S1 起是内部单一表示；生成器仍消费扁平 `wire`）。
+    ///
+    /// S2 起 enum payload 子机从该树取位置 / allocator / 借用语义。
+    #[allow(dead_code)]
+    pub node: Node,
 }
 
 /// enum variant 的 payload 形态。
@@ -2091,16 +2105,68 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
     Ok(AnalyzedType::plain_(WireShape::UserType))
 }
 
+/// 由扁平类型分析结果构建递归 wire 树（S1 归一化）。
+///
+/// 这是 S1 的「双路径等价」保险：`analyze_type_` 保持原样（门禁 / 错误消息 /
+/// span 全部不变），生成器继续消费它产出的扁平 [`WireShape`]；本函数把同一份
+/// 分析结果额外归一化成递归 [`Node`] 存进 schema，供 S2 起逐步切换。
+///
+/// debug 构建下断言 `project_flat_(node_from_flat_(x)) == x`（allocator 按
+/// 结构比较）：若归一化映射丢语义，derive 展开期立即报出内部一致性错误。
+fn analyzed_node_(analyzed: &AnalyzedType, position: ElemPosition) -> Node {
+    let node = node_from_flat_(
+        analyzed.wire,
+        analyzed.optional,
+        position,
+        &analyzed.allocator,
+        analyzed.inner_allocator.as_ref(),
+    );
+    debug_assert_eq!(
+        node.site_.position_, position,
+        "递归 wire 树节点位置与调用方语义不一致"
+    );
+    debug_assert!(
+        project_flat_(&node).is_some_and(|projected| {
+            projected.optional_ == analyzed.optional
+                && projected.wire_ == analyzed.wire
+                && same_allocator_kind_(&projected.allocator_, &analyzed.allocator)
+                && match (&projected.inner_allocator_, &analyzed.inner_allocator) {
+                    (None, None) => true,
+                    (Some(left), Some(right)) => same_allocator_kind_(left, right),
+                    _ => false,
+                }
+        }),
+        "递归 wire 树与扁平 wire 形态不一致（S1 归一化映射 bug）"
+    );
+    node
+}
+
+/// 构造 enum payload 元素 schema（附带递归 wire 树）。
+fn payload_element_(ty: Type, analyzed: AnalyzedType, position: ElemPosition) -> PayloadElement {
+    let node = analyzed_node_(&analyzed, position);
+    PayloadElement {
+        ty,
+        wire: analyzed.wire,
+        allocator: analyzed.allocator,
+        node,
+    }
+}
+
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 // struct / enum 解析
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
 /// 解析具名字段列表为 `StructSchema`。
+///
+/// `position` 是该字段集合在父结构里的位置（顶层 struct 字段传
+/// [`ElemPosition::Field`]，enum struct variant 字段传
+/// [`ElemPosition::EnumStructField`]），只影响递归 wire 树的位置语义。
 fn struct_schema_(
     fields: &Fields,
     width: SchemaTagWidth,
     owner: &Ident,
     type_params: &[Ident],
+    position: ElemPosition,
 ) -> Result<StructSchema> {
     let Fields::Named(named) = fields else {
         return Err(Error::new_spanned(
@@ -2164,6 +2230,7 @@ fn struct_schema_(
         } else {
             Presence::Required
         };
+        let node = analyzed_node_(&analyzed, position);
         fields.push(FieldSchema {
             ident,
             ty: field.ty.clone(),
@@ -2174,6 +2241,7 @@ fn struct_schema_(
             wire: analyzed.wire,
             allocator: analyzed.allocator,
             inner_allocator: analyzed.inner_allocator,
+            node,
             index,
         });
     }
@@ -2193,7 +2261,7 @@ fn enum_schema_(
         let shape = match &variant.fields {
             Fields::Unit => VariantShape::Unit,
             Fields::Unnamed(unnamed) => {
-                let mut elements = Vec::new();
+                let mut analyzed_elements: Vec<(Type, AnalyzedType)> = Vec::new();
                 for field in &unnamed.unnamed {
                     let analyzed = analyze_type_(&field.ty, type_params)?;
                     if analyzed.optional {
@@ -2218,13 +2286,9 @@ fn enum_schema_(
                             "denco derive 暂不支持 enum payload 的借用容器（`Vec<&'a str>` 等 payload 留后续阶段；`&'a str` / `&'a [T]` payload 已支持）",
                         ));
                     }
-                    elements.push(PayloadElement {
-                        ty: field.ty.clone(),
-                        wire: analyzed.wire,
-                        allocator: analyzed.allocator,
-                    });
+                    analyzed_elements.push((field.ty.clone(), analyzed));
                 }
-                match elements.len() {
+                match analyzed_elements.len() {
                     0usize => {
                         return Err(Error::new_spanned(
                             variant,
@@ -2232,15 +2296,31 @@ fn enum_schema_(
                         ));
                     }
                     1usize => {
-                        let element = elements.into_iter().next().expect("长度已检查");
-                        VariantShape::Newtype(element)
+                        let (ty, analyzed) = analyzed_elements.remove(0usize);
+                        VariantShape::Newtype(payload_element_(
+                            ty,
+                            analyzed,
+                            ElemPosition::EnumNewtypePayload,
+                        ))
                     }
-                    _ => VariantShape::Tuple(elements),
+                    _ => VariantShape::Tuple(
+                        analyzed_elements
+                            .into_iter()
+                            .map(|(ty, analyzed)| {
+                                payload_element_(ty, analyzed, ElemPosition::EnumTupleElem)
+                            })
+                            .collect(),
+                    ),
                 }
             }
             Fields::Named(named) => {
-                let schema =
-                    struct_schema_(&Fields::Named(named.clone()), width, owner, type_params)?;
+                let schema = struct_schema_(
+                    &Fields::Named(named.clone()),
+                    width,
+                    owner,
+                    type_params,
+                    ElemPosition::EnumStructField,
+                )?;
                 // P3-5c/c2：struct variant 字段放开「借用 leaf」与「借用切片
                 // （leaf / 用户类型元素）」（`V { nums: &'a [u32] }`、
                 // `Option<&'a [u32]>`、`V { items: &'a [Inner] }`）；借用容器
@@ -2347,6 +2427,7 @@ pub(crate) fn parse_schema_(input: &DeriveInput) -> Result<TypeSchema> {
             attrs.tag_width,
             &input.ident,
             &type_params,
+            ElemPosition::Field,
         )?),
         Data::Enum(data) => TypeShape::Enum(enum_schema_(
             &data.variants,

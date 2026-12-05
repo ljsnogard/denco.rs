@@ -149,6 +149,7 @@ use zyn::{proc_macro2::TokenStream as TokenStream2, syn::DeriveInput};
 mod decode_;
 mod encode_;
 mod schema_;
+mod wire_;
 
 /// 解析 derive 输入为格式无关 schema。
 fn parse_schema_input_(input: TokenStream) -> Result<schema_::TypeSchema, zyn::syn::Error> {
