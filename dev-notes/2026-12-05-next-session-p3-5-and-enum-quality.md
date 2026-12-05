@@ -17,6 +17,8 @@
 - 工作区应干净；`cargo test --workspace --offline` 全绿（**28 个 test target /
   310 passed**）。`denco_macro`/`mp_denco` 测试需要 nightly `allocator_api`；
   bumpalo 仅 `denco_macro` dev-dependency。
+- 本文件 §2.D 新增**最终目标**：跨语言兼容 example / demo crate（最低优先级，
+  必须等其他任务完成后才可开始，详见 §2.D）。
 - 条件互操作测试（默认不跑）：
   `cargo test -p json_denco --features serde-interop --test serde_interop_ --offline`
   （13 通过）、`cargo test -p mp_denco --features serde-interop --offline`
@@ -83,6 +85,10 @@
 
 ## 2. 下一会话任务
 
+**优先级与顺序（硬约束）**：`A` 最高 → `B` → `C` → **`D` 是最终目标，最低优先级**。
+`D` 必须等 `A`/`B`/`C` 全部完成（或经用户明确决定不再做）之后才能开始；
+**禁止为了冲目标提前做 `D`**，也不得为 `D` 提前改动核心 crate 的依赖/API。
+
 ### A. P3-5（借用输出收尾，优先级最高，接 P3-3/4）
 
 - `&'a [Inner]`（用户类型元素）借用切片解码：复用 `Vec<Inner, A>` 子机 + SeqEnd 后
@@ -131,6 +137,71 @@ timeout 300 cargo test -p mp_denco --features serde-interop --offline
 rustfmt --check --edition 2024 <改动文件>
 cd .. && python3 format_use_imports.py --check denco
 ```
+
+### D. 最终目标（最低优先级，最后做）：跨语言 JSON / MessagePack 兼容 example / demo crate
+
+> 这是本阶段**最终验收型目标**：把 denco v0.2 的「完全体」用一个可运行的 demo 展示
+> 出来，证明它确实能与各语言主流 JSON/MessagePack 序列化框架按配置互操作。
+> **排序硬约束**：必须等 `A`/`B`/`C` 完成后再开始；未完成前不得提前实施。
+
+**目标**：新增一个 example 或一组 example / 一个 demo crate（建议 workspace member
+`denco_demo/`，`publish = false`；或 `examples/interop-demo/`），展示「如何用 denco
+v0.2 配置」与各语言 JSON/MP 框架互操作。demo 必须使用 **denco v0.2 完全体**：
+
+- sans-io 核心 + derive 用户入口（`denco_encoder` / `denco_decoder` /
+  `denco_decoder_in`）+ format wrapper（`JsonEncoder`/`JsonDecoder`、
+  `MpEncoder`/`MpDecoder`）；
+- **驱动部分**：至少覆盖并实际跑通四种驱动形态——同步 `std::io`（stdio）、
+  `tokio` 异步、`compio` 异步、`abs_buff`（buffex sans-io）；
+- **调用者简单入口**：demo 的 `main`/示例函数应像真实用户那样用入口 + 驱动，
+  不得为了 demo 手写协议机或绕过 token 层；
+- 传输：使用 **Unix domain socket**（同步阻塞与异步各至少一条路径）与对端进程通信；
+  也可保留 stdin/stdout 管道作为对照。
+
+**对端与配置展示**（复用 `.tmp/interop-lab` 五语言工具链 + canonical fixtures；
+配置映射见 `2026-12-05-cross-language-json-msgpack-interop.md`）：
+
+- JSON 对端：Rust `serde_json`、C++ `nlohmann/json`、Go `encoding/json`、
+  C# `System.Text.Json`/`Newtonsoft.Json`、Java Jackson、TS `JSON.stringify`；
+  denco 配置：`JsonFormatConfig` + `MessageConfig{order,unknown,duplicate,
+  option_repr: Null}`；
+- MP struct 对端：`rmp-serde`（`to_vec`/`to_vec_named`）、`msgpack-cxx`
+  （`MSGPACK_DEFINE`/`_MAP`）、Go vmihailenco、C# MessagePack-CSharp、Java
+  msgpack-core、TS `@msgpack/msgpack`；denco 配置：`MpStructLayout::{Array,
+  MapName}` + `OptionRepr::Null`；
+- MP enum 对端：`MpEnumRepr::external_name()`（rmp-serde H 零配置）、
+  `MpEnumRepr::name_array()` / `auto()`（混合读）等；`IndexMin` 需
+  `#[denco(tag = N)]`；
+- 明确展示边界：JSON bytes 数字数组 vs base64、128 位整数、Date/ext、NaN、
+  `MapTag` 私有布局——这些要在 demo 文档里标注「需适配层/避开」。
+
+**建议形态**：
+
+1. `denco_demo` crate：`producer`（denco 编码 → UDS）/`consumer`（对端语言解码）、
+   以及反向（对端编码 → denco 解码）；每语言一个最小 peer（可复用 interop-lab
+   工程或写轻量脚本）；
+2. 一键脚本 `run-all.sh`（或 cargo alias）编排：启动对端 UDS server/client +
+   demo；至少 JSON 与 MP 各覆盖 2 个语言（含 rmp-serde 零配置 H + 一个手写分派
+   对端），其余语言以脚本/配置矩阵形式提供（可选跑）；
+3. `README.md`：每语言/格式的 denco 配置映射表、驱动选择说明、如何新增对端。
+
+**验收标准**：
+
+- `cargo build/test` 在 workspace 内通过（demo 不破坏核心 crate 的 no_std/依赖边界；
+  tokio/compio/buffex 仅作为 demo 的 dev-dependencies 或 demo crate 依赖）；
+- `run-all.sh` 可一键跑通；每种演示给出「denco → 对端」「对端 → denco」双向语义
+  互解证据；能逐字节一致的组合给出字节级证据；
+- 四种驱动（stdio/tokio/compio/abs_buff）至少各有 1 条实际跑通路径；
+- 至少覆盖 JSON + MP struct + MP enum（H）三类；Unix domain socket 通信实测可跑；
+- 文档说明每语言配置与不兼容项，不夸大兼容范围。
+
+**交付物**：demo crate（或 examples 目录）+ `run-all.sh` + `README.md` + 配置矩阵；
+可参考 `.tmp/interop-lab`（临时目录，不入库）与
+`2026-12-05-cross-language-json-msgpack-interop.md` 的映射表。
+
+**禁止**：在 `A`/`B`/`C` 完成前开始；为 demo 给核心 crate 增加非必要依赖；
+手写绕过驱动/入口的「假 demo」；把 demo 产物（对端语言工程/构建产物）提交入库
+（建议只提交脚本、配置与说明，peer 工程生成或引用临时目录）。
 
 ## 3. 注意事项
 
