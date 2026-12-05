@@ -447,8 +447,12 @@ pub enum DecodeAction {
     Done,
     /// 跳过当前位置的值。
     ///
-    /// v1 未实现（未知字段策略只支持 `Error`）；保留该动作给 `UnknownPolicy::Skip`
-    /// 扩展，需要 token 层具备通用跳过能力后再启用。
+    /// 由 [`UnknownPolicy::Skip`](crate::message::UnknownPolicy::Skip)（未知字段）
+    /// 与 `DuplicatePolicy::{First,Last}`（重复字段）触发；token 层跨 feed 跳过
+    /// 恰好一个完整值后把动作回到字段循环（JSON / MP 产品机均已实现）。
+    ///
+    /// 只适用于**单个自定界值**；非自定界的复合 wire（例如 MP `wrap = Bare` 的
+    /// enum payload variant）不能安全跳过，应由格式层的配置约定避免。
     SkipValue,
 }
 

@@ -5,8 +5,10 @@
 //! （例如 JSON 用 `Any` + `Absent`，MP Array 布局用 `Fixed` + `Null`），复合层
 //! 不猜格式。
 //!
-//! v1 只实现 `Any` / `Error` / `Error` / `Absent`+`Null` 组合；其余变体先作为
-//! 闭集值保留，遇到时再实现（未实现的组合必须返回明确错误，不静默降级）。
+//! 四个策略均已实现，并有 JSON / MP 产品机回归覆盖：字段顺序
+//! `Any` / `Fixed`，未知字段 `Error` / `Skip`，重复字段 `Error` / `First` /
+//! `Last`，`Option` 表示 `Absent` / `Null`。格式 crate 若不支持某个组合，应在
+//! 配置/构造处显式拒绝，不静默降级。
 
 /// struct 字段顺序策略。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,20 +22,25 @@ pub enum OrderPolicy {
 /// 未知字段策略。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnknownPolicy {
-    /// 未知字段报 `TrMessageError::UnknownField`（v1 实现）。
+    /// 未知字段报 `TrMessageError::UnknownField`。
     Error,
-    /// 跳过未知字段（需要 token 层 `SkipValue` 能力，v1 未实现）。
+    /// 跳过未知字段：parser 返回 [`DecodeAction::SkipValue`](crate::message::DecodeAction::SkipValue)，由 token 层跨
+    /// feed 跳过恰好一个完整值（JSON 与 MP 产品机均已实现）。
+    ///
+    /// 注意：非自定界的复合 wire 不能用「一次跳一个值」安全跳过——例如 MP 的
+    /// `MpEnumWrap::Bare` payload variant 在 wire 上是「标识 + payload」两个
+    /// 值，`Skip` 只会跳掉标识。此类配置组合应由格式 crate 的文档约定避免。
     Skip,
 }
 
 /// 重复字段策略。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DuplicatePolicy {
-    /// 重复字段报 `TrMessageError::DuplicateField`（v1 实现）。
+    /// 重复字段报 `TrMessageError::DuplicateField`。
     Error,
-    /// 保留第一次出现的值。
+    /// 保留第一次出现的值：后续重复值由 `SkipValue` 跳过。
     First,
-    /// 保留最后一次出现的值。
+    /// 保留最后一次出现的值：后者覆盖前值。
     Last,
 }
 

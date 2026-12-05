@@ -2,8 +2,12 @@
 
 > **当前结论**：denco 的 JSON / MessagePack wire 在**限定配置**下与 `serde_json` /
 > `rmp-serde` 双向兼容；该兼容面以 crate feature `serde-interop` 条件测试固化，
-> 默认不进入常规测试面。验证中发现 2 个**未修复缺陷**，对应测试用
-> `#[ignore]` 标记。
+> 默认不进入常规测试面。验证中发现的 3 个缺陷**均已修复**（`96e4e70` /
+> `e03ac00` / `cd2e66f`），原先的 `#[ignore]` 已移除，缺陷用例转为常规回归；
+> `UnknownPolicy::Skip` 与 `DuplicatePolicy::{First,Last}` 实际已实现（见 §5）。
+> MP enum 在 `MpEnumRepr::external_name()`（H）+ 对应 struct 布局下与 rmp-serde
+> **逐字节互操作**（`mp_denco/tests/enum_orthogonal_.rs` 的
+> `rmp_h_zero_config_interop_`），默认 `Tagged` 表示仍不兼容（见 §4）。
 
 ## 1. 背景与动机
 
@@ -61,28 +65,31 @@ duplicate: Error, option_repr: Null })`，即 `None → null` 与 serde 对齐�
 | `char`、f32/f64、最小宽度整数 / 窄表示宽松性 | ✅ | ✅ |
 | 字段乱序 / 未知字段 | — | ✅ Any 接受乱序；未知字段策略差异 |
 | `Vec<u8>` | denco=bin；rmp 默认=数字数组，需 serde 侧 `serde_bytes` 才双向 | 同左 |
-| enum | ❌ denco `[u16 tag, payload]` vs rmp `{name: payload}` | ❌ |
+| enum（默认 `Tagged`） | ❌ denco `[u16 tag, payload]` vs rmp `{name: payload}` | ❌ |
+| enum（`MpEnumRepr::external_name()` = H） | ✅ 与 `rmp_serde::to_vec` 四形态逐字节一致（unit→裸名、payload→`{name: payload}`） | ✅ 与 `to_vec_named` 同理（MapName 布局） |
 | `MpStructLayout::MapTag` | ❌ denco 私有 u16 tag key；rmp 无法按名字/位置读 | 同左 |
 
-## 5. 已知缺陷（测试用 `#[ignore]` 标记，修复后移除）
+## 5. 已修复缺陷（原 `#[ignore]` 用例已转为常规回归）
 
-1. **JSON 流式窗口丢失字符串末尾转义**
+1. **JSON 流式窗口丢失字符串末尾转义** —— 已修复 `e03ac00`
    - 位置：`json_denco/src/en/str_.rs` 的 `StrEncodeMachine`：`pos_ == len` 后直接
      进入 `Close`，未冲刷 pending 转义。
-   - 复现：`text = "abc\n"` 整块窗口编码为 `..."abc\n"...`，1 字节窗口编码为
-     `..."abc"...`（末尾换行丢失；产物仍是合法 JSON，值错误）。
-   - 影响：任何「转义恰好落在 feed 窗口末尾」的切分都可能触发；sync 小窗口与
-     async 小 demand 共用同一状态机，因此两者都可能中招。
-   - 对应 ignored 测试：`json_stream_trailing_escape_defect_`。
-2. **`MpFormatConfig::array_default()` 的 `option_repr` 是 `Absent`，与设计文档
-   「MP Array = Fixed + Null」矛盾**
+   - 回归：原 `json_stream_trailing_escape_defect_` 改为「整块与 1 字节窗口字节
+     一致」的普通测试，不再 `#[ignore]`。
+2. **`MpFormatConfig::array_default()` 的 `option_repr` 是 `Absent`** —— 已修复
+   `cd2e66f`
    - 现象：Array 布局下 `Option` 为 `None` 时省略位置占位 → wire 少一个位置，
-     连 denco 自己都无法回解（`MpMessageDecodeKind::Message(MissingField)`）；
-     `array_default().with_option_repr(Null)` 正常。
-   - 影响：Array 布局正是与 rmp 默认表示对齐的路径，默认配置容易踩坑。
-   - 对应 ignored 测试：`mp_option_repr_divergence_`。
-   - 修复方向：`array_message_config_()` 的 `option_repr` 改为 `Null`，或保持
-     `Absent` 但更新文档/构造器命名并强制调用方显式选择；需先讨论默认值语义。
+     连 denco 自己都无法回解（`MpMessageDecodeKind::Message(MissingField)`）。
+   - 修复：`array_message_config_()` 的 `option_repr` 改为 `Null`，并补 Array 布局
+     `Option` nil 占位回归；原 `mp_option_repr_divergence_` 不再 `#[ignore]`。
+3. **JSON 解码不支持 `\uXXXX` / `\r` / `\b` / `\f`** —— 已修复 `96e4e70`
+   - 现象：System.Text.Json 默认输出的 `\uXXXX` 无法解码。
+   - 回归：`json_denco/tests/message_json_.rs` 的转义用例 + STJ 风格条件测试。
+
+> 说明：本文件此前版本称「`UnknownPolicy::Skip` / `DuplicatePolicy::{First,Last}`
+> 未实现」是过时结论。实际 JSON / MP 产品机都有 `SkipValue` 跨 feed 实现，derive
+> 在 `unknown = Skip` 与 `duplicate = First/Last` 时使用它（见
+> `2026-12-05-enum-quality-and-tooling.md` §B3）。
 
 ## 6. 不兼容 / 需要适配层的项
 
@@ -94,11 +101,15 @@ duplicate: Error, option_repr: Null })`，即 `None → null` 与 serde 对齐�
 - **`Vec<u8>`（MP）**：denco 固定 bin，serde 默认数字数组；互操作需 serde 侧
   `serde_bytes`。
 - **未知字段 / 重复字段策略**：denco 默认报错，serde 默认忽略；需要时用
-  `UnknownPolicy` / 对端配置对齐（当前 `UnknownPolicy::Skip` 未实现）。
+  `UnknownPolicy::Skip` / `DuplicatePolicy::{First,Last}` 对齐（均已实现）。
+  注意 MP 非自定界的 enum `wrap = Bare` 不能与这些跳读策略同时使用，见
+  `2026-12-05-enum-quality-and-tooling.md` §B3。
 
 ## 7. 测试文件
 
-- `json_denco/tests/serde_interop_.rs`（13 用例，12 通过 + 1 ignored）
-- `mp_denco/tests/serde_interop_.rs`（11 用例，10 通过 + 1 ignored）
+- `json_denco/tests/serde_interop_.rs`（13 用例，全通过，无 `#[ignore]`）
+- `mp_denco/tests/serde_interop_.rs`（11 用例，全通过，无 `#[ignore]`；
+  enum H 互操作另见 `mp_denco/tests/enum_orthogonal_.rs` 的
+  `rmp_h_zero_config_interop_`）
 - 两个 crate 的 `[features] serde-interop = []` 仅作为测试开关；
   serde/json/rmp 依赖在 `[dev-dependencies]`，不进入库运行期。

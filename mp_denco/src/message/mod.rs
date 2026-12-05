@@ -29,6 +29,16 @@
 //! * unit payload [`MpUnitPayload`]：`Null`/`EmptyArray`/`EmptyMap`（留在包裹内）
 //!   或 `Bare`（unit variant 脱出包裹只写标识，即 rmp-serde 的 H 形状）。
 //!
+//! 编解码**不对称**（细节见 [`MpEnumRepr`] / [`MpUnitPayload`] / [`MpEnumWrap`]）：
+//!
+//! * `unit` 轴只影响编码；解码时 Wrapped 形状的 unit payload 宽容接受
+//!   `nil` / `[]` / `{}`（与 pin 的 `unit` 取值无关），非空容器报
+//!   `Token(InvalidTag)`；`unit = Bare` 时还接受裸标识。JSON 产品机与此相反：
+//!   JSON unit 只接受 `null`；
+//! * `wrap = Bare` 的 payload variant 是「标识 + payload」两个 MP 值，不是单个
+//!   自定界值：父 struct 用 `UnknownPolicy::Skip` / `DuplicatePolicy::{First,Last}`
+//!   跳读未知/重复字段值时会错位报错（`unit = Bare` 只写标识，不受影响）。
+//!
 //! 默认 [`MpEnumRepr::tagged`]（`{Array2, Tagged, Null}`）保持 denco 既有 wire。
 //! [`MpVariantRepr`] 与 `with_variant_repr`/`array_compat`/`map_name_compat` 保留为
 //! 兼容 preset（映射到 `{Array2, *, Null}`）。`OptionRepr` 等消息语义策略同属该

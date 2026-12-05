@@ -22,9 +22,13 @@
 //!   `TokenEvent::VariantTag`；`Name` 读 MP `str` 并发 `TokenEvent::VariantName`
 //!   （与 JSON 同构）；`IndexMin` 读任意宽度整数（u32 范围检查）并发
 //!   `TokenEvent::VariantTag`；`Auto` 按标识首字节选择 str/整数。
-//! * unit payload [`MpUnitPayload`]：Wrapped 形状宽容接受 `nil`/`[]`/`{}`；
-//!   `Bare` 包裹的 unit variant 由 token 层直接合成 `Value { Unit, Null }`，
-//!   不消费字节。
+//! * unit payload [`MpUnitPayload`]：该轴**只影响编码**。解码时 Wrapped 形状
+//!   （`Array2` / `Map1`）的 unit payload 只校验「空形状协议」：接受 `nil`
+//!   （`0xc0`）、空 array 头（`0x90`）、空 map 头（`0x80`），三者与 pin 的
+//!   `unit` 取值无关；非空数组 / 非空 map 报 `Token(InvalidTag)`。`Bare`
+//!   包裹的 unit variant 由 token 层直接合成 `Value { Unit, Null }`、不消费
+//!   字节；payload 类型为 unit 的 variant 也能从裸标识合成 payload。JSON
+//!   产品机与此**不对称**：JSON unit 只接受 `null`。
 //!
 //! 被 pin 排除的表示（例如 `wrap=Array2` 却读到 map 头、`identity=Name` 却读到
 //! 整数标识）报 `Token(InvalidTag)`；`Auto` 是宽容超集，unit 形状不做严格排除。
@@ -32,7 +36,10 @@
 //!
 //! [`DecodeAction::SkipValue`]（未知字段 / 重复字段策略）由本模块的跨 feed
 //! `SkipState` 实现：跳过恰好一个完整 MP 值（含嵌套数组/map/ext），完成后把动作
-//! 回到 `NeedFieldOrEnd`。
+//! 回到 `NeedFieldOrEnd`。注意 `wrap = Bare` 的 payload variant 在 wire 上是
+//! 「标识 + payload」两个 MP 值：父 struct 用 `unknown = Skip` 或
+//! `duplicate = First/Last` 跳过这类字段值时只会跳掉标识，随后错位报
+//! `Token(InvalidTag)`；`unit = Bare`（只写标识一个值）不受影响。
 
 use alloc::{alloc::Global, vec::Vec};
 

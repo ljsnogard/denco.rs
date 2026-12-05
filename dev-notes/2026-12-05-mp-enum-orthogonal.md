@@ -45,7 +45,9 @@
 
 **非目标**
 
-- 不改变 `UnknownPolicy::Skip`（仍未实现）与 enum 的交互；
+- 不改变 `UnknownPolicy::Skip` 与 enum 的交互（**更正**：`Skip` 早已实现，见
+  `2026-12-05-enum-quality-and-tooling.md` §B3；`wrap = Bare` 的 payload variant
+  与 `Skip` 互斥的文档约定亦见该文）；
 - 不为「enum 作为 map key」等非 leaf key 场景提供支持；
 - 不追求除 rmp-serde H 外的 typed 默认映射（C++/Go/C#/TS 仍需对端手写分派）；
 - 本轮不改变「MP 默认布局/表示是否改为兼容形态」（维持 opt-in）。
@@ -176,13 +178,20 @@ pub struct MpFormatConfig {
 | enum 头 | str 头（`0xa0–0xbf/0xd9–0xdb`） | `wrap=Bare`，随后读 `VariantName` |
 | enum 头 | 非负整数头（`0x00–0x7f/0xcc–0xcf`） | `wrap=Bare`，随后读任意宽度整数 |
 | 标识 | str / int | `Name` / 整数（`Tagged` 与 `IndexMin` 共用任意宽度路径） |
-| unit payload | `nil`/`[]`/`{}` | wrapped unit 的合法 payload（由 parser payload 动作确定） |
+| unit payload | `nil`/`[]`/`{}` | wrapped unit 的合法 payload（只校验空形状，与 `unit` pin 无关；非空容器报 `InvalidTag`） |
 | unit payload | 裸形状 | 不消费字节，token 层合成 `Value{Unit,Null}` |
 
 - 轴可 pin（`Array2`/`Map1`/`Bare`、`Name`/`Tagged`/`IndexMin`）以排除其它表示；
   被排除的 enum 头/标识报 `Token(InvalidTag)`；
+- unit 形状**不做严格 pin**（解码宽容）：`unit` 轴只影响编码，wrapped unit 的
+  解码接受 `nil`/`[]`/`{}` 三者，与 pin 的取值无关；`unit = Bare` 时解码还接受
+  裸标识头，payload 类型为 unit 的 variant 可从裸标识合成 payload。实现理由：
+  各语言对 unit 的 wire 表达不统一，宽容读是跨语言兼容路径（JSON 侧只接受
+  `null`，见 `2026-12-05-enum-quality-and-tooling.md` §B1）；
 - `Bare` 包裹的 payload variant 非自定界：仅适合 denco 自身或按 schema 两段读的
-  对端；不进默认、不进 Auto 的 payload 变体场景（unit 裸标识可 Auto）。
+  对端；不进默认、不进 Auto 的 payload 变体场景（unit 裸标识可 Auto）。它也是
+  「标识 + payload」两个 MP 值，因此父 struct 配置 `UnknownPolicy::Skip` /
+  `DuplicatePolicy::{First,Last}` 时不能安全跳读（`SkipValue` 只跳一个值）。
 
 ## 4. 支持矩阵与实测证据
 
@@ -251,11 +260,23 @@ spike（独立 worktree，未入库）实测：
 derive 与 JSON 状态机复杂度不增；rmp-serde 零配置双向成为现实；Auto 让读旧数据/
 对端数据不再依赖事先约定。
 
-**开放问题**（实现中按需决定）：
+**开放问题**（2026-12-05 质量收口轮已逐条决定，因果见
+`2026-12-05-enum-quality-and-tooling.md`）：
 
-1. 是否把 `WriteVariantTag` 合并进 `WriteEnumHead`（少一个动作）？当前保留以复用
-   既有 JSON/MP 写法、减小改动面；
-2. 解码侧 unit 形状是否要严格配置（当前 wrapped unit 宽容接受 `nil`/`[]`/`{}`）？
-3. 是否为 H 提供开箱整体 preset（如 `MpFormatConfig::rmp_default()`）？
-4. JSON 是否也暴露 enum 表示配置（建议不做，保持 array2+name+null 约定）；
-5. `Auto` 的常用「部分 pin」组合是否需要语法糖 preset。
+1. 是否把 `WriteVariantTag` 合并进 `WriteEnumHead`？**决定：不做**。收益只是
+   少一次动作，破坏面覆盖封闭公共枚举、derive 生成物与 2 个产品机，且无基准
+   证明收益（若未来基准显示 enum 编码占比显著，再按 AGENTS#1 请用户拍板）；
+2. 解码侧 unit 形状是否要严格配置？**决定：不做**。unit 三形状语义等价、宽容
+   读是跨语言兼容所需；真 pin 要给 `MpEnumRepr` 加公开字段（breaking，需用户
+   拍板），仅在出现「协议要求 unit 形状必须与 schema 一致」的实际案例时再设计；
+3. 是否为 H 提供开箱整体 preset（如 `MpFormatConfig::rmp_default()`）？**决定：
+   不做**。单个 preset 无法同时覆盖 `to_vec`(Array) 与 `to_vec_named`(MapName)
+   两种对端布局，且公开 API 不宜嵌第三方库语义；文档给两行配置组合即可；
+4. JSON 是否也暴露 enum 表示配置？**决定：不做**（本轮）。保持 JSON 恒为
+   `["V", payload]` + unit `null`，与 MP `NameArray` 同构是跨格式一致性基础；
+   若用户明确要求与 serde_json 的 externally tagged（JSON 版 H）零配置互操作，
+   再按独立 `JsonEnumRepr` 设计（`JsonFormatConfig` 加字段属 breaking）；
+5. `Auto` 的常用「部分 pin」组合是否需要语法糖 preset？**决定：不做**。公开
+   字段的结构体字面量已可表达（如 `{wrap: Array2, identity: Auto, unit: Null}`
+   仅解码），`with_enum_repr` 的 rustdoc 已给示例；preset 只省一行、徒增 API
+   面。

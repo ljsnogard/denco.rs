@@ -25,6 +25,20 @@
 //! 兼容 preset：它们映射到 [`MpEnumRepr`] 的具体三维组合（`Tagged` / `NameArray` /
 //! `IndexMin` 都是 `{Array2, *, Null}`）。
 //!
+//! 编码与解码**不对称**：
+//!
+//! * `unit` 轴只影响编码；解码时 Wrapped 形状（`Array2` / `Map1`）的 unit
+//!   payload **宽容**接受 `nil`、空数组 `[]`、空 map `{}`（与 pin 的 `unit`
+//!   取值无关），非空数组 / 非空 map 报 `Token(InvalidTag)`。`unit = Bare`
+//!   时解码还接受「裸标识」头（rmp-serde 的 unit 形状）；payload 类型为 unit
+//!   的 variant 也能从裸标识合成 payload。该宽容用于跨语言兼容读，JSON 侧
+//!   则只接受 `null`。
+//! * `wrap = Bare` 的 payload variant 在 wire 上是「标识 + payload」两个 MP
+//!   值，**不是单个自定界值**：父 struct 配置 `UnknownPolicy::Skip` 或
+//!   `DuplicatePolicy::{First,Last}` 跳过这类未知/重复字段值时，`SkipValue`
+//!   只会跳过一个 MP 值而漏掉 payload，随后错位报错。`unit = Bare` 不受此
+//!   限制（只写标识一个值）。
+//!
 //! 本模块不实现 `Default`：调用方必须显式选择 layout（避免默认值悄悄改变 wire）。
 //!
 //! # Breaking（0.x 接受）
@@ -119,7 +133,20 @@ pub enum MpEnumWrap {
     Array2,
     /// `{identifier: payload}` 单 entry map（rmp-serde 带 payload variant 的形状）。
     Map1,
-    /// 裸标识，payload 直接跟随（C3 流式形状；自定界能力弱，慎用）。
+    /// 裸标识，payload 直接跟随（C3 流式形状）。
+    ///
+    /// # 适用边界
+    ///
+    /// 该形状的 payload variant 在 wire 上是「标识值 + payload 值」两个 MP
+    /// 值，**不是单个自定界值**，因此只适合 denco 自身、或按 schema 分两段
+    /// 读（先读标识再读 payload）的对端。与按「一个完整值」跳读的配置互斥：
+    ///
+    /// * 父 struct 使用 `UnknownPolicy::Skip`（未知字段）或
+    ///   `DuplicatePolicy::{First,Last}`（重复字段）时，`SkipValue` 只跳过
+    ///   标识一个 MP 值，payload 字节会被当成后续字段而错位（表现为显式
+    ///   报错，不会静默产错值）；
+    /// * unit variant 的脱出（[`MpUnitPayload::Bare`]）不受此限制，因为 unit
+    ///   只会写标识这一个值。
     Bare,
     /// 解码时按首字节自动识别（编码时不允许，见
     /// [`MpEncodeKind::UnsupportedEnumAuto`](crate::MpEncodeKind::UnsupportedEnumAuto)）。
@@ -152,6 +179,18 @@ pub enum MpEnumIdentity {
 ///
 /// 因此 unit 形状是**条件形状**而不是包裹维度的简单乘积：同一 enum 内 unit
 /// variant 与 payload variant 的包裹形状可以不同（rmp H 正是如此）。
+///
+/// # 解码宽容性
+///
+/// 本维度**只影响编码**。解码时 Wrapped 形状（`Array2` / `Map1`）接受
+/// `nil`、空数组 `[]`、空 map `{}` 三种 unit payload，与这里 pin 的取值无关
+/// （例如 pin 为 [`Null`](Self::Null) 时仍接受 `[]` 与 `{}`）；非空数组 /
+/// 非空 map 报 `Token(InvalidTag)`。选择 [`Bare`](Self::Bare) 时，解码还额外
+/// 接受「裸标识」头（rmp-serde 的 unit 形状），且 payload 类型为 unit 的
+/// variant 可以从裸标识合成 payload。
+///
+/// 该宽容是为了读其它库/旧数据的 unit 约定（各语言对 unit 的 wire 表达不
+/// 统一），不提供「按形状严格校验」的开关；JSON 格式侧只接受 `null`。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MpUnitPayload {
     /// 包裹内写 `nil`（`array2`/`map1` 的默认，denco 现状）。
@@ -179,7 +218,17 @@ pub enum MpUnitPayload {
 /// | `{Auto, Auto, Null}` | 按首字节识别（仅解码） | 兼容读旧数据/对端数据 |
 ///
 /// 注意 `unit = Bare` 只对 `VariantShape::Unit` 生效：newtype payload 为 `()` 的
-/// variant（`Variant::Empty(())`）仍视为「带 payload」，不会退化为裸标识。
+/// variant（`Variant(())`）仍视为「带 payload」，不会退化为裸标识（其 wire 仍
+/// 是「包裹 + 空 payload」；解码侧在 unit = Bare 配置下可从裸标识宽容合成该
+/// unit payload）。
+///
+/// 两条解码边界（编码不受影响）：
+///
+/// * unit 形状不做严格 pin：Wrapped 形状的 unit payload 宽容接受
+///   `nil` / `[]` / `{}`，见 [`MpUnitPayload`] 的「解码宽容性」；
+/// * `wrap = Bare` 的 payload variant 不是单个自定界值，不能与
+///   `UnknownPolicy::Skip` / `DuplicatePolicy::{First,Last}` 的跳读同时使用，
+///   见 [`MpEnumWrap::Bare`]。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MpEnumRepr {
     /// 外层包裹维度。
@@ -239,7 +288,9 @@ impl MpEnumRepr {
 
     /// 解码自动识别：包裹/标识两维都 Auto（unit 形状按 wire 宽容识别）。
     ///
-    /// 该配置只用于解码：编码侧遇到 `Auto` 报
+    /// unit 形状不参与探测：Wrapped 形状的 unit payload 宽容接受
+    /// `nil` / `[]` / `{}`；裸标识按 `VariantName` / `VariantTag` 的标识
+    /// token 归入 `wrap = Bare`。该配置只用于解码：编码侧遇到 `Auto` 报
     /// [`MpEncodeKind::UnsupportedEnumAuto`](crate::MpEncodeKind::UnsupportedEnumAuto)，
     /// 不会静默退化为默认表示。
     pub const fn auto() -> Self {
@@ -340,6 +391,17 @@ impl MpFormatConfig {
     /// assert_eq!(config.enum_repr.wrap, MpEnumWrap::Map1);
     /// assert_eq!(config.enum_repr.identity, MpEnumIdentity::Name);
     /// assert_eq!(config.enum_repr.unit, MpUnitPayload::Bare);
+    ///
+    /// // 部分 pin：包裹固定为 array2、标识轴用解码自动识别。
+    /// // Partial pin: wrap fixed to array2 while the identity axis is
+    /// // auto-detected on decode.
+    /// let partial = MpFormatConfig::array_default().with_enum_repr(MpEnumRepr {
+    ///     wrap: MpEnumWrap::Array2,
+    ///     identity: MpEnumIdentity::Auto,
+    ///     unit: MpUnitPayload::Null,
+    /// });
+    /// assert_eq!(partial.enum_repr.wrap, MpEnumWrap::Array2);
+    /// assert_eq!(partial.enum_repr.identity, MpEnumIdentity::Auto);
     /// ```
     pub const fn with_enum_repr(self, enum_repr: MpEnumRepr) -> Self {
         MpFormatConfig {

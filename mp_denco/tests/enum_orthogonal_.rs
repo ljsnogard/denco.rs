@@ -25,14 +25,17 @@ use abs_cancel::NonCancellableToken;
 use abs_denco::{
     de::{DecodeMachineStatus, TrDecodeMachine, TrDecoder},
     en::{EncodeMachineStatus, TrEncodeError, TrEncodeMachine, TrEncoder},
-    message::{EncodeAck, EncodeAction, EnumWrap, TrMessageEncoder},
+    message::{
+        DuplicatePolicy, EncodeAck, EncodeAction, EnumWrap, MessageConfig, OptionRepr, OrderPolicy,
+        TrMessageEncoder, UnknownPolicy,
+    },
 };
 use denco_macro::{Decode, Encode};
 use mp_denco::{
     MpDecodeKind, MpEncodeKind,
     message::{
         MpDecoder, MpEncoder, MpEnumIdentity, MpEnumRepr, MpEnumWrap, MpFormatConfig,
-        MpMessageDecodeError, MpMessageDecodeKind, MpUnitPayload,
+        MpMessageDecodeError, MpMessageDecodeKind, MpStructLayout, MpUnitPayload,
     },
 };
 
@@ -113,6 +116,32 @@ enum Outer {
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
 struct Deep {
     outers: Vec<Outer>,
+}
+
+/// newtype payload 为 `()` 的 enum：验证 `unit = Bare` 的边界。
+/// An enum whose newtype payload is `()`: verifies the `unit = Bare` boundary.
+///
+/// `Empty(())` 在 wire 上仍是「带 payload」的 variant，不会因为 payload 是 unit
+/// 而退化为裸标识。
+/// `Empty(())` is still a payload-carrying variant on the wire; a unit payload
+/// does not make it degrade into a bare identifier.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+enum EmptyNewtype {
+    /// unit variant。
+    #[denco(tag = 0)]
+    Unit,
+    /// newtype variant，payload 为 `()`。
+    #[denco(tag = 1)]
+    Empty(()),
+}
+
+/// 单字段 struct：验证 `UnknownPolicy::Skip` 与 `wrap = Bare` 的互斥。
+/// Single-field struct: verifies the mutual exclusion of `UnknownPolicy::Skip`
+/// and `wrap = Bare`.
+#[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+struct Known {
+    /// 唯一字段。
+    a: u64,
 }
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
@@ -580,6 +609,210 @@ fn unit_payload_axis_wire_() {
     }
 }
 
+/// 验证 wrapped unit 的解码宽容性（与 `unit` 轴配置无关）。
+/// Verify lenient decoding of wrapped unit payloads (independent of the `unit`
+/// axis configuration).
+///
+/// - 目标 / Goal：`unit` 轴只影响编码；解码时 Wrapped 形状（`Array2`/`Map1`）
+///   接受 `nil`、空数组 `[]`、空 map `{}` 三种 unit payload，且与 pin 的
+///   `unit` 取值无关；非空数组/非空 map 报 `Token(InvalidTag)`。
+///   / The `unit` axis only affects encoding; on decode, Wrapped shapes accept
+///   `nil`, `[]` and `{}` regardless of the pinned `unit`, while non-empty
+///   array/map payloads report `Token(InvalidTag)`.
+/// - 手段 / Method：用三种 unit pin（Null/EmptyArray/EmptyMap）分别解码
+///   `Array2` 的三种 payload wire（整块与 1 字节窗口），再用 `Map1` 重复一遍，
+///   最后解码非空 payload 与父机（struct 字段）路径。
+///   / Decode `Array2` wires with the three payload shapes under three unit pins
+///   (full and 1-byte windows), repeat for `Map1`, then decode non-empty
+///   payloads and the parent (struct field) path.
+/// - 判定 / Criteria：三种 payload 都解出 `Unit` 且与 pin 无关；非空 payload
+///   返回 `Token(InvalidTag)`；struct 字段内的 enum 同样宽容。
+///   / All three payloads decode to `Unit` regardless of the pin; non-empty
+///   payloads return `Token(InvalidTag)`; the leniency also holds for an enum in
+///   a struct field.
+#[test]
+fn wrapped_unit_lenient_decode_() {
+    // 三种 unit pin 与三种合法 unit payload（nil / 空数组 / 空 map）。
+    let payloads = [vec![0xc0u8], vec![0x90u8], vec![0x80u8]];
+    for unit in [
+        MpUnitPayload::Null,
+        MpUnitPayload::EmptyArray,
+        MpUnitPayload::EmptyMap,
+    ] {
+        let array2 = config_with_(MpEnumRepr {
+            wrap: MpEnumWrap::Array2,
+            identity: MpEnumIdentity::Name,
+            unit,
+        });
+        for payload in &payloads {
+            let wire = array2_wire_(&fixedstr_("Unit"), payload);
+            assert_eq!(
+                decode_four_(&wire, array2).expect("array2 wrapped unit 整块解码"),
+                FourShapes::Unit,
+                "unit pin = {unit:?}，payload = {payload:?}"
+            );
+            assert_eq!(
+                decode_1byte_::<_, FourShapes>(
+                    MpDecoder::new(FourShapes::denco_decoder(&array2.message), array2),
+                    &wire,
+                )
+                .expect("array2 wrapped unit 1 字节窗口解码"),
+                FourShapes::Unit,
+                "1 字节窗口同样宽容（unit pin = {unit:?}）"
+            );
+        }
+        // 非空数组 / 非空 map 不是合法 unit payload：宽容只覆盖「空形状」。
+        let non_empty_array = array2_wire_(&fixedstr_("Unit"), &[0x91u8, 0x01u8]);
+        assert_eq!(
+            decode_four_(&non_empty_array, array2)
+                .expect_err("非空数组必须被拒绝")
+                .kind(),
+            MpMessageDecodeKind::Token(MpDecodeKind::InvalidTag),
+        );
+        let non_empty_map = array2_wire_(&fixedstr_("Unit"), &[0x81u8, 0x01u8, 0x02u8]);
+        assert_eq!(
+            decode_four_(&non_empty_map, array2)
+                .expect_err("非空 map 必须被拒绝")
+                .kind(),
+            MpMessageDecodeKind::Token(MpDecodeKind::InvalidTag),
+        );
+    }
+    // Map1 包裹同样宽容（unit 轴与包裹形状正交）。
+    let map1 = config_with_(MpEnumRepr {
+        wrap: MpEnumWrap::Map1,
+        identity: MpEnumIdentity::Name,
+        unit: MpUnitPayload::Null,
+    });
+    for payload in &payloads {
+        let wire = map1_wire_(&fixedstr_("Unit"), payload);
+        assert_eq!(
+            decode_four_(&wire, map1).expect("map1 wrapped unit 解码"),
+            FourShapes::Unit
+        );
+    }
+    // 父机（struct 字段）路径同样宽容：Holder 的 Array 布局 = [id, enum]。
+    let holder_config = config_with_(MpEnumRepr::name_array());
+    let mut holder_wire = vec![0x92u8, 0x07u8];
+    holder_wire.extend_from_slice(&array2_wire_(&fixedstr_("Unit"), &[0x90u8]));
+    assert_eq!(
+        decode_full_::<_, Holder>(
+            MpDecoder::new(Holder::denco_decoder(&holder_config.message), holder_config),
+            &holder_wire,
+        )
+        .expect("父机路径的 wrapped unit 应宽容解码"),
+        Holder {
+            id: 7u64,
+            kind: FourShapes::Unit,
+        },
+    );
+}
+
+/// 验证 `unit = Bare` 只对 unit variant 生效：newtype `()` 仍是带 payload 的 variant。
+/// Verify `unit = Bare` only applies to unit variants: a newtype `()` variant
+/// still carries a payload.
+///
+/// - 目标 / Goal：`unit = Bare` 让 unit variant 脱出包裹只写标识；但 newtype
+///   payload 为 `()` 的 variant（`Variant(())`）仍写「包裹 + 空 payload」，不会
+///   退化为裸标识；正常配置下裸标识 wire 也不能解成该 variant。
+///   / `unit = Bare` escapes the wrapper for unit variants only; a newtype
+///   variant whose payload is `()` still writes "wrapper + empty payload" and
+///   does not degrade into a bare identifier, and a bare identifier wire cannot
+///   decode to it under a non-Bare config.
+/// - 手段 / Method：在 `{Array2, Name, Bare}` 与 H（`{Map1, Name, Bare}`）下编码
+///   `Empty(())` 并比对精确 wire；再做整块/1 字节窗口往返；最后用
+///   `{Array2, Name, Null}`（不允许裸标识）解码裸标识 `"Empty"`。
+///   / Encode `Empty(())` under `{Array2, Name, Bare}` and H, compare the exact
+///   wire, roundtrip with full/1-byte windows, then decode a bare `"Empty"`
+///   identifier under `{Array2, Name, Null}` (bare identifiers not allowed).
+/// - 判定 / Criteria：wire 分别是 `["Empty", nil]` 与 `{"Empty": nil}`；往返值
+///   相等；非 Bare 配置下裸标识报 `Token(InvalidTag)`。附加记录：H 配置会把
+///   裸标识 `"Empty"` 宽容解成 `Empty(())`（payload 类型是 unit，token 层合成
+///   unit payload），这是 `unit = Bare` 的宽容读，不是 newtype 退化为 unit
+///   variant。
+///   / Wires are `["Empty", nil]` and `{"Empty": nil}`; roundtrips match; a bare
+///   identifier under a non-Bare config reports `Token(InvalidTag)`. Also
+///   recorded: H leniently decodes the bare `"Empty"` into `Empty(())` because
+///   its payload type is unit and the token layer synthesizes a unit payload;
+///   that is `unit = Bare` lenient reading, not a newtype degrading to a unit
+///   variant.
+#[test]
+fn unit_bare_newtype_unit_payload_() {
+    let bare_unit = config_with_(MpEnumRepr {
+        wrap: MpEnumWrap::Array2,
+        identity: MpEnumIdentity::Name,
+        unit: MpUnitPayload::Bare,
+    });
+    let h = config_with_(MpEnumRepr::external_name());
+    let encode_empty = |value: &EmptyNewtype, config: MpFormatConfig| -> Vec<u8> {
+        let generator = value.denco_encoder(&config.message);
+        let mut encoder = MpEncoder::new(generator, config);
+        encode_full_::<_, EmptyNewtype>(&mut encoder)
+    };
+    let decode_empty =
+        |bytes: &[u8], config: MpFormatConfig| -> Result<EmptyNewtype, MpMessageDecodeError> {
+            decode_full_::<_, EmptyNewtype>(
+                MpDecoder::new(EmptyNewtype::denco_decoder(&config.message), config),
+                bytes,
+            )
+        };
+    // unit variant 在 unit=Bare 下脱出包裹：只写裸标识。
+    assert_eq!(
+        encode_four_(&FourShapes::Unit, bare_unit),
+        fixedstr_("Unit"),
+        "unit variant 应脱出 array2 包裹"
+    );
+    // newtype () 仍写包裹 + nil payload（不因 payload 是 unit 而脱出）。
+    let mut expected_array2 = vec![0x92u8];
+    expected_array2.extend_from_slice(&fixedstr_("Empty"));
+    expected_array2.push(0xc0u8);
+    assert_eq!(
+        encode_empty(&EmptyNewtype::Empty(()), bare_unit),
+        expected_array2,
+        "newtype () 不应脱出 array2 包裹"
+    );
+    assert_eq!(
+        decode_empty(&expected_array2, bare_unit).expect("newtype () 往返"),
+        EmptyNewtype::Empty(())
+    );
+    // H 下同形状变 map1：{"Empty": nil}。
+    let mut expected_h = vec![0x81u8];
+    expected_h.extend_from_slice(&fixedstr_("Empty"));
+    expected_h.push(0xc0u8);
+    assert_eq!(
+        encode_empty(&EmptyNewtype::Empty(()), h),
+        expected_h,
+        "H 下 newtype () 仍是带 payload 的 map1"
+    );
+    assert_eq!(
+        decode_empty(&expected_h, h).expect("H 下 newtype () 往返"),
+        EmptyNewtype::Empty(())
+    );
+    // 1 字节输入窗口往返。
+    assert_eq!(
+        decode_1byte_::<_, EmptyNewtype>(
+            MpDecoder::new(EmptyNewtype::denco_decoder(&h.message), h),
+            &expected_h,
+        )
+        .expect("H 下 newtype () 1 字节窗口解码"),
+        EmptyNewtype::Empty(())
+    );
+    // 非 Bare 配置（unit=Null、wrap=Array2）不允许裸标识 wire。
+    let pinned = config_with_(MpEnumRepr::name_array());
+    assert_eq!(
+        decode_four_(&fixedstr_("Empty"), pinned)
+            .expect_err("非 Bare 配置下裸标识必须被拒绝")
+            .kind(),
+        MpMessageDecodeKind::Token(MpDecodeKind::InvalidTag),
+    );
+    // 记录宽容读：H 的 unit=Bare 允许裸标识头，payload 类型是 unit → token 层
+    // 合成 unit payload，故裸 "Empty" 解成 Empty(())（不是 Empty 退化为 unit
+    // variant：unit 变体是 Unit，wire 名字不同）。
+    assert_eq!(
+        decode_empty(&fixedstr_("Empty"), h).expect("H 宽容合成 unit payload"),
+        EmptyNewtype::Empty(())
+    );
+}
+
 /// 验证 rmp-serde 默认 enum 形状（H）零配置双向互操作。
 /// Verify zero-config bidirectional interop with rmp-serde's default enum shape
 /// (H).
@@ -808,6 +1041,94 @@ fn auto_decode_excluded_wire_error_() {
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 // 嵌套 / 父机 / 1 字节窗口 / 同步异步一致
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 验证 `UnknownPolicy::Skip` 与 `wrap = Bare` 的 payload variant 互斥。
+/// Verify that `UnknownPolicy::Skip` and payload variants under `wrap = Bare`
+/// are mutually exclusive.
+///
+/// - 目标 / Goal：`wrap = Bare` 的 payload variant 在 wire 上是「标识值 +
+///   payload 值」两个 MP 值，而 `SkipValue` 只跳「恰好一个完整 MP 值」，因此父
+///   struct 用 `UnknownPolicy::Skip`（或 `DuplicatePolicy::{First,Last}`）跳过
+///   这类未知字段值时必然错位；错误是显式报错而非静默产错值。H（单个 map 值）
+///   与裸 unit 标识（单个值）作为未知字段值时 Skip 正常。
+///   / A payload variant under `wrap = Bare` is two MP values (identifier +
+///   payload) while `SkipValue` skips exactly one complete MP value, so a parent
+///   struct using `UnknownPolicy::Skip` (or `DuplicatePolicy::{First,Last}`) to
+///   skip such an unknown field always desynchronizes; it fails explicitly
+///   instead of silently producing a wrong value. H (a single map value) and a
+///   bare unit identifier (a single value) skip correctly.
+/// - 手段 / Method：构造 MapName 布局的 `Known { a }` 与三条手拼 wire：未知字段
+///   `x` 的值分别是 Bare 的 `Num(42)`（`str"Num" + 42`）、H 的 `{"Num": 42}`、
+///   裸 unit 标识 `"Unit"`；前两条用 `unknown = Skip` 解码。
+///   / Build a MapName-layout `Known { a }` and three hand-built wires whose
+///   unknown field `x` is Bare `Num(42)` (`str"Num" + 42`), H
+///   `{"Num": 42}`, and bare `"Unit"`; decode them with `unknown = Skip`.
+/// - 判定 / Criteria：Bare payload variant 的未知字段报
+///   `Token(InvalidTag)`（Skip 只跳了标识，payload 字节被当后续字段）；H 与裸
+///   unit 标识两条对照都成功解出 `Known { a: 1 }`。
+///   / The Bare payload variant reports `Token(InvalidTag)` (Skip consumed only
+///   the identifier; payload bytes are parsed as following fields); the H and
+///   bare-unit controls both decode `Known { a: 1 }`.
+#[test]
+fn bare_wrap_skip_desync_() {
+    let skip_base = MpFormatConfig::new(
+        MpStructLayout::MapName,
+        MessageConfig {
+            order: OrderPolicy::Any,
+            unknown: UnknownPolicy::Skip,
+            duplicate: DuplicatePolicy::Error,
+            option_repr: OptionRepr::Null,
+        },
+    );
+    let decode_known =
+        |bytes: &[u8], config: MpFormatConfig| -> Result<Known, MpMessageDecodeError> {
+            decode_full_::<_, Known>(
+                MpDecoder::new(Known::denco_decoder(&config.message), config),
+                bytes,
+            )
+        };
+    let bare_repr = MpEnumRepr {
+        wrap: MpEnumWrap::Bare,
+        identity: MpEnumIdentity::Name,
+        unit: MpUnitPayload::Bare,
+    };
+    // 未知字段值 = Bare 的 payload variant（标识 + payload 两个 MP 值）。
+    let mut bare_num = fixedstr_("Num");
+    bare_num.extend_from_slice(&num_payload_());
+    let mut desync_wire = vec![0x82u8, 0xa1u8, b'x'];
+    desync_wire.extend_from_slice(&bare_num);
+    desync_wire.extend_from_slice(&[0xa1u8, b'a', 0x01u8]);
+    let error = decode_known(&desync_wire, skip_base.with_enum_repr(bare_repr))
+        .expect_err("Bare payload variant + Skip 必然错位");
+    assert_eq!(
+        error.kind(),
+        MpMessageDecodeKind::Token(MpDecodeKind::InvalidTag),
+        "Skip 只跳过裸标识一个 MP 值，payload 字节随后被当字段 key"
+    );
+    // 对照 1：H（单个 map 值）作为未知字段值，Skip 正常。
+    let mut ok_h_wire = vec![0x82u8, 0xa1u8, b'x'];
+    ok_h_wire.extend_from_slice(&map1_wire_(&fixedstr_("Num"), &num_payload_()));
+    ok_h_wire.extend_from_slice(&[0xa1u8, b'a', 0x01u8]);
+    assert_eq!(
+        decode_known(
+            &ok_h_wire,
+            skip_base.with_enum_repr(MpEnumRepr::external_name())
+        )
+        .expect("H 的未知字段可被 Skip 整体跳过")
+        .a,
+        1u64
+    );
+    // 对照 2：裸 unit 标识是单个 MP 值，Skip 正常（unit 维度不受此限制）。
+    let mut ok_unit_wire = vec![0x82u8, 0xa1u8, b'x'];
+    ok_unit_wire.extend_from_slice(&fixedstr_("Unit"));
+    ok_unit_wire.extend_from_slice(&[0xa1u8, b'a', 0x01u8]);
+    assert_eq!(
+        decode_known(&ok_unit_wire, skip_base.with_enum_repr(bare_repr))
+            .expect("裸 unit 标识可被 Skip 整体跳过")
+            .a,
+        1u64
+    );
+}
 
 /// 验证 enum 在 struct 字段、`Vec<enum>`、`Option<enum>`、`Vec<Option<enum>>`
 /// 与 enum-in-enum 中的往返（父机不关心具体 token）。
