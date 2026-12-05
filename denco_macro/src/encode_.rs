@@ -141,6 +141,81 @@ fn struct_map_children_(fields: &[FieldSchema]) -> Vec<StructMapChild> {
     children
 }
 
+/// struct 的 `Vec<map>` / `Vec<Option<map>>` 字段编码信息。
+struct StructVecMapChild {
+    field_index: usize,
+    field_ident: Ident,
+    /// 字段类型是 `Option<Vec<map>>`。
+    field_optional: bool,
+    /// 元素位置是 `Option<map>`。
+    elem_optional: bool,
+    /// 外层容器种类。
+    container: crate::schema_::SeqContainerKind,
+    /// 元素 map 的 key kind。
+    key: LeafKind,
+    /// 元素 map 的 value 形态。
+    value: crate::schema_::MapElemValue,
+    /// 用户类型 value 子 generator（leaf value 为 `None`）。
+    user: Option<StructVecMapUser>,
+}
+
+/// `Vec<map>` 字段的用户类型 value 子 generator 槽。
+struct StructVecMapUser {
+    slot_ident: Ident,
+    generic_ident: Ident,
+    factory_generic_ident: Ident,
+    factory_slot: Ident,
+    user_ty: Type,
+}
+
+/// 收集 struct 的 `Vec<map>` / `Vec<Option<map>>` 字段。
+fn struct_vec_map_children_(fields: &[FieldSchema]) -> Vec<StructVecMapChild> {
+    let mut children = Vec::new();
+    for field in fields {
+        let WireShape::VecMap {
+            container,
+            elem_optional,
+            value,
+            ..
+        } = field.wire
+        else {
+            continue;
+        };
+        if field.presence == Presence::Skipped {
+            continue;
+        }
+        let ordinal = children.len();
+        // 元素可能是 `Option<map>`：先取序列元素类型，再剥掉元素位置的 Option
+        // 得到 map 类型本身（map 槽与子机都按内层 map 类型工作）。
+        let elem_ty = crate::schema_::sequence_elem_ty_(&field.ty);
+        let elem_map_ty = crate::schema_::strip_option_ty_(&elem_ty).clone();
+        let user = match value {
+            crate::schema_::MapElemValue::User => Some(StructVecMapUser {
+                slot_ident: format_ident!("__child_vec_map_{}_", ordinal),
+                generic_ident: format_ident!("__CVM{}", ordinal),
+                factory_generic_ident: format_ident!("__CVMF{}", ordinal),
+                factory_slot: format_ident!("__child_vec_map_factory_{}_", ordinal),
+                user_ty: crate::schema_::map_value_ty_(&elem_map_ty),
+            }),
+            crate::schema_::MapElemValue::Leaf(_) => None,
+        };
+        children.push(StructVecMapChild {
+            field_index: field.index,
+            field_ident: field.ident.clone(),
+            field_optional: field.presence == Presence::Optional,
+            elem_optional,
+            container,
+            key: match field.wire {
+                WireShape::VecMap { key, .. } => key,
+                _ => continue,
+            },
+            value,
+            user,
+        });
+    }
+    children
+}
+
 /// 嵌套内联序列 / map 内联序列的内层用户类型子 generator 槽。
 struct StructNestedUser {
     slot_ident: Ident,
@@ -333,6 +408,7 @@ fn expand_struct_encode_(
     let map_children = struct_map_children_(fields);
     let nested_children = struct_nested_children_(fields);
     let map_nested_children = struct_map_nested_children_(fields);
+    let vec_map_children = struct_vec_map_children_(fields);
     let array_children: Vec<(usize, Ident, usize, LeafKind, bool)> = fields
         .iter()
         .filter_map(|field| match field.wire {
@@ -708,6 +784,92 @@ fn expand_struct_encode_(
             }
         })
         .collect();
+    // `Vec<map>` / `Vec<Option<map>>` 字段：用户类型 value 子 generator。
+    let vec_map_generic_params: Vec<TokenStream2> = vec_map_children
+        .iter()
+        .filter_map(|child| child.user.as_ref())
+        .map(|user| {
+            let generic = &user.generic_ident;
+            quote! { #generic: ::abs_denco::message::TrMessageEncoder<'v> }
+        })
+        .collect();
+    let vec_map_factory_generic_params: Vec<TokenStream2> = vec_map_children
+        .iter()
+        .filter_map(|child| child.user.as_ref())
+        .map(|user| {
+            let factory_generic = &user.factory_generic_ident;
+            let generic = &user.generic_ident;
+            let user_ty = &user.user_ty;
+            quote! {
+                #factory_generic: ::core::ops::Fn(
+                    &'v #user_ty,
+                    &::abs_denco::message::MessageConfig,
+                ) -> #generic
+            }
+        })
+        .collect();
+    let vec_map_generic_idents: Vec<&Ident> = vec_map_children
+        .iter()
+        .filter_map(|child| child.user.as_ref())
+        .map(|user| &user.generic_ident)
+        .collect();
+    let vec_map_factory_generic_idents: Vec<&Ident> = vec_map_children
+        .iter()
+        .filter_map(|child| child.user.as_ref())
+        .map(|user| &user.factory_generic_ident)
+        .collect();
+    let vec_map_child_slot_decls: Vec<TokenStream2> = vec_map_children
+        .iter()
+        .filter_map(|child| child.user.as_ref())
+        .map(|user| {
+            let slot = &user.slot_ident;
+            let generic = &user.generic_ident;
+            let factory_slot = &user.factory_slot;
+            let factory_generic = &user.factory_generic_ident;
+            quote! {
+                #slot: ::core::option::Option<#generic>,
+                #factory_slot: #factory_generic,
+            }
+        })
+        .collect();
+    let vec_map_child_params: Vec<TokenStream2> = vec_map_children
+        .iter()
+        .filter_map(|child| child.user.as_ref())
+        .map(|user| {
+            let factory_slot = &user.factory_slot;
+            let factory_generic = &user.factory_generic_ident;
+            quote! { #factory_slot: #factory_generic }
+        })
+        .collect();
+    let vec_map_child_inits: Vec<TokenStream2> = vec_map_children
+        .iter()
+        .filter_map(|child| child.user.as_ref())
+        .map(|user| {
+            let slot = &user.slot_ident;
+            let factory_slot = &user.factory_slot;
+            quote! {
+                #slot: ::core::option::Option::None,
+                #factory_slot,
+            }
+        })
+        .collect();
+    let vec_map_child_ctor_args: Vec<TokenStream2> = vec_map_children
+        .iter()
+        .filter_map(|child| child.user.as_ref())
+        .map(|user| {
+            let user_ty = &user.user_ty;
+            quote! {
+                |__elem: &'v #user_ty, __config: &::abs_denco::message::MessageConfig| {
+                    __elem.denco_encoder(__config)
+                }
+            }
+        })
+        .collect();
+    let vec_map_elem_arms = build_vec_map_elem_arms_(&vec_map_children, &state_ident);
+    let vec_map_entry_arms = build_vec_map_entry_arms_(&vec_map_children, &state_ident);
+    let vec_map_child_arms = build_vec_map_child_arms_(&vec_map_children, &state_ident);
+    let vec_map_child_ack_arms = build_vec_map_child_ack_arms_(&vec_map_children);
+
     let map_begin_arms = build_map_begin_arms_encode_(fields, &state_ident);
     let map_seq_arms = build_map_seq_arms_encode_(fields, &state_ident);
     let map_entry_arms = build_map_entry_arms_encode_(fields, &map_children, &state_ident);
@@ -751,6 +913,8 @@ fn expand_struct_encode_(
         .chain(nested_user_factory_generic_params.iter())
         .chain(map_nested_user_generic_params.iter())
         .chain(map_nested_user_factory_generic_params.iter())
+        .chain(vec_map_generic_params.iter())
+        .chain(vec_map_factory_generic_params.iter())
         .cloned()
         .collect();
     let all_generic_idents: Vec<TokenStream2> = generic_idents
@@ -788,6 +952,12 @@ fn expand_struct_encode_(
                 .iter()
                 .map(|ident| quote! { #ident }),
         )
+        .chain(vec_map_generic_idents.iter().map(|ident| quote! { #ident }))
+        .chain(
+            vec_map_factory_generic_idents
+                .iter()
+                .map(|ident| quote! { #ident }),
+        )
         .collect();
     let all_child_slot_decls: Vec<TokenStream2> = child_slot_decls
         .iter()
@@ -795,6 +965,7 @@ fn expand_struct_encode_(
         .chain(map_child_slot_decls.iter())
         .chain(nested_user_slot_decls.iter())
         .chain(map_nested_user_slot_decls.iter())
+        .chain(vec_map_child_slot_decls.iter())
         .cloned()
         .collect();
     let all_child_params: Vec<TokenStream2> = child_params
@@ -803,6 +974,7 @@ fn expand_struct_encode_(
         .chain(map_child_params.iter())
         .chain(nested_user_params.iter())
         .chain(map_nested_user_params.iter())
+        .chain(vec_map_child_params.iter())
         .cloned()
         .collect();
     let all_child_inits: Vec<TokenStream2> = child_inits
@@ -811,6 +983,7 @@ fn expand_struct_encode_(
         .chain(map_child_inits.iter())
         .chain(nested_user_inits.iter())
         .chain(map_nested_user_inits.iter())
+        .chain(vec_map_child_inits.iter())
         .cloned()
         .collect();
     let all_child_ctor_args: Vec<TokenStream2> = child_ctor_args
@@ -819,6 +992,7 @@ fn expand_struct_encode_(
         .chain(map_child_ctor_args.iter())
         .chain(nested_user_ctor_args.iter())
         .chain(map_nested_user_ctor_args.iter())
+        .chain(vec_map_child_ctor_args.iter())
         .cloned()
         .collect();
     let vec_child_ack_arms = build_vec_child_ack_arms_(&vec_children);
@@ -940,6 +1114,9 @@ fn expand_struct_encode_(
             VecStart(usize, usize),
             VecChild(usize, usize),
             VecNext(usize, usize),
+            VecMapElem(usize, usize),
+            VecMapEntry(usize, usize, usize),
+            VecMapChild(usize, usize, usize),
             MapBegin(usize),
             MapSeq(usize),
             MapEntry(usize, usize),
@@ -1075,6 +1252,22 @@ fn expand_struct_encode_(
                             #(#vec_next_arms)*
                             _ => return EncodeAction::Done,
                         },
+                        #state_ident::VecMapElem(__index, __offset) => match __index {
+                            #(#vec_map_elem_arms)*
+                            _ => return EncodeAction::Done,
+                        },
+                        #state_ident::VecMapEntry(__index, __offset, __entry) => {
+                            match __index {
+                                #(#vec_map_entry_arms)*
+                                _ => return EncodeAction::Done,
+                            }
+                        }
+                        #state_ident::VecMapChild(__index, __offset, __entry) => {
+                            match __index {
+                                #(#vec_map_child_arms)*
+                                _ => return EncodeAction::Done,
+                            }
+                        }
                         #state_ident::MapBegin(__index) => match __index {
                             #(#map_begin_arms)*
                             _ => return EncodeAction::Done,
@@ -1176,6 +1369,10 @@ fn expand_struct_encode_(
                     },
                     #state_ident::VecChild(__index, _) => match __index {
                         #(#vec_child_ack_arms)*
+                        _ => {}
+                    },
+                    #state_ident::VecMapChild(__index, _, _) => match __index {
+                        #(#vec_map_child_ack_arms)*
                         _ => {}
                     },
                     #state_ident::ArrayBegin(__index) => match __index {
@@ -1399,6 +1596,15 @@ fn build_encode_field_arm_(field: &FieldSchema, state_ident: Ident) -> TokenStre
                 }
             }
         },
+        WireShape::VecMap { .. } => quote! {
+            #index => {
+                self.state_ = #state_ident::FieldBegin(#index);
+                EncodeAction::WriteFieldBegin {
+                    field: #field_ref,
+                    key_width: __tag_width,
+                }
+            }
+        },
         WireShape::WrappedLeaf { kind, .. } => {
             let field_ident = &field.ident;
             let value_expr = if kind == LeafKind::Unit {
@@ -1522,7 +1728,8 @@ fn field_kind_tokens_(field: &FieldSchema) -> TokenStream2 {
         | WireShape::MapLeaf { .. }
         | WireShape::MapUser { .. }
         | WireShape::NestedSeq { .. }
-        | WireShape::MapNestedSeq { .. } => {
+        | WireShape::MapNestedSeq { .. }
+        | WireShape::VecMap { .. } => {
             quote!(::abs_denco::message::TokenKind::Unit)
         }
         WireShape::WrappedLeaf { kind, .. } => kind.token_kind(),
@@ -1571,6 +1778,39 @@ fn leaf_payload_from_ref_(kind: LeafKind, reference: TokenStream2) -> TokenStrea
 /// 生成 `FieldBegin` 状态的动作：序列写 `WriteSeqBegin`，Optional 容器 None
 /// 在 `OptionRepr::Null` 下写 `WriteValue{Null}`。
 fn build_encode_seq_begin_arm_(field: &FieldSchema, state_ident: Ident) -> Option<TokenStream2> {
+    // `Vec<map>`：`FieldBegin` 状态写外层序列头，进入 `VecMapElem`。
+    if let WireShape::VecMap { .. } = field.wire {
+        let index = field.index;
+        let field_ident = &field.ident;
+        let body = if field.presence == Presence::Optional {
+            quote! {
+                match __value.#field_ident.as_ref() {
+                    ::core::option::Option::Some(__vec) => {
+                        let __len = __vec.len();
+                        self.state_ = #state_ident::VecMapElem(#index, 0usize);
+                        EncodeAction::WriteSeqBegin { count: __len }
+                    }
+                    ::core::option::Option::None => {
+                        self.state_ = #state_ident::FieldEnd(#index);
+                        EncodeAction::WriteValue {
+                            kind: ::abs_denco::message::TokenKind::Unit,
+                            value: ::abs_denco::message::ValueRef::Null,
+                        }
+                    }
+                }
+            }
+        } else {
+            quote! {
+                let __vec = (&__value.#field_ident);
+                let __len = __vec.len();
+                self.state_ = #state_ident::VecMapElem(#index, 0usize);
+                EncodeAction::WriteSeqBegin { count: __len }
+            }
+        };
+        return Some(quote! {
+            #index => { #body }
+        });
+    }
     // 嵌套内联序列：`FieldBegin` 状态写外层序列头，进入 `NestedOuterStart`。
     if let WireShape::NestedSeq { .. } = field.wire {
         let index = field.index;
@@ -1740,6 +1980,7 @@ fn build_encode_field_end_arm_(field: &FieldSchema, state_ident: Ident) -> Optio
             | WireShape::OwnedSliceUser { .. }
             | WireShape::MapLeaf { .. }
             | WireShape::MapUser { .. }
+            | WireShape::VecMap { .. }
             | WireShape::NestedSeq { .. }
             | WireShape::MapNestedSeq { .. }
     ) {
@@ -2051,10 +2292,11 @@ fn enum_children_(enum_schema: &EnumSchema) -> Result<Vec<EnumChild>> {
             | WireShape::OwnedSlice { .. }
             | WireShape::OwnedSliceUser { .. }
             | WireShape::NestedSeq { .. }
+            | WireShape::VecMap { .. }
             | WireShape::MapNestedSeq { .. } => {
                 return Err(Error::new_spanned(
                     site.ty,
-                    "denco derive 暂不支持 enum payload 为固定数组/切片/owned 切片/嵌套序列（当前 payload 容器支持 Vec/序列容器、自由 map 与 Box/Rc/Arc 包装容器）",
+                    "denco derive 暂不支持 enum payload 为固定数组/切片/owned 切片/嵌套序列/map 序列（当前 payload 容器支持 Vec/序列容器、自由 map 与 Box/Rc/Arc 包装容器）",
                 ));
             }
             WireShape::Leaf(_)
@@ -2520,10 +2762,11 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                 | WireShape::OwnedSliceUser { .. }
                 | WireShape::SliceUser
                 | WireShape::NestedSeq { .. }
+                | WireShape::VecMap { .. }
                 | WireShape::MapNestedSeq { .. } => {
                     return Err(Error::new_spanned(
                         &element.ty,
-                        "denco derive 暂不支持 enum newtype payload 为固定数组/切片/owned 切片/嵌套序列（当前 payload 容器支持 Vec/序列容器、自由 map 与 Box/Rc/Arc 包装容器）",
+                        "denco derive 暂不支持 enum newtype payload 为固定数组/切片/owned 切片/嵌套序列/map 序列（当前 payload 容器支持 Vec/序列容器、自由 map 与 Box/Rc/Arc 包装容器）",
                     ));
                 }
                 WireShape::ArrayLeaf { .. }
@@ -2728,10 +2971,11 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         | WireShape::OwnedSlice { .. }
                         | WireShape::OwnedSliceUser { .. }
                         | WireShape::NestedSeq { .. }
+                        | WireShape::VecMap { .. }
                         | WireShape::MapNestedSeq { .. } => {
                             return Err(Error::new_spanned(
                                 &element.ty,
-                                "denco derive 暂不支持 tuple variant 元素为固定数组/切片/owned 切片/嵌套序列（当前 payload 容器支持 Vec/序列容器、自由 map 与 Box/Rc/Arc 包装容器）",
+                                "denco derive 暂不支持 tuple variant 元素为固定数组/切片/owned 切片/嵌套序列/map 序列（当前 payload 容器支持 Vec/序列容器、自由 map 与 Box/Rc/Arc 包装容器）",
                             ));
                         }
                         WireShape::UserType | WireShape::WrappedUser { .. } => {
@@ -3070,10 +3314,11 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         | WireShape::OwnedSlice { .. }
                         | WireShape::OwnedSliceUser { .. }
                         | WireShape::NestedSeq { .. }
+                        | WireShape::VecMap { .. }
                         | WireShape::MapNestedSeq { .. } => {
                             return Err(Error::new_spanned(
                                 &field.ty,
-                                "denco derive 暂不支持 struct variant 字段为固定数组/切片/owned 切片/嵌套序列（当前 payload 容器支持 Vec/序列容器、自由 map 与 Box/Rc/Arc 包装容器）",
+                                "denco derive 暂不支持 struct variant 字段为固定数组/切片/owned 切片/嵌套序列/map 序列（当前 payload 容器支持 Vec/序列容器、自由 map 与 Box/Rc/Arc 包装容器）",
                             ));
                         }
                         WireShape::Leaf(kind) => {
@@ -4547,6 +4792,249 @@ fn build_map_child_ack_arms_encode_(map_children: &[StructMapChild]) -> Vec<Toke
         .map(|child| {
             let field_index = child.field_index;
             let slot = &child.slot_ident;
+            quote! {
+                #field_index => {
+                    if let ::core::option::Option::Some(__child) = self.#slot.as_mut() {
+                        __child.ack(__ack);
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// `Vec<map>` / `Vec<Option<map>>` 字段（map 作为序列元素）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 生成 `Vec<map>` 字段外层容器的访问表达式（类型为 `&Vec<...>`）。
+fn vec_map_outer_access_(child: &StructVecMapChild) -> TokenStream2 {
+    let field_ident = &child.field_ident;
+    if child.field_optional {
+        quote! {
+            match __value.#field_ident.as_ref() {
+                ::core::option::Option::Some(__vec) => __vec,
+                ::core::option::Option::None => {
+                    return ::abs_denco::message::EncodeAction::Done;
+                }
+            }
+        }
+    } else {
+        quote! { (&__value.#field_ident) }
+    }
+}
+
+/// 生成取当前元素 map 引用的语句（`let __map = ...;`），元素是 `Option<map>`
+/// 时解出 `Some`（`None` 不应到达该状态）。
+fn vec_map_elem_map_stmt_(child: &StructVecMapChild, elem_ref: TokenStream2) -> TokenStream2 {
+    if child.elem_optional {
+        quote! {
+            let __elem = #elem_ref;
+            let __map = match __elem {
+                ::core::option::Option::Some(__map) => __map,
+                ::core::option::Option::None => {
+                    return ::abs_denco::message::EncodeAction::Done;
+                }
+            };
+        }
+    } else {
+        quote! {
+            let __elem = #elem_ref;
+            let __map = __elem;
+        }
+    }
+}
+
+/// 生成 `VecMapElem` 状态分支：写当前元素的 map 头，或（可选元素）写显式
+/// null；外层遍历结束写 `WriteSeqEnd`。
+fn build_vec_map_elem_arms_(
+    vec_map_children: &[StructVecMapChild],
+    state_ident: &Ident,
+) -> Vec<TokenStream2> {
+    vec_map_children
+        .iter()
+        .map(|child| {
+            let field_index = child.field_index;
+            let outer_access = vec_map_outer_access_(child);
+            let elem_ref = child
+                .container
+                .elem_ref_expr_(quote! { __vec }, quote! { __offset });
+            let begin = quote! {
+                let __len = __map.len();
+                self.state_ = #state_ident::VecMapEntry(#field_index, __offset, 0usize);
+                return ::abs_denco::message::EncodeAction::WriteMapBegin { count: __len };
+            };
+            let elem_body = if child.elem_optional {
+                quote! {
+                    if __offset < __vec.len() {
+                        let __elem = #elem_ref;
+                        match __elem {
+                            ::core::option::Option::Some(__map) => {
+                                #begin
+                            }
+                            ::core::option::Option::None => {
+                                self.state_ = #state_ident::VecMapElem(
+                                    #field_index,
+                                    __offset + 1usize,
+                                );
+                                return ::abs_denco::message::EncodeAction::WriteValue {
+                                    kind: ::abs_denco::message::TokenKind::Unit,
+                                    value: ::abs_denco::message::ValueRef::Null,
+                                };
+                            }
+                        }
+                    }
+                    self.state_ = #state_ident::FieldEnd(#field_index);
+                    return ::abs_denco::message::EncodeAction::WriteSeqEnd;
+                }
+            } else {
+                quote! {
+                    if __offset < __vec.len() {
+                        let __elem = #elem_ref;
+                        let __map = __elem;
+                        #begin
+                    }
+                    self.state_ = #state_ident::FieldEnd(#field_index);
+                    return ::abs_denco::message::EncodeAction::WriteSeqEnd;
+                }
+            };
+            quote! {
+                #field_index => {
+                    let __vec = #outer_access;
+                    #elem_body
+                }
+            }
+        })
+        .collect()
+}
+
+/// 生成 `VecMapEntry` 状态分支：写当前 entry（leaf value 直接 `WriteEntry`，
+/// 用户类型 value 先建子 generator 写 `WriteEntryBegin`），map 结束后回到外层
+/// 下一个元素。
+fn build_vec_map_entry_arms_(
+    vec_map_children: &[StructVecMapChild],
+    state_ident: &Ident,
+) -> Vec<TokenStream2> {
+    let mut arms = Vec::new();
+    for child in vec_map_children {
+        let field_index = child.field_index;
+        let outer_access = vec_map_outer_access_(child);
+        let elem_ref = child
+            .container
+            .elem_ref_expr_(quote! { __vec }, quote! { __offset });
+        let map_stmt = vec_map_elem_map_stmt_(child, elem_ref);
+        let key_tokens = child.key.token_kind();
+        let key_expr = leaf_payload_from_ref_(child.key, quote! { __key });
+        let end = quote! {
+            self.state_ = #state_ident::VecMapElem(#field_index, __offset + 1usize);
+            return ::abs_denco::message::EncodeAction::WriteMapEnd;
+        };
+        let entry = match child.value {
+            crate::schema_::MapElemValue::Leaf(value_kind) => {
+                let value_tokens = value_kind.token_kind();
+                let value_expr = if value_kind == LeafKind::Unit {
+                    quote! { ::abs_denco::message::ValueRef::Null }
+                } else {
+                    leaf_payload_from_ref_(value_kind, quote! { __entry_value })
+                };
+                quote! {
+                    self.state_ = #state_ident::VecMapEntry(
+                        #field_index,
+                        __offset,
+                        __entry + 1usize,
+                    );
+                    return ::abs_denco::message::EncodeAction::WriteEntry {
+                        key_kind: #key_tokens,
+                        key: #key_expr,
+                        value_kind: #value_tokens,
+                        value: #value_expr,
+                    };
+                }
+            }
+            crate::schema_::MapElemValue::User => {
+                let Some(user) = &child.user else {
+                    continue;
+                };
+                let slot = &user.slot_ident;
+                let factory_slot = &user.factory_slot;
+                quote! {
+                    self.#slot = ::core::option::Option::Some(
+                        (self.#factory_slot)(__entry_value, &self.config_),
+                    );
+                    self.state_ =
+                        #state_ident::VecMapChild(#field_index, __offset, __entry);
+                    return ::abs_denco::message::EncodeAction::WriteEntryBegin {
+                        kind: #key_tokens,
+                        value: #key_expr,
+                    };
+                }
+            }
+        };
+        arms.push(quote! {
+            #field_index => {
+                let __vec = #outer_access;
+                #map_stmt
+                let __len = __map.len();
+                if __entry >= __len {
+                    #end
+                }
+                let Some((__key, __entry_value)) = __map.iter().nth(__entry) else {
+                    #end
+                };
+                #entry
+            }
+        });
+    }
+    arms
+}
+
+/// 生成 `VecMapChild` 状态分支：推进用户类型 value 子 generator，Done 后写
+/// `WriteEntryEnd` 并回到 entry 循环。
+fn build_vec_map_child_arms_(
+    vec_map_children: &[StructVecMapChild],
+    state_ident: &Ident,
+) -> Vec<TokenStream2> {
+    vec_map_children
+        .iter()
+        .filter_map(|child| child.user.as_ref().map(|user| (child, user)))
+        .map(|(child, user)| {
+            let field_index = child.field_index;
+            let slot = &user.slot_ident;
+            quote! {
+                #field_index => {
+                    let __action = match self.#slot.as_mut() {
+                        ::core::option::Option::Some(__child) => __child.next(),
+                        ::core::option::Option::None => {
+                            return ::abs_denco::message::EncodeAction::Done;
+                        }
+                    };
+                    if matches!(
+                        __action,
+                        ::abs_denco::message::EncodeAction::Done
+                    ) {
+                        let _ = self.#slot.take();
+                        self.state_ = #state_ident::VecMapEntry(
+                            #field_index,
+                            __offset,
+                            __entry + 1usize,
+                        );
+                        return ::abs_denco::message::EncodeAction::WriteEntryEnd;
+                    }
+                    return __action;
+                }
+            }
+        })
+        .collect()
+}
+
+/// 生成 `VecMapChild` 状态的 ack 转发臂。
+fn build_vec_map_child_ack_arms_(vec_map_children: &[StructVecMapChild]) -> Vec<TokenStream2> {
+    vec_map_children
+        .iter()
+        .filter_map(|child| child.user.as_ref().map(|user| (child, user)))
+        .map(|(child, user)| {
+            let field_index = child.field_index;
+            let slot = &user.slot_ident;
             quote! {
                 #field_index => {
                     if let ::core::option::Option::Some(__child) = self.#slot.as_mut() {

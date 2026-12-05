@@ -335,6 +335,15 @@ pub(crate) enum OwnedSliceContainer {
     Arc,
 }
 
+/// 序列元素的自由 map value 形态（`Vec<BTreeMap<K, V>>` 的 `V`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MapElemValue {
+    /// value 是 leaf（`BTreeMap<K, u64>` 等）。
+    Leaf(LeafKind),
+    /// value 是已派生用户类型（`BTreeMap<K, Inner>`）。
+    User,
+}
+
 /// 字段在 wire 上的形态。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WireShape {
@@ -371,6 +380,23 @@ pub(crate) enum WireShape {
         elem_optional: bool,
         /// 内层序列的元素形态。
         inner: NestedInnerElem,
+    },
+    /// 序列元素是自由 map（`Vec<BTreeMap<K, V>>` / `Vec<Option<BTreeMap<K, V>>>`）。
+    ///
+    /// wire 上是「map 的数组」：外层未知长度序列，每个元素是普通 map 头；
+    /// 解码用 `ElemKind::Map` 让 token 层读 map 头，然后在同一 parser 内枚举
+    /// entry（leaf value 直接插入，用户类型 value 复用子机槽）。
+    VecMap {
+        /// 外层容器种类（只允许 `Vec` / `VecDeque` / `LinkedList`）。
+        container: SeqContainerKind,
+        /// 外层元素类型是否 `Option<Map>`（元素位置接受容器显式 null）。
+        elem_optional: bool,
+        /// map 容器种类。
+        map: MapContainerKind,
+        /// key 的叶子 kind（只允许 String 与整数 kind）。
+        key: LeafKind,
+        /// value 形态。
+        value: MapElemValue,
     },
     /// 定长数组 `[T; N]`，元素是 leaf。wire 上是定长数组。
     ArrayLeaf {
@@ -1155,6 +1181,51 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
             }
             _ => {}
         }
+        // 序列元素是自由 map：`Vec<BTreeMap<K, V>>` /
+        // `Vec<Option<BTreeMap<K, V>>>`。外层只允许顺序容器；map 的
+        // allocator 与更深的 value 容器留后续阶段。
+        let map_element = match element.wire {
+            WireShape::MapLeaf {
+                container: map,
+                key,
+                value,
+            } => Some((map, key, MapElemValue::Leaf(value))),
+            WireShape::MapUser {
+                container: map,
+                key,
+            } => Some((map, key, MapElemValue::User)),
+            _ => None,
+        };
+        if let Some((map, key, value)) = map_element {
+            if matches!(
+                container,
+                SeqContainerKind::BinaryHeap
+                    | SeqContainerKind::BTreeSet
+                    | SeqContainerKind::HashSet
+            ) {
+                return Err(Error::new_spanned(
+                    ty,
+                    "denco derive 暂不支持 map 作为集合/堆元素（可用 Vec / VecDeque / LinkedList）",
+                ));
+            }
+            if element.allocator.is_some() {
+                return Err(Error::new_spanned(
+                    ty,
+                    "denco derive 暂不支持 map 元素的显式 allocator（如 Vec<BTreeMap<K, V, A>>，属 P3）",
+                ));
+            }
+            return Ok(AnalyzedType {
+                optional: false,
+                wire: WireShape::VecMap {
+                    container,
+                    elem_optional: element.optional,
+                    map,
+                    key,
+                    value,
+                },
+                allocator,
+            });
+        }
         let wire = match (element.optional, element.wire) {
             (true, WireShape::Leaf(kind)) => WireShape::VecLeaf {
                 container,
@@ -1652,6 +1723,33 @@ pub(crate) fn inner_user_ty_(ty: &Type) -> Type {
         }
     }
     ty.clone()
+}
+
+/// 取序列容器（`Vec` 族 / 集合）的元素类型（剥掉外层 `Option` 与容器）。
+///
+/// 用于 `Vec<BTreeMap<K, V>>` 的元素类型（map 类型本身），不参与 wire 判断。
+pub(crate) fn sequence_elem_ty_(ty: &Type) -> Type {
+    let ty = strip_option_ty_(ty);
+    let Type::Path(path) = ty else {
+        return ty.clone();
+    };
+    let Some(segment) = path.path.segments.last() else {
+        return ty.clone();
+    };
+    let supported = matches!(
+        segment.ident.to_string().as_str(),
+        "Vec" | "VecDeque" | "LinkedList" | "BinaryHeap" | "BTreeSet" | "HashSet"
+    );
+    if !supported {
+        return ty.clone();
+    }
+    let PathArguments::AngleBracketed(args) = &segment.arguments else {
+        return ty.clone();
+    };
+    match args.args.first() {
+        Some(GenericArgument::Type(inner)) => inner.clone(),
+        _ => ty.clone(),
+    }
 }
 
 /// 取序列字段的元素用户类型（剥掉外层 `Option<...>` / `Vec<...>`）。

@@ -3228,3 +3228,292 @@ fn derive_enum_payload_containers_mp_() {
     };
     assert_eq!(bytes, items_wire);
 }
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// P2 缺口⑤：map 作为序列元素（Vec<BTreeMap> / Vec<Option<map>>）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 含 `Vec<map>` / `Vec<Option<map>>` / `Option<Vec<map>>` 字段的派生结构体。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct VecMapHolder {
+    leaf_rows: Vec<BTreeMap<u64, u64>>,
+    user_rows: Vec<BTreeMap<u64, NestedLeaf>>,
+    maybe_rows: Vec<Option<BTreeMap<u64, u64>>>,
+    opt_leaf_rows: Option<Vec<BTreeMap<u64, u64>>>,
+}
+
+/// 构造容器全部非空 / 元素含 `None` 的样例。
+fn vec_map_full_() -> VecMapHolder {
+    let mut leaf_one = BTreeMap::new();
+    leaf_one.insert(1u64, 2u64);
+    let mut leaf_two = BTreeMap::new();
+    leaf_two.insert(3u64, 4u64);
+    let mut user_one = BTreeMap::new();
+    user_one.insert(5u64, nested_leaf_());
+    let mut maybe_some = BTreeMap::new();
+    maybe_some.insert(1u64, 2u64);
+    let mut opt_one = BTreeMap::new();
+    opt_one.insert(7u64, 8u64);
+    VecMapHolder {
+        leaf_rows: vec![leaf_one, leaf_two],
+        user_rows: vec![user_one],
+        maybe_rows: vec![Some(maybe_some), None],
+        opt_leaf_rows: Some(vec![opt_one]),
+    }
+}
+
+/// 构造容器全部为空 / `None` 的边界样例。
+fn vec_map_empty_() -> VecMapHolder {
+    VecMapHolder {
+        leaf_rows: Vec::new(),
+        user_rows: Vec::new(),
+        maybe_rows: Vec::new(),
+        opt_leaf_rows: None,
+    }
+}
+
+/// 构造 `Vec<Option<map>>` 只有一个显式 `None` 元素、外层序列为 `None` 的样例。
+fn vec_map_null_() -> VecMapHolder {
+    VecMapHolder {
+        leaf_rows: Vec::new(),
+        user_rows: Vec::new(),
+        maybe_rows: vec![None],
+        opt_leaf_rows: None,
+    }
+}
+
+/// 验证 `Vec<map>` 系列字段在 JSON（Absent）与 MP MapTag 下的文本与 1 字节
+/// 窗口往返（含精确 MP wire）。
+/// Verify `Vec<map>` fields under JSON (Absent) and MP MapTag with 1-byte
+/// windows, including exact MP wire.
+///
+/// - 目标 / Goal：序列元素是自由 map 时，解码用 `ElemKind::Map` 读元素 map
+///   头并在同一 parser 内枚举 entry；leaf value 直接插入、用户类型 value 走
+///   子机；`Vec<Option<map>>` 的元素 `None` 写成显式 null；外层 `Option<Vec>`
+///   为 `None` 时按 Absent 省略字段；空容器写空头。
+///   / A free-map sequence element is read via `ElemKind::Map` and its entries
+///   are enumerated in the same parser (leaf values inserted directly, user
+///   values routed through child machines). `None` elements become explicit
+///   nulls, `None` optional outer sequences are absent, empty collections write
+///   empty headers.
+/// - 手段 / Method：编码 `VecMapHolder` 的满/空样例，JSON 断言精确文本，
+///   MP 断言精确 wire 并用 1 字节窗口解码。
+///   / Encode the full/empty `VecMapHolder`, assert exact JSON text, assert
+///   exact MP wire, and decode through 1-byte windows.
+/// - 判定 / Criteria：JSON 文本与 MP wire 与手算一致；解码结果等于原值。
+///   / JSON text and MP wire match the hand-built expectation; decoding
+///   returns the original value.
+#[test]
+fn derive_vec_map_() {
+    let json = json_config_();
+    let full = vec_map_full_();
+    let full_json = {
+        let generator = full.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, VecMapHolder>(&mut encoder)
+    };
+    assert_eq!(
+        full_json.as_slice(),
+        concat!(
+            r#"{"leaf_rows":[{"1":2},{"3":4}],"#,
+            r#""user_rows":[{"5":{"id":5,"name":"x"}}],"#,
+            r#""maybe_rows":[{"1":2},null],"opt_leaf_rows":[{"7":8}]}"#,
+        )
+        .as_bytes()
+    );
+    let parser = VecMapHolder::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, VecMapHolder>(decoder, &full_json).expect("解码不应失败");
+    assert_eq!(decoded, full);
+
+    let empty = vec_map_empty_();
+    let empty_json = {
+        let generator = empty.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, VecMapHolder>(&mut encoder)
+    };
+    assert_eq!(
+        empty_json.as_slice(),
+        br#"{"leaf_rows":[],"user_rows":[],"maybe_rows":[]}"#
+    );
+    let parser = VecMapHolder::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, VecMapHolder>(decoder, &empty_json).expect("解码不应失败");
+    assert_eq!(decoded, empty);
+
+    // MP MapTag 精确 wire。
+    let mp = mp_map_tag_config_();
+    let field_tags = resolve_tags16_(&["leaf_rows", "user_rows", "maybe_rows", "opt_leaf_rows"]);
+    let nested_tags = resolve_tags16_(&["id", "name"]);
+    let mut full_wire = vec![0x84u8];
+    push_u16_tag_(&mut full_wire, field_tags[0]);
+    full_wire.extend_from_slice(&[0x92, 0x81, 0x01, 0x02, 0x81, 0x03, 0x04]);
+    push_u16_tag_(&mut full_wire, field_tags[1]);
+    full_wire.extend_from_slice(&[0x91, 0x81, 0x05, 0x82]);
+    push_u16_tag_(&mut full_wire, nested_tags[0]);
+    full_wire.push(0x05);
+    push_u16_tag_(&mut full_wire, nested_tags[1]);
+    full_wire.extend_from_slice(&[0xa1, 0x78]);
+    push_u16_tag_(&mut full_wire, field_tags[2]);
+    full_wire.extend_from_slice(&[0x92, 0x81, 0x01, 0x02, 0xc0]);
+    push_u16_tag_(&mut full_wire, field_tags[3]);
+    full_wire.extend_from_slice(&[0x91, 0x81, 0x07, 0x08]);
+    let full_mp = {
+        let generator = full.denco_encoder(&mp.message);
+        let mut encoder = MpEncoder::new(generator, mp);
+        encode_1byte_::<_, VecMapHolder>(&mut encoder)
+    };
+    assert_eq!(full_mp, full_wire);
+    let parser = VecMapHolder::denco_decoder(&mp.message);
+    let decoder = MpDecoder::new(parser, mp);
+    let decoded = decode_1byte_::<_, VecMapHolder>(decoder, &full_mp).expect("解码不应失败");
+    assert_eq!(decoded, full);
+
+    // MP 空容器（`opt_leaf_rows` 为 None，Absent 省略第 4 个字段）。
+    let mut empty_wire = vec![0x83u8];
+    for tag in &field_tags[..3] {
+        push_u16_tag_(&mut empty_wire, *tag);
+        empty_wire.push(0x90);
+    }
+    let empty_mp = {
+        let generator = empty.denco_encoder(&mp.message);
+        let mut encoder = MpEncoder::new(generator, mp);
+        encode_1byte_::<_, VecMapHolder>(&mut encoder)
+    };
+    assert_eq!(empty_mp, empty_wire);
+    let parser = VecMapHolder::denco_decoder(&mp.message);
+    let decoder = MpDecoder::new(parser, mp);
+    let decoded = decode_1byte_::<_, VecMapHolder>(decoder, &empty_mp).expect("解码不应失败");
+    assert_eq!(decoded, empty);
+}
+
+/// 验证 `Option` 采用显式 null 表示（JSON Null 与 MP MapTag + Null）时
+/// `Vec<Option<map>>` 元素与 `Option<Vec<map>>` 字段的 1 字节窗口往返。
+/// Verify 1-byte round-trips when `Option` uses explicit null representation
+/// (JSON Null and MP MapTag + Null) for `Vec<Option<map>>` elements and
+/// `Option<Vec<map>>` fields.
+///
+/// - 目标 / Goal：元素位置 `None` 消费 `TokenEvent::Null` 并 push `None`；
+///   外层 `Option<Vec<map>>` 为 `None` 时写 null 而非省略字段。
+///   / `None` element positions consume `TokenEvent::Null` and push `None`;
+///   a `None` outer optional sequence writes null instead of being absent.
+/// - 手段 / Method：用 Null 表示配置编码 `None` 边界样例并 1 字节解码，
+///   同时断言 JSON 文本；再对满样例做 1 字节往返。
+///   / Encode the `None` boundary sample with null representation and decode
+///   through 1-byte windows, asserting the JSON text; also round-trip the full
+///   sample.
+/// - 判定 / Criteria：JSON 文本符合 null 表示；解码结果等于原值。
+///   / JSON text matches the null representation and decoding returns the
+///   original value.
+#[test]
+fn derive_vec_map_null_repr_() {
+    let json = json_null_config_();
+    let value = vec_map_null_();
+    let bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, VecMapHolder>(&mut encoder)
+    };
+    assert_eq!(
+        bytes.as_slice(),
+        br#"{"leaf_rows":[],"user_rows":[],"maybe_rows":[null],"opt_leaf_rows":null}"#
+    );
+    let parser = VecMapHolder::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, VecMapHolder>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+
+    let full = vec_map_full_();
+    let full_bytes = {
+        let generator = full.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, VecMapHolder>(&mut encoder)
+    };
+    let parser = VecMapHolder::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, VecMapHolder>(decoder, &full_bytes).expect("解码不应失败");
+    assert_eq!(decoded, full);
+
+    // MP：Null 表示下外层字段写 0xc0。
+    let mp = mp_map_tag_config_().with_option_repr(OptionRepr::Null);
+    let field_tags = resolve_tags16_(&["leaf_rows", "user_rows", "maybe_rows", "opt_leaf_rows"]);
+    let mut wire = vec![0x84u8];
+    push_u16_tag_(&mut wire, field_tags[0]);
+    wire.push(0x90);
+    push_u16_tag_(&mut wire, field_tags[1]);
+    wire.push(0x90);
+    push_u16_tag_(&mut wire, field_tags[2]);
+    wire.extend_from_slice(&[0x91, 0xc0]);
+    push_u16_tag_(&mut wire, field_tags[3]);
+    wire.push(0xc0);
+    let mp_bytes = {
+        let generator = value.denco_encoder(&mp.message);
+        let mut encoder = MpEncoder::new(generator, mp);
+        encode_1byte_::<_, VecMapHolder>(&mut encoder)
+    };
+    assert_eq!(mp_bytes, wire);
+    let parser = VecMapHolder::denco_decoder(&mp.message);
+    let decoder = MpDecoder::new(parser, mp);
+    let decoded = decode_1byte_::<_, VecMapHolder>(decoder, &mp_bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+}
+
+/// 覆盖 `Vec<HashMap>` 与 `VecDeque<BTreeMap>`（其它序列容器）的派生结构体。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct VecMapVariants {
+    hash_rows: Vec<HashMap<u64, u64>>,
+    deque_rows: VecDeque<BTreeMap<u64, u64>>,
+}
+
+/// 验证 `HashMap` / `VecDeque` 作为 map 序列容器时的往返。
+/// Verify round-trips when `HashMap` / `VecDeque` carry map sequence elements.
+///
+/// - 目标 / Goal：map 元素复用同一个累积/插入状态机，不依赖具体外层容器；
+///   `VecDeque` 的 push 与 `HashMap` 的 `default` 构造都走容器种类投影。
+///   / Map elements reuse the same accumulate/insert state machine regardless
+///   of the outer container; `VecDeque` pushing and `HashMap` default
+///   construction both go through the container-kind projection.
+/// - 手段 / Method：每个 map 只放一个 entry（避免 `HashMap` 迭代顺序不确定），
+///   JSON 断言精确文本并用 1 字节窗口解码；MP 只断言往返。
+///   / Put one entry per map (avoiding unstable `HashMap` iteration order),
+///   assert exact JSON text and decode with 1-byte windows; for MP only assert
+///   the round-trip.
+/// - 判定 / Criteria：JSON 文本一致；两种格式解码结果等于原值。
+///   / JSON text matches; both formats decode back to the original value.
+#[test]
+fn derive_vec_map_variants_() {
+    let mut hash_one = HashMap::new();
+    hash_one.insert(1u64, 2u64);
+    let mut deque_one = BTreeMap::new();
+    deque_one.insert(3u64, 4u64);
+    let value = VecMapVariants {
+        hash_rows: vec![hash_one, HashMap::new()],
+        deque_rows: VecDeque::from(vec![deque_one]),
+    };
+
+    let json = json_config_();
+    let bytes = {
+        let generator = value.denco_encoder(&json.message);
+        let mut encoder = JsonEncoder::new(generator, json);
+        encode_1byte_::<_, VecMapVariants>(&mut encoder)
+    };
+    assert_eq!(
+        bytes.as_slice(),
+        br#"{"hash_rows":[{"1":2},{}],"deque_rows":[{"3":4}]}"#
+    );
+    let parser = VecMapVariants::denco_decoder(&json.message);
+    let decoder = JsonDecoder::new(parser, json);
+    let decoded = decode_1byte_::<_, VecMapVariants>(decoder, &bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+
+    let mp = mp_map_tag_config_();
+    let mp_bytes = {
+        let generator = value.denco_encoder(&mp.message);
+        let mut encoder = MpEncoder::new(generator, mp);
+        encode_1byte_::<_, VecMapVariants>(&mut encoder)
+    };
+    let parser = VecMapVariants::denco_decoder(&mp.message);
+    let decoder = MpDecoder::new(parser, mp);
+    let decoded = decode_1byte_::<_, VecMapVariants>(decoder, &mp_bytes).expect("解码不应失败");
+    assert_eq!(decoded, value);
+}
