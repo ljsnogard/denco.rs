@@ -14,7 +14,7 @@
 1. **纯 struct + 标量 + Vec + Option 的 JSON 互操作基本可行**：denco 用 `JsonFormatConfig` 的 `MessageConfig{ order:Any, unknown:Error|Skip, duplicate:Error|Last, option_repr:Null }` 即可与除「bytes/enum/大整数特例」外的 7 个 JSON 库双向互通。
 2. **MP 三种布局各有天然对端**：`Array` ↔ `rmp_serde::to_vec` / `msgpack-cxx MSGPACK_DEFINE` / Go `as_array` / C# `[Key(int)]`；`MapName` ↔ `rmp_serde::to_vec_named` / `MSGPACK_DEFINE_MAP` / Go 默认 struct→map / C# `keyAsPropertyName:true` & Contractless / TS object；**`MapTag` 是 denco 私有布局（FNV tag），没有任何库默认对应**。
 3. **跨语言主要不兼容项**：enum 的 wire 形状、JSON 的 bytes 语义（denco 数字数组 vs Go/C#/Java/TS base64 或对象）、128 位整数（除 rmp-serde 外无原生对端）、Date/time（ext / ISO 字符串 / 数字时间戳）、MapTag。
-4. **denco 自身两个必须提醒的坑**：① `MpStructLayout::Array` 默认配置是 `OptionRepr::Absent`，`None` 字段被省略会让位置数组错位（Array 布局必须显式 `.with_option_repr(Null)`）；② enum 的 MP tag 是 `FNV-1a32(variant_name)&mask`（不是 0..N 序号），字段 tag/枚举 tag 都可用 `#[denco(tag = N)]` 覆盖。
+4. **denco 自身必须提醒的坑**：① `MpStructLayout::Array` 的 `OptionRepr` 曾是 `Absent`，`None` 字段被省略会让位置数组错位——**已修复**（2026-12-05 提交 `cd2e66f`：`array_default()` 默认改为 `Null`）；② enum 的 MP tag 是 `FNV-1a32(variant_name)&mask`（不是 0..N 序号），字段 tag/枚举 tag 都可用 `#[denco(tag = N)]` 覆盖。
 5. **一个意外的好消息**：`rmp-serde` 的 `u128/i128` 正好编码为 `bin8(16)` 大端（源码 `serialize_u128 → serialize_bytes(&v.to_be_bytes())`），与 denco 的 MP 128 位表示**完全一致**，可双向。
 
 ---
@@ -141,7 +141,7 @@
 | **NaN/±Inf** | denco JSON 编码报错；serde_json/nlohmann/JSON.stringify→null；Go→错误；Jackson/Newtonsoft 非标准字面量 | JSON 上禁止非有限浮点；或用字符串/哨兵值约定。 |
 | **u64>2^53 走 JS** | JS number 是 double | 双方约定十进制字符串，或该值只在不经过 JS 的链路上使用。 |
 | **Jackson 的严格未知字段** | Jackson 2.x `FAIL_ON_UNKNOWN_PROPERTIES=true`，与其它库相反；denco 加入新字段的版本升级会直接 400 | 固定 schema 或 Jackson 侧配置；denco 侧不能解决对端严格性。 |
-| **denco `OptionRepr::Absent` + MP Array** | denco 编码只数 present 字段 → None 被省略 → 位置数组错位；解码端按索引映射 | Array 布局一律 `.with_option_repr(Null)`。 |
+| **denco `OptionRepr::Absent` + MP Array** | denco 编码只数 present 字段 → None 被省略 → 位置数组错位；解码端按索引映射 | **已修复**（`cd2e66f`）：`array_default()` 默认 `Null`；显式 `Absent` 仍可用于非位置布局。 |
 
 ---
 
@@ -303,39 +303,36 @@ let mp_tag = MpFormatConfig::map_tag_default().with_option_repr(OptionRepr::Null
 2. **`MpFormatConfig::array_default()` 的 `option_repr` 是 `Absent`**（调研 §0 第 4 点、
    §6.2 第 13 项）：实测确认是缺陷——Array 布局下 `Option::None` 被省略导致位置
    错位、denco 自己都无法回解；`array_default().with_option_repr(OptionRepr::Null)`
-   正常，必须显式设置（或后续修默认值）。
+   正常。**已修复**（提交 `cd2e66f` 把默认值改为 `Null`，并补了 Array 布局
+   Option 占位的回归测试）。
 3. **`MapTag` 确认是 denco 私有布局**（用户已认可该宣称）：没有任何库默认产生
    `0xcd/0xce` 固定宽度 FNV tag key；只有「对端手写固定宽度整数 key map」+
    `#[denco(tag = N)]` 才可行。C# `[Key(int)]` 是 array 索引，不能读 MapTag map。
 4. **128 位整数**：rmp-serde 的 `u128/i128` 正好是 `bin8(16)` 大端，与 denco 完全一致；
    其余语言无原生 128 位（C++ 超 u64 会静默变 double 丢精度），需适配层。
 
-### 9.4 实测发现的新缺陷（未修复，已在仓库留有证据/条件测试）
+### 9.4 实测发现的新缺陷（均已于 2026-12-05 修复）
 
-1. **JSON 解码不支持 `\uXXXX`（以及 `\r`/`\b`/`\f`）转义**：
-   `json_denco/src/format_.rs` 的字符串 Escape 分支只接受 `"`、`\\`、`n`、`t`，
-   其余一律 `JsonDecodeKind::UnsupportedEscape`。
-   - 后果：**System.Text.Json 默认输出无法被 denco 解码**（STJ 默认把中文/emoji 及
-     控制字符全部转义）；Newtonsoft / Jackson / `JSON.stringify` 默认输出原始 UTF-8，
-     可解。
-   - 建议：补齐 `\r \b \f \uXXXX`（含代理对）解码；这也影响「JSON 兼容 serde」
-     的宣称范围。
-2. **JSON 流式窗口丢失字符串末尾转义**（已有 conditioned test `#[ignore]`）：
-   `json_denco/src/en/str_.rs` 在 `pos_ == len` 后直接 `Close`，未冲刷 pending 转义；
-   1 字节窗口编码 `"abc\n"` 得到 `"abc"`。同步小窗口 / 异步小 demand 都可能触发。
-3. **`array_default()` 默认 `OptionRepr` 与文档矛盾**（见 §9.3 第 2 点）：
-   已用 `#[ignore]` 条件测试记录；建议把 `array_message_config_()` 改为 `Null`
-   或更新文档/构造器语义。
+1. **JSON 解码不支持 `\uXXXX`（以及 `\r`/`\b`/`\f`）转义** → **已修复**（提交 `96e4e70`）：
+   `format_.rs` 的 Escape 分支补齐 `\r \b \f \/ \uXXXX`（含代理对），流式安全；
+   编码侧同步补 `\r\b\f` 短转义，非法 hex/孤立代理项复用 `InvalidSyntax`。
+   System.Text.Json 默认输出（中文/emoji/控制字符全部 `\uXXXX`）现可被 denco 解码，
+   且新增了 STJ 风格的条件回归测试。
+2. **JSON 流式窗口丢失字符串末尾转义** → **已修复**（提交 `e03ac00`）：
+   `en/str_.rs` 在进入 `Close` 前先冲刷 format-layer 的 pending 转义；原 `#[ignore]`
+   缺陷测试改为「整块与 1 字节窗口字节一致」的常规回归。
+3. **`array_default()` 默认 `OptionRepr` 与文档矛盾** → **已修复**（提交 `cd2e66f`）：
+   `array_message_config_()` 改为 `Null`，并补 Array 布局 `Option` 占位（nil）回归。
 
 ### 9.5 各语言「默认行为 → 推荐 denco 配置」实测速查
 
 | 对端默认 | 推荐 denco 配置 | 备注 |
 | --- | --- | --- |
-| C++ msgpack-cxx `MSGPACK_DEFINE` / C# MCS `[Key(int)]` / Go `UseArrayEncodedStructs` / rmp `to_vec` | `MpFormatConfig::array_default().with_option_repr(OptionRepr::Null)` | 字段顺序=声明顺序；enum→整数域、bytes→bin |
+| C++ msgpack-cxx `MSGPACK_DEFINE` / C# MCS `[Key(int)]` / Go `UseArrayEncodedStructs` / rmp `to_vec` | `MpFormatConfig::array_default()`（默认即 `Null`） | 字段顺序=声明顺序；enum→整数域、bytes→bin |
 | C++ `MSGPACK_DEFINE_MAP` / C# `[Key(string)]`/Contractless / Go 默认（加小写 tag）/ Java 手写 str-key / TS object / rmp `to_vec_named` | `map_name_default().with_option_repr(OptionRepr::Null)` | 字段名需一致（Go 需小写 `msgpack` tag） |
 | 需 MapTag | `map_tag_default().with_option_repr(OptionRepr::Null)` + 每字段 `#[denco(tag = N)]` | 对端必须手写固定宽度整数 key map；无默认库支持 |
 | Newtonsoft / Jackson / TS / nlohmann / Go JSON | `JsonFormatConfig::new(MessageConfig { order: Any, unknown: Error|Skip, duplicate: Error|Last, option_repr: Null })` | enum/bytes/128 位需适配；Jackson 未知字段默认报错 |
-| System.Text.Json 默认 | 当前**不可直接兼容**（`\uXXXX` 缺陷）；需修 JSON 转义解码，或 STJ 侧 `UnsafeRelaxedJsonEscaping` 且不含 emoji | 见 §9.4 缺陷 1 |
+| System.Text.Json 默认 | 与其它 JSON 库相同配置（`option_repr: Null`） | **已可直接兼容**（`96e4e70` 修复 `\uXXXX`/代理对/`\r\b\f` 解码）；STJ 属性名大小写敏感、enum/bytes 仍需适配 |
 
 ### 9.6 仍待实测 / 不在本轮范围
 
