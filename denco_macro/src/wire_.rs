@@ -162,6 +162,52 @@ pub(crate) struct Node {
     pub wire_: Wire,
 }
 
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// S2 双路径开关（宏内部编译期常量，不是公开 API / Cargo feature）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// S2「可组合容器子机」迁移的批次开关。
+///
+/// 每个批次只翻转一个字段：`true` 表示该批形态改走
+/// `dec_machine_` / `enc_machine_` 生成的可组合容器子机；`false` 表示仍走
+/// S1 的扁平内联生成路径（旧路径在 S3 前一直保留，随时可整批回退）。
+///
+/// 这是 **derive 宏内部** 的编译期常量：不进入公开 API、不映射成 Cargo
+/// feature，下游无法观测到开关的存在；翻转只影响宏展开产物。
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+pub(crate) struct GenFlags {
+    /// 批次 1：`Vec<leaf>` / `Vec<Option<leaf>>`（全部序列容器种类）。
+    pub leaf_seq_: bool,
+    /// 批次 2：`Vec<User>` / `Vec<Option<User>>`。
+    pub user_seq_: bool,
+    /// 批次 3：借用切片 `&'l [T]` / `&'l [Inner]`。
+    pub borrowed_slice_: bool,
+    /// 批次 4：内联嵌套 `Vec<Vec<..>>` / `Vec<Option<Vec<..>>>` / `BTreeMap<K, Vec<T>>`。
+    pub nested_: bool,
+    /// 批次 5：`BTreeMap` / `HashMap` 子机与 `Vec<map>`。
+    pub map_: bool,
+    /// 批次 6：`[T; N]` / owned 切片 / `Box` 等包装。
+    pub array_wrapper_: bool,
+    /// 批次 7：enum payload 位置的容器。
+    pub enum_payload_: bool,
+}
+
+/// 当前生效的批次开关：**默认全部关闭**，行为与 S1 完全一致。
+///
+/// 每个批次翻转后必须全量回归（`cargo test --workspace --offline`），并保留
+/// 旧路径作为回退点；S3 删除扁平实现后本开关随之移除。
+#[allow(dead_code)]
+pub(crate) const GEN_FLAGS: GenFlags = GenFlags {
+    leaf_seq_: false,
+    user_seq_: false,
+    borrowed_slice_: false,
+    nested_: false,
+    map_: false,
+    array_wrapper_: false,
+    enum_payload_: false,
+};
+
 /// 递归树的扁平投影结果（旧 [`WireShape`] + allocator 语义）。
 ///
 /// 只用于 S1 的等价断言与 debug 保险；生成器仍消费 `schema_` 里的扁平字段。

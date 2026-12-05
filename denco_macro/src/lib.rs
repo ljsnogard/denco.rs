@@ -146,7 +146,9 @@ use proc_macro::TokenStream;
 
 use zyn::{proc_macro2::TokenStream as TokenStream2, syn::DeriveInput};
 
+mod dec_machine_;
 mod decode_;
+mod enc_machine_;
 mod encode_;
 mod schema_;
 mod wire_;

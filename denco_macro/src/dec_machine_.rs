@@ -1,0 +1,1711 @@
+//! 可组合容器子机（解码侧）生成器（S2 基础设施，**非公开 API**）。
+//!
+//! S2 起 `Wire` 树上的容器节点不再由父 parser 内联展开，而是生成一个**私有
+//! 泛型子机类型**（`__DencoDec_<Type>_<n>`），实现
+//! [`TrMessageDecoder`](::abs_denco::message::TrMessageDecoder)，像现有用户类型
+//! 子机一样被父机静态组合。子机形状与 probe（`.tmp/recursive-container-probe`）
+//! 的实测结论一一对应：
+//!
+//! - **叶子也是子机**：`start()` 请求 `NeedValue{kind}`，收到值即 `Done`；叶子
+//!   「声明类型 → 槽值」的转换复用既有 `build_leaf_store_`，wire 行为与内联
+//!   arm 一致；
+//! - **序列容器子机**：`SeqBegin` 分配缓冲 + 创建首个子机；子机 `Done` 后收
+//!   元素、创建下一个子机；`SeqEnd` 收尾。用 `child_started_` 区分「子机刚
+//!   start、尚未消费事件」与「子机已进入自己的容器」两态（probe 的逻辑坑 4）；
+//! - **元素位置 `Option`**（`Vec<Option<E>>`）：元素槽是 `Option<E::Output>`，
+//!   `NeedElemOrEnd.allow_null = true`，`TokenEvent::Null` 推入 `None` 并创建
+//!   下一个子机；容器种类决定 push / insert；
+//! - **字段位置 `Option<容器>`**：由 [`emit_dec_option_field_machine_`] 生成
+//!   `or_null()` 适配器子机；与元素位置路径**不可混用**（PLAN D3）；
+//! - **用户类型元素**：不生成新子机，复用父 parser 的 `__C{k}` / `__F{k}`
+//!   泛型（工厂 `Fn(&P, &MessageConfig) -> C + Copy`，无捕获）。
+//!
+//! # 批次开关与接线
+//!
+//! 本模块是 S2 基础设施：`wire_::GEN_FLAGS` 全关时**不生成任何机器定义**，
+//! 生成物与 S1 完全一致。CP2 起由 `decode_.rs` 按 flag 调用
+//! [`emit_dec_machines_`]，用 [`DecMachineTokens`] 的四部分接线：
+//!
+//! - [`DecMachineTokens::machine_ty_tokens_`]：parser 槽类型；
+//! - [`DecMachineTokens::machine_ctor_expr_`]：构造表达式（父机提供 4 个实参）；
+//! - [`DecMachineTokens::machine_generics_`]：注入父 parser `impl<...>` 的泛型
+//!   （`__C{k}` / `__F{k}` / provider）；
+//! - [`DecMachineTokens::definitions_`]：机器类型定义。
+//!
+//! # 泛型 / provider 收集约定（CP1 限制）
+//!
+//! 一个机器的泛型 = 子树内 provider 泛型（`__P_i` + allocator 参数 `A_i`）+ 子树
+//! 内用户类型元素子机的 `__C{k}` / `__F{k}` 对。CP1 只支持「同一子树至多一个
+//! allocator provider 索引」：批次 1/2 的全部形态（`Vec<leaf>` / `Vec<User>`）
+//! 都满足；多索引子树（多 allocator 参数类型）在后续批次扩展为元组 provider。
+#![allow(dead_code)]
+
+use zyn::{
+    proc_macro2::{Ident, TokenStream as TokenStream2},
+    quote::{format_ident, quote},
+    syn::{Error, Result, Type},
+};
+
+use crate::{
+    decode_::build_leaf_store_,
+    schema_::{self, AllocContext, AllocatorKind, LeafKind, SeqContainerKind, strip_option_ty_},
+    wire_::{Node, Wire},
+};
+
+/// 解码子机生成上下文（由 `decode_.rs` 在 expand 阶段构造）。
+pub(crate) struct DecMachineCtx<'a> {
+    /// 生成物所属用户类型的 ident（机器命名 `__DencoDec_<Type>_<n>`）。
+    pub(crate) owner_ident_: &'a Ident,
+    /// 父类型声明的 tag 宽度 tokens（容器机没有字段 key；只用于满足
+    /// `TrMessageDecoder::TAG_WIDTH` 常量）。
+    pub(crate) tag_width_: TokenStream2,
+    /// 声明类型解析上下文（叶子 allocator / 子用户类型 provider 索引）。
+    pub(crate) alloc_ctx_: &'a AllocContext,
+}
+
+/// 构造子机时的 4 个实参表达式（CP2 由父 parser 上下文填写）。
+///
+/// 位置与机器 `new_` 的固定签名一一对应；机器不需要的实参由调用方传 `()`。
+pub(crate) struct DecMachineCtorArgs {
+    /// `MessageConfig` 值（父机 `self.config_` 的拷贝）。
+    pub(crate) config_: TokenStream2,
+    /// 自身容器 allocator 的 provider 值；机器不需要 provider 时传 `()`。
+    pub(crate) provider_: TokenStream2,
+    /// 传给用户类型元素工厂的 provider 引用；机器无用户元素时传 `()`。
+    pub(crate) child_provider_: TokenStream2,
+    /// 用户类型元素工厂值；机器无用户元素时传 `()`。
+    pub(crate) factory_: TokenStream2,
+}
+
+/// 一个相对独立的解码子机生成结果。
+pub(crate) struct DecMachineTokens {
+    /// 机器定义 tokens（先子后父；直接拼进用户 crate）。
+    definitions_: Vec<TokenStream2>,
+    /// 机器类型 ident（`__DencoDec_<Type>_<n>`）。
+    ident_: Ident,
+    /// 机器泛型实参（与 `generics_` 同序）。
+    args_: Vec<TokenStream2>,
+    /// 必须注入父 parser `impl<...>` 的泛型声明。
+    generics_: Vec<TokenStream2>,
+    /// 自身 allocator 的 provider 类型（`None` 表示机器不需要 provider）。
+    provider_ty_: Option<TokenStream2>,
+    /// 用户元素工厂的 provider 形参类型（`None` 表示无用户元素）。
+    child_provider_ty_: Option<TokenStream2>,
+    /// 用户元素工厂类型（`None` 表示无用户元素）。
+    factory_ty_: Option<TokenStream2>,
+}
+
+impl DecMachineTokens {
+    /// 机器类型 tokens（含泛型实参），作为父机槽类型使用。
+    pub(crate) fn machine_ty_tokens_(&self) -> TokenStream2 {
+        let ident = &self.ident_;
+        let args = &self.args_;
+        ty_tokens_(ident, args)
+    }
+
+    /// 机器构造表达式模板（用 [`DecMachineCtorArgs`] 的 4 个表达式填充）。
+    pub(crate) fn machine_ctor_expr_(&self, args: &DecMachineCtorArgs) -> TokenStream2 {
+        self.ctor_call_(
+            &args.config_,
+            &args.provider_,
+            &args.child_provider_,
+            &args.factory_,
+        )
+    }
+
+    /// 必须注入父 parser `impl<...>` 的泛型声明。
+    pub(crate) fn machine_generics_(&self) -> &[TokenStream2] {
+        &self.generics_
+    }
+
+    /// 机器定义 tokens（先子后父）。
+    pub(crate) fn definitions_(&self) -> &[TokenStream2] {
+        &self.definitions_
+    }
+
+    /// 该机器 `new_` 的 provider 形参类型（不需要时为 `()`）。
+    pub(crate) fn provider_ty_(&self) -> TokenStream2 {
+        self.provider_ty_.clone().unwrap_or_else(|| quote! { () })
+    }
+
+    /// 该机器 `new_` 的 child provider 形参类型（无用户元素时为 `()`）。
+    pub(crate) fn child_provider_ty_(&self) -> TokenStream2 {
+        self.child_provider_ty_
+            .clone()
+            .unwrap_or_else(|| quote! { () })
+    }
+
+    /// 该机器 `new_` 的工厂形参类型（无用户元素时为 `()`）。
+    pub(crate) fn factory_ty_(&self) -> TokenStream2 {
+        self.factory_ty_.clone().unwrap_or_else(|| quote! { () })
+    }
+
+    /// 本机是否需要 provider 实参。
+    fn needs_provider_(&self) -> bool {
+        self.provider_ty_.is_some()
+    }
+
+    /// 本机是否需要 child provider 实参。
+    fn needs_child_provider_(&self) -> bool {
+        self.child_provider_ty_.is_some()
+    }
+
+    /// 本机是否需要工厂实参。
+    fn needs_factory_(&self) -> bool {
+        self.factory_ty_.is_some()
+    }
+
+    /// 构造本机的表达式：`__DencoDec_<T>_<n>::new_(...)`。
+    fn ctor_call_(
+        &self,
+        config_: &TokenStream2,
+        provider_: &TokenStream2,
+        child_provider_: &TokenStream2,
+        factory_: &TokenStream2,
+    ) -> TokenStream2 {
+        let ident = &self.ident_;
+        let generic_args = &self.args_;
+        if generic_args.is_empty() {
+            quote! {
+                #ident::new_(#config_, #provider_, #child_provider_, #factory_)
+            }
+        } else {
+            quote! {
+                #ident::<#(#generic_args),*>::new_(
+                    #config_, #provider_, #child_provider_, #factory_,
+                )
+            }
+        }
+    }
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 入口
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 为一个 `Wire` 节点（及其子树）生成解码子机定义。
+///
+/// `decl_ty` 是该节点在用户类型声明里的类型（可带外层 `Option`）；`ordinal`
+/// 是先序遍历游标，保证同一 derive 内机器命名唯一。
+///
+/// # Errors
+///
+/// CP1 覆盖 `Leaf` / owned `Bytes` / `Seq` / `Set` 及其递归组合；借用叶子与
+/// 借用切片、map、数组、owned 切片、包装、enum payload 在对应批次接入前返回
+/// 错误（调用方保证只在对应 flag 打开时调用）。
+pub(crate) fn emit_dec_machines_(
+    node: &Node,
+    decl_ty: &Type,
+    ordinal: &mut usize,
+    ctx: &DecMachineCtx<'_>,
+) -> Result<DecMachineTokens> {
+    let decl_ty = strip_option_ty_(decl_ty).clone();
+    match &node.wire_ {
+        Wire::Leaf(kind) => {
+            emit_dec_leaf_machine_(*kind, &decl_ty, &node.site_.alloc_, ordinal, ctx)
+        }
+        Wire::Bytes { mutable } => {
+            if *mutable {
+                return Err(Error::new_spanned(
+                    &decl_ty,
+                    "解码子机（S2 CP1）暂未覆盖 `&'a mut [u8]` 借用 Bytes",
+                ));
+            }
+            emit_dec_leaf_machine_(LeafKind::Bytes, &decl_ty, &node.site_.alloc_, ordinal, ctx)
+        }
+        Wire::Seq { container, elem } | Wire::Set { container, elem } => {
+            emit_dec_seq_machine_(*container, elem, &decl_ty, ordinal, ctx)
+        }
+        Wire::Str
+        | Wire::Slice { .. }
+        | Wire::Array { .. }
+        | Wire::Map { .. }
+        | Wire::Wrapper { .. }
+        | Wire::OwnedSlice { .. }
+        | Wire::User => Err(Error::new_spanned(
+            &decl_ty,
+            "解码子机（S2 CP1）暂未覆盖该形态：借用切片 / 数组 / map / 包装 / owned 切片 / 裸用户类型节点由后续批次或父 parser 处理",
+        )),
+    }
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 叶子子机
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 生成叶子子机（标量 / `()` / `String<A>` / owned `Vec<u8, A>`）。
+///
+/// 「声明类型 → 槽值」的转换完全交给既有
+/// [`build_leaf_store_`](crate::decode_::build_leaf_store_)（`from_str_in` vs
+/// `Into::into`、Bytes 分配等宏层知识），因此 wire 行为与现有内联 arm 一致。
+fn emit_dec_leaf_machine_(
+    kind: LeafKind,
+    decl_ty: &Type,
+    site_allocator: &AllocatorKind,
+    ordinal: &mut usize,
+    ctx: &DecMachineCtx<'_>,
+) -> Result<DecMachineTokens> {
+    let ordinal_value = *ordinal;
+    *ordinal += 1usize;
+    let name = dec_machine_name_(ctx, ordinal_value, "");
+    let out_ty = decl_ty;
+    // 叶子自己的 provider：`String<A>` 取声明类型上的 allocator 实参；owned
+    // Bytes（`Vec<u8, A>`）取节点 site 上的 allocator。
+    let leaf_allocator = if kind == LeafKind::String {
+        ctx.alloc_ctx_.leaf_allocator_(decl_ty)
+    } else {
+        site_allocator.clone()
+    };
+    let provider = ProviderSpec::from_allocator_(&leaf_allocator);
+    let generics = provider.generic_decls_(ctx)?;
+    let args = generic_args_(&generics);
+    let provider_ty = provider.type_tokens_();
+    let provider_field = provider.field_tokens_(ctx)?;
+    let token_kind = kind.token_kind();
+    let tag_width = &ctx.tag_width_;
+    let store = build_leaf_store_(
+        kind,
+        &format_ident!("value_"),
+        false,
+        site_allocator,
+        decl_ty,
+        ctx.alloc_ctx_,
+    );
+    let provider_decl = provider_field
+        .as_ref()
+        .map(|(field, ty)| quote! { #field: #ty, });
+    let provider_param = match &provider_field {
+        Some((_, ty)) => quote! { provider: #ty, },
+        None => quote! { _provider: (), },
+    };
+    let provider_init = provider_field
+        .as_ref()
+        .map(|(field, _)| quote! { #field: provider, });
+    let definition = quote! {
+        /// denco 内部：叶子解码子机（S2 可组合容器子机）。
+        #[allow(non_camel_case_types)]
+        struct #name<#(#generics),*> {
+            value_: ::core::option::Option<#out_ty>,
+            #provider_decl
+        }
+
+        impl<#(#generics),*> #name<#(#args),*> {
+            /// 构造叶子子机；`provider` / `child_provider` / `factory` 与容器
+            /// 子机保持统一的四参签名（后两者对叶子无意义）。
+            fn new_(
+                config: ::abs_denco::message::MessageConfig,
+                #provider_param
+                _child_provider: (),
+                _factory: (),
+            ) -> Self {
+                let _ = config;
+                Self {
+                    value_: ::core::option::Option::None,
+                    #provider_init
+                }
+            }
+        }
+
+        impl<#(#generics),*> ::abs_denco::message::TrMessageDecoder for #name<#(#args),*> {
+            type Output = #out_ty;
+
+            const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
+
+            fn start(&self) -> ::abs_denco::message::DecodeAction {
+                ::abs_denco::message::DecodeAction::NeedValue { kind: #token_kind }
+            }
+
+            fn on_event(
+                &mut self,
+                event: ::abs_denco::message::TokenEvent<'_>,
+            ) -> ::core::result::Result<
+                ::abs_denco::message::DecodeAction,
+                ::abs_denco::message::TrMessageError,
+            > {
+                use ::abs_denco::message::TrMessageError;
+                match event {
+                    ::abs_denco::message::TokenEvent::Value { kind, value } => {
+                        if kind != #token_kind {
+                            return ::core::result::Result::Err(TrMessageError::WrongType);
+                        }
+                        #store
+                        ::core::result::Result::Ok(::abs_denco::message::DecodeAction::Done)
+                    }
+                    _ => ::core::result::Result::Err(
+                        ::abs_denco::message::TrMessageError::UnexpectedToken,
+                    ),
+                }
+            }
+
+            fn finish(self) -> ::core::result::Result<Self::Output, Self> {
+                match self.value_ {
+                    ::core::option::Option::Some(__value) => {
+                        ::core::result::Result::Ok(__value)
+                    }
+                    ::core::option::Option::None => ::core::result::Result::Err(self),
+                }
+            }
+        }
+    };
+    Ok(DecMachineTokens {
+        definitions_: vec![definition],
+        ident_: name,
+        args_: args,
+        generics_: generics,
+        provider_ty_: provider_field.as_ref().map(|_| provider_ty),
+        child_provider_ty_: None,
+        factory_ty_: None,
+    })
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 序列 / 集合容器子机
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 生成序列 / 集合容器子机（元素是 leaf 机器或用户类型子机）。
+fn emit_dec_seq_machine_(
+    container: SeqContainerKind,
+    elem: &Node,
+    decl_ty: &Type,
+    ordinal: &mut usize,
+    ctx: &DecMachineCtx<'_>,
+) -> Result<DecMachineTokens> {
+    let elem_decl_ty = schema_::sequence_elem_decl_ty_(decl_ty);
+    let elem_optional = elem.site_.optional_;
+    if container.is_set_() && elem_optional {
+        return Err(Error::new_spanned(
+            decl_ty,
+            "集合容器的元素位置不接受显式 null（schema 本应已拒绝）",
+        ));
+    }
+    let provider = ProviderSpec::collect_(elem, &elem_decl_ty, ctx)?;
+    let provider_ty = provider.type_tokens_();
+    let provider_field = provider.field_tokens_(ctx)?;
+    let mut definitions: Vec<TokenStream2> = Vec::new();
+    let mut generics: Vec<TokenStream2> = provider.generic_decls_(ctx)?;
+    // 元素子机：用户类型复用父 parser 泛型；其它形态递归生成具体机器。
+    struct ChildPlan {
+        ty_: TokenStream2,
+        output_ty_: TokenStream2,
+        factory_ty_: Option<TokenStream2>,
+        child_provider_ty_: Option<TokenStream2>,
+        ctor_: TokenStream2,
+        user_: bool,
+    }
+    let child = if matches!(elem.wire_, Wire::User) {
+        let pair_ordinal = *ordinal;
+        *ordinal += 1usize;
+        let child_ident = format_ident!("__MC{}", pair_ordinal);
+        let factory_ident = format_ident!("__MF{}", pair_ordinal);
+        let child_provider_ty = user_child_provider_ty_(&elem_decl_ty, ctx)?;
+        generics.push(quote! {
+            #child_ident: ::abs_denco::message::TrMessageDecoder<Output = #elem_decl_ty>
+        });
+        generics.push(quote! {
+            #factory_ident: ::core::ops::Fn(
+                &#child_provider_ty,
+                &::abs_denco::message::MessageConfig,
+            ) -> #child_ident
+                + ::core::marker::Copy
+        });
+        ChildPlan {
+            output_ty_: quote! {
+                <#child_ident as ::abs_denco::message::TrMessageDecoder>::Output
+            },
+            ty_: quote! { #child_ident },
+            factory_ty_: Some(quote! { #factory_ident }),
+            child_provider_ty_: user_child_provider_option_(&child_provider_ty),
+            ctor_: quote! {},
+            user_: true,
+        }
+    } else {
+        let child = emit_dec_machines_(elem, &elem_decl_ty, ordinal, ctx)?;
+        definitions.extend(child.definitions_.iter().cloned());
+        for decl in child.generics_.iter() {
+            generics.push(decl.clone());
+        }
+        let child_ty = child.machine_ty_tokens_();
+        let child_provider_expr = if child.needs_provider_() {
+            let field = provider_field
+                .as_ref()
+                .map(|(field, _)| field)
+                .ok_or_else(|| {
+                    Error::new(
+                        zyn::proc_macro2::Span::call_site(),
+                        "内部错误：递归子机需要 provider 但父机未收集到 provider",
+                    )
+                })?
+                .clone();
+            quote! { self.#field.clone() }
+        } else {
+            quote! { () }
+        };
+        let child_child_provider_expr = if child.needs_child_provider_() {
+            quote! { self.__child_provider_.clone() }
+        } else {
+            quote! { () }
+        };
+        let child_factory_expr = if child.needs_factory_() {
+            quote! { self.__factory_ }
+        } else {
+            quote! { () }
+        };
+        let ctor = child.ctor_call_(
+            &quote! { self.config_.clone() },
+            &child_provider_expr,
+            &child_child_provider_expr,
+            &child_factory_expr,
+        );
+        ChildPlan {
+            output_ty_: quote! {
+                <#child_ty as ::abs_denco::message::TrMessageDecoder>::Output
+            },
+            ty_: child_ty,
+            factory_ty_: child.factory_ty_.clone(),
+            child_provider_ty_: child.child_provider_ty_.clone(),
+            ctor_: ctor,
+            user_: false,
+        }
+    };
+    let child_ty = child.ty_.clone();
+    let child_output_ty = child.output_ty_.clone();
+    let child_factory_ty = child.factory_ty_.clone();
+    let child_child_provider_ty = child.child_provider_ty_.clone();
+    let child_is_user = child.user_;
+    let generics = dedupe_generics_(&generics);
+    let args = generic_args_(&generics);
+    let slot_ty = if elem_optional {
+        quote! { ::core::option::Option<#child_output_ty> }
+    } else {
+        child_output_ty.clone()
+    };
+    let container_ty = container_ty_tokens_(container, &slot_ty, &elem.site_.alloc_);
+    let buffer_new = container.new_expr_(&elem.site_.alloc_);
+    let push_value = container.push_stmt_(quote! { __buffer }, quote! { __value });
+    let push_null =
+        container.push_stmt_(quote! { __buffer }, quote! { ::core::option::Option::None });
+    // 子机在父机内的构造表达式。
+    let child_ctor = child.ctor_.clone();
+    let child_expr = if child_is_user {
+        let child_provider_expr = child_child_provider_ty
+            .as_ref()
+            .map(|_| quote! { &self.__child_provider_ })
+            .unwrap_or_else(|| quote! { &() });
+        quote! { (self.__factory_)(#child_provider_expr, &self.config_) }
+    } else {
+        child_ctor
+    };
+    let value_expr = if elem_optional {
+        quote! { ::core::option::Option::Some(__output) }
+    } else {
+        quote! { __output }
+    };
+    let elem_or_end = proj_elem_or_end_expr_(elem_optional);
+    // 元素位置显式 null 的事件形态按元素种类分流（PLAN D3）：
+    // - leaf 元素：token 层发 `Value { kind, value: ValueRef::Null }`；
+    // - 容器元素（用户类型 / 嵌套容器）：token 层发 `TokenEvent::Null`。
+    let null_match = if !elem_optional {
+        quote! {}
+    } else if let Some(kind) = elem_leaf_null_kind_(elem) {
+        let token_kind = kind.token_kind();
+        quote! {
+            if matches!(
+                event,
+                ::abs_denco::message::TokenEvent::Value {
+                    kind: #token_kind,
+                    value: ::abs_denco::message::ValueRef::Null,
+                }
+            ) {
+                let Some(__buffer) = self.buffer_.as_mut() else {
+                    return ::core::result::Result::Err(
+                        ::abs_denco::message::TrMessageError::UnexpectedToken,
+                    );
+                };
+                #push_null
+                return self.__denco_begin_next_();
+            }
+        }
+    } else {
+        quote! {
+            if matches!(event, ::abs_denco::message::TokenEvent::Null) {
+                let Some(__buffer) = self.buffer_.as_mut() else {
+                    return ::core::result::Result::Err(
+                        ::abs_denco::message::TrMessageError::UnexpectedToken,
+                    );
+                };
+                #push_null
+                return self.__denco_begin_next_();
+            }
+        }
+    };
+    let null_branch = null_match;
+    // 本机 new_ 的形参 / 字段（未使用的实参用 `_` 前缀避免 lint）。
+    let factory_field = child_factory_ty
+        .as_ref()
+        .map(|ty| quote! { __factory_: #ty, });
+    let factory_param = match &child_factory_ty {
+        Some(ty) => quote! { factory: #ty, },
+        None => quote! { _factory: (), },
+    };
+    let factory_init = child_factory_ty
+        .as_ref()
+        .map(|_| quote! { __factory_: factory, });
+    let child_provider_field = child_child_provider_ty
+        .as_ref()
+        .map(|ty| quote! { __child_provider_: #ty, });
+    let child_provider_param = match &child_child_provider_ty {
+        Some(ty) => quote! { child_provider: #ty, },
+        None => quote! { _child_provider: (), },
+    };
+    let child_provider_init = child_child_provider_ty
+        .as_ref()
+        .map(|_| quote! { __child_provider_: child_provider, });
+    let provider_field_decl = provider_field
+        .as_ref()
+        .map(|(field, ty)| quote! { #field: #ty, });
+    let provider_param = match &provider_field {
+        Some((_, ty)) => quote! { provider: #ty, },
+        None => quote! { _provider: (), },
+    };
+    let provider_init = provider_field
+        .as_ref()
+        .map(|(field, _)| quote! { #field: provider, });
+    // trait impl 的额外约束：集合 / 堆的元素比较，以及具体 allocator 的 Default。
+    let mut predicates: Vec<TokenStream2> = Vec::new();
+    match container {
+        SeqContainerKind::BTreeSet | SeqContainerKind::BinaryHeap => {
+            predicates.push(quote! { #slot_ty: ::core::cmp::Ord });
+        }
+        SeqContainerKind::HashSet => {
+            predicates.push(quote! { #slot_ty: ::core::cmp::Eq + ::core::hash::Hash });
+        }
+        _ => {}
+    }
+    if let AllocatorKind::Concrete(_) = &elem.site_.alloc_ {
+        let alloc_ty = elem.site_.alloc_.type_tokens_();
+        predicates.push(quote! { #alloc_ty: ::core::default::Default });
+    }
+    let where_tokens = if predicates.is_empty() {
+        quote! {}
+    } else {
+        quote! { where #(#predicates),* }
+    };
+    let tag_width = &ctx.tag_width_;
+    let ordinal_value = *ordinal;
+    *ordinal += 1usize;
+    let name = dec_machine_name_(ctx, ordinal_value, "");
+    let definition = quote! {
+        /// denco 内部：序列 / 集合解码子机（S2 可组合容器子机）。
+        #[allow(non_camel_case_types)]
+        struct #name<#(#generics),*> {
+            config_: ::abs_denco::message::MessageConfig,
+            #factory_field
+            #child_provider_field
+            #provider_field_decl
+            child_: ::core::option::Option<#child_ty>,
+            child_started_: bool,
+            buffer_: ::core::option::Option<#container_ty>,
+            done_: ::core::option::Option<#container_ty>,
+        }
+
+        impl<#(#generics),*> #name<#(#args),*> {
+            /// 构造序列容器子机。
+            fn new_(
+                config: ::abs_denco::message::MessageConfig,
+                #provider_param
+                #child_provider_param
+                #factory_param
+            ) -> Self {
+                Self {
+                    config_: config,
+                    #factory_init
+                    #child_provider_init
+                    #provider_init
+                    child_: ::core::option::Option::None,
+                    child_started_: false,
+                    buffer_: ::core::option::Option::None,
+                    done_: ::core::option::Option::None,
+                }
+            }
+
+            /// 创建下一个元素子机并把其 `start()` 投影成 `NeedElemOrEnd`。
+            fn __denco_begin_next_(
+                &mut self,
+            ) -> ::core::result::Result<
+                ::abs_denco::message::DecodeAction,
+                ::abs_denco::message::TrMessageError,
+            > {
+                let __child = #child_expr;
+                let __action = __child.start();
+                self.child_ = ::core::option::Option::Some(__child);
+                self.child_started_ = false;
+                #elem_or_end
+            }
+        }
+
+        impl<#(#generics),*> ::abs_denco::message::TrMessageDecoder for #name<#(#args),*>
+        #where_tokens
+        {
+            type Output = #container_ty;
+
+            const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
+
+            fn start(&self) -> ::abs_denco::message::DecodeAction {
+                ::abs_denco::message::DecodeAction::NeedSeqBegin
+            }
+
+            fn on_event(
+                &mut self,
+                event: ::abs_denco::message::TokenEvent<'_>,
+            ) -> ::core::result::Result<
+                ::abs_denco::message::DecodeAction,
+                ::abs_denco::message::TrMessageError,
+            > {
+                if self.done_.is_some() {
+                    return ::core::result::Result::Err(
+                        ::abs_denco::message::TrMessageError::UnexpectedToken,
+                    );
+                }
+                if self.buffer_.is_none() {
+                    let ::abs_denco::message::TokenEvent::SeqBegin { .. } = event else {
+                        return ::core::result::Result::Err(
+                            ::abs_denco::message::TrMessageError::UnexpectedToken,
+                        );
+                    };
+                    self.buffer_ = ::core::option::Option::Some(#buffer_new);
+                    return self.__denco_begin_next_();
+                }
+                if !self.child_started_ {
+                    if matches!(event, ::abs_denco::message::TokenEvent::SeqEnd) {
+                        self.child_ = ::core::option::Option::None;
+                        let Some(__buffer) = self.buffer_.take() else {
+                            return ::core::result::Result::Err(
+                                ::abs_denco::message::TrMessageError::UnexpectedToken,
+                            );
+                        };
+                        self.done_ = ::core::option::Option::Some(__buffer);
+                        return ::core::result::Result::Ok(
+                            ::abs_denco::message::DecodeAction::Done,
+                        );
+                    }
+                    #null_branch
+                }
+                let __action = match self.child_.as_mut() {
+                    ::core::option::Option::Some(__child) => __child.on_event(event)?,
+                    ::core::option::Option::None => {
+                        return ::core::result::Result::Err(
+                            ::abs_denco::message::TrMessageError::UnexpectedToken,
+                        );
+                    }
+                };
+                self.child_started_ = true;
+                if !matches!(__action, ::abs_denco::message::DecodeAction::Done) {
+                    return ::core::result::Result::Ok(__action);
+                }
+                let __output = match self.child_.take() {
+                    ::core::option::Option::Some(__child) => match __child.finish() {
+                        ::core::result::Result::Ok(__output) => __output,
+                        ::core::result::Result::Err(_) => {
+                            return ::core::result::Result::Err(
+                                ::abs_denco::message::TrMessageError::UnexpectedToken,
+                            );
+                        }
+                    },
+                    ::core::option::Option::None => {
+                        return ::core::result::Result::Err(
+                            ::abs_denco::message::TrMessageError::UnexpectedToken,
+                        );
+                    }
+                };
+                let Some(__buffer) = self.buffer_.as_mut() else {
+                    return ::core::result::Result::Err(
+                        ::abs_denco::message::TrMessageError::UnexpectedToken,
+                    );
+                };
+                let __value = #value_expr;
+                #push_value
+                self.__denco_begin_next_()
+            }
+
+            fn finish(self) -> ::core::result::Result<Self::Output, Self> {
+                match self.done_ {
+                    ::core::option::Option::Some(__done) => {
+                        ::core::result::Result::Ok(__done)
+                    }
+                    ::core::option::Option::None => ::core::result::Result::Err(self),
+                }
+            }
+        }
+    };
+    definitions.push(definition);
+    Ok(DecMachineTokens {
+        definitions_: definitions,
+        ident_: name,
+        args_: args,
+        generics_: generics,
+        provider_ty_: provider_field.as_ref().map(|_| provider_ty),
+        child_provider_ty_: child_child_provider_ty,
+        factory_ty_: child_factory_ty,
+    })
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 字段位置 Option 适配器
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 生成字段位置 `Option<容器>` 的 `or_null()` 适配器子机（S2 批次 1+ 使用）。
+///
+/// 适配器把内层子机的 `start()` 动作整体 `or_null()`：token 层探测到格式的
+/// 显式 null 时发 `TokenEvent::Null`（无 kind），适配器直接产出 `None`；否则
+/// 构造内层子机并转发事件。与元素位置 `Vec<Option<E>>` 的「槽 + allow_null」
+/// 路径不可混用。
+///
+/// # Errors
+///
+/// 内层机器必须已生成（其泛型会被适配器继承）；`_decl_ty` 是声明类型
+/// （`Option<内层>`，由调用方保证外层是 `Option`），适配器的输出类型由内层机器
+/// 的 `Output` 关联类型给出，不直接使用声明 tokens（保留参数是为了与
+/// [`emit_dec_machines_`] 的接线形状一致）。
+pub(crate) fn emit_dec_option_field_machine_(
+    inner: &DecMachineTokens,
+    _decl_ty: &Type,
+    ordinal: &mut usize,
+    ctx: &DecMachineCtx<'_>,
+) -> Result<DecMachineTokens> {
+    let ordinal_value = *ordinal;
+    *ordinal += 1usize;
+    let name = dec_machine_name_(ctx, ordinal_value, "_OptField");
+    let tag_width = &ctx.tag_width_;
+    let inner_ty = inner.machine_ty_tokens_();
+    let inner_output_ty = quote! {
+        <#inner_ty as ::abs_denco::message::TrMessageDecoder>::Output
+    };
+    let generics = inner.generics_.clone();
+    let args = inner.args_.clone();
+    let provider_field_decl = inner
+        .provider_ty_
+        .as_ref()
+        .map(|ty| quote! { __provider_field_: #ty, });
+    let child_provider_field_decl = inner
+        .child_provider_ty_
+        .as_ref()
+        .map(|ty| quote! { __child_provider_: #ty, });
+    let factory_field_decl = inner
+        .factory_ty_
+        .as_ref()
+        .map(|ty| quote! { __factory_: #ty, });
+    let provider_param = match &inner.provider_ty_ {
+        Some(ty) => quote! { provider: #ty, },
+        None => quote! { _provider: (), },
+    };
+    let child_provider_param = match &inner.child_provider_ty_ {
+        Some(ty) => quote! { child_provider: #ty, },
+        None => quote! { _child_provider: (), },
+    };
+    let factory_param = match &inner.factory_ty_ {
+        Some(ty) => quote! { factory: #ty, },
+        None => quote! { _factory: (), },
+    };
+    let provider_init = inner
+        .provider_ty_
+        .as_ref()
+        .map(|_| quote! { __provider_field_: provider, });
+    let child_provider_init = inner
+        .child_provider_ty_
+        .as_ref()
+        .map(|_| quote! { __child_provider_: child_provider, });
+    let factory_init = inner
+        .factory_ty_
+        .as_ref()
+        .map(|_| quote! { __factory_: factory, });
+    let inner_ctor = inner.ctor_call_(
+        &quote! { self.config_.clone() },
+        &inner
+            .provider_ty_
+            .as_ref()
+            .map(|_| quote! { self.__provider_field_.clone() })
+            .unwrap_or_else(|| quote! { () }),
+        &inner
+            .child_provider_ty_
+            .as_ref()
+            .map(|_| quote! { self.__child_provider_.clone() })
+            .unwrap_or_else(|| quote! { () }),
+        &inner
+            .factory_ty_
+            .as_ref()
+            .map(|_| quote! { self.__factory_ })
+            .unwrap_or_else(|| quote! { () }),
+    );
+    let definition = quote! {
+        /// denco 内部：字段位置 `Option<容器>` 解码适配器（S2 可组合容器子机）。
+        #[allow(non_camel_case_types)]
+        struct #name<#(#generics),*> {
+            config_: ::abs_denco::message::MessageConfig,
+            #provider_field_decl
+            #child_provider_field_decl
+            #factory_field_decl
+            inner_: ::core::option::Option<#inner_ty>,
+            done_: ::core::option::Option<::core::option::Option<#inner_output_ty>>,
+        }
+
+        impl<#(#generics),*> #name<#(#args),*> {
+            /// 构造字段位置 Option 适配器子机。
+            fn new_(
+                config: ::abs_denco::message::MessageConfig,
+                #provider_param
+                #child_provider_param
+                #factory_param
+            ) -> Self {
+                Self {
+                    config_: config,
+                    #provider_init
+                    #child_provider_init
+                    #factory_init
+                    inner_: ::core::option::Option::None,
+                    done_: ::core::option::Option::None,
+                }
+            }
+        }
+
+        impl<#(#generics),*> ::abs_denco::message::TrMessageDecoder for #name<#(#args),*> {
+            type Output = ::core::option::Option<#inner_output_ty>;
+
+            const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
+
+            fn start(&self) -> ::abs_denco::message::DecodeAction {
+                let __inner = #inner_ctor;
+                ::abs_denco::message::DecodeAction::or_null(__inner.start())
+            }
+
+            fn on_event(
+                &mut self,
+                event: ::abs_denco::message::TokenEvent<'_>,
+            ) -> ::core::result::Result<
+                ::abs_denco::message::DecodeAction,
+                ::abs_denco::message::TrMessageError,
+            > {
+                if self.inner_.is_none() {
+                    if matches!(event, ::abs_denco::message::TokenEvent::Null) {
+                        self.done_ =
+                            ::core::option::Option::Some(::core::option::Option::None);
+                        return ::core::result::Result::Ok(
+                            ::abs_denco::message::DecodeAction::Done,
+                        );
+                    }
+                    self.inner_ = ::core::option::Option::Some(#inner_ctor);
+                }
+                let __action = match self.inner_.as_mut() {
+                    ::core::option::Option::Some(__inner) => __inner.on_event(event)?,
+                    ::core::option::Option::None => {
+                        return ::core::result::Result::Err(
+                            ::abs_denco::message::TrMessageError::UnexpectedToken,
+                        );
+                    }
+                };
+                if !matches!(__action, ::abs_denco::message::DecodeAction::Done) {
+                    return ::core::result::Result::Ok(__action);
+                }
+                let __output = match self.inner_.take() {
+                    ::core::option::Option::Some(__inner) => match __inner.finish() {
+                        ::core::result::Result::Ok(__output) => __output,
+                        ::core::result::Result::Err(_) => {
+                            return ::core::result::Result::Err(
+                                ::abs_denco::message::TrMessageError::UnexpectedToken,
+                            );
+                        }
+                    },
+                    ::core::option::Option::None => {
+                        return ::core::result::Result::Err(
+                            ::abs_denco::message::TrMessageError::UnexpectedToken,
+                        );
+                    }
+                };
+                self.done_ =
+                    ::core::option::Option::Some(::core::option::Option::Some(__output));
+                ::core::result::Result::Ok(::abs_denco::message::DecodeAction::Done)
+            }
+
+            fn finish(self) -> ::core::result::Result<Self::Output, Self> {
+                match self.done_ {
+                    ::core::option::Option::Some(__done) => {
+                        ::core::result::Result::Ok(__done)
+                    }
+                    ::core::option::Option::None => ::core::result::Result::Err(self),
+                }
+            }
+        }
+    };
+    Ok(DecMachineTokens {
+        definitions_: vec![definition],
+        ident_: name,
+        args_: args,
+        generics_: generics,
+        provider_ty_: None,
+        child_provider_ty_: None,
+        factory_ty_: None,
+    })
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// provider 收集
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 机器子树需要的 provider 集合（CP1 限制：最多一个索引；多个报错）。
+///
+/// 单 provider 限制覆盖批次 1/2 的全部形态（`Vec<leaf>` / `Vec<User>` 的容器
+/// allocator 与元素 allocator 至多一个索引）；多 allocator 子树在后续批次扩展
+/// 为元组 provider，届时改这里即可。
+struct ProviderSpec {
+    index_: Option<usize>,
+}
+
+impl ProviderSpec {
+    /// 从单个 allocator 分类构造。
+    fn from_allocator_(allocator: &AllocatorKind) -> Self {
+        ProviderSpec {
+            index_: match allocator {
+                AllocatorKind::Param { index, .. } => Some(*index),
+                _ => None,
+            },
+        }
+    }
+
+    /// 收集节点子树的 provider 索引。
+    fn collect_(node: &Node, decl_ty: &Type, ctx: &DecMachineCtx<'_>) -> Result<Self> {
+        let mut spec = ProviderSpec { index_: None };
+        spec.collect_into_(node, decl_ty, ctx)?;
+        Ok(spec)
+    }
+
+    fn merge_(&mut self, index: usize) -> Result<()> {
+        match self.index_ {
+            Some(current) if current != index => Err(Error::new(
+                zyn::proc_macro2::Span::call_site(),
+                "S2 解码子机暂不支持同一节点子树内使用多个 allocator provider（CP1 单 provider 限制；批次 1/2 不涉及）",
+            )),
+            _ => {
+                self.index_ = Some(index);
+                Ok(())
+            }
+        }
+    }
+
+    fn collect_into_(
+        &mut self,
+        node: &Node,
+        decl_ty: &Type,
+        ctx: &DecMachineCtx<'_>,
+    ) -> Result<()> {
+        let decl_ty = strip_option_ty_(decl_ty);
+        if let AllocatorKind::Param { index, .. } = &node.site_.alloc_ {
+            self.merge_(*index)?;
+        }
+        match &node.wire_ {
+            Wire::Leaf(kind) => {
+                if *kind == LeafKind::String {
+                    let leaf_allocator = ctx.alloc_ctx_.leaf_allocator_(decl_ty);
+                    if let AllocatorKind::Param { index, .. } = leaf_allocator {
+                        self.merge_(index)?;
+                    }
+                }
+                Ok(())
+            }
+            Wire::Bytes { .. } => Ok(()),
+            Wire::Seq { elem, .. } | Wire::Set { elem, .. } => {
+                let elem_ty = schema_::sequence_elem_decl_ty_(decl_ty);
+                self.collect_into_(elem, &elem_ty, ctx)
+            }
+            Wire::User => {
+                let indices = ctx.alloc_ctx_.child_provider_indices_(decl_ty);
+                for index in indices {
+                    self.merge_(index)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// provider 类型 tokens（无 provider 时 `()`）。
+    fn type_tokens_(&self) -> TokenStream2 {
+        match self.index_ {
+            Some(index) => {
+                let provider = schema_::provider_generic_ident_(index);
+                quote! { #provider }
+            }
+            None => quote! { () },
+        }
+    }
+
+    /// 机器泛型声明（allocator 参数 + provider），无 provider 时为空。
+    fn generic_decls_(&self, ctx: &DecMachineCtx<'_>) -> Result<Vec<TokenStream2>> {
+        let Some(index) = self.index_ else {
+            return Ok(Vec::new());
+        };
+        let allocator = allocator_param_ident_(index, ctx)?;
+        let provider = schema_::provider_generic_ident_(index);
+        Ok(vec![
+            quote! { #allocator: ::core::alloc::Allocator },
+            quote! {
+                #provider: ::abs_denco::message::__alloc::AllocProvider<#allocator>
+                    + ::core::clone::Clone
+            },
+        ])
+    }
+
+    /// provider 字段名与类型；无 provider 时 `None`。
+    fn field_tokens_(&self, ctx: &DecMachineCtx<'_>) -> Result<Option<(Ident, TokenStream2)>> {
+        let Some(index) = self.index_ else {
+            return Ok(None);
+        };
+        let _ = allocator_param_ident_(index, ctx)?;
+        let provider = schema_::provider_generic_ident_(index);
+        Ok(Some((
+            schema_::provider_field_ident_(index),
+            quote! { #provider },
+        )))
+    }
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 工具
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 机器命名：`__DencoDec_<Type>_<ordinal><suffix>`。
+fn dec_machine_name_(ctx: &DecMachineCtx<'_>, ordinal: usize, suffix: &str) -> Ident {
+    let owner = ctx.owner_ident_;
+    format_ident!("__DencoDec_{}_{}{}", owner, ordinal, suffix)
+}
+
+/// 类型 tokens：`Ident` 或 `Ident<args>`。
+fn ty_tokens_(ident: &Ident, args: &[TokenStream2]) -> TokenStream2 {
+    if args.is_empty() {
+        quote! { #ident }
+    } else {
+        quote! { #ident<#(#args),*> }
+    }
+}
+
+/// 用户类型元素的 child provider 类型（`()` / `__P_i`）。
+fn user_child_provider_ty_(user_ty: &Type, ctx: &DecMachineCtx<'_>) -> Result<TokenStream2> {
+    let indices = ctx.alloc_ctx_.child_provider_indices_(user_ty);
+    if indices.len() > 1usize {
+        return Err(Error::new_spanned(
+            user_ty,
+            "S2 解码子机暂不支持多 allocator 实参的子用户类型（CP1 单 provider 限制）",
+        ));
+    }
+    Ok(match indices.first() {
+        Some(index) => {
+            let provider = schema_::provider_generic_ident_(*index);
+            quote! { #provider }
+        }
+        None => quote! { () },
+    })
+}
+
+/// 把 child provider 类型 tokens 转成「是否需要 child provider」的 Option。
+fn user_child_provider_option_(tokens: &TokenStream2) -> Option<TokenStream2> {
+    if tokens.to_string().trim() == "()" {
+        None
+    } else {
+        Some(tokens.clone())
+    }
+}
+
+/// allocator 参数 ident（按用户类型声明顺序）。
+fn allocator_param_ident_(index: usize, ctx: &DecMachineCtx<'_>) -> Result<Ident> {
+    ctx.alloc_ctx_
+        .allocator_param_ident_(index)
+        .cloned()
+        .ok_or_else(|| {
+            Error::new(
+                zyn::proc_macro2::Span::call_site(),
+                "allocator 参数索引超出类型声明范围",
+            )
+        })
+}
+
+/// 从泛型声明 tokens 提取泛型实参（ident 部分）。
+fn generic_args_(generics: &[TokenStream2]) -> Vec<TokenStream2> {
+    generics
+        .iter()
+        .map(|generic| {
+            let ident = generic_ident_of_(generic);
+            quote! { #ident }
+        })
+        .collect()
+}
+
+/// 从泛型声明 tokens 提取 ident（`__P_0: ...` → `__P_0`）。
+fn generic_ident_of_(generic: &TokenStream2) -> Ident {
+    let text = generic.to_string();
+    let ident = text
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    Ident::new(&ident, zyn::proc_macro2::Span::call_site())
+}
+
+/// 泛型声明去重（按 ident；provider 声明可能同时来自本机与递归子机）。
+fn dedupe_generics_(generics: &[TokenStream2]) -> Vec<TokenStream2> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for generic in generics {
+        let ident = generic_ident_of_(generic).to_string();
+        if seen.contains(&ident) {
+            continue;
+        }
+        seen.push(ident);
+        out.push(generic.clone());
+    }
+    out
+}
+
+/// 容器类型 tokens（按声明 allocator 保留逐层 allocator 实参）。
+fn container_ty_tokens_(
+    container: SeqContainerKind,
+    slot_ty: &TokenStream2,
+    allocator: &AllocatorKind,
+) -> TokenStream2 {
+    if container == SeqContainerKind::HashSet {
+        return quote! { ::std::collections::HashSet<#slot_ty> };
+    }
+    let path = container.path_tokens_();
+    if allocator.is_none_() {
+        quote! { #path<#slot_ty> }
+    } else {
+        let alloc_ty = allocator.type_tokens_();
+        quote! { #path<#slot_ty, #alloc_ty> }
+    }
+}
+
+/// 元素是 leaf 时返回其 [`LeafKind`]（元素位置显式 null 的事件形态判断用）。
+///
+/// 返回 `Some` 表示元素位置 null 由 token 层发 `Value { kind, value: Null }`；
+/// 返回 `None` 表示元素是容器（用户类型 / 嵌套容器），null 由 token 层发
+/// [`TokenEvent::Null`](::abs_denco::message::TokenEvent::Null)。
+fn elem_leaf_null_kind_(elem: &Node) -> Option<LeafKind> {
+    match &elem.wire_ {
+        Wire::Leaf(kind) => Some(*kind),
+        Wire::Bytes { .. } => Some(LeafKind::Bytes),
+        _ => None,
+    }
+}
+
+/// 把子机 `start()` 动作投影成 `NeedElemOrEnd` 的表达式（PLAN D3）。
+///
+/// `NeedValue{kind}` 手工映射成 `ElemKind::Value(kind)`（`elem_kind()` 对叶子
+/// 返回 `None` 是有意设计）；其它非容器开始动作原样返回。
+fn proj_elem_or_end_expr_(allow_null: bool) -> TokenStream2 {
+    quote! {
+        let __elem = match __action {
+            __action @ (::abs_denco::message::DecodeAction::NeedStructBegin { .. }
+            | ::abs_denco::message::DecodeAction::NeedSeqBegin
+            | ::abs_denco::message::DecodeAction::NeedMapBegin
+            | ::abs_denco::message::DecodeAction::NeedEnumHead) => {
+                match __action.elem_kind() {
+                    ::core::option::Option::Some(__kind) => __kind,
+                    ::core::option::Option::None => {
+                        return ::core::result::Result::Err(
+                            ::abs_denco::message::TrMessageError::UnexpectedToken,
+                        );
+                    }
+                }
+            }
+            ::abs_denco::message::DecodeAction::NeedValue { kind } => {
+                ::abs_denco::message::ElemKind::Value(kind)
+            }
+            __other => {
+                return ::core::result::Result::Ok(__other);
+            }
+        };
+        ::core::result::Result::Ok(::abs_denco::message::DecodeAction::NeedElemOrEnd {
+            elem: __elem,
+            allow_null: #allow_null,
+        })
+    }
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 单测：生成物语法 / 命名 / 泛型收集（S2 CP1 基础设施自检）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+#[cfg(test)]
+mod tests_ {
+    use zyn::{
+        proc_macro2::TokenStream as TokenStream2,
+        syn::{DeriveInput, Expr, File, Type, parse_str, parse2},
+    };
+
+    use super::{
+        DecMachineCtorArgs, DecMachineCtx, emit_dec_machines_, emit_dec_option_field_machine_,
+    };
+    use crate::{
+        schema_::{AllocContext, AllocatorKind, LeafKind, SeqContainerKind, parse_schema_},
+        wire_::{BorrowPlan, ElemPosition, ElemSite, Node, Wire},
+    };
+
+    /// 构造测试 schema（`Probe<A: Allocator>`）。
+    /// Build the test schema (`Probe<A: Allocator>`).
+    ///
+    /// - 目标 / Goal：为 `AllocContext` 提供一个恰有 1 个 allocator 参数的类型。
+    ///   / Provide `AllocContext` with a type that has exactly one allocator param.
+    /// - 手段 / Method：解析一个最小 struct 的 `DeriveInput` 并走 `parse_schema_`。
+    ///   / Parse a minimal struct `DeriveInput` through `parse_schema_`.
+    /// - 判定 / Criteria：解析成功且 ident 为 `Probe`。
+    ///   / Parsing succeeds and the ident is `Probe`.
+    fn probe_schema_() -> crate::schema_::TypeSchema {
+        let input: DeriveInput =
+            parse_str("struct Probe<A: ::core::alloc::Allocator> { value: u64 }")
+                .expect("测试 DeriveInput 应可解析");
+        parse_schema_(&input).expect("测试 schema 应可解析")
+    }
+
+    /// 构造位置语义。
+    /// Build an element-site semantic record.
+    fn site_(alloc: AllocatorKind, position: ElemPosition, optional: bool) -> ElemSite {
+        ElemSite {
+            position_: position,
+            optional_: optional,
+            alloc_: alloc,
+            borrow_: BorrowPlan::Owned,
+        }
+    }
+
+    /// 构造叶子节点。
+    /// Build a leaf node.
+    fn leaf_node_(kind: LeafKind, position: ElemPosition, optional: bool) -> Node {
+        Node {
+            site_: site_(AllocatorKind::None, position, optional),
+            wire_: Wire::Leaf(kind),
+        }
+    }
+
+    /// 构造序列节点。
+    /// Build a sequence node.
+    fn seq_node_(container: SeqContainerKind, elem: Node) -> Node {
+        Node {
+            site_: site_(AllocatorKind::None, ElemPosition::Field, false),
+            wire_: Wire::Seq {
+                container,
+                elem: Box::new(elem),
+            },
+        }
+    }
+
+    /// 断言一批生成物是合法 Rust（`syn::File`）。
+    /// Assert the generated items are valid Rust (`syn::File`).
+    ///
+    /// - 目标 / Goal：机器定义 tokens 语法正确。
+    ///   / The machine definition tokens are syntactically valid.
+    /// - 手段 / Method：拼接全部定义并 `syn::parse2::<File>`。
+    ///   / Concatenate all definitions and parse them as `syn::File`.
+    /// - 判定 / Criteria：解析成功（否则 panic 并打印失败 tokens）。
+    ///   / Parsing succeeds (otherwise panic with the failing tokens).
+    fn assert_definitions_parse_(definitions: &[TokenStream2]) {
+        for (index, definition) in definitions.iter().enumerate() {
+            if let Err(error) = parse2::<File>(definition.clone()) {
+                panic!("第 {index} 个生成定义语法非法：{error}\n tokens = {definition}");
+            }
+        }
+    }
+
+    /// 断言构造表达式是合法表达式。
+    /// Assert the constructor expression is valid.
+    fn assert_ctor_parses_(ctor: &TokenStream2) {
+        if let Err(error) = parse2::<Expr>(ctor.clone()) {
+            panic!("生成的子机构造表达式语法非法：{error}\n tokens = {ctor}");
+        }
+    }
+
+    /// 验证叶子子机生成：命名、输出类型与构造表达式。
+    /// Verify leaf machine generation: naming, output type, constructor.
+    ///
+    /// - 目标 / Goal：`Vec<u64>` 的元素叶子生成 `__DencoDec_Probe_0` 且语法合法。
+    ///   / A `u64` leaf element yields `__DencoDec_Probe_0` and valid syntax.
+    /// - 手段 / Method：用最小 schema + `u64` 叶子节点调 `emit_dec_machines_`。
+    ///   / Call `emit_dec_machines_` with the minimal schema and a `u64` leaf node.
+    /// - 判定 / Criteria：定义可解析、类型 tokens 含机器名、ctor 可解析、无泛型。
+    ///   / Definitions parse, ty tokens contain the name, ctor parses, no generics.
+    #[test]
+    fn dec_leaf_machine_parses_() {
+        let schema = probe_schema_();
+        let alloc_ctx = AllocContext::new_(&schema);
+        let owner = schema.ident.clone();
+        let tag_width = schema.tag_width.tokens();
+        let ctx = DecMachineCtx {
+            owner_ident_: &owner,
+            tag_width_: tag_width,
+            alloc_ctx_: &alloc_ctx,
+        };
+        let mut ordinal = 0usize;
+        let decl_ty: Type = parse_str("u64").expect("类型应可解析");
+        let node = leaf_node_(LeafKind::U64, ElemPosition::Field, false);
+        let tokens =
+            emit_dec_machines_(&node, &decl_ty, &mut ordinal, &ctx).expect("叶子子机应可生成");
+        assert_definitions_parse_(tokens.definitions_());
+        assert!(
+            tokens
+                .machine_ty_tokens_()
+                .to_string()
+                .contains("__DencoDec_Probe_0"),
+            "机器类型 tokens 应含生成名：{}",
+            tokens.machine_ty_tokens_()
+        );
+        assert!(
+            tokens.machine_generics_().is_empty(),
+            "无 allocator 的叶子机不应有泛型"
+        );
+        let ctor = tokens.machine_ctor_expr_(&DecMachineCtorArgs {
+            config_: zyn::quote::quote! { config },
+            provider_: zyn::quote::quote! { () },
+            child_provider_: zyn::quote::quote! { () },
+            factory_: zyn::quote::quote! { () },
+        });
+        assert_ctor_parses_(&ctor);
+    }
+
+    /// 验证 `Vec<u64>` 序列子机生成。
+    /// Verify `Vec<u64>` sequence machine generation.
+    ///
+    /// - 目标 / Goal：`Vec<u64>` 生成递归组合的序列子机且语法合法。
+    ///   / `Vec<u64>` yields a recursively composed sequence machine with valid syntax.
+    /// - 手段 / Method：构造 Seq{container: Vec, elem: Leaf(U64)} 并生成。
+    ///   / Build Seq{container: Vec, elem: Leaf(U64)} and emit.
+    /// - 判定 / Criteria：两次定义（叶子机 + 序列机）可解析、顶层类型是序列机、
+    ///   无泛型、ctor 可解析。
+    ///   / Two definitions (leaf + seq) parse, top ty is the seq machine, no
+    ///   generics, ctor parses.
+    #[test]
+    fn dec_seq_leaf_machine_parses_() {
+        let schema = probe_schema_();
+        let alloc_ctx = AllocContext::new_(&schema);
+        let owner = schema.ident.clone();
+        let tag_width = schema.tag_width.tokens();
+        let ctx = DecMachineCtx {
+            owner_ident_: &owner,
+            tag_width_: tag_width,
+            alloc_ctx_: &alloc_ctx,
+        };
+        let mut ordinal = 0usize;
+        let decl_ty: Type = parse_str("Vec<u64>").expect("类型应可解析");
+        let node = seq_node_(
+            SeqContainerKind::Vec,
+            leaf_node_(LeafKind::U64, ElemPosition::SeqElem, false),
+        );
+        let tokens =
+            emit_dec_machines_(&node, &decl_ty, &mut ordinal, &ctx).expect("序列子机应可生成");
+        assert_definitions_parse_(tokens.definitions_());
+        assert_eq!(tokens.definitions_().len(), 2usize, "应生成叶子机 + 序列机");
+        assert!(
+            tokens
+                .machine_ty_tokens_()
+                .to_string()
+                .contains("__DencoDec_Probe_1"),
+            "顶层应是序号 1 的序列机：{}",
+            tokens.machine_ty_tokens_()
+        );
+        assert!(
+            tokens.machine_generics_().is_empty(),
+            "无 allocator 时无泛型"
+        );
+        let ctor = tokens.machine_ctor_expr_(&DecMachineCtorArgs {
+            config_: zyn::quote::quote! { config },
+            provider_: zyn::quote::quote! { () },
+            child_provider_: zyn::quote::quote! { () },
+            factory_: zyn::quote::quote! { () },
+        });
+        assert_ctor_parses_(&ctor);
+    }
+
+    /// 验证 `Vec<Option<u64>>`（元素位置 Option）子机生成。
+    /// Verify `Vec<Option<u64>>` (element-position Option) machine generation.
+    ///
+    /// - 目标 / Goal：元素位置 Option 由槽 `Option<C::Output>` + `allow_null`
+    ///   表达，生成物语法合法。
+    ///   / Element-position Option is expressed by the `Option<C::Output>` slot
+    ///   plus `allow_null`, and the output is syntactically valid.
+    /// - 手段 / Method：元素节点 site.optional = true 并生成序列机。
+    ///   / Set element site.optional = true and emit the sequence machine.
+    /// - 判定 / Criteria：定义可解析且包含 `NeedElemOrEnd` 的 `allow_null` 逻辑。
+    ///   / Definitions parse and contain the `allow_null` logic of `NeedElemOrEnd`.
+    #[test]
+    fn dec_seq_optional_leaf_machine_parses_() {
+        let schema = probe_schema_();
+        let alloc_ctx = AllocContext::new_(&schema);
+        let owner = schema.ident.clone();
+        let tag_width = schema.tag_width.tokens();
+        let ctx = DecMachineCtx {
+            owner_ident_: &owner,
+            tag_width_: tag_width,
+            alloc_ctx_: &alloc_ctx,
+        };
+        let mut ordinal = 0usize;
+        let decl_ty: Type = parse_str("Vec<Option<u64>>").expect("类型应可解析");
+        let node = seq_node_(
+            SeqContainerKind::Vec,
+            leaf_node_(LeafKind::U64, ElemPosition::SeqElem, true),
+        );
+        let tokens =
+            emit_dec_machines_(&node, &decl_ty, &mut ordinal, &ctx).expect("Option 序列应可生成");
+        assert_definitions_parse_(tokens.definitions_());
+        let text: TokenStream2 = tokens.definitions_().iter().cloned().collect();
+        let text = text.to_string();
+        assert!(
+            text.contains("allow_null : true"),
+            "元素位置 Option 的 allow_null 应为 true"
+        );
+        assert!(
+            text.contains("ValueRef :: Null"),
+            "leaf 元素位置 Option 应处理 `Value {{ value: ValueRef::Null }}`"
+        );
+    }
+
+    /// 验证 `Vec<Option<Inner>>`（容器型元素 Option）走 `TokenEvent::Null`。
+    /// Verify `Vec<Option<Inner>>` (container-type element Option) uses
+    /// `TokenEvent::Null`.
+    ///
+    /// - 目标 / Goal：元素是用户类型时 null 事件是 `TokenEvent::Null`（无 kind）。
+    ///   / When the element is a user type, the null event is `TokenEvent::Null`
+    ///   (no kind).
+    /// - 手段 / Method：元素节点 `Wire::User` + site.optional = true 生成序列机。
+    ///   / Emit the sequence machine for a `Wire::User` element with
+    ///   site.optional = true.
+    /// - 判定 / Criteria：定义可解析且处理 `TokenEvent::Null`。
+    ///   / Definitions parse and handle `TokenEvent::Null`.
+    #[test]
+    fn dec_seq_optional_user_machine_parses_() {
+        let schema = probe_schema_();
+        let alloc_ctx = AllocContext::new_(&schema);
+        let owner = schema.ident.clone();
+        let tag_width = schema.tag_width.tokens();
+        let ctx = DecMachineCtx {
+            owner_ident_: &owner,
+            tag_width_: tag_width,
+            alloc_ctx_: &alloc_ctx,
+        };
+        let mut ordinal = 0usize;
+        let decl_ty: Type = parse_str("Vec<Option<Inner>>").expect("类型应可解析");
+        let node = seq_node_(
+            SeqContainerKind::Vec,
+            Node {
+                site_: site_(AllocatorKind::None, ElemPosition::SeqElem, true),
+                wire_: Wire::User,
+            },
+        );
+        let tokens = emit_dec_machines_(&node, &decl_ty, &mut ordinal, &ctx)
+            .expect("容器型 Option 元素序列应可生成");
+        assert_definitions_parse_(tokens.definitions_());
+        let text: TokenStream2 = tokens.definitions_().iter().cloned().collect();
+        assert!(
+            text.to_string().contains("TokenEvent :: Null"),
+            "容器型元素 Option 应处理 TokenEvent::Null"
+        );
+    }
+
+    /// 验证 `Vec<String<A>>` 的 provider 泛型收集。
+    /// Verify provider generics collection for `Vec<String<A>>`.
+    ///
+    /// - 目标 / Goal：`String<A>` 元素的 allocator 进入机器泛型（`A` + `__P_0`）。
+    ///   / The `String<A>` element allocator lands in the machine generics
+    ///   (`A` + `__P_0`).
+    /// - 手段 / Method：schema 声明 `A: Allocator`，元素节点 Leaf(String) 且
+    ///   site.alloc = Param(A)，生成 `Vec<String<A>>` 序列机。
+    ///   / With `A: Allocator` declared, emit the `Vec<String<A>>` sequence
+    ///   machine for a Leaf(String) element whose site alloc is `Param(A)`.
+    /// - 判定 / Criteria：定义可解析、泛型含 `A` 与 `__P_0`、provider 形参存在。
+    ///   / Definitions parse, generics include `A` and `__P_0`, provider param exists.
+    #[test]
+    fn dec_seq_string_provider_generics_() {
+        let schema = probe_schema_();
+        let alloc_ctx = AllocContext::new_(&schema);
+        let owner = schema.ident.clone();
+        let tag_width = schema.tag_width.tokens();
+        let ctx = DecMachineCtx {
+            owner_ident_: &owner,
+            tag_width_: tag_width,
+            alloc_ctx_: &alloc_ctx,
+        };
+        let mut ordinal = 0usize;
+        let decl_ty: Type = parse_str("Vec<abs_str::String<A>>").expect("类型应可解析");
+        let ident_a = zyn::proc_macro2::Ident::new("A", zyn::proc_macro2::Span::call_site());
+        let elem = Node {
+            site_: site_(
+                AllocatorKind::Param {
+                    ident: ident_a,
+                    index: 0usize,
+                },
+                ElemPosition::SeqElem,
+                false,
+            ),
+            wire_: Wire::Leaf(LeafKind::String),
+        };
+        let node = seq_node_(SeqContainerKind::Vec, elem);
+        let tokens =
+            emit_dec_machines_(&node, &decl_ty, &mut ordinal, &ctx).expect("String 序列应可生成");
+        assert_definitions_parse_(tokens.definitions_());
+        let generics: String = tokens
+            .machine_generics_()
+            .iter()
+            .map(|generic| generic.to_string())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            generics.contains("A :"),
+            "泛型应含 allocator 参数 A：{generics}"
+        );
+        assert!(
+            generics.contains("__P_0"),
+            "泛型应含 provider __P_0：{generics}"
+        );
+        assert!(
+            !tokens.provider_ty_().to_string().trim().is_empty(),
+            "序列机应声明 provider 形参"
+        );
+    }
+
+    /// 验证 `Vec<Inner>`（用户类型元素）复用父 parser 泛型。
+    /// Verify `Vec<Inner>` (user element) reuses the parent parser generics.
+    ///
+    /// - 目标 / Goal：用户类型元素不生成新机器，改为 `__MC{k}` / `__MF{k}` 泛型。
+    ///   / A user element generates no new machine; it becomes `__MC{k}` /
+    ///   `__MF{k}` generics.
+    /// - 手段 / Method：元素节点 `Wire::User`，声明类型 `Vec<Inner>` 生成序列机。
+    ///   / Emit the sequence machine for a `Wire::User` element typed `Vec<Inner>`.
+    /// - 判定 / Criteria：只生成 1 个定义（序列机）、泛型含 `__MC0` 与 `__MF0`。
+    ///   / Only one definition (the seq machine) is generated, and generics include
+    ///   `__MC0` and `__MF0`.
+    #[test]
+    fn dec_seq_user_machine_generics_() {
+        let schema = probe_schema_();
+        let alloc_ctx = AllocContext::new_(&schema);
+        let owner = schema.ident.clone();
+        let tag_width = schema.tag_width.tokens();
+        let ctx = DecMachineCtx {
+            owner_ident_: &owner,
+            tag_width_: tag_width,
+            alloc_ctx_: &alloc_ctx,
+        };
+        let mut ordinal = 0usize;
+        let decl_ty: Type = parse_str("Vec<Inner>").expect("类型应可解析");
+        let node = seq_node_(
+            SeqContainerKind::Vec,
+            Node {
+                site_: site_(AllocatorKind::None, ElemPosition::SeqElem, false),
+                wire_: Wire::User,
+            },
+        );
+        let tokens =
+            emit_dec_machines_(&node, &decl_ty, &mut ordinal, &ctx).expect("用户类型序列应可生成");
+        assert_definitions_parse_(tokens.definitions_());
+        assert_eq!(
+            tokens.definitions_().len(),
+            1usize,
+            "用户类型元素不应生成额外机器"
+        );
+        let generics: String = tokens
+            .machine_generics_()
+            .iter()
+            .map(|generic| generic.to_string())
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(generics.contains("__MC0"), "泛型应含 __MC0：{generics}");
+        assert!(generics.contains("__MF0"), "泛型应含 __MF0：{generics}");
+        assert_eq!(
+            tokens.factory_ty_().to_string().trim(),
+            "__MF0",
+            "用户元素机器的工厂类型应是 __MF0"
+        );
+    }
+
+    /// 验证 `Vec<Vec<u64>>` 递归组合生成两台序列机。
+    /// Verify `Vec<Vec<u64>>` recursively yields two sequence machines.
+    ///
+    /// - 目标 / Goal：嵌套序列由递归机器组合，语法合法且机器数等于树节点数。
+    ///   / Nested sequences compose recursively with valid syntax and one machine
+    ///   per tree node.
+    /// - 手段 / Method：构造 Seq{Seq{Leaf}} 并生成。
+    ///   / Build Seq{Seq{Leaf}} and emit.
+    /// - 判定 / Criteria：3 个定义（叶 + 内层序列 + 外层序列）可解析。
+    ///   / Three definitions (leaf + inner seq + outer seq) parse.
+    #[test]
+    fn dec_nested_seq_machines_parse_() {
+        let schema = probe_schema_();
+        let alloc_ctx = AllocContext::new_(&schema);
+        let owner = schema.ident.clone();
+        let tag_width = schema.tag_width.tokens();
+        let ctx = DecMachineCtx {
+            owner_ident_: &owner,
+            tag_width_: tag_width,
+            alloc_ctx_: &alloc_ctx,
+        };
+        let mut ordinal = 0usize;
+        let decl_ty: Type = parse_str("Vec<Vec<u64>>").expect("类型应可解析");
+        let inner = seq_node_(
+            SeqContainerKind::Vec,
+            leaf_node_(LeafKind::U64, ElemPosition::SeqElem, false),
+        );
+        let node = seq_node_(SeqContainerKind::Vec, inner);
+        let tokens =
+            emit_dec_machines_(&node, &decl_ty, &mut ordinal, &ctx).expect("嵌套序列应可生成");
+        assert_definitions_parse_(tokens.definitions_());
+        assert_eq!(
+            tokens.definitions_().len(),
+            3usize,
+            "嵌套两层序列 + 叶子应有 3 个机器定义"
+        );
+        assert_eq!(ordinal, 3usize, "序号游标应按先序遍历推进 3 次");
+    }
+
+    /// 验证字段位置 `Option<Vec<u64>>` 适配器子机生成。
+    /// Verify the field-position `Option<Vec<u64>>` adapter machine.
+    ///
+    /// - 目标 / Goal：字段位置 Option 生成 `or_null()` 适配器且语法合法。
+    ///   / A field-position Option yields an `or_null()` adapter with valid syntax.
+    /// - 手段 / Method：先生成 `Vec<u64>` 序列机，再用
+    ///   `emit_dec_option_field_machine_` 包一层。
+    ///   / Emit the `Vec<u64>` seq machine, then wrap it with
+    ///   `emit_dec_option_field_machine_`.
+    /// - 判定 / Criteria：定义可解析、类型名含 `_OptField`、输出是 `Option<...>`。
+    ///   / Definitions parse, the type name contains `_OptField`, and the output is
+    ///   `Option<...>`.
+    #[test]
+    fn dec_option_field_machine_parses_() {
+        let schema = probe_schema_();
+        let alloc_ctx = AllocContext::new_(&schema);
+        let owner = schema.ident.clone();
+        let tag_width = schema.tag_width.tokens();
+        let ctx = DecMachineCtx {
+            owner_ident_: &owner,
+            tag_width_: tag_width,
+            alloc_ctx_: &alloc_ctx,
+        };
+        let mut ordinal = 0usize;
+        let decl_ty: Type = parse_str("Option<Vec<u64>>").expect("类型应可解析");
+        let node = seq_node_(
+            SeqContainerKind::Vec,
+            leaf_node_(LeafKind::U64, ElemPosition::SeqElem, false),
+        );
+        let inner =
+            emit_dec_machines_(&node, &decl_ty, &mut ordinal, &ctx).expect("内层序列应可生成");
+        let option_tokens = emit_dec_option_field_machine_(&inner, &decl_ty, &mut ordinal, &ctx)
+            .expect("字段位置 Option 适配器应可生成");
+        assert_definitions_parse_(option_tokens.definitions_());
+        assert!(
+            option_tokens
+                .machine_ty_tokens_()
+                .to_string()
+                .contains("_OptField"),
+            "适配器类型名应含 _OptField：{}",
+            option_tokens.machine_ty_tokens_()
+        );
+        let text: TokenStream2 = option_tokens.definitions_().iter().cloned().collect();
+        assert!(
+            text.to_string().contains(":: core :: option :: Option <"),
+            "适配器输出应是 Option<...>"
+        );
+    }
+}

@@ -1846,7 +1846,7 @@ fn leaf_field_value_expr_(field: &FieldSchema, kind: LeafKind) -> TokenStream2 {
 }
 
 /// 从 `&T` 生成 `ValueRef` 载荷表达式。
-fn leaf_payload_from_ref_(kind: LeafKind, reference: TokenStream2) -> TokenStream2 {
+pub(crate) fn leaf_payload_from_ref_(kind: LeafKind, reference: TokenStream2) -> TokenStream2 {
     match kind {
         LeafKind::Unit => quote! { ::abs_denco::message::ValueRef::Null },
         LeafKind::String => quote! {

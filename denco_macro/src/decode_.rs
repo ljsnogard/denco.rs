@@ -265,42 +265,106 @@ fn child_ctor_expr_(user_ty: &Type, alloc_ctx: &AllocContext) -> TokenStream2 {
     }
 }
 
-/// 生成「子机工厂闭包」的构造实参（`Fn(&MessageConfig) -> 子机`）。
+/// 子机工厂的 provider 形参类型（无捕获工厂 `Fn(&P, &MessageConfig) -> C` 的
+/// `P`）。
 ///
-/// 工厂会在解析过程中多次调用，因此闭包捕获 provider 的副本，每次调用再克隆
-/// 一份交给子机；`P: Clone` 保证闭包是 `Fn`。
+/// - 子类型没有 allocator 实参（`Inner`）→ `()`：工厂不需要 provider；
+/// - 1 个 allocator 实参（`Inner<A>`）→ 父 parser 的 provider 泛型 `__P_{i}`；
+/// - ≥2 个 allocator 实参 → 按引用元组 `(&__P_i, &__P_j)`，保持无捕获与
+///   `Copy`（PLAN D2：provider 作为参数传入，闭包不捕获任何值）。
+fn child_factory_provider_ty_(user_ty: &Type, alloc_ctx: &AllocContext) -> TokenStream2 {
+    let indices = alloc_ctx.child_provider_indices_(user_ty);
+    match indices.as_slice() {
+        [] => quote! { () },
+        [index] => {
+            let provider = schema_::provider_generic_ident_(*index);
+            quote! { #provider }
+        }
+        _ => {
+            let providers: Vec<Ident> = indices
+                .iter()
+                .map(|index| schema_::provider_generic_ident_(*index))
+                .collect();
+            quote! { (#(&#providers),*) }
+        }
+    }
+}
+
+/// 生成调用子机工厂时传入的 provider 实参表达式（类型是
+/// `&[child_factory_provider_ty_]`）。
+///
+/// 生成在 parser 的 `&mut self` 方法内部，因此用 parser 的 provider 字段
+/// （`self.__provider_{i}_`）构造；工厂本身不捕获 provider。
+fn child_factory_provider_arg_(user_ty: &Type, alloc_ctx: &AllocContext) -> TokenStream2 {
+    let indices = alloc_ctx.child_provider_indices_(user_ty);
+    if indices.is_empty() {
+        return quote! { &() };
+    }
+    let fields: Vec<Ident> = indices
+        .iter()
+        .map(|index| schema_::provider_field_ident_(*index))
+        .collect();
+    match fields.as_slice() {
+        [field] => quote! { &self.#field },
+        _ => quote! { &(#(&self.#fields),*) },
+    }
+}
+
+/// 生成子机工厂泛型参数的声明（无捕获 + `Copy` 契约）。
+///
+/// 形状：`__F{k}: Fn(&P, &MessageConfig) -> __C{k} + Copy`。`Copy` 是嵌套机器
+/// 把工厂值复制给更内层机器的硬约束（probe 实测，E0521 的规避前提）。
+fn child_factory_generic_param_(
+    factory_generic: &Ident,
+    generic: &Ident,
+    user_ty: &Type,
+    alloc_ctx: &AllocContext,
+) -> TokenStream2 {
+    let provider_ty = child_factory_provider_ty_(user_ty, alloc_ctx);
+    quote! {
+        #factory_generic: ::core::ops::Fn(
+            &#provider_ty,
+            &::abs_denco::message::MessageConfig,
+        ) -> #generic
+            + ::core::marker::Copy
+    }
+}
+
+/// 生成「子机工厂闭包」的构造实参（无捕获的 `Fn(&P, &MessageConfig) -> 子机`）。
+///
+/// CP1（S2a）起工厂不再捕获 provider：调用方把 `&P` 作为第一个实参传入
+/// （见 [`child_factory_provider_arg_`]），闭包只保留 `<#user_ty>` 路径与
+/// provider 的克隆，因此是无捕获闭包 ⇒ `Copy`，可被嵌套机器自由复制。
 fn child_factory_expr_(user_ty: &Type, alloc_ctx: &AllocContext) -> TokenStream2 {
     let indices = alloc_ctx.child_provider_indices_(user_ty);
     if indices.is_empty() {
         return quote! {
-            |__config: &::abs_denco::message::MessageConfig| {
+            |_: &(), __config: &::abs_denco::message::MessageConfig| {
                 <#user_ty>::denco_decoder(__config)
             }
         };
     }
-    let provider_params: Vec<Ident> = indices
+    if indices.len() == 1usize {
+        let provider = schema_::provider_generic_ident_(indices[0usize]);
+        return quote! {
+            |__provider: &#provider, __config: &::abs_denco::message::MessageConfig| {
+                <#user_ty>::__denco_decoder_in_(__provider.clone(), __config)
+            }
+        };
+    }
+    let providers: Vec<Ident> = indices
         .iter()
-        .map(|index| schema_::provider_param_ident_(*index))
+        .map(|index| schema_::provider_generic_ident_(*index))
         .collect();
-    let local_idents: Vec<Ident> = indices
-        .iter()
-        .map(|index| format_ident!("__factory_provider_{}", index))
-        .collect();
-    let local_inits: Vec<TokenStream2> = local_idents
-        .iter()
-        .zip(&provider_params)
-        .map(|(local, param)| quote! { let #local = #param.clone(); })
-        .collect();
-    let provider_clones: Vec<TokenStream2> = local_idents
-        .iter()
-        .map(|local| quote! { #local.clone() })
+    let provider_clones: Vec<TokenStream2> = (0usize..providers.len())
+        .map(|index| {
+            let literal = zyn::proc_macro2::Literal::usize_unsuffixed(index);
+            quote! { __providers.#literal.clone() }
+        })
         .collect();
     quote! {
-        {
-            #(#local_inits)*
-            move |__config: &::abs_denco::message::MessageConfig| {
-                <#user_ty>::__denco_decoder_in_(#(#provider_clones,)* __config)
-            }
+        |__providers: &(#(&#providers),*), __config: &::abs_denco::message::MessageConfig| {
+            <#user_ty>::__denco_decoder_in_(#(#provider_clones,)* __config)
         }
     }
 }
@@ -976,13 +1040,12 @@ fn expand_struct_decode_(
     let vec_factory_generic_params: Vec<TokenStream2> = vec_children
         .iter()
         .map(|child| {
-            let factory_generic = &child.factory_generic_ident;
-            let generic = &child.generic_ident;
-            quote! {
-                #factory_generic: ::core::ops::Fn(
-                    &::abs_denco::message::MessageConfig,
-                ) -> #generic
-            }
+            child_factory_generic_param_(
+                &child.factory_generic_ident,
+                &child.generic_ident,
+                &child.user_ty,
+                &alloc_ctx,
+            )
         })
         .collect();
     let vec_generic_idents: Vec<&Ident> = vec_children
@@ -1034,10 +1097,10 @@ fn expand_struct_decode_(
         .collect();
     let vec_elem_helpers: Vec<TokenStream2> = vec_children
         .iter()
-        .map(|child| build_vec_elem_helper_(child, &state_ident))
+        .map(|child| build_vec_elem_helper_(child, &state_ident, &alloc_ctx))
         .collect();
     let borrowed_user_slice_helpers: Vec<TokenStream2> =
-        build_borrowed_user_slice_elem_helpers_(&borrowed_user_slices);
+        build_borrowed_user_slice_elem_helpers_(&borrowed_user_slices, &alloc_ctx);
     // `[Inner; N]` 的固定 arity 子机：每个位置惰性创建一个子机。
     let array_user_generic_params: Vec<TokenStream2> = array_user_children
         .iter()
@@ -1049,15 +1112,13 @@ fn expand_struct_decode_(
             }
         })
         .collect();
-    let array_user_factory_generic_params: Vec<TokenStream2> = (0usize..array_user_children.len())
-        .map(|ordinal| {
+    let array_user_factory_generic_params: Vec<TokenStream2> = array_user_children
+        .iter()
+        .enumerate()
+        .map(|(ordinal, (_, _, elem_ty, _))| {
             let factory_generic = format_ident!("__AUF{}", ordinal);
             let generic = format_ident!("__AUC{}", ordinal);
-            quote! {
-                #factory_generic: ::core::ops::Fn(
-                    &::abs_denco::message::MessageConfig,
-                ) -> #generic
-            }
+            child_factory_generic_param_(&factory_generic, &generic, elem_ty, &alloc_ctx)
         })
         .collect();
     let array_user_generic_idents: Vec<Ident> = (0usize..array_user_children.len())
@@ -1118,16 +1179,16 @@ fn expand_struct_decode_(
             }
         })
         .collect();
-    let owned_user_factory_generic_params: Vec<TokenStream2> = (0usize..owned_user_children.len())
-        .map(|ordinal| {
-            let factory_generic = format_ident!("__OUF{}", ordinal);
-            let generic = format_ident!("__OUC{}", ordinal);
-            quote! {
-                #factory_generic: ::core::ops::Fn(
-                    &::abs_denco::message::MessageConfig,
-                ) -> #generic
-            }
-        })
+    let owned_user_factory_generic_params: Vec<TokenStream2> = owned_user_children
+        .iter()
+        .enumerate()
+        .map(
+            |(ordinal, (_, _, _elem_ty, _alloc_kind, _field_ty, user_ty))| {
+                let factory_generic = format_ident!("__OUF{}", ordinal);
+                let generic = format_ident!("__OUC{}", ordinal);
+                child_factory_generic_param_(&factory_generic, &generic, user_ty, &alloc_ctx)
+            },
+        )
         .collect();
     let owned_user_generic_idents: Vec<Ident> = (0usize..owned_user_children.len())
         .map(|ordinal| format_ident!("__OUC{}", ordinal))
@@ -1251,13 +1312,12 @@ fn expand_struct_decode_(
     let map_factory_generic_params: Vec<TokenStream2> = map_children
         .iter()
         .map(|child| {
-            let factory_generic = &child.factory_generic_ident;
-            let generic = &child.generic_ident;
-            quote! {
-                #factory_generic: ::core::ops::Fn(
-                    &::abs_denco::message::MessageConfig,
-                ) -> #generic
-            }
+            child_factory_generic_param_(
+                &child.factory_generic_ident,
+                &child.generic_ident,
+                &child.user_ty,
+                &alloc_ctx,
+            )
         })
         .collect();
     let map_generic_idents: Vec<&Ident> = map_children
@@ -1323,13 +1383,12 @@ fn expand_struct_decode_(
         .iter()
         .filter_map(|child| child.user.as_ref())
         .map(|user| {
-            let factory_generic = &user.factory_generic_ident;
-            let generic = &user.generic_ident;
-            quote! {
-                #factory_generic: ::core::ops::Fn(
-                    &::abs_denco::message::MessageConfig,
-                ) -> #generic
-            }
+            child_factory_generic_param_(
+                &user.factory_generic_ident,
+                &user.generic_ident,
+                &user.user_ty,
+                &alloc_ctx,
+            )
         })
         .collect();
     let nested_user_generic_idents: Vec<&Ident> = nested_children
@@ -1404,13 +1463,12 @@ fn expand_struct_decode_(
         .iter()
         .filter_map(|child| child.user.as_ref())
         .map(|user| {
-            let factory_generic = &user.factory_generic_ident;
-            let generic = &user.generic_ident;
-            quote! {
-                #factory_generic: ::core::ops::Fn(
-                    &::abs_denco::message::MessageConfig,
-                ) -> #generic
-            }
+            child_factory_generic_param_(
+                &user.factory_generic_ident,
+                &user.generic_ident,
+                &user.user_ty,
+                &alloc_ctx,
+            )
         })
         .collect();
     let map_nested_user_generic_idents: Vec<&Ident> = map_nested_children
@@ -1551,7 +1609,13 @@ fn expand_struct_decode_(
         .iter()
         .filter_map(|child| child.user.as_ref().map(|user| (child, user)))
         .map(|(child, user)| {
-            build_nested_elem_helper_(child.field_index, user, child.inner_elem_optional, "nested")
+            build_nested_elem_helper_(
+                child.field_index,
+                user,
+                child.inner_elem_optional,
+                "nested",
+                &alloc_ctx,
+            )
         })
         .collect();
     let map_nested_user_helpers: Vec<TokenStream2> = map_nested_children
@@ -1563,6 +1627,7 @@ fn expand_struct_decode_(
                 user,
                 child.inner_elem_optional,
                 "map_nested",
+                &alloc_ctx,
             )
         })
         .collect();
@@ -1582,13 +1647,12 @@ fn expand_struct_decode_(
         .iter()
         .filter_map(|child| child.user.as_ref())
         .map(|user| {
-            let factory_generic = &user.factory_generic_ident;
-            let generic = &user.generic_ident;
-            quote! {
-                #factory_generic: ::core::ops::Fn(
-                    &::abs_denco::message::MessageConfig,
-                ) -> #generic
-            }
+            child_factory_generic_param_(
+                &user.factory_generic_ident,
+                &user.generic_ident,
+                &user.user_ty,
+                &alloc_ctx,
+            )
         })
         .collect();
     let vec_map_generic_idents: Vec<&Ident> = vec_map_children
@@ -1681,13 +1745,12 @@ fn expand_struct_decode_(
     let borrowed_user_slice_factory_generic_params: Vec<TokenStream2> = borrowed_user_slices
         .iter()
         .map(|child| {
-            let factory_generic = &child.factory_generic;
-            let generic = &child.child_generic;
-            quote! {
-                #factory_generic: ::core::ops::Fn(
-                    &::abs_denco::message::MessageConfig,
-                ) -> #generic
-            }
+            child_factory_generic_param_(
+                &child.factory_generic,
+                &child.child_generic,
+                &child.elem_ty,
+                &alloc_ctx,
+            )
         })
         .collect();
     let borrowed_user_slice_generic_idents: Vec<&Ident> = borrowed_user_slices
@@ -2045,6 +2108,7 @@ fn expand_struct_decode_(
         &owned_user_child_slots,
         &owned_user_factory_slots,
         &state_ident,
+        &alloc_ctx,
     ));
     seq_user_arms.extend(build_borrowed_user_slice_user_arms_(
         &borrowed_user_slices,
@@ -2068,6 +2132,7 @@ fn expand_struct_decode_(
         &array_user_child_slots,
         &array_user_factory_slots,
         &state_ident,
+        &alloc_ctx,
     ));
     let array_null_arms = build_array_null_arms_(fields, &state_ident);
     let map_begin_arms =
@@ -2080,11 +2145,13 @@ fn expand_struct_decode_(
     // 嵌套内联序列 / map 内联序列的状态机分支。
     seq_begin_arms.extend(build_nested_seq_begin_arms_(&nested_children, &state_ident));
     seq_null_arms.extend(build_nested_seq_null_arms_(&nested_children, &state_ident));
-    let nested_outer_arms = build_nested_outer_arms_(&nested_children, &state_ident, &slot_idents);
+    let nested_outer_arms =
+        build_nested_outer_arms_(&nested_children, &state_ident, &slot_idents, &alloc_ctx);
     let nested_inner_arms =
         build_nested_inner_leaf_arms_(&nested_children, &state_ident, &slot_idents, &alloc_ctx);
     let nested_inner_user_arms = build_nested_inner_user_arms_(&nested_children, &state_ident);
-    let map_nested_begin_arms = build_map_nested_begin_arms_(&map_nested_children, &state_ident);
+    let map_nested_begin_arms =
+        build_map_nested_begin_arms_(&map_nested_children, &state_ident, &alloc_ctx);
     let map_nested_elem_arms =
         build_map_nested_elem_arms_(&map_nested_children, &state_ident, &slot_idents, &alloc_ctx);
     let map_nested_user_arms = build_map_nested_user_arms_(&map_nested_children, &state_ident);
@@ -2093,6 +2160,7 @@ fn expand_struct_decode_(
         &array_user_child_slots,
         &array_user_factory_slots,
         &state_ident,
+        &alloc_ctx,
     );
     let array_user_end_arms =
         build_array_user_end_arms_(&array_user_children, fields, &state_ident);
@@ -2132,6 +2200,7 @@ fn expand_struct_decode_(
         &owned_user_child_slots,
         &owned_user_factory_slots,
         &state_ident,
+        &alloc_ctx,
     ));
     let array_value_arms = build_array_value_arms_(&array_field_slots, &state_ident, &alloc_ctx);
     let array_end_arms = build_array_end_arms_(&array_field_slots, fields, &state_ident);
@@ -3355,7 +3424,7 @@ fn leaf_value_expr_(
 /// `allocator` 是容器/包装容器自身的 allocator（`Vec<u8, A>` / `Box<T, A>` 的
 /// `A`），只有 Bytes（`Vec<u8, A>`）分支使用；`leaf_ty` 是字段/元素声明类型，
 /// 供 `String<A>` 的 provider 构造判断使用。
-fn build_leaf_store_(
+pub(crate) fn build_leaf_store_(
     kind: LeafKind,
     slot: &Ident,
     optional: bool,
@@ -4142,13 +4211,12 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         .iter()
         .filter_map(|child| child.user.as_ref())
         .map(|user| {
-            let factory_generic = &user.factory_generic_ident;
-            let generic = &user.generic_ident;
-            quote! {
-                #factory_generic: ::core::ops::Fn(
-                    &::abs_denco::message::MessageConfig,
-                ) -> #generic
-            }
+            child_factory_generic_param_(
+                &user.factory_generic_ident,
+                &user.generic_ident,
+                &user.user_ty,
+                &alloc_ctx,
+            )
         })
         .collect();
     let vec_user_child_decls: Vec<TokenStream2> = vec_children
@@ -4209,13 +4277,12 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         .iter()
         .filter_map(|child| child.user.as_ref())
         .map(|user| {
-            let factory_generic = &user.factory_generic_ident;
-            let generic = &user.generic_ident;
-            quote! {
-                #factory_generic: ::core::ops::Fn(
-                    &::abs_denco::message::MessageConfig,
-                ) -> #generic
-            }
+            child_factory_generic_param_(
+                &user.factory_generic_ident,
+                &user.generic_ident,
+                &user.user_ty,
+                &alloc_ctx,
+            )
         })
         .collect();
     let map_user_child_decls: Vec<TokenStream2> = map_children
@@ -6167,7 +6234,8 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         build_enum_payload_vec_leaf_value_arms_(&vec_children, &alloc_ctx);
     let payload_seq_leaf_end_arms =
         build_enum_payload_vec_leaf_end_arms_(&vec_children, &vec_finish_code, &alloc_ctx);
-    let payload_seq_user_arms = build_enum_payload_vec_user_arms_(&vec_children, &state_ident);
+    let payload_seq_user_arms =
+        build_enum_payload_vec_user_arms_(&vec_children, &state_ident, &alloc_ctx);
     let payload_seq_next_arms = build_enum_payload_vec_next_arms_(
         &vec_children,
         &vec_finish_code,
@@ -6705,6 +6773,7 @@ fn build_wrapped_leaf_store_(
 fn build_enum_payload_vec_need_elem_(
     child: &EnumPayloadVecChildDec,
     state_ident: &Ident,
+    alloc_ctx: &AllocContext,
 ) -> TokenStream2 {
     let Some(user) = &child.user else {
         return quote! {};
@@ -6713,9 +6782,10 @@ fn build_enum_payload_vec_need_elem_(
     let factory_slot = &user.factory_slot;
     let ordinal = child.ordinal;
     let elem_optional = child.elem_optional;
+    let provider_arg = child_factory_provider_arg_(&user.user_ty, alloc_ctx);
     quote! {
         self.#child_slot = ::core::option::Option::Some(
-            (self.#factory_slot)(&self.config_),
+            (self.#factory_slot)(#provider_arg, &self.config_),
         );
         let Some(__child) = self.#child_slot.as_ref() else {
             return ::core::result::Result::Err(TrMessageError::UnexpectedToken);
@@ -6763,7 +6833,7 @@ fn build_enum_payload_vec_start_arms_(
                         })
                     }
                 }
-                Some(_) => build_enum_payload_vec_need_elem_(child, state_ident),
+                Some(_) => build_enum_payload_vec_need_elem_(child, state_ident, alloc_ctx),
             };
             arms.push(quote! {
                 #ordinal => {
@@ -6798,7 +6868,7 @@ fn build_enum_payload_vec_start_arms_(
                     })
                 }
             }
-            Some(_) => build_enum_payload_vec_need_elem_(child, state_ident),
+            Some(_) => build_enum_payload_vec_need_elem_(child, state_ident, alloc_ctx),
         };
         arms.push(quote! {
             #ordinal => {
@@ -6959,6 +7029,7 @@ fn build_enum_payload_vec_leaf_end_arms_(
 fn build_enum_payload_vec_user_arms_(
     vec_children: &[EnumPayloadVecChildDec],
     state_ident: &Ident,
+    alloc_ctx: &AllocContext,
 ) -> Vec<TokenStream2> {
     let mut arms = Vec::new();
     for child in vec_children {
@@ -6968,7 +7039,7 @@ fn build_enum_payload_vec_user_arms_(
         let ordinal = child.ordinal;
         let slot = enum_payload_slot_ident_(child.context);
         let child_slot = &user.child_slot;
-        let need_elem = build_enum_payload_vec_need_elem_(child, state_ident);
+        let need_elem = build_enum_payload_vec_need_elem_(child, state_ident, alloc_ctx);
         let push_pattern = if child.optional {
             quote! { ::core::option::Option::Some(::core::option::Option::Some(__vec)) }
         } else {
@@ -7092,7 +7163,7 @@ fn build_enum_payload_vec_next_arms_(
         } else {
             finish
         };
-        let need_elem = build_enum_payload_vec_need_elem_(child, state_ident);
+        let need_elem = build_enum_payload_vec_need_elem_(child, state_ident, alloc_ctx);
         let push_pattern = if child.optional {
             quote! { ::core::option::Option::Some(::core::option::Option::Some(__vec)) }
         } else {
@@ -7239,6 +7310,7 @@ fn build_enum_payload_map_key_arms_(
                 };
                 let child_slot = &user.child_slot;
                 let factory_slot = &user.factory_slot;
+                let provider_arg = child_factory_provider_arg_(&user.user_ty, alloc_ctx);
                 arms.push(quote! {
                     #ordinal => {
                         if kind != #key_tokens {
@@ -7246,7 +7318,7 @@ fn build_enum_payload_map_key_arms_(
                         }
                         #key_store
                         self.#child_slot = ::core::option::Option::Some(
-                            (self.#factory_slot)(&self.config_),
+                            (self.#factory_slot)(#provider_arg, &self.config_),
                         );
                         let Some(__child) = self.#child_slot.as_ref() else {
                             return ::core::result::Result::Err(
@@ -7516,11 +7588,16 @@ fn build_variant_match_fn_(fn_ident: Ident, struct_schema: &StructSchema) -> Tok
 }
 
 /// 生成 struct 的 `Vec<用户类型>` 字段的「请求下一个元素」helper 方法。
-fn build_vec_elem_helper_(_child: &StructVecChildDec, _state_ident: &Ident) -> TokenStream2 {
+fn build_vec_elem_helper_(
+    _child: &StructVecChildDec,
+    _state_ident: &Ident,
+    alloc_ctx: &AllocContext,
+) -> TokenStream2 {
     let helper_ident = format_ident!("__denco_elem_field_{}", _child.field_index);
     let child_slot = &_child.child_slot;
     let factory_slot = &_child.factory_slot;
     let elem_optional = _child.elem_optional;
+    let provider_arg = child_factory_provider_arg_(&_child.user_ty, alloc_ctx);
     quote! {
         fn #helper_ident(
             &mut self,
@@ -7528,7 +7605,8 @@ fn build_vec_elem_helper_(_child: &StructVecChildDec, _state_ident: &Ident) -> T
             ::abs_denco::message::DecodeAction,
             ::abs_denco::message::TrMessageError,
         > {
-            self.#child_slot = ::core::option::Option::Some((self.#factory_slot)(&self.config_));
+            self.#child_slot =
+                ::core::option::Option::Some((self.#factory_slot)(#provider_arg, &self.config_));
             let Some(__child) = self.#child_slot.as_ref() else {
                 return ::core::result::Result::Err(
                     ::abs_denco::message::TrMessageError::UnexpectedToken,
@@ -8189,13 +8267,17 @@ fn build_borrowed_slice_end_arms_(
 ///
 /// 与 `build_vec_elem_helper_` 同形；元素是用户类型（非 Option），元素位置
 /// 不接受显式 null，因此 `allow_null` 恒为 `false`。
-fn build_borrowed_user_slice_elem_helpers_(children: &[BorrowedUserSliceDec]) -> Vec<TokenStream2> {
+fn build_borrowed_user_slice_elem_helpers_(
+    children: &[BorrowedUserSliceDec],
+    alloc_ctx: &AllocContext,
+) -> Vec<TokenStream2> {
     children
         .iter()
         .map(|child| {
             let helper_ident = format_ident!("__denco_bu_elem_field_{}", child.field_index);
             let child_slot = &child.child_slot;
             let factory_slot = &child.factory_slot;
+            let provider_arg = child_factory_provider_arg_(&child.elem_ty, alloc_ctx);
             quote! {
                 fn #helper_ident(
                     &mut self,
@@ -8203,8 +8285,9 @@ fn build_borrowed_user_slice_elem_helpers_(children: &[BorrowedUserSliceDec]) ->
                     ::abs_denco::message::DecodeAction,
                     ::abs_denco::message::TrMessageError,
                 > {
-                    self.#child_slot =
-                        ::core::option::Option::Some((self.#factory_slot)(&self.config_));
+                    self.#child_slot = ::core::option::Option::Some(
+                        (self.#factory_slot)(#provider_arg, &self.config_),
+                    );
                     let Some(__child) = self.#child_slot.as_ref() else {
                         return ::core::result::Result::Err(
                             ::abs_denco::message::TrMessageError::UnexpectedToken,
@@ -8393,13 +8476,15 @@ fn build_array_user_begin_arms_(
     child_slots: &[Ident],
     factory_slots: &[Ident],
     state_ident: &Ident,
+    alloc_ctx: &AllocContext,
 ) -> Vec<TokenStream2> {
     children
         .iter()
         .enumerate()
-        .map(|(ordinal, (field_index, slot, _elem_ty, len))| {
+        .map(|(ordinal, (field_index, slot, elem_ty, len))| {
             let child_slot = &child_slots[ordinal];
             let factory_slot = &factory_slots[ordinal];
+            let provider_arg = child_factory_provider_arg_(elem_ty, alloc_ctx);
             quote! {
                 #field_index => {
                     if let ::core::option::Option::Some(__count) = count
@@ -8416,7 +8501,7 @@ fn build_array_user_begin_arms_(
                         );
                     }
                     self.#child_slot = ::core::option::Option::Some(
-                        (self.#factory_slot)(&self.config_),
+                        (self.#factory_slot)(#provider_arg, &self.config_),
                     );
                     let Some(__child) = self.#child_slot.as_ref() else {
                         return ::core::result::Result::Err(
@@ -8439,13 +8524,15 @@ fn build_array_user_value_arms_(
     child_slots: &[Ident],
     factory_slots: &[Ident],
     state_ident: &Ident,
+    alloc_ctx: &AllocContext,
 ) -> Vec<TokenStream2> {
     children
         .iter()
         .enumerate()
-        .map(|(ordinal, (field_index, slot, _elem_ty, len))| {
+        .map(|(ordinal, (field_index, slot, elem_ty, len))| {
             let child_slot = &child_slots[ordinal];
             let factory_slot = &factory_slots[ordinal];
+            let provider_arg = child_factory_provider_arg_(elem_ty, alloc_ctx);
             quote! {
                 #field_index => {
                     let __action = match self.#child_slot.as_mut() {
@@ -8485,7 +8572,7 @@ fn build_array_user_value_arms_(
                         let __next = __offset + 1usize;
                         if __next < #len {
                             self.#child_slot = ::core::option::Option::Some(
-                                (self.#factory_slot)(&self.config_),
+                                (self.#factory_slot)(#provider_arg, &self.config_),
                             );
                             let Some(__child) = self.#child_slot.as_ref() else {
                                 return ::core::result::Result::Err(
@@ -8592,21 +8679,23 @@ fn build_owned_user_begin_arms_(
     child_slots: &[Ident],
     factory_slots: &[Ident],
     state_ident: &Ident,
+    alloc_ctx: &AllocContext,
 ) -> Vec<TokenStream2> {
     children
         .iter()
         .enumerate()
         .map(
-            |(ordinal, (field_index, accum, _elem_ty, alloc_kind, _field_ty, _user_ty))| {
+            |(ordinal, (field_index, accum, _elem_ty, alloc_kind, _field_ty, user_ty))| {
                 let alloc_value = alloc_kind.alloc_value_self_();
                 let child_slot = &child_slots[ordinal];
                 let factory_slot = &factory_slots[ordinal];
+                let provider_arg = child_factory_provider_arg_(user_ty, alloc_ctx);
                 quote! {
                     #field_index => {
                         self.#accum =
                             ::abs_denco::allocator::Vec::new_in(#alloc_value);
                         self.#child_slot = ::core::option::Option::Some(
-                            (self.#factory_slot)(&self.config_),
+                            (self.#factory_slot)(#provider_arg, &self.config_),
                         );
                         let Some(__child) = self.#child_slot.as_ref() else {
                             return ::core::result::Result::Err(
@@ -8638,14 +8727,16 @@ fn build_owned_user_event_arms_(
     child_slots: &[Ident],
     factory_slots: &[Ident],
     state_ident: &Ident,
+    alloc_ctx: &AllocContext,
 ) -> Vec<TokenStream2> {
     children
         .iter()
         .enumerate()
         .map(
-            |(ordinal, (field_index, accum, _elem_ty, _alloc_tokens, _field_ty, _user_ty))| {
+            |(ordinal, (field_index, accum, _elem_ty, _alloc_tokens, _field_ty, user_ty))| {
                 let child_slot = &child_slots[ordinal];
                 let factory_slot = &factory_slots[ordinal];
+                let provider_arg = child_factory_provider_arg_(user_ty, alloc_ctx);
                 quote! {
                     #field_index => {
                         let __action = match self.#child_slot.as_mut() {
@@ -8674,7 +8765,7 @@ fn build_owned_user_event_arms_(
                             };
                             self.#accum.push(__output);
                             self.#child_slot = ::core::option::Option::Some(
-                                (self.#factory_slot)(&self.config_),
+                                (self.#factory_slot)(#provider_arg, &self.config_),
                             );
                             let Some(__child) = self.#child_slot.as_ref() else {
                                 return ::core::result::Result::Err(
@@ -8887,6 +8978,7 @@ fn build_map_key_arms_(
                 };
                 let child_slot = &child.child_slot;
                 let factory_slot = &child.factory_slot;
+                let provider_arg = child_factory_provider_arg_(&child.user_ty, alloc_ctx);
                 arms.push(quote! {
                     #field_index => {
                         if kind != #key_tokens {
@@ -8894,7 +8986,7 @@ fn build_map_key_arms_(
                         }
                         #key_store
                         self.#child_slot = ::core::option::Option::Some(
-                            (self.#factory_slot)(&self.config_),
+                            (self.#factory_slot)(#provider_arg, &self.config_),
                         );
                         let Some(__child) = self.#child_slot.as_ref() else {
                             return ::core::result::Result::Err(
@@ -9299,6 +9391,7 @@ fn build_vec_map_key_arms_(
                 };
                 let child_slot = &user.child_slot;
                 let factory_slot = &user.factory_slot;
+                let provider_arg = child_factory_provider_arg_(&user.user_ty, alloc_ctx);
                 arms.push(quote! {
                     #field_index => {
                         if kind != #key_tokens {
@@ -9306,7 +9399,7 @@ fn build_vec_map_key_arms_(
                         }
                         #key_store
                         self.#child_slot = ::core::option::Option::Some(
-                            (self.#factory_slot)(&self.config_),
+                            (self.#factory_slot)(#provider_arg, &self.config_),
                         );
                         let Some(__child) = self.#child_slot.as_ref() else {
                             return ::core::result::Result::Err(
@@ -9549,11 +9642,13 @@ fn build_nested_elem_helper_(
     user: &StructNestedUserDec,
     inner_elem_optional: bool,
     prefix: &str,
+    alloc_ctx: &AllocContext,
 ) -> TokenStream2 {
     let helper_ident = format_ident!("__denco_{}_elem_field_{}", prefix, field_index);
     let slot = &user.slot;
     let factory_slot = &user.factory_slot;
     let active_slot = &user.active_slot;
+    let provider_arg = child_factory_provider_arg_(&user.user_ty, alloc_ctx);
     quote! {
         fn #helper_ident(
             &mut self,
@@ -9563,7 +9658,8 @@ fn build_nested_elem_helper_(
         > {
             // 标记子机尚未收到事件：`SeqEnd` 只有在子机已开始时才属于子机自身。
             self.#active_slot = false;
-            self.#slot = ::core::option::Option::Some((self.#factory_slot)(&self.config_));
+            self.#slot =
+                ::core::option::Option::Some((self.#factory_slot)(#provider_arg, &self.config_));
             let Some(__child) = self.#slot.as_ref() else {
                 return ::core::result::Result::Err(
                     ::abs_denco::message::TrMessageError::UnexpectedToken,
@@ -9652,6 +9748,7 @@ fn build_nested_outer_arms_(
     children: &[StructNestedChildDec],
     state_ident: &Ident,
     slot_idents: &[Ident],
+    alloc_ctx: &AllocContext,
 ) -> Vec<TokenStream2> {
     children
         .iter()
@@ -9714,9 +9811,10 @@ fn build_nested_outer_arms_(
                     let user_slot = &user.slot;
                     let factory_slot = &user.factory_slot;
                     let active_slot = &user.active_slot;
+                    let provider_arg = child_factory_provider_arg_(&user.user_ty, alloc_ctx);
                     quote! {
                         self.#user_slot = ::core::option::Option::Some(
-                            (self.#factory_slot)(&self.config_),
+                            (self.#factory_slot)(#provider_arg, &self.config_),
                         );
                         let Some(__child) = self.#user_slot.as_ref() else {
                             return ::core::result::Result::Err(
@@ -10010,6 +10108,7 @@ fn build_nested_inner_user_arms_(
 fn build_map_nested_begin_arms_(
     children: &[StructMapNestedChildDec],
     state_ident: &Ident,
+    alloc_ctx: &AllocContext,
 ) -> Vec<TokenStream2> {
     children
         .iter()
@@ -10036,9 +10135,10 @@ fn build_map_nested_begin_arms_(
                     let user_slot = &user.slot;
                     let factory_slot = &user.factory_slot;
                     let active_slot = &user.active_slot;
+                    let provider_arg = child_factory_provider_arg_(&user.user_ty, alloc_ctx);
                     quote! {
                         self.#user_slot = ::core::option::Option::Some(
-                            (self.#factory_slot)(&self.config_),
+                            (self.#factory_slot)(#provider_arg, &self.config_),
                         );
                         let Some(__child) = self.#user_slot.as_ref() else {
                             return ::core::result::Result::Err(

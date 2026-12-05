@@ -129,7 +129,7 @@ impl AllocatorKind {
 }
 
 /// provider 的 parser 泛型参数名（`__P_0`）。
-fn provider_generic_ident_(index: usize) -> Ident {
+pub(crate) fn provider_generic_ident_(index: usize) -> Ident {
     format_ident!("__P_{}", index)
 }
 
@@ -210,6 +210,12 @@ impl AllocContext {
             }),
             _ => None,
         }
+    }
+
+    /// 第 `index` 个 allocator 类型参数的 ident（P3-5d 内层容器 / S2 子机泛型
+    /// 声明用）。
+    pub(crate) fn allocator_param_ident_(&self, index: usize) -> Option<&Ident> {
+        self.type_params.get(index)
     }
 
     /// 子用户类型（`Inner<A>` / `Inner<A, B>`）的 allocator 实参对应的 provider
