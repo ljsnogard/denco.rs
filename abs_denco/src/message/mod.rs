@@ -35,11 +35,15 @@
 //! 本模块只依赖 `core`，不依赖 `alloc`：事件只借出 [`ValueRef`]，消息层负责
 //! 分配输出。
 
+mod arena_;
 mod config_;
 mod decoder_;
 mod encoder_;
 mod error_;
 mod primitives_;
+
+#[doc(hidden)]
+pub mod __alloc;
 
 pub use config_::{DuplicatePolicy, MessageConfig, OptionRepr, OrderPolicy, UnknownPolicy};
 pub use decoder_::TrMessageDecoder;
@@ -49,3 +53,6 @@ pub use primitives_::{
     DecodeAction, ElemKind, EncodeAck, EncodeAction, FieldKey, FieldRef, TagWidth, TokenEvent,
     TokenKind, ValueRef,
 };
+
+#[doc(hidden)]
+pub use arena_::{copy_bytes_in, copy_slice_in, copy_slice_mut_in, copy_str_in};
