@@ -86,7 +86,9 @@
 ## 2. 下一会话任务
 
 **优先级与顺序（硬约束）**：`A` 最高 → `B` → `C` → **`D` 是最终目标，最低优先级**。
-`D` 必须等 `A`/`B`/`C` 全部完成（或经用户明确决定不再做）之后才能开始；
+最终目标内再分两步：**`D0`（abs_denco 以 feature 提供驱动层现成 API）→ `D`（跨语言
+demo）**。`D0` 与 `D` 都必须等 `A`/`B`/`C` 全部完成（或经用户明确决定不再做）之后
+才能开始（`D0` 是 demo 的前置能力，demo 不得再自行复制驱动 loop）；
 **禁止为了冲目标提前做 `D`**，也不得为 `D` 提前改动核心 crate 的依赖/API。
 
 ### A. P3-5（借用输出收尾，优先级最高，接 P3-3/4）
@@ -143,6 +145,15 @@ cd .. && python3 format_use_imports.py --check denco
 > 这是本阶段**最终验收型目标**：把 denco v0.2 的「完全体」用一个可运行的 demo 展示
 > 出来，证明它确实能与各语言主流 JSON/MessagePack 序列化框架按配置互操作。
 > **排序硬约束**：必须等 `A`/`B`/`C` 完成后再开始；未完成前不得提前实施。
+>
+> **2026-12-06 用户修订（重要）**：最终目标前必须先做 **D0：abs_denco 通过
+> feature 的方式提供驱动层现成 API**（stdio / tokio / compio / abs_buff-buffex）。
+> 此前 demo 调研方案假设 denco 不导出驱动 loop、需要 demo 自行复制约 170 行驱动，
+> 该假设被用户否定：驱动层应作为**用户可依赖的现成能力**由 `abs_denco` 提供，demo
+> 只负责调用。D0 的公开 API 与 feature 形状须先设计并在 dev-notes 记录因果
+> （AGENTS #1 的「公开 API 须确认」在本目标上由用户 2026-12-06 的指令授权，但设计
+> 仍需自评优劣并记录）。相应修订：为 D0 允许给 `abs_denco` 增加**默认关闭**的
+> 可选依赖与 feature，默认构建的 no_std/依赖边界不变。
 
 **目标**：新增一个 example 或一组 example / 一个 demo crate（建议 workspace member
 `denco_demo/`，`publish = false`；或 `examples/interop-demo/`），展示「如何用 denco
@@ -151,8 +162,10 @@ v0.2 配置」与各语言 JSON/MP 框架互操作。demo 必须使用 **denco v
 - sans-io 核心 + derive 用户入口（`denco_encoder` / `denco_decoder` /
   `denco_decoder_in`）+ format wrapper（`JsonEncoder`/`JsonDecoder`、
   `MpEncoder`/`MpDecoder`）；
-- **驱动部分**：至少覆盖并实际跑通四种驱动形态——同步 `std::io`（stdio）、
-  `tokio` 异步、`compio` 异步、`abs_buff`（buffex sans-io）；
+- **驱动部分（2026-12-06 修订）**：必须使用 **D0 在 `abs_denco` 中提供的
+  feature-gated 驱动层现成 API**，至少覆盖并实际跑通四种驱动形态——同步
+  `std::io`（stdio）、`tokio` 异步、`compio` 异步、`abs_buff`（buffex sans-io）；
+  demo **不得**自行复制驱动 loop（此前调研方案中的自写驱动/适配层假设作废）；
 - **调用者简单入口**：demo 的 `main`/示例函数应像真实用户那样用入口 + 驱动，
   不得为了 demo 手写协议机或绕过 token 层；
 - 传输：使用 **Unix domain socket**（同步阻塞与异步各至少一条路径）与对端进程通信；
@@ -201,7 +214,10 @@ v0.2 配置」与各语言 JSON/MP 框架互操作。demo 必须使用 **denco v
 
 **禁止**：在 `A`/`B`/`C` 完成前开始；为 demo 给核心 crate 增加非必要依赖；
 手写绕过驱动/入口的「假 demo」；把 demo 产物（对端语言工程/构建产物）提交入库
-（建议只提交脚本、配置与说明，peer 工程生成或引用临时目录）。
+（建议只提交脚本、配置与说明，peer 工程生成或引用临时目录）。**修订（2026-12-06）**：
+D0 允许为 `abs_denco` 增加默认关闭的 feature 与可选依赖（stdio/tokio/compio/
+buffex 驱动），默认构建边界不变；demo 自身只依赖「在 demo crate 中显式启用这些
+feature 后的 abs_denco」。
 
 ## 3. 注意事项
 
