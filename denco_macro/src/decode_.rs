@@ -4027,7 +4027,9 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         self.output_ = ::core::option::Option::Some(
                             #ident::#variant_ident(#(#takes)*),
                         );
-                        self.state_ = #state_ident::UnionEnd;
+                        // 先消费 payload tuple 自己的 `SeqEnd`（见 `TupleEnd`），
+                        // 再由 `UnionEnd` 消费 union 的 `SeqEnd`。
+                        self.state_ = #state_ident::TupleEnd(#variant_index);
                         return ::core::result::Result::Ok(DecodeAction::NeedSeqEnd);
                     }
                 };
@@ -4820,6 +4822,15 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
             PayloadMapChild(usize),
             TupleBegin(usize),
             TupleValue(usize, usize),
+            /// tuple variant 的 payload 数组自身的 `SeqEnd` 已请求、尚未消费。
+            ///
+            /// payload 是嵌套的 2 元数组：`[union SeqBegin, variant tag,
+            /// payload SeqBegin, 元素..., payload SeqEnd, union SeqEnd]`。最后一个
+            /// 元素完成后必须先消费 payload 自己的 `SeqEnd`，再请求 union 的
+            /// `SeqEnd`；否则 `UnionEnd` 会把 payload 的 `SeqEnd` 误当成 union
+            /// 结束，残留一个未消费的 `SeqEnd`（顶层解码不校验残留而掩盖问题，
+            /// 嵌套在父机时会报 `UnexpectedToken`）。
+            TupleEnd(usize),
             StructBegin(usize),
             StructFields(usize),
             StructValue(usize, usize),
@@ -5051,6 +5062,12 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         #(#tuple_value_arms)*
                         _ => ::core::result::Result::Err(TrMessageError::UnexpectedToken),
                     },
+                    (#state_ident::TupleEnd(_), TokenEvent::SeqEnd) => {
+                        // payload tuple 的 `SeqEnd` 已消费；接下来请求 union 的
+                        // `SeqEnd`（由 `UnionEnd` 臂处理并结束本子机）。
+                        self.state_ = #state_ident::UnionEnd;
+                        ::core::result::Result::Ok(DecodeAction::NeedSeqEnd)
+                    }
                     (#state_ident::StructBegin(__variant), TokenEvent::StructBegin { .. }) => {
                         match __variant {
                             #(#struct_begin_arms)*

@@ -327,6 +327,11 @@ P2 收尾会话（基线 `a211ed9` 起）已经落地：
   自由 map（leaf / 用户类型 value，含可选 None）与 `Box/Rc/Arc<T>` 包装；
   其余组合（数组、借用切片、owned 切片、嵌套内联序列、payload 位置
   `Option<容器>`）显式编译错误。
+  **2026-12-05 后续修复**：上述功能在「enum 作为父 struct/容器字段」时曾因
+  tuple payload 的 `SeqEnd` 被 `UnionEnd` 误消费而报 `UnexpectedToken`（顶层
+  解码不校验残留事件掩盖了问题）；已新增 `TupleEnd` 状态先消费 payload 的
+  `SeqEnd` 再请求 union `SeqEnd`，并补嵌套回归测试
+  （`denco_macro/tests/nested_enum_payload_.rs`）。
 - **map 作为序列元素**（协议层 P2-⑭ `82e64fe`，derive P2-⑯ `ef70014`）：
   `ElemKind::Map` 让 token 层读元素 map 头，parser 内枚举 entry 并累积
   插入；支持 `Vec<BTreeMap/HashMap<K, V>>`（leaf / 用户类型 value）、
