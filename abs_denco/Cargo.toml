@@ -34,7 +34,15 @@ str_alloc = []
 # 隐含既有 `std` feature（`driver-std` 需要 `std::io`）。
 driver-std = ["std"]
 
+# S2：泛型 over `abs_buff` trait 的 sans-io 异步驱动 + `block_on`。
+# **不隐含 `std`**（驱动只用 core + abs_buff + abs_cancel）；需要 nightly
+# （abs_buff 的 nightly features + gen_mcf2 生成物用 impl_trait_in_assoc_type）。
+driver-buffex = ["dep:abs_buff", "dep:abs_cancel", "dep:gen_mcf2"]
+
 [dependencies]
+abs_buff = { git = "https://gitee.com/lino_snsalias/buffex.rs.git", optional = true }
+abs_cancel = { git = "https://gitee.com/lino_snsalias/cancel_rs.git", optional = true }
+gen_mcf2 = { git = "https://gitee.com/lino_snsalias/cancel_rs.git", optional = true }
 
 # D0 S1：同步 std::io 驱动的集成测试。默认不跑（required-features 未满足时
 # 测试目标被跳过），因此 `cargo test --workspace` 的默认目标数不增。
@@ -42,6 +50,12 @@ driver-std = ["std"]
 name = "driver_stdio_"
 path = "tests/driver_stdio_.rs"
 required-features = ["driver-std"]
+
+# D0 S2：泛型 abs_buff 驱动的集成测试；默认不跑。
+[[test]]
+name = "driver_buffex_"
+path = "tests/driver_buffex_.rs"
+required-features = ["driver-buffex"]
 
 [package.metadata.docs.rs]
 all-features = true

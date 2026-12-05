@@ -1,0 +1,417 @@
+//! D0 S2：泛型 `abs_buff` 驱动（`abs_denco::driver::buffex`）的集成测试。
+//!
+//! 覆盖：`SliceBuffRead`/`SliceBuffWrite` 往返、1 字节粒度窗口、与同步驱动的字节
+//! 交叉一致（同时启用 `driver-std` 时）、取消、截断 EOF、设备写满报错、`block_on`。
+
+mod driver_support;
+
+use abs_denco::{
+    de::{DecodeMachineStatus, TrDecodeMachine, TrDecoder},
+    driver::{
+        DriverError,
+        buffex::{self, CancelledToken, NonCancellableToken, SliceBuffRead, SliceBuffWrite},
+    },
+    en::{EncodeMachineStatus, TrEncodeMachine, TrEncoder},
+};
+use driver_support::{MiniDecoder, MiniEncoder, expected_wire_};
+
+/// 验证 `SliceBuffRead` / `SliceBuffWrite` 内存设备上的编解码往返。
+/// Verify the encode/decode round trip over `SliceBuffRead` / `SliceBuffWrite`.
+///
+/// - 测试目标 / Goal：泛型驱动能驱动无 runtime 的内存设备，且 wire 与长度前缀
+///   codec 的预期字节一致。
+///   / The generic driver works on runtime-free in-memory devices and produces the
+///   expected length-prefixed wire.
+/// - 测试手段 / Method：`block_on` 驱动 `encode` 写进 `SliceBuffWrite`，再用
+///   `SliceBuffRead` 驱动 `decode`。
+///   / Drive `encode` into a `SliceBuffWrite`, then `decode` from a `SliceBuffRead`.
+/// - 判定标准 / Criteria：`encode` 返回总字节数、wire 等于预期、`decode` 还原 payload。
+///   / `encode` returns the total length, the wire matches the expectation, and
+///   `decode` restores the payload.
+#[test]
+fn slice_buffer_roundtrip_() {
+    let payload = b"denco buffex driver".as_slice();
+
+    let mut storage = [0u8; 256usize];
+    let written = {
+        let mut writer = SliceBuffWrite::new(&mut storage[..]);
+        let mut encoder = MiniEncoder::new_(payload);
+        buffex::block_on(buffex::encode::<[u8], _, _, _>(
+            &mut encoder,
+            &mut writer,
+            NonCancellableToken::new(),
+        ))
+        .expect("内存设备编码不应失败")
+    };
+    assert_eq!(written, payload.len() + 4usize);
+    assert_eq!(&storage[..written], expected_wire_(payload).as_slice());
+
+    let mut reader = SliceBuffRead::new(&storage[..written]);
+    let decoded = buffex::block_on(buffex::decode(
+        MiniDecoder::new_(),
+        &mut reader,
+        NonCancellableToken::new(),
+    ))
+    .expect("内存设备解码不应失败");
+    assert_eq!(decoded, payload);
+}
+
+/// 验证 1 字节粒度窗口下的编解码往返。
+/// Verify the round trip under a one-byte-granularity window.
+///
+/// - 测试目标 / Goal：状态机每次只请求/写出 1 字节时驱动仍能推进到底（分窗正确）。
+///   / The driver keeps progressing when the machine requests/writes one byte at a time.
+/// - 测试手段 / Method：用「payload + 0x00 终止符」的 1 字节 codec，其 `needed` 恒为 1、
+///   每次 `feed` 最多写 1 字节；`SliceBuffRead/Write` 因此每次只借出 1 字节段。
+///   / Use a NUL-terminated codec whose `needed` is always 1 and which writes at most
+///   one byte per `feed`, forcing `SliceBuffRead/Write` to lend one-byte segments.
+/// - 判定标准 / Criteria：wire 等于 payload+0，解码值等于原 payload。
+///   / The wire equals payload+0 and the decoded value equals the payload.
+#[test]
+fn one_byte_window_roundtrip_() {
+    let payload = b"one-byte".as_slice();
+
+    let mut storage = [0u8; 64usize];
+    let written = {
+        let mut writer = SliceBuffWrite::new(&mut storage[..]);
+        let mut encoder = NulEncoder::new_(payload);
+        buffex::block_on(buffex::encode::<[u8], _, _, _>(
+            &mut encoder,
+            &mut writer,
+            NonCancellableToken::new(),
+        ))
+        .expect("1 字节窗口编码")
+    };
+    assert_eq!(written, payload.len() + 1usize);
+    let mut expected = payload.to_vec();
+    expected.push(0u8);
+    assert_eq!(&storage[..written], expected.as_slice());
+
+    let mut reader = SliceBuffRead::new(&storage[..written]);
+    let decoded = buffex::block_on(buffex::decode(
+        NulDecoder::new_(),
+        &mut reader,
+        NonCancellableToken::new(),
+    ))
+    .expect("1 字节窗口解码");
+    assert_eq!(decoded, payload);
+}
+
+/// 验证与同步 `std::io` 驱动的字节交叉一致（需要同时启用 `driver-std`）。
+/// Verify byte-level agreement with the synchronous `std::io` driver.
+///
+/// - 测试目标 / Goal：同一 payload 经泛型 abs_buff 驱动与同步驱动编码得到完全相同的
+///   字节（同一状态机 + 同一 codec，不同驱动）。
+///   / The same payload encoded through the generic abs_buff driver and the sync
+///   driver yields identical bytes.
+/// - 测试手段 / Method：分别用 `buffex` 与 `driver::sync` 编码同一 payload 到内存。
+///   / Encode the same payload with `buffex` and with `driver::sync` into memory.
+/// - 判定标准 / Criteria：两次字节逐字节相等。
+///   / Both byte sequences are identical.
+#[cfg(feature = "driver-std")]
+#[test]
+fn cross_check_with_sync_driver_() {
+    let payload = b"cross-check".as_slice();
+
+    let mut storage = [0u8; 128usize];
+    let n1 = {
+        let mut writer = SliceBuffWrite::new(&mut storage[..]);
+        let mut encoder = MiniEncoder::new_(payload);
+        buffex::block_on(buffex::encode::<[u8], _, _, _>(
+            &mut encoder,
+            &mut writer,
+            NonCancellableToken::new(),
+        ))
+        .expect("buffex 编码")
+    };
+    let buffex_bytes = &storage[..n1];
+
+    let mut sync_bytes = Vec::new();
+    let mut encoder = MiniEncoder::new_(payload);
+    abs_denco::driver::sync::encode::<[u8], _, _>(&mut encoder, &mut sync_bytes)
+        .expect("sync 编码");
+
+    assert_eq!(buffex_bytes, sync_bytes.as_slice());
+}
+
+/// 验证取消令牌触发时 `decode` / `encode` 都返回 `Cancelled` 且不 panic。
+/// Verify that cancellation makes `decode` / `encode` return `Cancelled` without panic.
+///
+/// - 测试目标 / Goal：AGENTS #4 的取消约定在泛型驱动上成立（不需要 runtime）。
+///   / The AGENTS #4 cancellation contract holds for the generic driver (no runtime
+///   needed).
+/// - 测试手段 / Method：对已取消的令牌（`CancelledToken`）分别调用 `decode`
+///   （空输入）与 `encode`。
+///   / Call `decode` (empty input) and `encode` with an already-cancelled token.
+/// - 判定标准 / Criteria：两者都返回 `DriverError::Cancelled`，`is_cancelled()` 为真。
+///   / Both return `DriverError::Cancelled` and `is_cancelled()` is true.
+#[test]
+fn cancel_returns_cancelled_() {
+    let bytes = [1u8, 2u8, 3u8];
+    let mut reader = SliceBuffRead::new(&bytes[..]);
+    match buffex::block_on(buffex::decode(
+        MiniDecoder::new_(),
+        &mut reader,
+        CancelledToken::new(),
+    )) {
+        Err(err) => assert!(err.is_cancelled(), "decode 应返回 Cancelled，实际：{err:?}"),
+        Ok(_) => panic!("已取消令牌下 decode 不应成功"),
+    }
+
+    let mut storage = [0u8; 16usize];
+    let mut writer = SliceBuffWrite::new(&mut storage[..]);
+    let mut encoder = MiniEncoder::new_(b"cancel".as_slice());
+    match buffex::block_on(buffex::encode::<[u8], _, _, _>(
+        &mut encoder,
+        &mut writer,
+        CancelledToken::new(),
+    )) {
+        Err(err) => assert!(err.is_cancelled(), "encode 应返回 Cancelled，实际：{err:?}"),
+        Ok(_) => panic!("已取消令牌下 encode 不应成功"),
+    }
+}
+
+/// 验证截断输入报告 `UnexpectedEof` 且 `sum` 是已消费字节数。
+/// Verify truncated input reports `UnexpectedEof` with the consumed byte count.
+///
+/// - 测试目标 / Goal：设备耗尽（SliceBuffRead 返回 `Closing`）且令牌未取消时，
+///   驱动合成 EOF 错误。
+///   / When the device is exhausted (`SliceBuffRead` returns `Closing`) and the token
+///   is not cancelled, the driver synthesizes an EOF error.
+/// - 测试手段 / Method：把完整 wire 截掉最后 2 字节再解码。
+///   / Decode a wire truncated by the last two bytes.
+/// - 判定标准 / Criteria：返回 `UnexpectedEof`，`sum` 等于完整 wire 长度减 2。
+///   / It returns `UnexpectedEof` with `sum` equal to the wire length minus two.
+#[test]
+fn truncated_input_reports_unexpected_eof_() {
+    let payload = b"truncated".as_slice();
+    let wire = expected_wire_(payload);
+    let cut = wire.len() - 2usize;
+    let mut reader = SliceBuffRead::new(&wire[..cut]);
+    match buffex::block_on(buffex::decode(
+        MiniDecoder::new_(),
+        &mut reader,
+        NonCancellableToken::new(),
+    )) {
+        Err(DriverError::UnexpectedEof { sum }) => {
+            assert_eq!(sum, cut, "EOF 前应已消费全部截断输入");
+        }
+        other => panic!("截断输入应报 EOF，实际：{other:?}"),
+    }
+}
+
+/// 验证空输入报告 `UnexpectedEof`（`sum = 0`）。
+/// Verify empty input reports `UnexpectedEof` with `sum = 0`.
+///
+/// - 测试目标 / Goal：空设备不等于成功，驱动必须报 EOF。
+///   / An empty device is not a success; the driver must report EOF.
+/// - 测试手段 / Method：对空切片设备解码。
+///   / Decode from an empty slice device.
+/// - 判定标准 / Criteria：返回 `UnexpectedEof { sum: 0 }`。
+///   / It returns `UnexpectedEof { sum: 0 }`.
+#[test]
+fn empty_input_reports_unexpected_eof_() {
+    let bytes = [0u8; 0];
+    let mut reader = SliceBuffRead::new(&bytes[..]);
+    match buffex::block_on(buffex::decode(
+        MiniDecoder::new_(),
+        &mut reader,
+        NonCancellableToken::new(),
+    )) {
+        Err(DriverError::UnexpectedEof { sum }) => assert_eq!(sum, 0usize),
+        other => panic!("空输入应报 EOF，实际：{other:?}"),
+    }
+}
+
+/// 验证设备写满时报告设备错误（`Io`）。
+/// Verify a full device reports a device error (`Io`).
+///
+/// - 测试目标 / Goal：`SliceBuffWrite` 容量不足时驱动把设备的 `Closing` 标签映射为
+///   `DriverError::Io`，而不是静默截断或死循环。
+///   / When `SliceBuffWrite` is full, the driver maps the device `Closing` tag to
+///   `DriverError::Io` instead of silently truncating or looping forever.
+/// - 测试手段 / Method：用只有 2 字节容量的写设备编码一条更长的消息。
+///   / Encode a longer message into a writer with only two bytes of capacity.
+/// - 判定标准 / Criteria：返回 `DriverError::Io`。
+///   / It returns `DriverError::Io`.
+#[test]
+fn full_writer_reports_io_() {
+    let payload = b"more than two bytes".as_slice();
+    let mut storage = [0u8; 2usize];
+    let mut writer = SliceBuffWrite::new(&mut storage[..]);
+    let mut encoder = MiniEncoder::new_(payload);
+    match buffex::block_on(buffex::encode::<[u8], _, _, _>(
+        &mut encoder,
+        &mut writer,
+        NonCancellableToken::new(),
+    )) {
+        Err(DriverError::Io(_)) => {}
+        other => panic!("写满设备应报 Io，实际：{other:?}"),
+    }
+}
+
+/// 验证 `block_on` 能驱动永远就绪的 future，并对永不就绪的 future 及时 panic。
+/// Verify `block_on` drives always-ready futures and panics on never-ready ones.
+///
+/// - 测试目标 / Goal：noop-waker 执行器在 no_std 环境可用，且误用真实 IO future 时
+///   不会静默挂起。
+///   / The noop-waker executor works in a no_std context and does not hang silently
+///   when misused with real-IO futures.
+/// - 测试手段 / Method：先驱动 `core::future::ready`，再用 `catch_unwind` 驱动
+///   `core::future::pending`。
+///   / Drive `core::future::ready`, then drive `core::future::pending` inside
+///   `catch_unwind`.
+/// - 判定标准 / Criteria：就绪 future 返回其值；pending future 触发 panic。
+///   / The ready future returns its value and the pending future panics.
+#[test]
+fn block_on_ready_and_pending_() {
+    assert_eq!(buffex::block_on(core::future::ready(7usize)), 7usize);
+    assert!(
+        std::panic::catch_unwind(|| buffex::block_on(core::future::pending::<()>())).is_err(),
+        "永不就绪的 future 应在轮询上限后 panic"
+    );
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 1 字节粒度 codec：wire = payload + 0x00 终止符
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 1 字节粒度的最小解码器：每步只请求 1 字节，读到 `0x00` 终止符即成功。
+#[derive(Debug, Default)]
+struct NulDecoder {
+    /// 已累积的 payload。
+    payload_: Vec<u8>,
+    /// 是否已完成。
+    done_: bool,
+}
+
+impl NulDecoder {
+    /// 构造解码器。
+    fn new_() -> Self {
+        Self::default()
+    }
+}
+
+/// `NulDecoder` 的状态机。
+struct NulDecodeMachine<'a> {
+    /// 被借用的解码器。
+    decoder_: &'a mut NulDecoder,
+}
+
+impl TrDecoder<Vec<u8>> for NulDecoder {
+    type Error = core::convert::Infallible;
+
+    type Machine<'a>
+        = NulDecodeMachine<'a>
+    where
+        Self: 'a;
+
+    type Output = Vec<u8>;
+
+    fn machine(&mut self) -> Self::Machine<'_> {
+        NulDecodeMachine { decoder_: self }
+    }
+
+    fn try_into_output(self) -> Result<Self::Output, Self> {
+        if self.done_ {
+            Ok(self.payload_)
+        } else {
+            Err(self)
+        }
+    }
+}
+
+impl TrDecodeMachine for NulDecodeMachine<'_> {
+    type Error = core::convert::Infallible;
+
+    fn feed(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
+        let Some(&first) = rx.first() else {
+            return Ok(DecodeMachineStatus::Progress {
+                read: 0usize,
+                needed: 1usize,
+            });
+        };
+        if first == 0u8 {
+            self.decoder_.done_ = true;
+            return Ok(DecodeMachineStatus::Success {
+                read: 1usize,
+                sum: self.decoder_.payload_.len() + 1usize,
+            });
+        }
+        self.decoder_.payload_.push(first);
+        Ok(DecodeMachineStatus::Progress {
+            read: 1usize,
+            needed: 1usize,
+        })
+    }
+}
+
+/// 1 字节粒度的最小编码器：payload 后写 `0x00` 终止符，每次 `feed` 最多写 1 字节。
+#[derive(Clone, Copy, Debug)]
+struct NulEncoder<'a> {
+    /// 待编码 payload。
+    payload_: &'a [u8],
+}
+
+impl<'a> NulEncoder<'a> {
+    /// 构造编码器。
+    fn new_(payload: &'a [u8]) -> Self {
+        Self { payload_: payload }
+    }
+}
+
+/// `NulEncoder` 的状态机。
+struct NulEncodeMachine<'m> {
+    /// 待编码 payload。
+    payload_: &'m [u8],
+    /// 已写出的字节数（含终止符）。
+    pos_: usize,
+}
+
+impl<'a> TrEncoder<[u8]> for NulEncoder<'a> {
+    type Error = core::convert::Infallible;
+
+    type Machine<'m>
+        = NulEncodeMachine<'m>
+    where
+        Self: 'm;
+
+    fn machine(&mut self) -> Self::Machine<'_> {
+        NulEncodeMachine {
+            payload_: self.payload_,
+            pos_: 0usize,
+        }
+    }
+}
+
+impl TrEncodeMachine for NulEncodeMachine<'_> {
+    type Error = core::convert::Infallible;
+
+    fn feed(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, Self::Error> {
+        let total = self.payload_.len() + 1usize;
+        if self.pos_ == total || tx.is_empty() {
+            return Ok(EncodeMachineStatus::Progress {
+                written: 0usize,
+                needed: total - self.pos_,
+            });
+        }
+        let byte = if self.pos_ == self.payload_.len() {
+            0u8
+        } else {
+            self.payload_[self.pos_]
+        };
+        tx[0] = byte;
+        self.pos_ += 1usize;
+        if self.pos_ == total {
+            Ok(EncodeMachineStatus::Success {
+                written: 1usize,
+                sum: self.pos_,
+            })
+        } else {
+            Ok(EncodeMachineStatus::Progress {
+                written: 1usize,
+                needed: 1usize,
+            })
+        }
+    }
+}

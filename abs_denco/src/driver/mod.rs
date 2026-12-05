@@ -14,15 +14,17 @@
 //! | feature | 提供的后端 | 隐含 | 需要 nightly |
 //! | --- | --- | --- | --- |
 //! | `driver-std` | `sync`：同步 `std::io::{Read,Write}`（stdio / 阻塞 UDS / 内存设备） | `std` | 否 |
-//! | `driver-buffex` | `buffex`：泛型 over `abs_buff` trait 的 sans-io 异步驱动（**待 S2**） | `abs_buff` 等 | 是 |
+//! | `driver-buffex` | `buffex`：泛型 over `abs_buff` trait 的 sans-io 异步驱动（`decode`/`encode`/`block_on`，**no_std**） | `abs_buff`、`abs_cancel`、`gen_mcf2` | 是 |
 //! | `driver-tokio` | `tokio`：tokio 异步设备便捷层（**待 S3**） | `driver-buffex`、`std` | 是 |
 //! | `driver-compio` | `compio`：compio 异步设备便捷层（**待 S4**） | `driver-buffex`、`std` | 是 |
 //! | `driver` | umbrella：以上全部（**待 S4**） | 全部 | 是 |
 //!
 //! # 与 runtime 的关系
 //!
-//! `driver::sync` 后端不依赖任何 runtime；异步后端（S2–S4）也**不 spawn** 任务，
-//! 因此驱动本身与 runtime 无关（tokio/compio 适配器的约束见后续小节）。
+//! `driver::sync` 后端不依赖任何 runtime；`driver::buffex`（S2）同样不依赖
+//! runtime、不 spawn 任务，只以 `abs_buff` trait 泛化设备。后续 tokio/compio
+//! 便捷层（S3/S4）复用 `driver::buffex`，也不 spawn 上层任务（适配器自身的泵
+//! 约束见对应模块文档）。
 //!
 //! # 错误
 //!
@@ -31,8 +33,8 @@
 //!
 //! # Examples
 //!
-//! S1 只提供同步后端，最小用法（解码端形状示意，真实 decoder 来自格式 crate
-//! 或 derive 生成的用户入口）：
+//! 最小用法（解码端形状示意，真实 decoder 来自格式 crate 或 derive 生成的用户
+//! 入口）：
 //!
 //! ```ignore
 //! use abs_denco::driver::sync;
@@ -40,13 +42,44 @@
 //! let decoder = JsonDecoder::new(Record::denco_decoder(&cfg.message), cfg);
 //! let got: Record = sync::decode(decoder, &mut reader)?;
 //! ```
+//!
+//! 异步设备用 `buffex`（S2）：
+//!
+//! ```ignore
+//! use abs_denco::driver::buffex::{self, SliceBuffRead};
+//!
+//! let mut reader = SliceBuffRead::new(&wire);
+//! let got: Record = buffex::block_on(buffex::decode(decoder, &mut reader, token))?;
+//! ```
 
 mod error_;
+
+#[cfg(feature = "driver-buffex")]
+mod buffex_;
 
 #[cfg(feature = "driver-std")]
 mod sync_;
 
 pub use error_::{DriverError, InitError};
+
+/// 泛型 `abs_buff` 设备驱动（feature = `driver-buffex`，**no_std**）。
+///
+/// 只以 [`abs_buff`] 的 `TrBuffRead` / `TrBuffWrite` trait 泛化设备，不接触具体
+/// runtime；buffex 环、tokio/compio 适配器、内存切片设备都能复用同一份驱动代码。
+/// 取消令牌作为入参，内部每个 await 点都会响应取消（AGENTS #4）。
+///
+/// `block_on` 是 noop-waker 执行器，用于「每次 poll 都立即就绪」的内存设备
+/// （`SliceBuffRead` / `SliceBuffWrite`），不需要 async runtime。
+#[cfg(feature = "driver-buffex")]
+pub mod buffex {
+    pub use abs_buff::{
+        Demand, SliceBuffRead, SliceBuffWrite, TrBuffRead, TrBuffTryRead, TrBuffTryWrite,
+        TrBuffWrite,
+    };
+    pub use abs_cancel::{CancelledToken, NonCancellableToken, TrCancellationToken, TrMayCancel};
+
+    pub use super::buffex_::{block_on, decode, encode};
+}
 
 /// 同步 `std::io` 驱动（feature = `driver-std`）。
 ///

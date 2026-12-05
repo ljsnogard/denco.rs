@@ -6,6 +6,10 @@
 //!
 //! 本目录名以 `driver_` 开头且位于 `tests/` 的子目录中，因此不会被自动发现为独立
 //! 测试目标；只有显式 `mod driver_support;` 的测试文件会编译它。
+//!
+//! 各测试 target 只用到本模块的一部分 helper（例如 UDS 辅助只在 `driver_stdio_`
+//! 里用），因此允许本测试支持模块内存在「当前 target 未使用」的项。
+#![allow(dead_code)]
 
 use std::{io, path::PathBuf, time::Duration};
 

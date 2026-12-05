@@ -1,4 +1,7 @@
 #![no_std]
+// `driver-buffex` 及上层（tokio/compio）用 gen_mcf2 生成可取消 future，生成物用到
+// 该 nightly feature；默认构建与 `driver-std` 不需要。
+#![cfg_attr(feature = "driver-buffex", feature(impl_trait_in_assoc_type))]
 
 extern crate alloc;
 
