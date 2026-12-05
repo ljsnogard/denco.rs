@@ -34,7 +34,7 @@ use zyn::{
 
 use crate::{
     encode_::leaf_payload_from_ref_,
-    schema_::{self, LeafKind, SeqContainerKind, strip_option_ty_},
+    schema_::{self, AllocContext, AllocatorKind, LeafKind, SeqContainerKind, strip_option_ty_},
     wire_::{Node, Wire},
 };
 
@@ -45,6 +45,9 @@ pub(crate) struct EncMachineCtx<'a> {
     /// 父类型声明的 tag 宽度 tokens（容器 generator 没有字段 key；只用于满足
     /// `TrMessageEncoder::TAG_WIDTH` 常量）。
     pub(crate) tag_width_: TokenStream2,
+    /// 声明类型解析上下文（收集机器需要声明的 allocator 参数泛型，例如
+    /// `Vec<u64, A>` 的 `A`：generator 的 `data_: &'v Vec<u64, A>` 引用它）。
+    pub(crate) alloc_ctx_: &'a AllocContext,
 }
 
 /// 构造子 generator 时的实参表达式（CP2 由父 parser 上下文填写）。
@@ -115,7 +118,7 @@ impl EncMachineTokens {
     }
 
     /// 本机是否需要工厂实参。
-    fn needs_factory_(&self) -> bool {
+    pub(crate) fn needs_factory_(&self) -> bool {
         self.factory_ty_.is_some()
     }
 
@@ -160,7 +163,7 @@ pub(crate) fn emit_enc_machines_(
 ) -> Result<EncMachineTokens> {
     let decl_ty = strip_option_ty_(decl_ty).clone();
     match &node.wire_ {
-        Wire::Leaf(kind) => emit_enc_leaf_machine_(*kind, &decl_ty, ordinal, ctx),
+        Wire::Leaf(kind) => emit_enc_leaf_machine_(*kind, node, &decl_ty, ordinal, ctx),
         Wire::Bytes { mutable } => {
             if *mutable {
                 return Err(Error::new_spanned(
@@ -168,10 +171,10 @@ pub(crate) fn emit_enc_machines_(
                     "编码子机（S2 CP1）暂未覆盖 `&'a mut [u8]` 借用 Bytes",
                 ));
             }
-            emit_enc_leaf_machine_(LeafKind::Bytes, &decl_ty, ordinal, ctx)
+            emit_enc_leaf_machine_(LeafKind::Bytes, node, &decl_ty, ordinal, ctx)
         }
         Wire::Seq { container, elem } | Wire::Set { container, elem } => {
-            emit_enc_seq_machine_(*container, elem, &decl_ty, ordinal, ctx)
+            emit_enc_seq_machine_(*container, node, elem, &decl_ty, ordinal, ctx)
         }
         Wire::Str
         | Wire::Slice { .. }
@@ -193,6 +196,7 @@ pub(crate) fn emit_enc_machines_(
 /// 生成叶子 generator（标量 / `()` / `String<A>` / owned `Vec<u8, A>`）。
 fn emit_enc_leaf_machine_(
     kind: LeafKind,
+    node: &Node,
     decl_ty: &Type,
     ordinal: &mut usize,
     ctx: &EncMachineCtx<'_>,
@@ -201,18 +205,28 @@ fn emit_enc_leaf_machine_(
     *ordinal += 1usize;
     let name = enc_machine_name_(ctx, ordinal_value, "");
     let out_ty = decl_ty;
+    let allocator_decls =
+        allocator_generic_decls_(&collect_allocator_params_(node, decl_ty, ctx), ctx);
+    let mut generics: Vec<TokenStream2> = vec![quote! { 'v }];
+    for decl in allocator_decls {
+        generics.push(decl);
+    }
+    let args: Vec<TokenStream2> = generic_args_(&generics);
     let tag_width = &ctx.tag_width_;
     let token_kind = kind.token_kind();
     let payload = leaf_payload_from_ref_(kind, quote! { self.value_ });
     let definition = quote! {
         /// denco 内部：叶子编码 generator（S2 可组合容器子机）。
         #[allow(non_camel_case_types)]
-        struct #name<'v> {
+        struct #name<#(#generics),*>
+        where
+            #out_ty: 'v,
+        {
             value_: &'v #out_ty,
             sent_: bool,
         }
 
-        impl<'v> #name<'v>
+        impl<#(#generics),*> #name<#(#args),*>
         where
             #out_ty: 'v,
         {
@@ -230,7 +244,7 @@ fn emit_enc_leaf_machine_(
             }
         }
 
-        impl<'v> ::abs_denco::message::TrMessageEncoder<'v> for #name<'v>
+        impl<#(#generics),*> ::abs_denco::message::TrMessageEncoder<'v> for #name<#(#args),*>
         where
             #out_ty: 'v,
         {
@@ -253,8 +267,8 @@ fn emit_enc_leaf_machine_(
     Ok(EncMachineTokens {
         definitions_: vec![definition],
         ident_: name,
-        args_: vec![quote! { 'v }],
-        generics_: vec![quote! { 'v }],
+        args_: args,
+        generics_: generics,
         data_ty_: quote! { &'v #out_ty },
         factory_ty_: None,
     })
@@ -267,6 +281,7 @@ fn emit_enc_leaf_machine_(
 /// 生成序列 / 集合容器 generator（元素是叶子 generator 或用户类型 generator）。
 fn emit_enc_seq_machine_(
     container: SeqContainerKind,
+    node: &Node,
     elem: &Node,
     decl_ty: &Type,
     ordinal: &mut usize,
@@ -282,6 +297,9 @@ fn emit_enc_seq_machine_(
     }
     let mut definitions: Vec<TokenStream2> = Vec::new();
     let mut generics: Vec<TokenStream2> = vec![quote! { 'v }];
+    for decl in allocator_generic_decls_(&collect_allocator_params_(node, decl_ty, ctx), ctx) {
+        generics.push(decl);
+    }
     struct ChildPlan {
         ty_: TokenStream2,
         factory_ty_: Option<TokenStream2>,
@@ -473,7 +491,9 @@ fn emit_enc_seq_machine_(
                         }
                         #state_name::Child(_) => {
                             let __action = match self.__denco_child_mut_() {
-                                ::core::option::Option::Some(__child) => __child.next(),
+                                ::core::option::Option::Some(__child) => {
+                                    ::abs_denco::message::TrMessageEncoder::next(__child)
+                                }
                                 ::core::option::Option::None => {
                                     self.done_ = true;
                                     return ::abs_denco::message::EncodeAction::Done;
@@ -498,7 +518,9 @@ fn emit_enc_seq_machine_(
 
             fn ack(&mut self, ack: ::abs_denco::message::EncodeAck) {
                 match &mut self.state_ {
-                    #state_name::Child(__child) => __child.ack(ack),
+                    #state_name::Child(__child) => {
+                        ::abs_denco::message::TrMessageEncoder::ack(__child, ack)
+                    }
                     _ => {}
                 }
             }
@@ -513,6 +535,67 @@ fn emit_enc_seq_machine_(
         data_ty_: data_ty,
         factory_ty_: child_factory_ty,
     })
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// allocator 参数泛型收集
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 收集子树里用到的 allocator 参数索引（升序去重）。
+///
+/// 编码 generator 的 `data_: &'v 声明类型` 会引用声明里的 allocator 参数
+/// （`Vec<u64, A>` 的 `A`），因此机器定义必须把对应 `A: Allocator` 泛型声明
+/// 出来；这与解码侧收集 provider 是两件不同的事（编码不需要 provider）。
+fn collect_allocator_params_(node: &Node, decl_ty: &Type, ctx: &EncMachineCtx<'_>) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    collect_allocator_params_into_(node, decl_ty, ctx, &mut out);
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+fn collect_allocator_params_into_(
+    node: &Node,
+    decl_ty: &Type,
+    ctx: &EncMachineCtx<'_>,
+    out: &mut Vec<usize>,
+) {
+    let decl_ty = strip_option_ty_(decl_ty);
+    if let AllocatorKind::Param { index, .. } = &node.site_.alloc_ {
+        out.push(*index);
+    }
+    match &node.wire_ {
+        Wire::Leaf(kind) => {
+            if *kind == LeafKind::String
+                && let AllocatorKind::Param { index, .. } = ctx.alloc_ctx_.leaf_allocator_(decl_ty)
+            {
+                out.push(index);
+            }
+        }
+        Wire::Bytes { .. } => {}
+        Wire::Seq { elem, .. } | Wire::Set { elem, .. } => {
+            let elem_ty = schema_::sequence_elem_decl_ty_(decl_ty);
+            collect_allocator_params_into_(elem, &elem_ty, ctx, out);
+        }
+        Wire::User => {
+            for index in ctx.alloc_ctx_.child_provider_indices_(decl_ty) {
+                out.push(index);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// allocator 参数泛型声明 tokens（`A: ::core::alloc::Allocator`）。
+fn allocator_generic_decls_(indices: &[usize], ctx: &EncMachineCtx<'_>) -> Vec<TokenStream2> {
+    indices
+        .iter()
+        .filter_map(|index| {
+            ctx.alloc_ctx_
+                .allocator_param_ident_(*index)
+                .map(|ident| quote! { #ident: ::core::alloc::Allocator })
+        })
+        .collect()
 }
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
@@ -588,7 +671,7 @@ mod tests_ {
 
     use super::{EncMachineCtorArgs, EncMachineCtx, emit_enc_machines_};
     use crate::{
-        schema_::{AllocatorKind, LeafKind, SeqContainerKind},
+        schema_::{AllocContext, AllocatorKind, LeafKind, SeqContainerKind, parse_schema_},
         wire_::{BorrowPlan, ElemPosition, ElemSite, Node, Wire},
     };
 
@@ -649,12 +732,32 @@ mod tests_ {
         }
     }
 
-    /// 构造编码子机上下文（owner 为 `Probe`）。
-    /// Build the encode-machine context (owner is `Probe`).
-    fn probe_ctx_(owner: &zyn::proc_macro2::Ident) -> EncMachineCtx<'_> {
+    /// 构造测试 schema（`Probe<A: Allocator>`）。
+    /// Build the test schema (`Probe<A: Allocator>`).
+    ///
+    /// - 目标 / Goal：为 `AllocContext` 提供一个恰有 1 个 allocator 参数的类型。
+    ///   / Provide `AllocContext` with a type that has exactly one allocator param.
+    /// - 手段 / Method：解析最小 struct 的 `DeriveInput` 并走 `parse_schema_`。
+    ///   / Parse a minimal struct `DeriveInput` through `parse_schema_`.
+    /// - 判定 / Criteria：解析成功且 ident 为 `Probe`。
+    ///   / Parsing succeeds and the ident is `Probe`.
+    fn probe_schema_() -> crate::schema_::TypeSchema {
+        let input: zyn::syn::DeriveInput =
+            zyn::syn::parse_str("struct Probe<A: ::core::alloc::Allocator> { value: u64 }")
+                .expect("测试 DeriveInput 应可解析");
+        parse_schema_(&input).expect("测试 schema 应可解析")
+    }
+
+    /// 构造编码子机上下文（owner 为 schema ident）。
+    /// Build the encode-machine context (owner is the schema ident).
+    fn probe_ctx_<'a>(
+        owner: &'a zyn::proc_macro2::Ident,
+        alloc_ctx: &'a AllocContext,
+    ) -> EncMachineCtx<'a> {
         EncMachineCtx {
             owner_ident_: owner,
             tag_width_: zyn::quote::quote! { ::abs_denco::message::TagWidth::U16 },
+            alloc_ctx_: alloc_ctx,
         }
     }
 
@@ -670,8 +773,10 @@ mod tests_ {
     ///   generics (only `'v`).
     #[test]
     fn enc_leaf_machine_parses_() {
-        let owner = zyn::proc_macro2::Ident::new("Probe", zyn::proc_macro2::Span::call_site());
-        let ctx = probe_ctx_(&owner);
+        let schema = probe_schema_();
+        let alloc_ctx = AllocContext::new_(&schema);
+        let owner = schema.ident.clone();
+        let ctx = probe_ctx_(&owner, &alloc_ctx);
         let mut ordinal = 0usize;
         let decl_ty: Type = parse_str("u64").expect("类型应可解析");
         let node = leaf_node_(LeafKind::U64, ElemPosition::Field, false);
@@ -711,8 +816,10 @@ mod tests_ {
     ///   / Two definitions parse, the top is the ordinal-1 seq machine, ctor parses.
     #[test]
     fn enc_seq_leaf_machine_parses_() {
-        let owner = zyn::proc_macro2::Ident::new("Probe", zyn::proc_macro2::Span::call_site());
-        let ctx = probe_ctx_(&owner);
+        let schema = probe_schema_();
+        let alloc_ctx = AllocContext::new_(&schema);
+        let owner = schema.ident.clone();
+        let ctx = probe_ctx_(&owner, &alloc_ctx);
         let mut ordinal = 0usize;
         let decl_ty: Type = parse_str("Vec<u64>").expect("类型应可解析");
         let node = seq_node_(
@@ -754,8 +861,10 @@ mod tests_ {
     ///   / Definitions parse and contain `TokenKind::Unit` and `ValueRef::Null`.
     #[test]
     fn enc_seq_optional_leaf_machine_parses_() {
-        let owner = zyn::proc_macro2::Ident::new("Probe", zyn::proc_macro2::Span::call_site());
-        let ctx = probe_ctx_(&owner);
+        let schema = probe_schema_();
+        let alloc_ctx = AllocContext::new_(&schema);
+        let owner = schema.ident.clone();
+        let ctx = probe_ctx_(&owner, &alloc_ctx);
         let mut ordinal = 0usize;
         let decl_ty: Type = parse_str("Vec<Option<u64>>").expect("类型应可解析");
         let node = seq_node_(
@@ -786,8 +895,10 @@ mod tests_ {
     ///   `__EF0`.
     #[test]
     fn enc_seq_user_machine_generics_() {
-        let owner = zyn::proc_macro2::Ident::new("Probe", zyn::proc_macro2::Span::call_site());
-        let ctx = probe_ctx_(&owner);
+        let schema = probe_schema_();
+        let alloc_ctx = AllocContext::new_(&schema);
+        let owner = schema.ident.clone();
+        let ctx = probe_ctx_(&owner, &alloc_ctx);
         let mut ordinal = 0usize;
         let decl_ty: Type = parse_str("Vec<Inner>").expect("类型应可解析");
         let node = seq_node_(
@@ -831,8 +942,10 @@ mod tests_ {
     ///   / Three definitions parse and the ordinal cursor advances three times.
     #[test]
     fn enc_nested_seq_machines_parse_() {
-        let owner = zyn::proc_macro2::Ident::new("Probe", zyn::proc_macro2::Span::call_site());
-        let ctx = probe_ctx_(&owner);
+        let schema = probe_schema_();
+        let alloc_ctx = AllocContext::new_(&schema);
+        let owner = schema.ident.clone();
+        let ctx = probe_ctx_(&owner, &alloc_ctx);
         let mut ordinal = 0usize;
         let decl_ty: Type = parse_str("Vec<Vec<u64>>").expect("类型应可解析");
         let inner = seq_node_(

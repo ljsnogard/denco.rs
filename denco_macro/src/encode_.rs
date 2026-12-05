@@ -401,6 +401,179 @@ fn struct_vec_children_(fields: &[FieldSchema]) -> Vec<StructVecChild> {
     children
 }
 
+/// CP2 batch 1：`Vec<leaf>` / `Vec<Option<leaf>>` 字段的编码容器子机接线信息。
+///
+/// 仅在 `wire_::GEN_FLAGS.leaf_seq_` 打开时收集；关闭时为空，字段仍走 S1 的扁平
+/// `FieldBegin` / `SeqElem` arm（旧路径可回退）。
+struct LeafSeqMachineEnc {
+    /// 字段下标。
+    field_index_: usize,
+    /// 字段标识符（可选字段 `None` 分支取 `__value.field.as_ref()`）。
+    field_ident_: Ident,
+    /// 字段是否为 `Option<Vec<...>>`。
+    field_optional_: bool,
+    /// 机器类型（generator 槽类型）。
+    machine_ty_: TokenStream2,
+    /// 机器定义 tokens（整批拼进同一模块作用域）。
+    definitions_: Vec<TokenStream2>,
+    /// 非可选字段的机器构造表达式（data = `(&__value.field)`）。
+    ctor_: TokenStream2,
+    /// 可选字段 `Some(__vec)` 分支的机器构造表达式（data = `__vec`）。
+    ctor_optional_: TokenStream2,
+    /// `None` 分支写 null 的元素 kind tokens（与旧扁平 arm 一致）。
+    kind_tokens_: TokenStream2,
+}
+
+/// 生成 `Vec<leaf>` 字段的编码容器子机（CP2 batch 1）。
+fn collect_leaf_seq_enc_machines_(
+    fields: &[FieldSchema],
+    schema: &TypeSchema,
+) -> Result<Vec<LeafSeqMachineEnc>> {
+    if !crate::wire_::GEN_FLAGS.leaf_seq_ {
+        return Ok(Vec::new());
+    }
+    let alloc_ctx = crate::schema_::AllocContext::new_(schema);
+    let ctx = crate::enc_machine_::EncMachineCtx {
+        owner_ident_: &schema.ident,
+        tag_width_: schema.tag_width.tokens(),
+        alloc_ctx_: &alloc_ctx,
+    };
+    let mut ordinal = 0usize;
+    let mut machines: Vec<LeafSeqMachineEnc> = Vec::new();
+    for field in fields {
+        let WireShape::VecLeaf { kind, .. } = field.wire else {
+            continue;
+        };
+        if field.presence == Presence::Skipped {
+            continue;
+        }
+        let tokens =
+            crate::enc_machine_::emit_enc_machines_(&field.node, &field.ty, &mut ordinal, &ctx)?;
+        let field_ident = &field.ident;
+        let ctor = tokens.machine_ctor_expr_(&crate::enc_machine_::EncMachineCtorArgs {
+            data_: quote! { (&__value.#field_ident) },
+            config_: quote! { self.config_.clone() },
+            factory_: quote! { () },
+        });
+        let ctor_optional = tokens.machine_ctor_expr_(&crate::enc_machine_::EncMachineCtorArgs {
+            data_: quote! { __vec },
+            config_: quote! { self.config_.clone() },
+            factory_: quote! { () },
+        });
+        machines.push(LeafSeqMachineEnc {
+            field_index_: field.index,
+            field_ident_: field.ident.clone(),
+            field_optional_: field.presence == Presence::Optional,
+            machine_ty_: tokens.machine_ty_tokens_(),
+            definitions_: tokens.definitions_().to_vec(),
+            ctor_: ctor,
+            ctor_optional_: ctor_optional,
+            kind_tokens_: kind.token_kind(),
+        });
+    }
+    Ok(machines)
+}
+
+/// 生成机器字段在 `next()` 中 `MachineBegin` 状态的动作（构造 generator 并取首个动作）。
+fn build_leaf_seq_machine_begin_arms_(
+    machines: &[LeafSeqMachineEnc],
+    state_ident: &Ident,
+) -> Vec<TokenStream2> {
+    machines
+        .iter()
+        .map(|machine| {
+            let field_index = machine.field_index_;
+            let machine_slot = format_ident!("__machine_{}_", field_index);
+            let field_ident = &machine.field_ident_;
+            let ctor = &machine.ctor_;
+            let ctor_optional = &machine.ctor_optional_;
+            let kind_tokens = &machine.kind_tokens_;
+            if machine.field_optional_ {
+                quote! {
+                    #field_index => {
+                        match __value.#field_ident.as_ref() {
+                            ::core::option::Option::Some(__vec) => {
+                                let mut __machine = #ctor_optional;
+                                let __action = __machine.next();
+                                self.#machine_slot =
+                                    ::core::option::Option::Some(__machine);
+                                self.state_ = #state_ident::MachineActive(#field_index);
+                                return __action;
+                            }
+                            ::core::option::Option::None => {
+                                self.state_ = #state_ident::FieldEnd(#field_index);
+                                return EncodeAction::WriteValue {
+                                    kind: #kind_tokens,
+                                    value: ::abs_denco::message::ValueRef::Null,
+                                };
+                            }
+                        }
+                    }
+                }
+            } else {
+                quote! {
+                    #field_index => {
+                        let mut __machine = #ctor;
+                        let __action = __machine.next();
+                        self.#machine_slot = ::core::option::Option::Some(__machine);
+                        self.state_ = #state_ident::MachineActive(#field_index);
+                        return __action;
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
+/// 生成机器字段在 `next()` 中 `MachineActive` 状态的动作（推进子 generator）。
+fn build_leaf_seq_machine_active_arms_(
+    machines: &[LeafSeqMachineEnc],
+    state_ident: &Ident,
+) -> Vec<TokenStream2> {
+    machines
+        .iter()
+        .map(|machine| {
+            let field_index = machine.field_index_;
+            let machine_slot = format_ident!("__machine_{}_", field_index);
+            quote! {
+                #field_index => {
+                    let __action = match self.#machine_slot.as_mut() {
+                        ::core::option::Option::Some(__machine) => __machine.next(),
+                        ::core::option::Option::None => {
+                            self.state_ = #state_ident::Done;
+                            return EncodeAction::Done;
+                        }
+                    };
+                    if matches!(__action, EncodeAction::Done) {
+                        let _ = self.#machine_slot.take();
+                        self.state_ = #state_ident::FieldEnd(#field_index);
+                        continue;
+                    }
+                    return __action;
+                }
+            }
+        })
+        .collect()
+}
+
+/// 生成机器字段的 ack 转发 arm（子 generator 的动作回报）。
+fn build_leaf_seq_machine_ack_arms_(machines: &[LeafSeqMachineEnc]) -> Vec<TokenStream2> {
+    machines
+        .iter()
+        .map(|machine| {
+            let field_index = machine.field_index_;
+            let machine_slot = format_ident!("__machine_{}_", field_index);
+            quote! {
+                #field_index => {
+                    if let ::core::option::Option::Some(__machine) = self.#machine_slot.as_mut() {
+                        __machine.ack(__ack);
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
 /// 生成 struct 的 generator 状态机与 `denco_encoder` 入口。
 fn expand_struct_encode_(
     schema: &TypeSchema,
@@ -421,6 +594,32 @@ fn expand_struct_encode_(
     };
     let fields = &struct_schema.fields;
     let field_count = fields.len();
+    // CP2 batch 1：`Vec<leaf>` / `Vec<Option<leaf>>` 走可组合容器子机。
+    let leaf_seq_machines = collect_leaf_seq_enc_machines_(fields, schema)?;
+    let leaf_seq_machine_definitions: Vec<TokenStream2> = leaf_seq_machines
+        .iter()
+        .flat_map(|machine| machine.definitions_.iter().cloned())
+        .collect();
+    let leaf_seq_machine_slot_decls: Vec<TokenStream2> = leaf_seq_machines
+        .iter()
+        .map(|machine| {
+            let slot = format_ident!("__machine_{}_", machine.field_index_);
+            let ty = &machine.machine_ty_;
+            quote! { #slot: ::core::option::Option<#ty>, }
+        })
+        .collect();
+    let leaf_seq_machine_slot_inits: Vec<TokenStream2> = leaf_seq_machines
+        .iter()
+        .map(|machine| {
+            let slot = format_ident!("__machine_{}_", machine.field_index_);
+            quote! { #slot: ::core::option::Option::None, }
+        })
+        .collect();
+    let leaf_seq_machine_begin_arms =
+        build_leaf_seq_machine_begin_arms_(&leaf_seq_machines, &state_ident);
+    let leaf_seq_machine_active_arms =
+        build_leaf_seq_machine_active_arms_(&leaf_seq_machines, &state_ident);
+    let leaf_seq_machine_ack_arms = build_leaf_seq_machine_ack_arms_(&leaf_seq_machines);
     let children = struct_children_(fields)?;
     let vec_children = struct_vec_children_(fields);
     let map_children = struct_map_children_(fields);
@@ -1049,7 +1248,7 @@ fn expand_struct_encode_(
     let dispatch_arms: Vec<TokenStream2> = fields
         .iter()
         .filter(|field| field.presence != Presence::Skipped)
-        .map(|field| build_encode_field_arm_(field, state_ident.clone()))
+        .map(|field| build_encode_field_arm_(field, state_ident.clone(), &leaf_seq_machines))
         .collect();
     let seq_begin_arms: Vec<TokenStream2> = fields
         .iter()
@@ -1126,6 +1325,8 @@ fn expand_struct_encode_(
         .collect();
 
     Ok(quote! {
+        #(#leaf_seq_machine_definitions)*
+
         #[allow(non_camel_case_types)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum #state_ident {
@@ -1133,6 +1334,8 @@ fn expand_struct_encode_(
             Fields(usize),
             FieldBegin(usize),
             SeqElem(usize, usize),
+            MachineBegin(usize),
+            MachineActive(usize),
             FieldEnd(usize),
             ChildBegin(usize),
             ChildActive(usize),
@@ -1172,6 +1375,7 @@ fn expand_struct_encode_(
             state_: #state_ident,
             count_: usize,
             #(#all_child_slot_decls)*
+            #(#leaf_seq_machine_slot_decls)*
         }
 
         impl<'v, #(#encode_generic_params),*> #encoder_ident<'v, #(#encode_generic_args),*> {
@@ -1188,6 +1392,7 @@ fn expand_struct_encode_(
                     state_: #state_ident::Start,
                     count_: __count,
                     #(#all_child_inits)*
+                    #(#leaf_seq_machine_slot_inits)*
                 }
             }
         }
@@ -1199,7 +1404,7 @@ fn expand_struct_encode_(
             const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
 
             fn next(&mut self) -> ::abs_denco::message::EncodeAction<'v> {
-                use ::abs_denco::message::EncodeAction;
+                use ::abs_denco::message::{EncodeAction, TrMessageEncoder};
                 let __value = self.value_;
                 let __tag_width =
                     <Self as ::abs_denco::message::TrMessageEncoder<'v>>::TAG_WIDTH;
@@ -1248,6 +1453,20 @@ fn expand_struct_encode_(
                                 _ => EncodeAction::WriteStructEnd,
                             };
                         }
+                        #state_ident::MachineBegin(__index) => match __index {
+                            #(#leaf_seq_machine_begin_arms)*
+                            _ => {
+                                self.state_ = #state_ident::Done;
+                                return EncodeAction::Done;
+                            }
+                        },
+                        #state_ident::MachineActive(__index) => match __index {
+                            #(#leaf_seq_machine_active_arms)*
+                            _ => {
+                                self.state_ = #state_ident::Done;
+                                return EncodeAction::Done;
+                            }
+                        },
                         #state_ident::ChildBegin(__index) => {
                             self.state_ = #state_ident::ChildActive(__index);
                             continue;
@@ -1381,7 +1600,12 @@ fn expand_struct_encode_(
             }
 
             fn ack(&mut self, __ack: ::abs_denco::message::EncodeAck) {
+                use ::abs_denco::message::TrMessageEncoder;
                 match self.state_ {
+                    #state_ident::MachineActive(__index) => match __index {
+                        #(#leaf_seq_machine_ack_arms)*
+                        _ => {}
+                    },
                     #state_ident::ChildBegin(__index) => match __index {
                         #(#child_begin_ack_arms)*
                         _ => {}
@@ -1445,7 +1669,11 @@ fn expand_struct_encode_(
 
 /// 生成 `Fields` 状态命中字段后的动作（leaf 直接 `WriteField`，序列先
 /// `WriteFieldBegin`）。
-fn build_encode_field_arm_(field: &FieldSchema, state_ident: Ident) -> TokenStream2 {
+fn build_encode_field_arm_(
+    field: &FieldSchema,
+    state_ident: Ident,
+    leaf_seq_machines: &[LeafSeqMachineEnc],
+) -> TokenStream2 {
     let index = field.index;
     let field_ident = &field.ident;
     let name = &field.name;
@@ -1487,7 +1715,29 @@ fn build_encode_field_arm_(field: &FieldSchema, state_ident: Ident) -> TokenStre
                 }
             }
         }
-        WireShape::VecLeaf { .. } | WireShape::VecBorrowedLeaf { .. } => {
+        WireShape::VecLeaf { .. } => {
+            let _ = field_ident;
+            // CP2 batch 1：走可组合容器子机（旧扁平 arm 由 `GEN_FLAGS.leaf_seq_`
+            // 关闭时的 `FieldBegin` / `SeqElem` 路径保留）。
+            let next_state = if leaf_seq_machines
+                .iter()
+                .any(|machine| machine.field_index_ == index)
+            {
+                quote! { #state_ident::MachineBegin(#index) }
+            } else {
+                quote! { #state_ident::FieldBegin(#index) }
+            };
+            quote! {
+                #index => {
+                    self.state_ = #next_state;
+                    EncodeAction::WriteFieldBegin {
+                        field: #field_ref,
+                        key_width: __tag_width,
+                    }
+                }
+            }
+        }
+        WireShape::VecBorrowedLeaf { .. } => {
             let _ = field_ident;
             quote! {
                 #index => {

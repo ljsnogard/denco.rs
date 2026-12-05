@@ -93,6 +93,8 @@ pub(crate) struct DecMachineTokens {
     child_provider_ty_: Option<TokenStream2>,
     /// 用户元素工厂类型（`None` 表示无用户元素）。
     factory_ty_: Option<TokenStream2>,
+    /// 本机自身 allocator 的 provider 索引（CP1 单 provider；`None` 表示不需要）。
+    provider_index_: Option<usize>,
 }
 
 impl DecMachineTokens {
@@ -140,18 +142,23 @@ impl DecMachineTokens {
         self.factory_ty_.clone().unwrap_or_else(|| quote! { () })
     }
 
+    /// 本机自身 allocator 的 provider 索引（CP1 单 provider；`None` 表示不需要）。
+    pub(crate) fn provider_index_(&self) -> Option<usize> {
+        self.provider_index_
+    }
+
     /// 本机是否需要 provider 实参。
-    fn needs_provider_(&self) -> bool {
+    pub(crate) fn needs_provider_(&self) -> bool {
         self.provider_ty_.is_some()
     }
 
     /// 本机是否需要 child provider 实参。
-    fn needs_child_provider_(&self) -> bool {
+    pub(crate) fn needs_child_provider_(&self) -> bool {
         self.child_provider_ty_.is_some()
     }
 
     /// 本机是否需要工厂实参。
-    fn needs_factory_(&self) -> bool {
+    pub(crate) fn needs_factory_(&self) -> bool {
         self.factory_ty_.is_some()
     }
 
@@ -214,7 +221,7 @@ pub(crate) fn emit_dec_machines_(
             emit_dec_leaf_machine_(LeafKind::Bytes, &decl_ty, &node.site_.alloc_, ordinal, ctx)
         }
         Wire::Seq { container, elem } | Wire::Set { container, elem } => {
-            emit_dec_seq_machine_(*container, elem, &decl_ty, ordinal, ctx)
+            emit_dec_seq_machine_(*container, node, elem, &decl_ty, ordinal, ctx)
         }
         Wire::Str
         | Wire::Slice { .. }
@@ -355,6 +362,7 @@ fn emit_dec_leaf_machine_(
         provider_ty_: provider_field.as_ref().map(|_| provider_ty),
         child_provider_ty_: None,
         factory_ty_: None,
+        provider_index_: provider.index_,
     })
 }
 
@@ -365,6 +373,7 @@ fn emit_dec_leaf_machine_(
 /// 生成序列 / 集合容器子机（元素是 leaf 机器或用户类型子机）。
 fn emit_dec_seq_machine_(
     container: SeqContainerKind,
+    node: &Node,
     elem: &Node,
     decl_ty: &Type,
     ordinal: &mut usize,
@@ -378,7 +387,7 @@ fn emit_dec_seq_machine_(
             "集合容器的元素位置不接受显式 null（schema 本应已拒绝）",
         ));
     }
-    let provider = ProviderSpec::collect_(elem, &elem_decl_ty, ctx)?;
+    let provider = ProviderSpec::collect_(node, decl_ty, ctx)?;
     let provider_ty = provider.type_tokens_();
     let provider_field = provider.field_tokens_(ctx)?;
     let mut definitions: Vec<TokenStream2> = Vec::new();
@@ -479,8 +488,9 @@ fn emit_dec_seq_machine_(
     } else {
         child_output_ty.clone()
     };
-    let container_ty = container_ty_tokens_(container, &slot_ty, &elem.site_.alloc_);
-    let buffer_new = container.new_expr_(&elem.site_.alloc_);
+    let allocator = &node.site_.alloc_;
+    let container_ty = container_ty_tokens_(container, &slot_ty, allocator);
+    let buffer_new = container.new_expr_(allocator);
     let push_value = container.push_stmt_(quote! { __buffer }, quote! { __value });
     let push_null =
         container.push_stmt_(quote! { __buffer }, quote! { ::core::option::Option::None });
@@ -581,8 +591,8 @@ fn emit_dec_seq_machine_(
         }
         _ => {}
     }
-    if let AllocatorKind::Concrete(_) = &elem.site_.alloc_ {
-        let alloc_ty = elem.site_.alloc_.type_tokens_();
+    if let AllocatorKind::Concrete(_) = allocator {
+        let alloc_ty = allocator.type_tokens_();
         predicates.push(quote! { #alloc_ty: ::core::default::Default });
     }
     let where_tokens = if predicates.is_empty() {
@@ -636,7 +646,7 @@ fn emit_dec_seq_machine_(
                 ::abs_denco::message::TrMessageError,
             > {
                 let __child = #child_expr;
-                let __action = __child.start();
+                let __action = ::abs_denco::message::TrMessageDecoder::start(&__child);
                 self.child_ = ::core::option::Option::Some(__child);
                 self.child_started_ = false;
                 #elem_or_end
@@ -691,7 +701,9 @@ fn emit_dec_seq_machine_(
                     #null_branch
                 }
                 let __action = match self.child_.as_mut() {
-                    ::core::option::Option::Some(__child) => __child.on_event(event)?,
+                    ::core::option::Option::Some(__child) => {
+                        ::abs_denco::message::TrMessageDecoder::on_event(__child, event)?
+                    }
                     ::core::option::Option::None => {
                         return ::core::result::Result::Err(
                             ::abs_denco::message::TrMessageError::UnexpectedToken,
@@ -703,14 +715,16 @@ fn emit_dec_seq_machine_(
                     return ::core::result::Result::Ok(__action);
                 }
                 let __output = match self.child_.take() {
-                    ::core::option::Option::Some(__child) => match __child.finish() {
-                        ::core::result::Result::Ok(__output) => __output,
-                        ::core::result::Result::Err(_) => {
-                            return ::core::result::Result::Err(
-                                ::abs_denco::message::TrMessageError::UnexpectedToken,
-                            );
+                    ::core::option::Option::Some(__child) => {
+                        match ::abs_denco::message::TrMessageDecoder::finish(__child) {
+                            ::core::result::Result::Ok(__output) => __output,
+                            ::core::result::Result::Err(_) => {
+                                return ::core::result::Result::Err(
+                                    ::abs_denco::message::TrMessageError::UnexpectedToken,
+                                );
+                            }
                         }
-                    },
+                    }
                     ::core::option::Option::None => {
                         return ::core::result::Result::Err(
                             ::abs_denco::message::TrMessageError::UnexpectedToken,
@@ -746,6 +760,7 @@ fn emit_dec_seq_machine_(
         provider_ty_: provider_field.as_ref().map(|_| provider_ty),
         child_provider_ty_: child_child_provider_ty,
         factory_ty_: child_factory_ty,
+        provider_index_: provider.index_,
     })
 }
 
@@ -874,7 +889,9 @@ pub(crate) fn emit_dec_option_field_machine_(
 
             fn start(&self) -> ::abs_denco::message::DecodeAction {
                 let __inner = #inner_ctor;
-                ::abs_denco::message::DecodeAction::or_null(__inner.start())
+                ::abs_denco::message::DecodeAction::or_null(
+                    ::abs_denco::message::TrMessageDecoder::start(&__inner),
+                )
             }
 
             fn on_event(
@@ -895,7 +912,9 @@ pub(crate) fn emit_dec_option_field_machine_(
                     self.inner_ = ::core::option::Option::Some(#inner_ctor);
                 }
                 let __action = match self.inner_.as_mut() {
-                    ::core::option::Option::Some(__inner) => __inner.on_event(event)?,
+                    ::core::option::Option::Some(__inner) => {
+                        ::abs_denco::message::TrMessageDecoder::on_event(__inner, event)?
+                    }
                     ::core::option::Option::None => {
                         return ::core::result::Result::Err(
                             ::abs_denco::message::TrMessageError::UnexpectedToken,
@@ -906,14 +925,16 @@ pub(crate) fn emit_dec_option_field_machine_(
                     return ::core::result::Result::Ok(__action);
                 }
                 let __output = match self.inner_.take() {
-                    ::core::option::Option::Some(__inner) => match __inner.finish() {
-                        ::core::result::Result::Ok(__output) => __output,
-                        ::core::result::Result::Err(_) => {
-                            return ::core::result::Result::Err(
-                                ::abs_denco::message::TrMessageError::UnexpectedToken,
-                            );
+                    ::core::option::Option::Some(__inner) => {
+                        match ::abs_denco::message::TrMessageDecoder::finish(__inner) {
+                            ::core::result::Result::Ok(__output) => __output,
+                            ::core::result::Result::Err(_) => {
+                                return ::core::result::Result::Err(
+                                    ::abs_denco::message::TrMessageError::UnexpectedToken,
+                                );
+                            }
                         }
-                    },
+                    }
                     ::core::option::Option::None => {
                         return ::core::result::Result::Err(
                             ::abs_denco::message::TrMessageError::UnexpectedToken,
@@ -943,6 +964,7 @@ pub(crate) fn emit_dec_option_field_machine_(
         provider_ty_: None,
         child_provider_ty_: None,
         factory_ty_: None,
+        provider_index_: None,
     })
 }
 
