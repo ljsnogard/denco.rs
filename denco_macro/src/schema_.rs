@@ -2192,14 +2192,17 @@ fn enum_schema_(
                             "denco derive 暂不支持 Option<...> 作为 enum payload 元素",
                         ));
                     }
-                    // P3-5c：newtype/tuple payload 元素放开「借用 leaf」
-                    // （`&'a str` / `&'a [u8]`）；借用切片 / 借用容器仍留后续阶段。
+                    // P3-5c/c2：newtype/tuple payload 元素放开「借用 leaf」
+                    // （`&'a str` / `&'a [u8]`）与「借用切片（leaf 元素）」
+                    // （`N(&'a [u32])`）；用户类型元素借用切片（`&'a [Inner]`）
+                    // 与借用容器仍留后续阶段。
                     if analyzed.wire.is_borrowed_()
                         && borrowed_leaf_from_wire_(analyzed.wire).is_none()
+                        && !matches!(analyzed.wire, WireShape::BorrowedSliceLeaf { .. })
                     {
                         return Err(Error::new_spanned(
                             &field.ty,
-                            "denco derive 暂不支持 enum payload 的借用切片/借用容器（留后续阶段；`&'a str` / `&'a [u8]` payload 已支持）",
+                            "denco derive 暂不支持 enum payload 的借用容器（`Vec<&'a str>` 等 payload 留后续阶段；`&'a str` / `&'a [T]` payload 已支持）",
                         ));
                     }
                     elements.push(PayloadElement {
@@ -2225,16 +2228,19 @@ fn enum_schema_(
             Fields::Named(named) => {
                 let schema =
                     struct_schema_(&Fields::Named(named.clone()), width, owner, type_params)?;
-                // P3-5c：struct variant 字段放开「借用 leaf」（`V { text: &'a str }`
-                // 与 `Option<&'a str>`）；借用切片 / 借用容器仍留后续阶段。
+                // P3-5c/c2：struct variant 字段放开「借用 leaf」与「借用切片
+                // （leaf / 用户类型元素）」（`V { nums: &'a [u32] }`、
+                // `Option<&'a [u32]>`、`V { items: &'a [Inner] }`）；借用容器
+                // （`Vec<&'a str>` 等）仍留后续阶段。
                 for field in &schema.fields {
                     if field.presence != Presence::Skipped
                         && field.wire.is_borrowed_()
                         && borrowed_leaf_from_wire_(field.wire).is_none()
+                        && !matches!(field.wire, WireShape::BorrowedSliceLeaf { .. })
                     {
                         return Err(Error::new_spanned(
                             &field.ty,
-                            "denco derive 暂不支持 enum struct variant 字段的借用切片/借用容器（留后续阶段；`&'a str` / `&'a [u8]` 已支持）",
+                            "denco derive 暂不支持 enum struct variant 字段的借用容器（`Vec<&'a str>` 等字段留后续阶段；`&'a str` / `&'a [T]` 已支持）",
                         ));
                     }
                 }

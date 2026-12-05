@@ -3926,7 +3926,6 @@ fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> 
             WireShape::WrappedUser { .. } => crate::schema_::wrapper_inner_ty_(site.ty),
             WireShape::ArrayLeaf { .. }
             | WireShape::ArrayUser { .. }
-            | WireShape::BorrowedSliceLeaf { .. }
             | WireShape::SliceUser { .. }
             | WireShape::OwnedSlice { .. }
             | WireShape::OwnedSliceUser { .. }
@@ -3948,6 +3947,7 @@ fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> 
             | WireShape::MapUser { .. }
             | WireShape::BorrowedStr
             | WireShape::BorrowedBytes { .. }
+            | WireShape::BorrowedSliceLeaf { .. }
             | WireShape::WrappedLeaf { .. } => continue,
         };
         let ordinal = children.len();
@@ -4272,6 +4272,10 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
     let mut struct_seq_value_arms: Vec<TokenStream2> = Vec::new();
     let mut struct_seq_end_arms: Vec<TokenStream2> = Vec::new();
     let mut struct_end_arms: Vec<TokenStream2> = Vec::new();
+    // P3-5c/c2：enum payload / struct variant 字段的借用切片累积缓冲槽
+    // （`Vec<T, A>`，SeqEnd 后 leak 成 `&'a [T]` / `&'a mut [T]`）。
+    let mut borrowed_seq_accum_decls: Vec<TokenStream2> = Vec::new();
+    let mut borrowed_seq_accum_inits: Vec<TokenStream2> = Vec::new();
     let mut child_newtype_arms: Vec<TokenStream2> = Vec::new();
     let mut child_tuple_arms: Vec<TokenStream2> = Vec::new();
     let mut child_struct_arms: Vec<TokenStream2> = Vec::new();
@@ -4327,6 +4331,91 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     #slot: ::core::option::Option::None,
                 });
                 match element.wire {
+                    // P3-5c/c2a：newtype payload 是借用切片（leaf 元素）——
+                    // 累积 `Vec<T, A>`，SeqEnd 后 `into_boxed_slice → Box::leak`
+                    // 得到 `&'a [T]` / `&'a mut [T]`。
+                    WireShape::BorrowedSliceLeaf { kind, mutable } => {
+                        let kind_tokens = kind.token_kind();
+                        let accum = format_ident!("__borrowed_payload_{}_", variant_index);
+                        let alloc_kind = alloc_ctx
+                            .borrowed_allocator_kind_()
+                            .expect("含借用字段的类型必须恰好 1 个 allocator 参数");
+                        let alloc_ty = alloc_kind.type_tokens_();
+                        let alloc_expr_new = alloc_kind.alloc_value_new_();
+                        let alloc_expr_self = alloc_kind.alloc_value_self_();
+                        let elem_ty = crate::schema_::borrowed_slice_elem_ty_(&element.ty);
+                        borrowed_seq_accum_decls.push(quote! {
+                            #accum: ::abs_denco::allocator::Vec<#elem_ty, #alloc_ty>,
+                        });
+                        borrowed_seq_accum_inits.push(quote! {
+                            #accum: ::abs_denco::allocator::Vec::new_in(#alloc_expr_new),
+                        });
+                        payload_begin_arms.push(quote! {
+                            #variant_index => {
+                                self.state_ = #state_ident::PayloadSeqBegin(#variant_index);
+                                ::core::result::Result::Ok(DecodeAction::NeedSeqBegin)
+                            }
+                        });
+                        payload_seq_begin_arms.push(quote! {
+                            #variant_index => {
+                                self.#accum = ::abs_denco::allocator::Vec::new_in(
+                                    #alloc_expr_self,
+                                );
+                                self.state_ = #state_ident::PayloadSeqElem(#variant_index);
+                                ::core::result::Result::Ok(DecodeAction::NeedElemOrEnd {
+                                    elem: ::abs_denco::message::ElemKind::Value(#kind_tokens),
+                                    allow_null: false,
+                                })
+                            }
+                        });
+                        let element_expr = build_element_expr_(kind, false, &elem_ty, &alloc_ctx);
+                        payload_seq_value_arms.push(quote! {
+                            #variant_index => {
+                                if kind != #kind_tokens {
+                                    return ::core::result::Result::Err(
+                                        TrMessageError::WrongType,
+                                    );
+                                }
+                                #element_expr
+                                self.#accum.push(__element);
+                                ::core::result::Result::Ok(DecodeAction::NeedElemOrEnd {
+                                    elem: ::abs_denco::message::ElemKind::Value(#kind_tokens),
+                                    allow_null: false,
+                                })
+                            }
+                        });
+                        let leaked_expr = if mutable {
+                            quote! { __leaked }
+                        } else {
+                            quote! { &*__leaked }
+                        };
+                        payload_seq_end_arms.push(quote! {
+                            #variant_index => {
+                                let __vec = ::core::mem::replace(
+                                    &mut self.#accum,
+                                    ::abs_denco::allocator::Vec::new_in(#alloc_expr_self),
+                                );
+                                let __boxed: ::abs_denco::allocator::Box<[#elem_ty], #alloc_ty> =
+                                    __vec.into_boxed_slice();
+                                let __leaked = ::abs_denco::allocator::Box::leak(__boxed);
+                                self.#slot = ::core::option::Option::Some(#leaked_expr);
+                                self.output_ = ::core::option::Option::Some(
+                                    #ident::#variant_ident(
+                                        match self.#slot.take() {
+                                            ::core::option::Option::Some(__value) => __value,
+                                            ::core::option::Option::None => {
+                                                return ::core::result::Result::Err(
+                                                    TrMessageError::UnexpectedToken,
+                                                );
+                                            }
+                                        },
+                                    ),
+                                );
+                                self.state_ = #state_ident::UnionEnd;
+                                ::core::result::Result::Ok(DecodeAction::NeedEnumEnd)
+                            }
+                        });
+                    }
                     // P3-5c：newtype payload 是可即时拷贝的借用 leaf（`V(&'a str)` /
                     // `V(&'a [u8])`），payload 槽是 enum parser 的槽。
                     WireShape::BorrowedStr | WireShape::BorrowedBytes { .. } => {
@@ -4583,7 +4672,6 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     }
                     WireShape::ArrayLeaf { .. }
                     | WireShape::ArrayUser { .. }
-                    | WireShape::BorrowedSliceLeaf { .. }
                     | WireShape::SliceUser { .. }
                     | WireShape::OwnedSlice { .. }
                     | WireShape::OwnedSliceUser { .. }
@@ -4592,7 +4680,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     | WireShape::MapNestedSeq { .. } => {
                         return Err(Error::new_spanned(
                             element_ty,
-                            "denco derive 暂不支持 enum payload 为固定数组/切片/owned 切片/嵌套序列/map 序列（当前 payload 容器支持 Vec/序列容器、自由 map 与 Box/Rc/Arc 包装容器；P3-5c 的 leaf 借用已支持）",
+                            "denco derive 暂不支持 enum payload 为固定数组/owned 切片/借用容器/嵌套序列/map 序列（当前 payload 支持 Vec/序列容器、自由 map、Box/Rc/Arc 包装与借用 leaf/借用切片）",
                         ));
                     }
                     WireShape::UserType | WireShape::WrappedUser { .. } => {
@@ -5039,12 +5127,135 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 }
                             });
                         }
+                        // P3-5c/c2a：struct variant 字段是借用切片（leaf 元素）——
+                        // 累积 `Vec<T, A>`，SeqEnd 后 leak 成 `&'a [T]` /
+                        // `&'a mut [T]`；复用 StructSeqBegin/OrNull/Elem 状态。
+                        WireShape::BorrowedSliceLeaf { kind, mutable } => {
+                            let kind_tokens = kind.token_kind();
+                            let accum = format_ident!(
+                                "__borrowed_struct_{}_{}_",
+                                variant_index,
+                                field_index
+                            );
+                            let alloc_kind = alloc_ctx
+                                .borrowed_allocator_kind_()
+                                .expect("含借用字段的类型必须恰好 1 个 allocator 参数");
+                            let alloc_ty = alloc_kind.type_tokens_();
+                            let alloc_expr_new = alloc_kind.alloc_value_new_();
+                            let alloc_expr_self = alloc_kind.alloc_value_self_();
+                            let elem_ty = crate::schema_::borrowed_slice_elem_ty_(&field.ty);
+                            let optional = field.presence == Presence::Optional;
+                            borrowed_seq_accum_decls.push(quote! {
+                                #accum: ::abs_denco::allocator::Vec<#elem_ty, #alloc_ty>,
+                            });
+                            borrowed_seq_accum_inits.push(quote! {
+                                #accum: ::abs_denco::allocator::Vec::new_in(#alloc_expr_new),
+                            });
+                            if optional {
+                                field_dispatch.push(quote! {
+                                    #field_index => {
+                                        self.state_ =
+                                            #state_ident::StructSeqBeginOrNull(
+                                                #variant_index,
+                                                #field_index,
+                                            );
+                                        ::core::result::Result::Ok(
+                                            DecodeAction::NeedSeqBeginOrNull,
+                                        )
+                                    }
+                                });
+                                struct_seq_null_arms.push(quote! {
+                                    (#variant_index, #field_index) => {
+                                        self.#slot = ::core::option::Option::Some(
+                                            ::core::option::Option::None,
+                                        );
+                                        self.state_ =
+                                            #state_ident::StructFields(#variant_index);
+                                        ::core::result::Result::Ok(
+                                            DecodeAction::NeedFieldOrEnd,
+                                        )
+                                    }
+                                });
+                            } else {
+                                field_dispatch.push(quote! {
+                                    #field_index => {
+                                        self.state_ = #state_ident::StructSeqBegin(
+                                            #variant_index,
+                                            #field_index,
+                                        );
+                                        ::core::result::Result::Ok(DecodeAction::NeedSeqBegin)
+                                    }
+                                });
+                            }
+                            struct_seq_begin_arms.push(quote! {
+                                (#variant_index, #field_index) => {
+                                    self.#accum = ::abs_denco::allocator::Vec::new_in(
+                                        #alloc_expr_self,
+                                    );
+                                    self.state_ = #state_ident::StructSeqElem(
+                                        #variant_index,
+                                        #field_index,
+                                    );
+                                    ::core::result::Result::Ok(DecodeAction::NeedElemOrEnd {
+                                        elem: ::abs_denco::message::ElemKind::Value(#kind_tokens),
+                                        allow_null: false,
+                                    })
+                                }
+                            });
+                            let element_expr =
+                                build_element_expr_(kind, false, &elem_ty, &alloc_ctx);
+                            struct_seq_value_arms.push(quote! {
+                                (#variant_index, #field_index) => {
+                                    if kind != #kind_tokens {
+                                        return ::core::result::Result::Err(
+                                            TrMessageError::WrongType,
+                                        );
+                                    }
+                                    #element_expr
+                                    self.#accum.push(__element);
+                                    ::core::result::Result::Ok(DecodeAction::NeedElemOrEnd {
+                                        elem: ::abs_denco::message::ElemKind::Value(#kind_tokens),
+                                        allow_null: false,
+                                    })
+                                }
+                            });
+                            let leaked_expr = if mutable {
+                                quote! { __leaked }
+                            } else {
+                                quote! { &*__leaked }
+                            };
+                            let wrapped = if optional {
+                                quote! {
+                                    ::core::option::Option::Some(
+                                        ::core::option::Option::Some(#leaked_expr),
+                                    )
+                                }
+                            } else {
+                                quote! { ::core::option::Option::Some(#leaked_expr) }
+                            };
+                            struct_seq_end_arms.push(quote! {
+                                (#variant_index, #field_index) => {
+                                    let __vec = ::core::mem::replace(
+                                        &mut self.#accum,
+                                        ::abs_denco::allocator::Vec::new_in(#alloc_expr_self),
+                                    );
+                                    let __boxed: ::abs_denco::allocator::Box<
+                                        [#elem_ty],
+                                        #alloc_ty,
+                                    > = __vec.into_boxed_slice();
+                                    let __leaked = ::abs_denco::allocator::Box::leak(__boxed);
+                                    self.#slot = #wrapped;
+                                    self.state_ = #state_ident::StructFields(#variant_index);
+                                    ::core::result::Result::Ok(DecodeAction::NeedFieldOrEnd)
+                                }
+                            });
+                        }
                         WireShape::VecBorrowedLeaf { .. }
                         | WireShape::ArrayBorrowedLeaf { .. }
                         | WireShape::WrappedBorrowedLeaf { .. } => {
                             return Err(Error::new_spanned(
                                 &field.ty,
-                                "denco derive 暂不支持 enum struct variant 字段的借用容器（`Vec<&'a str>` 等字段留后续阶段；`&'a str` / `&'a [u8]` 已支持）",
+                                "denco derive 暂不支持 enum struct variant 字段的借用容器（`Vec<&'a str>` 等字段留后续阶段；`&'a [T]` 借用切片已支持）",
                             ));
                         }
                         WireShape::Leaf(kind) => {
@@ -5292,7 +5503,6 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         }
                         WireShape::ArrayLeaf { .. }
                         | WireShape::ArrayUser { .. }
-                        | WireShape::BorrowedSliceLeaf { .. }
                         | WireShape::SliceUser { .. }
                         | WireShape::OwnedSlice { .. }
                         | WireShape::OwnedSliceUser { .. }
@@ -5301,7 +5511,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         | WireShape::MapNestedSeq { .. } => {
                             return Err(Error::new_spanned(
                                 &field.ty,
-                                "denco derive 暂不支持 struct variant 字段为固定数组/切片/owned 切片/嵌套序列/map 序列（当前 payload 容器支持 Vec/序列容器、自由 map 与 Box/Rc/Arc 包装容器；P3-5c 的 leaf 借用已支持）",
+                                "denco derive 暂不支持 struct variant 字段为固定数组/owned 切片/借用容器/嵌套序列/map 序列（当前 payload 支持 Vec/序列容器、自由 map、Box/Rc/Arc 包装与借用 leaf/借用切片）",
                             ));
                         }
                         WireShape::UserType | WireShape::WrappedUser { .. } => {
@@ -5662,6 +5872,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
             output_: ::core::option::Option<#self_ty>,
             #(#provider_field_decls)*
             #(#slot_decls)*
+            #(#borrowed_seq_accum_decls)*
             #(#all_child_decls)*
         }
 
@@ -5679,6 +5890,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     last_index_: ::core::option::Option::None,
                     output_: ::core::option::Option::None,
                     #(#slot_inits)*
+                    #(#borrowed_seq_accum_inits)*
                     #(#all_child_inits)*
                     #(#provider_field_inits)*
                 }

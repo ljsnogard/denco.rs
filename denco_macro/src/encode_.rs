@@ -2391,7 +2391,6 @@ fn enum_children_(enum_schema: &EnumSchema) -> Result<Vec<EnumChild>> {
             WireShape::UserType | WireShape::WrappedUser { .. } => {}
             WireShape::ArrayLeaf { .. }
             | WireShape::ArrayUser { .. }
-            | WireShape::BorrowedSliceLeaf { .. }
             | WireShape::SliceUser { .. }
             | WireShape::OwnedSlice { .. }
             | WireShape::OwnedSliceUser { .. }
@@ -2413,6 +2412,7 @@ fn enum_children_(enum_schema: &EnumSchema) -> Result<Vec<EnumChild>> {
             | WireShape::MapUser { .. }
             | WireShape::BorrowedStr
             | WireShape::BorrowedBytes { .. }
+            | WireShape::BorrowedSliceLeaf { .. }
             | WireShape::WrappedLeaf { .. } => continue,
         }
         let ordinal = children.len();
@@ -2831,6 +2831,40 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         }
                     });
                 }
+                // P3-5c/c2a：newtype payload 是借用切片（leaf 元素）——payload
+                // 直接按 `&'a [T]` 的长度/下标写出序列。
+                WireShape::BorrowedSliceLeaf { kind, mutable: _ } => {
+                    let kind_tokens = kind.token_kind();
+                    payload_arms.push(quote! {
+                        #variant_index => {
+                            #bindings
+                            let __len = __inner.len();
+                            self.state_ = #state_ident::PayloadSeq(#variant_index, 0usize);
+                            return ::abs_denco::message::EncodeAction::WriteSeqBegin {
+                                count: __len,
+                            };
+                        }
+                    });
+                    let element = enum_seq_element_expr_(kind, false, quote! { __elem });
+                    payload_seq_arms.push(quote! {
+                        #variant_index => {
+                            #bindings
+                            if __offset < __inner.len() {
+                                let __elem = &__inner[__offset];
+                                self.state_ = #state_ident::PayloadSeq(
+                                    #variant_index,
+                                    __offset + 1usize,
+                                );
+                                return ::abs_denco::message::EncodeAction::WriteValue {
+                                    kind: #kind_tokens,
+                                    value: #element,
+                                };
+                            }
+                            self.state_ = #state_ident::UnionEnd;
+                            return ::abs_denco::message::EncodeAction::WriteSeqEnd;
+                        }
+                    });
+                }
                 WireShape::VecUser {
                     container,
                     elem_optional,
@@ -2911,12 +2945,10 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         "denco derive 暂不支持 enum newtype payload 为固定数组/切片/owned 切片/嵌套序列/map 序列（当前 payload 容器支持 Vec/序列容器、自由 map 与 Box/Rc/Arc 包装容器）",
                     ));
                 }
-                WireShape::ArrayLeaf { .. }
-                | WireShape::BorrowedSliceLeaf { .. }
-                | WireShape::OwnedSlice { .. } => {
+                WireShape::ArrayLeaf { .. } | WireShape::OwnedSlice { .. } => {
                     return Err(Error::new_spanned(
                         &element.ty,
-                        "denco derive 暂不支持 enum payload 为固定数组/切片/owned 切片（当前 payload 容器支持 Vec/序列容器、自由 map 与 Box/Rc/Arc 包装容器）",
+                        "denco derive 暂不支持 enum payload 为固定数组/owned 切片（当前 payload 支持 Vec/序列容器、自由 map、Box/Rc/Arc 包装与借用 leaf/借用切片）",
                     ));
                 }
                 WireShape::UserType | WireShape::WrappedUser { .. } => {
@@ -3521,7 +3553,6 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         }
                         WireShape::ArrayLeaf { .. }
                         | WireShape::ArrayUser { .. }
-                        | WireShape::BorrowedSliceLeaf { .. }
                         | WireShape::SliceUser { .. }
                         | WireShape::OwnedSlice { .. }
                         | WireShape::OwnedSliceUser { .. }
@@ -3530,7 +3561,7 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         | WireShape::MapNestedSeq { .. } => {
                             return Err(Error::new_spanned(
                                 &field.ty,
-                                "denco derive 暂不支持 struct variant 字段为固定数组/切片/owned 切片/嵌套序列/map 序列（当前 payload 容器支持 Vec/序列容器、自由 map 与 Box/Rc/Arc 包装容器）",
+                                "denco derive 暂不支持 struct variant 字段为固定数组/owned 切片/借用容器/嵌套序列/map 序列（当前 payload 支持 Vec/序列容器、自由 map、Box/Rc/Arc 包装与借用 leaf/借用切片）",
                             ));
                         }
                         WireShape::Leaf(kind) => {
@@ -3632,6 +3663,118 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 (#variant_index, #field_index) => {
                                     #bindings
                                     self.state_ = #state_ident::Fields(#variant_index, #field_index + 1usize);
+                                    return ::abs_denco::message::EncodeAction::WriteFieldEnd;
+                                }
+                            });
+                        }
+                        // P3-5c/c2a：struct variant 字段是借用切片（leaf 元素）——
+                        // payload 直接按 `&'a [T]` 的长度/下标写出序列。
+                        WireShape::BorrowedSliceLeaf { kind, mutable: _ } => {
+                            let kind_tokens_vec = kind.token_kind();
+                            dispatch_arms.push(quote! {
+                                #field_index => {
+                                    self.state_ = #state_ident::FieldBegin(
+                                        #variant_index,
+                                        #field_index,
+                                    );
+                                    return ::abs_denco::message::EncodeAction::WriteFieldBegin {
+                                        field: #field_ref,
+                                        key_width: __tag_width,
+                                    };
+                                }
+                            });
+                            let optional = field.presence == Presence::Optional;
+                            let begin_body = if optional {
+                                quote! {
+                                    #bindings
+                                    match #binding.as_ref() {
+                                        ::core::option::Option::Some(__vec) => {
+                                            let __len = __vec.len();
+                                            self.state_ = #state_ident::FieldSeq(
+                                                #variant_index,
+                                                #field_index,
+                                                0usize,
+                                            );
+                                            return ::abs_denco::message::EncodeAction::WriteSeqBegin {
+                                                count: __len,
+                                            };
+                                        }
+                                        ::core::option::Option::None => {
+                                            self.state_ = #state_ident::FieldEnd(
+                                                #variant_index,
+                                                #field_index,
+                                            );
+                                            return ::abs_denco::message::EncodeAction::WriteValue {
+                                                kind: #kind_tokens_vec,
+                                                value: ::abs_denco::message::ValueRef::Null,
+                                            };
+                                        }
+                                    }
+                                }
+                            } else {
+                                quote! {
+                                    #bindings
+                                    let __len = #binding.len();
+                                    self.state_ = #state_ident::FieldSeq(
+                                        #variant_index,
+                                        #field_index,
+                                        0usize,
+                                    );
+                                    return ::abs_denco::message::EncodeAction::WriteSeqBegin {
+                                        count: __len,
+                                    };
+                                }
+                            };
+                            field_begin_arms.push(quote! {
+                                (#variant_index, #field_index) => { #begin_body }
+                            });
+                            let vec_access = if optional {
+                                quote! {
+                                    match #binding.as_ref() {
+                                        ::core::option::Option::Some(__vec) => __vec,
+                                        ::core::option::Option::None => {
+                                            self.state_ = #state_ident::FieldEnd(
+                                                #variant_index,
+                                                #field_index,
+                                            );
+                                            return ::abs_denco::message::EncodeAction::WriteSeqEnd;
+                                        }
+                                    }
+                                }
+                            } else {
+                                quote! { #binding }
+                            };
+                            let element = enum_seq_element_expr_(kind, false, quote! { __elem });
+                            field_seq_arms.push(quote! {
+                                (#variant_index, #field_index) => {
+                                    #bindings
+                                    let __vec = #vec_access;
+                                    if __field_offset < __vec.len() {
+                                        let __elem = &__vec[__field_offset];
+                                        self.state_ = #state_ident::FieldSeq(
+                                            #variant_index,
+                                            #field_index,
+                                            __field_offset + 1usize,
+                                        );
+                                        return ::abs_denco::message::EncodeAction::WriteValue {
+                                            kind: #kind_tokens_vec,
+                                            value: #element,
+                                        };
+                                    }
+                                    self.state_ = #state_ident::FieldEnd(
+                                        #variant_index,
+                                        #field_index,
+                                    );
+                                    return ::abs_denco::message::EncodeAction::WriteSeqEnd;
+                                }
+                            });
+                            field_end_arms.push(quote! {
+                                (#variant_index, #field_index) => {
+                                    #bindings
+                                    self.state_ = #state_ident::Fields(
+                                        #variant_index,
+                                        #field_index + 1usize,
+                                    );
                                     return ::abs_denco::message::EncodeAction::WriteFieldEnd;
                                 }
                             });
