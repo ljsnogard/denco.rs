@@ -5,12 +5,15 @@ JSON / MessagePack 库按同一份 wire 约定双向互操作**。它不引入�
 denco 的 derive 用户入口 + 格式 wrapper 完成，IO 推进全部交给 `abs_denco::driver`
 （D0 驱动层），对端只是「真实用户」写法的最小进程。
 
-> 当前状态（CP2 检查点）：**四种驱动全部接入**——`driver::sync`（UDS + stdio）、
+> 当前状态（**CP3 最终**）：四种驱动全部实测——`driver::sync`（UDS + stdio）、
 > `driver::buffex`（sans-io 内存设备，UDS 收整条后驱动）、`driver::tokio`（UDS）、
 > `driver::compio`（UDS；不可用或 `--no-compio` 时显式 SKIP）；对端为
-> **Rust `serde_json` / `rmp-serde` + Go（encoding/json + vmihailenco/msgpack v5）**；
-> 另有 buffex/tokio/compio 三条取消路径自检与 compio 运行时自检。
-> C++/TS 可选对端、interop-lab 文件矩阵与最终文档数字在 CP3 收口。
+> **Rust `serde_json` / `rmp-serde` + Go / C++ / TS**（后三者由 `gen-peers.sh`
+> 生成到 `denco/.tmp/demo-peers/`，不入库）；另有 buffex/tokio/compio 取消路径自检、
+> compio 运行时自检，以及可选的 **interop-lab 五语言文件矩阵**
+> （`--matrix interop-lab`：denco→5 语言 + 5 语言→denco）。
+> 默认矩阵（Rust+Go+四驱动）全绿；可选矩阵 6/6 中立校验通过、反向 9/10 + 1 条
+> 有据可查的 SKIP（Go msgpack int64 tag，见 MATRIX §4 #6）。
 > **未接入的组合不得在文档/汇报中宣称已支持。**
 
 ---
@@ -33,17 +36,20 @@ denco_demo/
 │   ├── transport.rs           # UDS / stdio 设备与生命周期
 │   ├── protocol.rs            # demo 服务端：四驱动 × 解码 → 校验 → 编码回写
 │   ├── checks.rs              # 取消路径自检（buffex/tokio/compio）+ compio 运行时自检
+│   ├── interop.rs             # interop-lab 文件矩阵桥（emit-canonical / read-results）
 │   ├── peers.rs               # Rust serde_json / rmp-serde 对端
 │   └── bin/
 │       ├── demo_sync.rs       # 同步驱动服务端（abs_denco::driver::sync）
 │       ├── demo_buffex.rs     # sans-io 内存设备服务端（driver::buffex）
 │       ├── demo_tokio.rs      # tokio UDS 服务端（driver::tokio）
 │       ├── demo_compio.rs     # compio UDS 服务端（driver::compio）
+│       ├── demo_interop.rs    # interop-lab 文件矩阵桥（--emit-canonical/--read-results）
 │       ├── peer_serde_json.rs # Rust JSON 对端
 │       └── peer_rmp_serde.rs  # Rust MessagePack 对端
 └── scripts/
     ├── run-all.sh             # 一键编排：构建、逐 case 起进程、判定、证据落盘
-    └── gen-peers.sh           # heredoc 生成非 Rust 对端到 denco/.tmp/demo-peers/（不入库）
+    ├── gen-peers.sh           # heredoc 生成 Go/C++/TS 对端到 denco/.tmp/demo-peers/（不入库）
+    └── prepare-interop.py     # interop-lab 五语言文件矩阵（追加 denco 的 verify + 反向解码）
 ```
 
 设计口径（handoff §2.D）：**对端工程不入库**。仓库只提交脚本（heredoc 内含 Go 源码）、
@@ -60,6 +66,12 @@ denco_demo/
 | Go | 1.24+；`github.com/vmihailenco/msgpack/v5 v5.4.1` 需已在模块缓存（interop-lab 已拉取） | 必跑第二语言对端 |
 | Linux UDS | `std::os::unix::net` / `tokio` / `compio` 都走 Unix domain socket | 传输 |
 | 常用工具 | `mktemp` / `timeout` / `cmp` / `xxd` / `mkfifo` | `run-all.sh` |
+| 可选：C++ | g++ 14+、nlohmann/json、msgpack-cxx（Debian：`libmsgpack-cxx-dev`） | `--all-peers` 的 cpp 对端 |
+| 可选：TS | Node 24+ 与 `@msgpack/msgpack`（复用 `.tmp/interop-lab/ts/node_modules`） | `--all-peers` 的 ts 对端 |
+| 可选：矩阵 | python3-msgpack（`.tmp/interop-lab/verify.py` 已用） | `--matrix interop-lab` |
+
+> 可选工具链缺失时，`run-all.sh` 对该 peer/matrix **显式 SKIP**（`--strict` 时
+> SKIP→FAIL）；默认矩阵只要求 Rust nightly + Go，因此默认运行始终可绿。
 
 ---
 
@@ -108,11 +120,20 @@ cd /root/projects/me.noli/old-cantare/denco
 # 默认跑四种驱动 × Rust+Go 对端 × 全部 case（UDS）+ sync 的 stdio 对照 + 取消自检
 denco_demo/scripts/run-all.sh
 
+# 全部对端（Rust + Go + C++ + TS；工具链缺失的按 peer SKIP）
+denco_demo/scripts/run-all.sh --all-peers
+
+# 追加 interop-lab 五语言文件矩阵（denco→5语言 + 5语言→denco）
+denco_demo/scripts/run-all.sh --all-peers --matrix interop-lab
+
+# CI 严格模式：任何 SKIP（缺工具链/缺矩阵）都算 FAIL（sync 无令牌的取消项除外）
+denco_demo/scripts/run-all.sh --all-peers --matrix interop-lab --strict
+
 # 只跑某个/某几个驱动、对端或 case
 denco_demo/scripts/run-all.sh --drivers sync,buffex
 denco_demo/scripts/run-all.sh --drivers tokio,compio --peers rust,go
 denco_demo/scripts/run-all.sh --peers rust
-denco_demo/scripts/run-all.sh --peers rust,go --cases mp-array,mp-enum-h
+denco_demo/scripts/run-all.sh --peers rust,go,cpp,ts --cases mp-array,mp-enum-h
 
 # 复用已构建二进制（不跑 cargo build；适合 D0/核心 crate 正在改动时复跑证据）
 denco_demo/scripts/run-all.sh --no-build
@@ -180,6 +201,9 @@ case 的 denco 配置只在 `src/config.rs` 构造；对端侧表示见各 peer 
   因此该项显式 SKIP（不是失败）；
 - 约定：demo 内**不得**手写 `feed` 循环、不得复制 `tests/support` 的驱动代码、不得
   使用 `unsafe`；每个驱动 bin 的 `main` 只做「socket 生命周期 + CLI + 一行驱动调用」。
+- 驱动 API 与 feature 的最终清单见 §12（与
+  [`dev-notes/2026-12-06-abs-denco-driver-layer.md`](../dev-notes/2026-12-06-abs-denco-driver-layer.md)
+  一致）；D0 返工后 `InitError`/`DriverError::Init` 已移除，demo 未引用这两项。
 
 ---
 
@@ -197,8 +221,20 @@ case 的 denco 配置只在 `src/config.rs` 构造；对端侧表示见各 peer 
 
 ### 7.2 非 Rust 对端（不入库，heredoc 生成）
 
+**当前已内置三种**（`gen-peers.sh` 一次生成/构建，工具链缺失自动 SKIP）：
+
+| 语言 | 库 | 目录 | 构建/运行 |
+| --- | --- | --- | --- |
+| Go | `encoding/json` + `vmihailenco/msgpack v5` | `$OUT/go` | `go build -o peer_go .`（`GOFLAGS=-mod=mod`） |
+| C++ | `nlohmann/json` + `msgpack-cxx`（`MSGPACK_DEFINE`/`_MAP` + 手写 H） | `$OUT/cpp` | `g++ -std=c++20 -O2 -o peer_cpp main.cpp` |
+| TS | Node ESM + `@msgpack/msgpack`（复用 `.tmp/interop-lab/ts/node_modules`） | `$OUT/ts` | `node peer_ts.mjs`（`node_modules` 为符号链接） |
+
+新增语言时：
+
 1. 在 `scripts/gen-peers.sh` 中用 `cat > "$OUT/<lang>/..." <<'EOF'` 写对端源码与
-   依赖清单（如 `go.mod`/`go.sum`），输出固定落到 `denco/.tmp/demo-peers/<lang>`；
+   依赖清单（如 `go.mod`/`go.sum`），输出固定落到 `denco/.tmp/demo-peers/<lang>`，
+   并在构建段用「工具链/依赖缺失 → `SKIP peer=<lang>（原因）`，真实编译失败 →
+   `FAIL peer=<lang>`」区分环境缺失与代码错误；
 2. 对端实现 §8 的 CLI 与协议（先写自己的编码 → 关闭写半部 → 读到 EOF → 校验 demo
    响应）；证据文件命名 `<peer>-request.bin` / `<peer>-response.bin`；
 3. `run-all.sh` 中登记语言名、构建命令与 case 映射；
@@ -220,7 +256,8 @@ case 的 denco 配置只在 `src/config.rs` 构造；对端侧表示见各 peer 
   整条消息交给无 runtime 的 sans-io 驱动，响应字节写回同一 socket；
 - `sync` 额外支持 stdio 双 FIFO 对照路径（其它驱动仅 UDS）；
 - 统一 CLI：`<bin> --role server|client --transport uds|stdio --case <id>
-  [--path <sock>] [--evidence <dir>]`；
+  [--path <sock>] [--evidence <dir>]`；Rust 对端是 demo crate bin，Go/C++ 是生成
+  的独立可执行，TS 用 `node peer_ts.mjs`，四者 CLI 完全一致；
 - 证据：每个 case 的 request/response 原始字节 + 双方日志 +（按判据）`byte-equal.txt`。
 
 ---
@@ -232,15 +269,21 @@ case 的 denco 配置只在 `src/config.rs` 构造；对端侧表示见各 peer 
 ```text
 <run-id>/
 ├── report.txt                     # run-id、drivers/peers/cases、逐条 PASS/FAIL/SKIP、汇总
-├── build.log / gen-peers.log      # cargo 构建 / Go 对端生成日志
+├── build.log / gen-peers.log      # cargo 构建 / Go+C+++TS 对端生成日志
 ├── self-check/compio.log          # compio 运行时自检（io_uring/UDS）
 ├── cancel/<driver>/<driver>.log   # 取消路径自检日志（buffex/tokio/compio）
-├── <case>/<driver>-uds-<peer>/    # 四驱动 × Rust/Go 对端
+├── interop/matrix.log             # 可选：interop-lab 五语言文件矩阵（--matrix）
+├── interop/results/               # 可选：五语言结果 + denco.{json,msgpack} 拷贝
+├── <case>/<driver>-uds-<peer>/    # 四驱动 × 对端（Rust/Go/C++/TS）
 │   ├── demo.log / peer.log        # 双方日志（各含一行 OK）
 │   ├── <peer>-request.bin         # 对端 → denco 的原始字节
 │   ├── <peer>-response.bin        # denco → 对端的原始字节
 │   └── byte-equal.txt             # 仅 BYTE-EQUAL case：字节数 + hex + cmp 结果
 └── <case>/sync-stdio-<peer>/ ...  # stdio 对照路径（仅 sync + Rust 对端）
+
+`--all-peers` 时 peer 目录为 `serde_json`/`rmp_serde`/`go`/`cpp`/`ts`；可选矩阵的
+中立校验脚本（已追加 `denco` 的 `verify.py` 副本）与 fixtures 符号链接也落在
+`interop/` 下。
 ```
 
 判定分级（详见 MATRIX）：
@@ -273,24 +316,63 @@ case 的 denco 配置只在 `src/config.rs` 构造；对端侧表示见各 peer 
 
 ---
 
-## 11. 当前状态与未满足项（诚实报告）
+## 11. 最终状态与 handoff §2.D 验收自查（诚实报告）
 
-- 已实测（S6 证据 run `20261206-021610-634292`，完整构建）：
-  `PASS=10 FAIL=0 SKIP=1`；Rust + Go 对端 × 4 个 case × UDS 全 PASS，
-  Rust 对端 stdio 对照 2 条 PASS；rmp-serde 三个 MP case 逐字节一致；Go 四个 case
-  双向语义互解（mapname 117B→101B、array 69B→53B 为定宽/最小编码差异；enum H
-  与 JSON 实测字节恰好一致，但只承诺语义）。
-  > 构建时工作树含并行 D0 驱动返工（abs_denco driver 层独立实现中）；demo 只调用
-  > `driver::sync`，不受影响。D0 定稿后的 CP2/CP3 会重跑完整构建并更新证据；
-  > 另有 `--no-build` 复核轮 `20261206-021427-630416`，结论相同。
-- 已实测（CP2 证据 run `20261206-022752-662070`，完整构建；基线为 D0 最终提交
-  `04050d4`，demo 只调 `abs_denco::driver` 最终 API）：
-  **PASS=38 FAIL=0 SKIP=1**；四种驱动 × 4 case × Rust/Go 对端 = 32 条 UDS PASS，
-  sync stdio 对照 2 条 PASS，取消自检 3 条 PASS（buffex/tokio/compio），
-  compio 运行时自检 1 条 PASS；rmp-serde 三个 MP case 在**每种驱动**下逐字节一致
-  （12 份 `byte-equal.txt`）。SKIP 为 sync 取消项（sync 驱动无取消令牌）。
-  > D0 返工已完成（`3f312e0` CP1 + `04050d4` CP2，最终 API 无 `InitError`）；
-  > CP3 只补 C++/TS 可选对端、interop-lab 矩阵与最终文档数字。
-- **已满足**：handoff §2.D 验收第 3 条「四种驱动各至少 1 条实际跑通路径」——
-  sync（UDS+stdio）/ buffex（UDS 传输 + 内存设备）/ tokio（UDS）/ compio（UDS）。
-- 未完成：可选矩阵（interop-lab 五语言文件级）与 C++/TS 可选 peer 在 CP3 接入。
+最终证据（完整构建，基线 = D0 最终提交）：
+
+| run-id | 命令 | 结果 |
+| --- | --- | --- |
+| `20261206-023823-673482` | `run-all.sh`（默认：Rust+Go，四驱动 + stdio + 取消自检，完整构建） | **PASS=38 FAIL=0 SKIP=1** |
+| `20261206-023910-674337` | `run-all.sh --all-peers --matrix interop-lab`（+ C++/TS + 五语言矩阵，完整构建） | **PASS=71 FAIL=0 SKIP=1** |
+| `20261206-024003-675804` | 同上 + `--strict`（SKIP→FAIL 的 CI 模式，完整构建） | **PASS=71 FAIL=0 SKIP=1** |
+
+唯一 SKIP 是 sync 取消项（sync 驱动按 D0 设计无取消令牌，`--strict` 也不转 FAIL）。
+
+handoff §2.D 五条验收标准逐条证据（映射 PLAN §6.2）：
+
+1. **`cargo build/test` 在 workspace 内通过、不破坏核心边界**：
+   `cargo build --workspace --offline` 通过；`cargo test --workspace --offline` =
+   36 runs（32 个可执行 test target + 4 个 doctest target）/ 353 passed，日志 0 处
+   `denco_demo` / `driver_`（demo 未新增/激活 test target）；核心 4 crate 的
+   `Cargo.toml` 零改动（`git diff` 仅 `denco_demo/**` + 根 members 一行）。
+2. **`run-all.sh` 一键跑通 + 双向语义 + 字节级证据**：默认 run PASS=38（四驱动 ×
+   4 case × Rust/Go × UDS + stdio 对照），每个 case 落 request/response 原始字节；
+   rmp-serde 三个 MP case 在**每种驱动**下逐字节 `cmp` 一致（13 份 byte-equal.txt）；
+   Go/C++/TS 双向语义互解（`--all-peers`）；五语言文件矩阵 verify 6/6、反向 9/10+
+   1 documented skip。
+3. **四种驱动各至少 1 条实际跑通路径**：sync（UDS+stdio）、buffex（UDS 字节传输 +
+   内存 sans-io 设备）、tokio（UDS）、compio（UDS + io_uring self-check）全部 PASS；
+   buffex/tokio/compio 另有取消路径自检 PASS。
+4. **JSON + MP struct + MP enum(H) 三类 + UDS 实测**：`json-null`、`mp-mapname`、
+   `mp-array`、`mp-enum-h` 全 PASS；UDS 由 `mktemp` 短路径真实绑定，证据在
+   `<run-id>/<case>/<driver>-uds-<peer>/`。
+5. **文档说明每语言配置与不兼容项、不夸大**：本 README + `docs/MATRIX.md`
+   （BYTE-EQUAL/SEMANTIC/UNSUPPORTED 逐条 + §4 不兼容项 16 条）+ `docs/PEER_PROTOCOL.md`
+   已覆盖；未接入/不可跑组合均显式 SKIP 并写明原因。
+
+**剩余风险 / 已知边界**：可选 peer 依赖本机工具链（g++/node/@msgpack/msgpack），
+其它环境缺失时按 peer SKIP（`--strict` 则 FAIL）；interop-lab 目录不在仓库内，
+缺失时矩阵 SKIP；`--matrix interop-lab` 反向 Go msgpack 有 1 条 documented skip
+（int64 tag，见 MATRIX §4 #6）；C++/TS 的 MP 字节目前实测与 denco 相同但**只承诺
+语义**（不升格为字节级判据）。
+
+---
+
+## 12. D0 最终 API 与 feature（交叉引用）
+
+与 [`dev-notes/2026-12-06-abs-denco-driver-layer.md`](../dev-notes/2026-12-06-abs-denco-driver-layer.md)
+一致（D0 返工最终提交）：
+
+| 项 | 最终 API |
+| --- | --- |
+| 错误 | `driver::DriverError` 五变体：`Machine` / `Io` / `Cancelled` / `UnexpectedEof{sum}` / `Contract`；**无 `InitError` / `Init`** |
+| 同步 | `driver::sync::{DEFAULT_WINDOW, decode, decode_with_window, encode, encode_with_window}`（无令牌） |
+| buffex | `driver::buffex::{block_on, decode, encode}` + `abs_buff` 设备 trait re-export（no_std，无 runtime；写侧 unsafe 直写、API 不变） |
+| tokio | `driver::tokio::{DEFAULT_WINDOW, decode, decode_with_window, encode, encode_with_window, encode_close, encode_close_with_window, CancelledToken, NonCancellableToken}`（直接收 tokio `AsyncRead/AsyncWrite`，按值） |
+| compio | 与 tokio 同构（直接收 compio 设备，runtime 内轮询，不 spawn） |
+| feature | `driver-std` / `driver-buffex` / `driver-tokio` / `driver-compio` 细粒度；`driver-tokio`/`driver-compio` **不再隐含** `driver-buffex`；umbrella `driver` 一次全开（demo 使用的就是它） |
+
+demo 的 `driver` 是非默认 feature：默认 `cargo build/test` 不引入驱动依赖、不改变
+workspace 默认可执行 test target 数；演示可执行文件用
+`cargo build -p denco_demo --bins --features driver --offline` 构建（`run-all.sh` 内部
+就是这么做的）。

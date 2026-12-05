@@ -4,9 +4,9 @@
 `src/protocol.rs` / `src/transport.rs`；对端实现见 `src/peers.rs`（Rust）与
 `scripts/gen-peers.sh`（Go 等）。
 
-状态：CP2（sync/buffex/tokio/compio 四驱动 + Rust/Go 对端 + 取消自检）。
-**协议与驱动无关**：四种驱动共用本文的时序、EOF 边界与证据约定，只是 demo 侧使用
-不同的服务端 bin（§1.1）。
+状态：**CP3 最终**（sync/buffex/tokio/compio 四驱动 + Rust/Go/C++/TS 对端 +
+取消自检 + interop-lab 五语言文件矩阵）。**协议与驱动无关**：四种驱动共用本文的
+时序、EOF 边界与证据约定，只是 demo 侧使用不同的服务端 bin（§1.1）。
 
 ---
 
@@ -31,6 +31,20 @@
 
 `--cancel-demo` / `--self-check` 是自包含模式：不需要 `--role`/`--transport`/`--path`
 （`--case` 仍要求但被忽略，便于 `run-all.sh` 用统一 CLI 调用）。
+
+### 1.2 非 Rust 对端（可选，`--all-peers`）
+
+`gen-peers.sh` 把对端源码 heredoc 生成到 `denco/.tmp/demo-peers/<lang>/`（不入库），
+CLI 与 Rust 对端完全一致：
+
+| 语言 | 生成物 | 构建/运行 | 工具链缺失时 |
+| --- | --- | --- | --- |
+| Go | `go/{main.go,go.mod,go.sum}` + `peer_go` | `GOFLAGS=-mod=mod go build -o peer_go .` | `SKIP peer=go` |
+| C++ | `cpp/main.cpp` + `peer_cpp` | `g++ -std=c++20 -O2 -o peer_cpp main.cpp` | `SKIP peer=cpp` |
+| TS | `ts/peer_ts.mjs` + `node_modules` 符号链接 | `node peer_ts.mjs` | `SKIP peer=ts` |
+
+`run-all.sh` 对不可用对端打印 `SKIP peer=<lang>（原因）`；`--strict` 下转为 FAIL
+（唯一例外：sync 驱动无取消令牌的取消项按设计 SKIP，不转 FAIL）。
 
 ### 1.1 demo 服务端 bin ↔ 驱动
 
@@ -132,7 +146,9 @@ Rust/Go 对端），并在每 case 目录写 `demo.log`、`peer.log`；BYTE-EQUA
 - [ ] 证据文件命名 `<peer>-request.bin` / `<peer>-response.bin`；
 - [ ] 成功打印一行 `OK peer=<name> case=... transport=... request_bytes=... response_bytes=... semantic=ok`；
 - [ ] 若该组合不承诺字节一致，不要打印 `expected_byte_equal=true`；
-- [ ] 在 `run-all.sh` 注册该语言，并在 `docs/MATRIX.md` 更新状态与不兼容项。
+- [ ] 在 `run-all.sh` 注册该语言，并在 `docs/MATRIX.md` 更新状态与不兼容项；
+- [ ] 若可选项依赖工具链，构建失败要与「工具链缺失」分开（缺失 → `SKIP peername`，
+      编译错误 → `FAIL peer=name`），不要为了绿灯删检查。
 
 新增**驱动**时（本 demo 的四驱动已齐，此清单供扩展参考）：
 

@@ -72,6 +72,13 @@ required-features = ["driver"]
 test = false
 
 [[bin]]
+name = "demo_interop"
+path = "src/bin/demo_interop.rs"
+# interop-lab 文件矩阵桥（仅在 `--matrix interop-lab` 时使用）。
+required-features = ["driver"]
+test = false
+
+[[bin]]
 name = "peer_serde_json"
 path = "src/bin/peer_serde_json.rs"
 test = false

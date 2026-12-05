@@ -493,21 +493,1001 @@ func main() {
 }
 GO_MAIN
 
-echo "已生成 Go 对端源码 / generated: $OUT/go"
+# == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+# C++ 对端工程（nlohmann/json + msgpack-cxx）
+# == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+mkdir -p "$OUT/cpp"
+
+cat >"$OUT/cpp/main.cpp" <<'CPP_PEER_MAIN'
+// denco demo 的 C++ 对端（UDS，每连接一条消息）。
+//
+// 能力：
+//   - JSON：`nlohmann/json`（object、显式 null）；
+//   - MP struct MapName：`msgpack-cxx` 的 `MSGPACK_DEFINE_MAP`（str key map）；
+//   - MP struct Array：`MSGPACK_DEFINE`（按位置数组；嵌套 struct 也是数组）；
+//   - MP enum H：手写 H 分派（unit → 裸 variant 名；payload → 单 entry map）。
+//
+// 与 Rust 对端共用同一套 CLI 约定：
+//   peer_cpp --role client --transport uds --path <sock> --case <id> [--evidence <dir>]
+//
+// 协议：先写自己的编码，再 shutdown(SHUT_WR)，读到 EOF 得到 demo 的编码，最后逐字段
+// 校验语义并落证据文件（`cpp-request.bin` / `cpp-response.bin`）。
+//
+// C++ peer of the denco demo: JSON via nlohmann/json, MP struct via msgpack-cxx
+// (`MSGPACK_DEFINE_MAP` / `MSGPACK_DEFINE`) and a hand-written H enum dispatch.
+
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <msgpack.hpp>
+#include <nlohmann/json.hpp>
+
+namespace {
+
+using json = nlohmann::json;
+
+constexpr int TIMEOUT_SECONDS_ = 5;
+
+[[noreturn]] void fail_(const std::string& message) {
+    throw std::runtime_error(message);
+}
+
+void require_(bool condition, const std::string& message) {
+    if (!condition) {
+        fail_(message);
+    }
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// canonical 模型（MapName 与 Array 两种布局各一个平行 struct）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+struct MetaArray {
+    std::string lang;
+    std::uint64_t weight = 0;
+    MSGPACK_DEFINE(lang, weight)
+};
+
+struct RecordArray {
+    std::uint64_t id = 0;
+    std::string name;
+    bool active = false;
+    double score = 0.0;
+    std::vector<std::string> tags;
+    MetaArray meta;
+    std::optional<std::string> note;
+    MSGPACK_DEFINE(id, name, active, score, tags, meta, note)
+};
+
+struct MetaMap {
+    std::string lang;
+    std::uint64_t weight = 0;
+    MSGPACK_DEFINE_MAP(lang, weight)
+};
+
+struct RecordMap {
+    std::uint64_t id = 0;
+    std::string name;
+    bool active = false;
+    double score = 0.0;
+    std::vector<std::string> tags;
+    MetaMap meta;
+    std::optional<std::string> note;
+    MSGPACK_DEFINE_MAP(id, name, active, score, tags, meta, note)
+};
+
+RecordArray record_array_sample_() {
+    RecordArray record;
+    record.id = 42u;
+    record.name = "denco 互操作";
+    record.active = true;
+    record.score = 3.5;
+    record.tags = {"rust", "json", "msgpack"};
+    record.meta.lang = "zh";
+    record.meta.weight = 7u;
+    record.note = std::nullopt;
+    return record;
+}
+
+RecordMap record_map_sample_() {
+    RecordMap record;
+    record.id = 42u;
+    record.name = "denco 互操作";
+    record.active = true;
+    record.score = 3.5;
+    record.tags = {"rust", "json", "msgpack"};
+    record.meta.lang = "zh";
+    record.meta.weight = 7u;
+    record.note = std::nullopt;
+    return record;
+}
+
+template <typename TyMeta>
+void check_meta_(const TyMeta& meta, const std::string& source) {
+    require_(meta.lang == "zh", source + "：meta.lang 不匹配");
+    require_(meta.weight == 7u, source + "：meta.weight 不匹配");
+}
+
+template <typename TyRecord>
+void check_record_(const TyRecord& record, const std::string& source) {
+    require_(record.id == 42u, source + "：id 不匹配");
+    require_(record.name == "denco 互操作", source + "：name 不匹配");
+    require_(record.active, source + "：active 不匹配");
+    require_(record.score == 3.5, source + "：score 不匹配");
+    require_(record.tags.size() == 3 && record.tags[0] == "rust" &&
+                  record.tags[1] == "json" && record.tags[2] == "msgpack",
+              source + "：tags 不匹配");
+    check_meta_(record.meta, source);
+    require_(!record.note.has_value(), source + "：note 应为 null/nil");
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// MP enum H（手写分派）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+struct Kind {
+    enum class Tag { Unit, Num, Pair, Named } tag = Tag::Unit;
+    std::uint64_t num = 0;
+    std::uint64_t pair_a = 0;
+    bool pair_b = false;
+    std::uint64_t named_id = 0;
+    std::vector<std::uint64_t> named_tags;
+};
+
+std::string_view kind_name_(Kind::Tag tag) {
+    switch (tag) {
+        case Kind::Tag::Unit:
+            return "Unit";
+        case Kind::Tag::Num:
+            return "Num";
+        case Kind::Tag::Pair:
+            return "Pair";
+        case Kind::Tag::Named:
+            return "Named";
+    }
+    fail_("未知 Kind tag");
+}
+
+std::vector<Kind> batch_sample_() {
+    return {
+        Kind{Kind::Tag::Unit, 0u, 0u, false, 0u, {}},
+        Kind{Kind::Tag::Num, 7u, 0u, false, 0u, {}},
+        Kind{Kind::Tag::Pair, 0u, 1u, true, 0u, {}},
+        Kind{Kind::Tag::Named, 0u, 0u, false, 7u, {1u, 2u}},
+    };
+}
+
+void pack_payload_(msgpack::packer<msgpack::sbuffer>& packer, const Kind& kind) {
+    switch (kind.tag) {
+        case Kind::Tag::Unit:
+            packer.pack_nil();
+            break;
+        case Kind::Tag::Num:
+            packer.pack_uint64(kind.num);
+            break;
+        case Kind::Tag::Pair:
+            packer.pack_array(2);
+            packer.pack_uint64(kind.pair_a);
+            packer.pack(kind.pair_b);
+            break;
+        case Kind::Tag::Named:
+            packer.pack_map(2);
+            packer.pack_str(2);
+            packer.pack_str_body("id", 2);
+            packer.pack_uint64(kind.named_id);
+            packer.pack_str(4);
+            packer.pack_str_body("tags", 4);
+            packer.pack_array(static_cast<std::uint32_t>(kind.named_tags.size()));
+            for (const std::uint64_t tag : kind.named_tags) {
+                packer.pack_uint64(tag);
+            }
+            break;
+    }
+}
+
+void pack_batch_h_(msgpack::sbuffer& out, const std::vector<Kind>& kinds) {
+    msgpack::packer<msgpack::sbuffer> packer(out);
+    packer.pack_map(2);
+    packer.pack_str(2);
+    packer.pack_str_body("id", 2);
+    packer.pack_uint64(42u);
+    packer.pack_str(5);
+    packer.pack_str_body("kinds", 5);
+    packer.pack_array(static_cast<std::uint32_t>(kinds.size()));
+    for (const Kind& kind : kinds) {
+        if (kind.tag == Kind::Tag::Unit) {
+            packer.pack_str(4);
+            packer.pack_str_body("Unit", 4);
+            continue;
+        }
+        packer.pack_map(1);
+        const std::string_view name = kind_name_(kind.tag);
+        packer.pack_str(static_cast<std::uint32_t>(name.size()));
+        packer.pack_str_body(name.data(), name.size());
+        pack_payload_(packer, kind);
+    }
+}
+
+const msgpack::object* find_map_value_(const msgpack::object& object,
+                                       std::string_view key) {
+    require_(object.type == msgpack::type::MAP, "期望 MessagePack map");
+    for (std::uint32_t index = 0; index < object.via.map.size; ++index) {
+        const msgpack::object_kv& entry = object.via.map.ptr[index];
+        if (entry.key.type != msgpack::type::STR) {
+            continue;
+        }
+        const std::string_view entry_key(entry.key.via.str.ptr,
+                                         entry.key.via.str.size);
+        if (entry_key == key) {
+            return &entry.val;
+        }
+    }
+    return nullptr;
+}
+
+std::string as_str_(const msgpack::object& object, const std::string& source) {
+    require_(object.type == msgpack::type::STR, source + "：期望 str");
+    return std::string(object.via.str.ptr, object.via.str.size);
+}
+
+std::uint64_t as_u64_(const msgpack::object& object, const std::string& source) {
+    std::uint64_t value = 0;
+    try {
+        object.convert(value);
+    } catch (const std::exception&) {
+        fail_(source + "：期望整数");
+    }
+    return value;
+}
+
+Kind decode_payload_(std::string_view name, const msgpack::object& payload) {
+    Kind kind;
+    if (name == "Num") {
+        kind.tag = Kind::Tag::Num;
+        kind.num = as_u64_(payload, "H Num payload");
+        return kind;
+    }
+    if (name == "Pair") {
+        require_(payload.type == msgpack::type::ARRAY &&
+                     payload.via.array.size == 2,
+                 "H：Pair payload 应为 2 元素 array");
+        kind.tag = Kind::Tag::Pair;
+        kind.pair_a = as_u64_(payload.via.array.ptr[0], "H Pair.0");
+        require_(payload.via.array.ptr[1].type == msgpack::type::BOOLEAN,
+                 "H：Pair.1 应为 bool");
+        kind.pair_b = payload.via.array.ptr[1].via.boolean;
+        return kind;
+    }
+    if (name == "Named") {
+        const msgpack::object* id = find_map_value_(payload, "id");
+        const msgpack::object* tags = find_map_value_(payload, "tags");
+        require_(id != nullptr && tags != nullptr, "H：Named 缺少 id/tags");
+        require_(tags->type == msgpack::type::ARRAY,
+                 "H：Named.tags 应为 array");
+        kind.tag = Kind::Tag::Named;
+        kind.named_id = as_u64_(*id, "H Named.id");
+        for (std::uint32_t index = 0; index < tags->via.array.size; ++index) {
+            kind.named_tags.push_back(
+                as_u64_(tags->via.array.ptr[index], "H Named.tags[]"));
+        }
+        return kind;
+    }
+    fail_("H：未知 variant 名 " + std::string(name));
+}
+
+Kind decode_kind_h_(const msgpack::object& object) {
+    if (object.type == msgpack::type::STR) {
+        require_(as_str_(object, "H unit") == "Unit",
+                 "H：裸标识只允许 unit variant");
+        return Kind{};
+    }
+    require_(object.type == msgpack::type::MAP && object.via.map.size == 1,
+             "H：payload variant 应为单 entry map");
+    const msgpack::object_kv& entry = object.via.map.ptr[0];
+    const std::string name = as_str_(entry.key, "H variant 名");
+    return decode_payload_(name, entry.val);
+}
+
+std::vector<Kind> decode_batch_h_(const msgpack::object& object) {
+    const msgpack::object* id = find_map_value_(object, "id");
+    const msgpack::object* kinds = find_map_value_(object, "kinds");
+    require_(id != nullptr && kinds != nullptr, "H：Batch 缺少 id/kinds");
+    require_(as_u64_(*id, "H Batch.id") == 42u, "H：Batch.id 不匹配");
+    require_(kinds->type == msgpack::type::ARRAY, "H：kinds 应为 array");
+    std::vector<Kind> out;
+    for (std::uint32_t index = 0; index < kinds->via.array.size; ++index) {
+        out.push_back(decode_kind_h_(kinds->via.array.ptr[index]));
+    }
+    return out;
+}
+
+void check_batch_(const std::vector<Kind>& kinds, const std::string& source) {
+    require_(kinds.size() == 4, source + "：kinds 长度应为 4");
+    require_(kinds[0].tag == Kind::Tag::Unit, source + "：kinds[0] 应为 Unit");
+    require_(kinds[1].tag == Kind::Tag::Num && kinds[1].num == 7u,
+             source + "：kinds[1] 应为 Num(7)");
+    require_(kinds[2].tag == Kind::Tag::Pair && kinds[2].pair_a == 1u &&
+                 kinds[2].pair_b,
+             source + "：kinds[2] 应为 Pair(1,true)");
+    require_(kinds[3].tag == Kind::Tag::Named && kinds[3].named_id == 7u &&
+                 kinds[3].named_tags == std::vector<std::uint64_t>{1u, 2u},
+             source + "：kinds[3] 应为 Named{7,[1,2]}");
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 传输（UDS）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+int connect_uds_(const std::string& path) {
+    const int fd = ::socket(AF_UNIX, SOCK_STREAM, 0);
+    require_(fd >= 0, "创建 UDS socket 失败");
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    require_(path.size() < sizeof(address.sun_path), "UDS 路径过长");
+    std::memcpy(address.sun_path, path.c_str(), path.size());
+    if (::connect(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) !=
+        0) {
+        ::close(fd);
+        fail_("连接 UDS 失败：" + path);
+    }
+    timeval timeout{};
+    timeout.tv_sec = TIMEOUT_SECONDS_;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+    return fd;
+}
+
+void write_all_(int fd, const std::string& bytes) {
+    std::size_t offset = 0;
+    while (offset < bytes.size()) {
+        const ssize_t written =
+            ::send(fd, bytes.data() + offset, bytes.size() - offset, MSG_NOSIGNAL);
+        if (written > 0) {
+            offset += static_cast<std::size_t>(written);
+            continue;
+        }
+        if (written < 0 && errno == EINTR) {
+            continue;
+        }
+        fail_("写请求失败");
+    }
+}
+
+std::string read_all_(int fd) {
+    std::string out;
+    std::vector<char> chunk(4096);
+    while (true) {
+        const ssize_t count = ::read(fd, chunk.data(), chunk.size());
+        if (count > 0) {
+            out.append(chunk.data(), static_cast<std::size_t>(count));
+            continue;
+        }
+        if (count == 0) {
+            return out;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        fail_("读响应失败");
+    }
+}
+
+std::string exchange_(const std::string& path, const std::string& request) {
+    const int fd = connect_uds_(path);
+    write_all_(fd, request);
+    require_(::shutdown(fd, SHUT_WR) == 0, "关闭写半部失败");
+    std::string response = read_all_(fd);
+    ::close(fd);
+    return response;
+}
+
+void write_evidence_(const std::string& dir, const std::string& name,
+                     const std::string& bytes) {
+    if (dir.empty()) {
+        return;
+    }
+    std::filesystem::create_directories(dir);
+    std::ofstream output(dir + "/" + name, std::ios::binary);
+    require_(output.good(), "打开证据文件失败");
+    output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    require_(output.good(), "写证据文件失败");
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 请求编码 / 响应校验（按 case）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+std::string json_request_() {
+    json document;
+    document["id"] = 42u;
+    document["name"] = "denco 互操作";
+    document["active"] = true;
+    document["score"] = 3.5;
+    document["tags"] = json::array({"rust", "json", "msgpack"});
+    document["meta"] = json{{"lang", "zh"}, {"weight", 7u}};
+    document["note"] = nullptr;
+    return document.dump();
+}
+
+void verify_json_(const std::string& response) {
+    json document;
+    try {
+        document = json::parse(response);
+    } catch (const std::exception& error) {
+        fail_(std::string("JSON 解析 denco 响应失败：") + error.what());
+    }
+    require_(document.at("id").get<std::uint64_t>() == 42u, "JSON：id 不匹配");
+    require_(document.at("name").get<std::string>() == "denco 互操作",
+             "JSON：name 不匹配");
+    require_(document.at("active").get<bool>(), "JSON：active 不匹配");
+    require_(document.at("score").get<double>() == 3.5, "JSON：score 不匹配");
+    const auto tags = document.at("tags").get<std::vector<std::string>>();
+    require_(tags == std::vector<std::string>{"rust", "json", "msgpack"},
+             "JSON：tags 不匹配");
+    require_(document.at("meta").at("lang").get<std::string>() == "zh",
+             "JSON：meta.lang 不匹配");
+    require_(document.at("meta").at("weight").get<std::uint64_t>() == 7u,
+             "JSON：meta.weight 不匹配");
+    require_(document.at("note").is_null(), "JSON：note 应为 null");
+}
+
+std::string mp_mapname_request_() {
+    msgpack::sbuffer buffer;
+    msgpack::pack(buffer, record_map_sample_());
+    return std::string(buffer.data(), buffer.size());
+}
+
+void verify_mp_mapname_(const std::string& response) {
+    msgpack::object_handle handle;
+    try {
+        handle = msgpack::unpack(response.data(), response.size());
+    } catch (const std::exception& error) {
+        fail_(std::string("MP MapName 解析 denco 响应失败：") + error.what());
+    }
+    RecordMap record;
+    handle.get().convert(record);
+    check_record_(record, "MP MapName 响应");
+}
+
+std::string mp_array_request_() {
+    msgpack::sbuffer buffer;
+    msgpack::pack(buffer, record_array_sample_());
+    return std::string(buffer.data(), buffer.size());
+}
+
+void verify_mp_array_(const std::string& response) {
+    msgpack::object_handle handle;
+    try {
+        handle = msgpack::unpack(response.data(), response.size());
+    } catch (const std::exception& error) {
+        fail_(std::string("MP Array 解析 denco 响应失败：") + error.what());
+    }
+    RecordArray record;
+    handle.get().convert(record);
+    check_record_(record, "MP Array 响应");
+}
+
+std::string mp_enum_h_request_() {
+    msgpack::sbuffer buffer;
+    pack_batch_h_(buffer, batch_sample_());
+    return std::string(buffer.data(), buffer.size());
+}
+
+void verify_mp_enum_h_(const std::string& response) {
+    msgpack::object_handle handle;
+    try {
+        handle = msgpack::unpack(response.data(), response.size());
+    } catch (const std::exception& error) {
+        fail_(std::string("MP enum H 解析 denco 响应失败：") + error.what());
+    }
+    check_batch_(decode_batch_h_(handle.get()), "MP enum H 响应");
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// main
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+struct Args {
+    std::string role;
+    std::string transport;
+    std::string path;
+    std::string case_id;
+    std::string evidence;
+};
+
+Args parse_args_(int argc, char** argv) {
+    Args args;
+    for (int index = 1; index < argc; ++index) {
+        const std::string_view flag = argv[index];
+        auto take_value = [&](std::string& target) {
+            require_(index + 1 < argc, std::string("缺少取值：") + flag.data());
+            target = argv[++index];
+        };
+        if (flag == "--role") {
+            take_value(args.role);
+        } else if (flag == "--transport") {
+            take_value(args.transport);
+        } else if (flag == "--path") {
+            take_value(args.path);
+        } else if (flag == "--case") {
+            take_value(args.case_id);
+        } else if (flag == "--evidence") {
+            take_value(args.evidence);
+        } else {
+            fail_("未知参数：" + std::string(flag));
+        }
+    }
+    return args;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    try {
+        const Args args = parse_args_(argc, argv);
+        require_(args.role == "client",
+                 "C++ 对端只支持 --role client（demo 是 server）");
+        require_(args.transport == "uds", "C++ 对端只支持 --transport uds");
+        require_(!args.path.empty(), "缺少 --path <sock>");
+
+        std::string request;
+        std::string case_id = args.case_id;
+        if (case_id == "json-null") {
+            request = json_request_();
+        } else if (case_id == "mp-mapname") {
+            request = mp_mapname_request_();
+        } else if (case_id == "mp-array") {
+            request = mp_array_request_();
+        } else if (case_id == "mp-enum-h") {
+            request = mp_enum_h_request_();
+        } else {
+            fail_("未知 case：" + case_id);
+        }
+
+        const std::string response = exchange_(args.path, request);
+        if (case_id == "json-null") {
+            verify_json_(response);
+        } else if (case_id == "mp-mapname") {
+            verify_mp_mapname_(response);
+        } else if (case_id == "mp-array") {
+            verify_mp_array_(response);
+        } else {
+            verify_mp_enum_h_(response);
+        }
+
+        write_evidence_(args.evidence, "cpp-request.bin", request);
+        write_evidence_(args.evidence, "cpp-response.bin", response);
+        std::cout << "OK peer=cpp case=" << case_id
+                  << " transport=uds request_bytes=" << request.size()
+                  << " response_bytes=" << response.size()
+                  << " semantic=ok expected_byte_equal=false" << std::endl;
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "FAIL peer_cpp: " << error.what() << std::endl;
+        return 1;
+    }
+}
+CPP_PEER_MAIN
+
+echo "已生成 C++ 对端源码 / generated: $OUT/cpp/main.cpp"
+
+# == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+# TS/Node 对端（@msgpack/msgpack 复用 .tmp/interop-lab/ts/node_modules）
+# == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+mkdir -p "$OUT/ts"
+
+cat >"$OUT/ts/peer_ts.mjs" <<'TS_PEER_MAIN'
+#!/usr/bin/env node
+// denco demo 的 TypeScript/Node 对端（UDS，每连接一条消息）。
+//
+// 能力：
+//   - JSON：原生 `JSON.stringify` / `JSON.parse`（object、显式 null）；
+//   - MP struct MapName：`@msgpack/msgpack` 的 object → map 默认表示；
+//   - MP struct Array：手写位置数组（`[id, name, active, score, tags, [lang,
+//     weight], null]`，嵌套 struct 也是数组）；
+//   - MP enum H：手写 H 形状（unit → 裸 variant 名；payload → 单 entry map）。
+//
+// 与 Rust 对端共用同一套 CLI 约定：
+//   node peer_ts.mjs --role client --transport uds --path <sock> --case <id>
+//                    [--evidence <dir>]
+//
+// 依赖：`@msgpack/msgpack` 通过 gen-peers.sh 符号链接到
+// `.tmp/interop-lab/ts/node_modules`（生成物不入库）。
+//
+// TypeScript/Node peer of the denco demo: native JSON, `@msgpack/msgpack` for MP,
+// hand-written Array and H enum representations.
+
+import { mkdir, writeFile } from 'node:fs/promises';
+import net from 'node:net';
+
+import { decode, encode } from '@msgpack/msgpack';
+
+const TIMEOUT_MS = 5000;
+
+function fail(message) {
+    process.stderr.write(`FAIL peer_ts: ${message}\n`);
+    process.exit(1);
+}
+
+function require_(condition, message) {
+    if (!condition) {
+        fail(message);
+    }
+}
+
+function parseArgs(argv) {
+    const args = { role: '', transport: '', path: '', caseId: '', evidence: '' };
+    for (let index = 0; index < argv.length; index += 1) {
+        const flag = argv[index];
+        const take = () => {
+            require_(index + 1 < argv.length, `缺少取值：${flag}`);
+            index += 1;
+            return argv[index];
+        };
+        switch (flag) {
+            case '--role':
+                args.role = take();
+                break;
+            case '--transport':
+                args.transport = take();
+                break;
+            case '--path':
+                args.path = take();
+                break;
+            case '--case':
+                args.caseId = take();
+                break;
+            case '--evidence':
+                args.evidence = take();
+                break;
+            default:
+                fail(`未知参数：${flag}`);
+        }
+    }
+    return args;
+}
+
+function recordSample() {
+    return {
+        id: 42,
+        name: 'denco 互操作',
+        active: true,
+        score: 3.5,
+        tags: ['rust', 'json', 'msgpack'],
+        meta: { lang: 'zh', weight: 7 },
+        note: null,
+    };
+}
+
+function checkRecord(record, source) {
+    require_(record !== null && typeof record === 'object', `${source}：应为 object`);
+    require_(record.id === 42, `${source}：id 不匹配`);
+    require_(record.name === 'denco 互操作', `${source}：name 不匹配`);
+    require_(record.active === true, `${source}：active 不匹配`);
+    require_(record.score === 3.5, `${source}：score 不匹配`);
+    require_(
+        Array.isArray(record.tags) &&
+            record.tags.length === 3 &&
+            record.tags[0] === 'rust' &&
+            record.tags[1] === 'json' &&
+            record.tags[2] === 'msgpack',
+        `${source}：tags 不匹配`,
+    );
+    require_(
+        record.meta !== null &&
+            typeof record.meta === 'object' &&
+            record.meta.lang === 'zh' &&
+            record.meta.weight === 7,
+        `${source}：meta 不匹配`,
+    );
+    require_(record.note === null, `${source}：note 应为 null/nil`);
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 请求编码 / 响应校验（按 case）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+function buildRequest(caseId) {
+    switch (caseId) {
+        case 'json-null':
+            return Buffer.from(JSON.stringify(recordSample()), 'utf8');
+        case 'mp-mapname':
+            // @msgpack/msgpack 默认把 object 编码成 map（str key）。
+            return Buffer.from(encode(recordSample()));
+        case 'mp-array':
+            // denco MP Array：按位置数组；嵌套 struct 也是数组。
+            return Buffer.from(
+                encode([
+                    42,
+                    'denco 互操作',
+                    true,
+                    3.5,
+                    ['rust', 'json', 'msgpack'],
+                    ['zh', 7],
+                    null,
+                ]),
+            );
+        case 'mp-enum-h':
+            // denco H：unit 裸名；payload 单 entry map。
+            return Buffer.from(
+                encode({
+                    id: 42,
+                    kinds: [
+                        'Unit',
+                        { Num: 7 },
+                        { Pair: [1, true] },
+                        { Named: { id: 7, tags: [1, 2] } },
+                    ],
+                }),
+            );
+        default:
+            fail(`未知 case：${caseId}`);
+    }
+}
+
+function verifyResponse(caseId, response) {
+    switch (caseId) {
+        case 'json-null': {
+            let parsed;
+            try {
+                parsed = JSON.parse(response.toString('utf8'));
+            } catch (error) {
+                fail(`JSON 解析 denco 响应失败：${error.message}`);
+            }
+            checkRecord(parsed, 'JSON 响应');
+            return;
+        }
+        case 'mp-mapname': {
+            let parsed;
+            try {
+                parsed = decode(response);
+            } catch (error) {
+                fail(`MP MapName 解码 denco 响应失败：${error.message}`);
+            }
+            checkRecord(parsed, 'MP MapName 响应');
+            return;
+        }
+        case 'mp-array': {
+            let parsed;
+            try {
+                parsed = decode(response);
+            } catch (error) {
+                fail(`MP Array 解码 denco 响应失败：${error.message}`);
+            }
+            require_(Array.isArray(parsed), 'MP Array：响应应为数组');
+            require_(parsed.length === 7, 'MP Array：响应应为 7 元素数组');
+            require_(parsed[0] === 42, 'MP Array：id 不匹配');
+            require_(parsed[1] === 'denco 互操作', 'MP Array：name 不匹配');
+            require_(parsed[2] === true, 'MP Array：active 不匹配');
+            require_(parsed[3] === 3.5, 'MP Array：score 不匹配');
+            require_(
+                Array.isArray(parsed[4]) &&
+                    parsed[4].length === 3 &&
+                    parsed[4][0] === 'rust' &&
+                    parsed[4][1] === 'json' &&
+                    parsed[4][2] === 'msgpack',
+                'MP Array：tags 不匹配',
+            );
+            require_(
+                Array.isArray(parsed[5]) &&
+                    parsed[5].length === 2 &&
+                    parsed[5][0] === 'zh' &&
+                    parsed[5][1] === 7,
+                'MP Array：meta 不匹配',
+            );
+            require_(parsed[6] === null, 'MP Array：note 应为 nil');
+            return;
+        }
+        case 'mp-enum-h': {
+            let parsed;
+            try {
+                parsed = decode(response);
+            } catch (error) {
+                fail(`MP enum H 解码 denco 响应失败：${error.message}`);
+            }
+            checkH(parsed);
+            return;
+        }
+        default:
+            fail(`未知 case：${caseId}`);
+    }
+}
+
+function checkPayload(name, payload) {
+    switch (name) {
+        case 'Num':
+            require_(payload === 7, 'H：Num payload 应为 7');
+            return;
+        case 'Pair':
+            require_(
+                Array.isArray(payload) &&
+                    payload.length === 2 &&
+                    payload[0] === 1 &&
+                    payload[1] === true,
+                'H：Pair payload 不匹配',
+            );
+            return;
+        case 'Named':
+            require_(
+                payload !== null &&
+                    typeof payload === 'object' &&
+                    payload.id === 7 &&
+                    Array.isArray(payload.tags) &&
+                    payload.tags.length === 2 &&
+                    payload.tags[0] === 1 &&
+                    payload.tags[1] === 2,
+                'H：Named payload 不匹配',
+            );
+            return;
+        default:
+            fail(`H：未知 variant 名 ${name}`);
+    }
+}
+
+function checkH(batch) {
+    require_(
+        batch !== null && typeof batch === 'object',
+        'H：Batch 应为 object（map）',
+    );
+    require_(batch.id === 42, 'H：Batch.id 不匹配');
+    require_(Array.isArray(batch.kinds), 'H：kinds 应为数组');
+    require_(batch.kinds.length === 4, 'H：kinds 长度应为 4');
+    const [unit, num, pair, named] = batch.kinds;
+    require_(unit === 'Unit', 'H：kinds[0] 应为裸名 Unit');
+    require_(
+        num !== null && typeof num === 'object' && Object.keys(num).length === 1,
+        'H：kinds[1] 应为单 entry map',
+    );
+    checkPayload('Num', num.Num);
+    require_(
+        pair !== null && typeof pair === 'object' && Object.keys(pair).length === 1,
+        'H：kinds[2] 应为单 entry map',
+    );
+    checkPayload('Pair', pair.Pair);
+    require_(
+        named !== null &&
+            typeof named === 'object' &&
+            Object.keys(named).length === 1,
+        'H：kinds[3] 应为单 entry map',
+    );
+    checkPayload('Named', named.Named);
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 传输（UDS）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+function exchange(path, request) {
+    return new Promise((resolve, reject) => {
+        const socket = net.connect(path);
+        const chunks = [];
+        let settled = false;
+        const finish = (callback, value) => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            callback(value);
+        };
+        socket.setTimeout(TIMEOUT_MS);
+        socket.on('connect', () => {
+            socket.write(request);
+            // end() 发送 FIN（关闭写半部），demo 解码完响应后由它关闭连接。
+            socket.end();
+        });
+        socket.on('data', (chunk) => chunks.push(chunk));
+        socket.on('end', () => finish(resolve, Buffer.concat(chunks)));
+        socket.on('error', (error) => finish(reject, error));
+        socket.on('timeout', () =>
+            finish(reject, new Error('UDS 读写超时')),
+        );
+    });
+}
+
+async function writeEvidence(dir, name, bytes) {
+    if (!dir) {
+        return;
+    }
+    await mkdir(dir, { recursive: true });
+    await writeFile(`${dir}/${name}`, bytes);
+}
+
+async function main() {
+    const args = parseArgs(process.argv.slice(2));
+    require_(args.role === 'client', 'TS 对端只支持 --role client（demo 是 server）');
+    require_(args.transport === 'uds', 'TS 对端只支持 --transport uds');
+    require_(args.path !== '', '缺少 --path <sock>');
+
+    const request = buildRequest(args.caseId);
+    const response = await exchange(args.path, request);
+    verifyResponse(args.caseId, response);
+
+    await writeEvidence(args.evidence, 'ts-request.bin', request);
+    await writeEvidence(args.evidence, 'ts-response.bin', response);
+    process.stdout.write(
+        `OK peer=ts case=${args.caseId} transport=uds request_bytes=${request.length} ` +
+            `response_bytes=${response.length} semantic=ok expected_byte_equal=false\n`,
+    );
+}
+
+main().catch((error) => fail(error.message));
+TS_PEER_MAIN
+
+echo "已生成 TS 对端源码 / generated: $OUT/ts/peer_ts.mjs"
+
+echo "已生成对端源码 / generated: $OUT/{go,cpp,ts}"
 
 if [[ "$NO_BUILD" -eq 1 ]]; then
     echo "跳过构建（--no-build）/ build skipped"
     exit 0
 fi
 
+FAILED_PEERS=0
+
+# ---- Go ---------------------------------------------------------------------
 if ! command -v go >/dev/null 2>&1; then
-    echo "未找到 go 工具链 / go toolchain not found" >&2
-    exit 3
+    echo "SKIP peer=go（未找到 go 工具链；模块缓存：$GOMODCACHE 默认）"
+else
+    echo "==> 构建 Go 对端（GOFLAGS=-mod=mod，GOMODCACHE 用默认值）"
+    if (
+        cd "$OUT/go"
+        GOFLAGS="${GOFLAGS:--mod=mod}" go build -o peer_go .
+    ); then
+        echo "已构建 / built: $OUT/go/peer_go"
+    else
+        echo "FAIL peer=go（go build 失败）" >&2
+        FAILED_PEERS=1
+    fi
 fi
 
-echo "==> 构建 Go 对端（GOFLAGS=-mod=mod，GOMODCACHE 用默认值）"
-(
-    cd "$OUT/go"
-    GOFLAGS="${GOFLAGS:--mod=mod}" go build -o peer_go .
-)
-echo "已构建 / built: $OUT/go/peer_go"
+# ---- C++ --------------------------------------------------------------------
+echo "==> 构建 C++ 对端（g++ -std=c++20，nlohmann/json + msgpack-cxx 头文件）"
+if ! command -v g++ >/dev/null 2>&1; then
+    echo "SKIP peer=cpp（未找到 g++ 工具链）"
+elif ! printf '#include <nlohmann/json.hpp>\n#include <msgpack.hpp>\nint main() { return 0; }\n' \
+    | g++ -std=c++20 -x c++ - -o /dev/null 2>/dev/null; then
+    echo "SKIP peer=cpp（缺少 nlohmann/json 或 msgpack-cxx 头文件）"
+else
+    if g++ -std=c++20 -O2 -Wall -Wextra -o "$OUT/cpp/peer_cpp" "$OUT/cpp/main.cpp"; then
+        echo "已构建 / built: $OUT/cpp/peer_cpp"
+    else
+        echo "FAIL peer=cpp（g++ 编译失败）" >&2
+        FAILED_PEERS=1
+    fi
+fi
+
+# ---- TypeScript / Node ------------------------------------------------------
+echo "==> 准备 TS 对端（Node ESM + @msgpack/msgpack）"
+TS_NODE_MODULES="$REPO/.tmp/interop-lab/ts/node_modules"
+if ! command -v node >/dev/null 2>&1; then
+    echo "SKIP peer=ts（未找到 node 工具链）"
+elif [[ ! -d "$TS_NODE_MODULES/@msgpack/msgpack" ]]; then
+    echo "SKIP peer=ts（缺少 $TS_NODE_MODULES/@msgpack/msgpack；先跑过 interop-lab/ts 的 npm install）"
+else
+    # ESM 的 import 解析从脚本所在目录向上找 node_modules，这里符号链接复用
+    # interop-lab 已安装的依赖（不复制、不改动 interop-lab）。
+    ln -sfn "$TS_NODE_MODULES" "$OUT/ts/node_modules"
+    if node --check "$OUT/ts/peer_ts.mjs"; then
+        echo "已就绪 / ready: $OUT/ts/peer_ts.mjs（node_modules → interop-lab）"
+    else
+        echo "FAIL peer=ts（peer_ts.mjs 语法检查失败）" >&2
+        FAILED_PEERS=1
+    fi
+fi
+
+exit "$FAILED_PEERS"

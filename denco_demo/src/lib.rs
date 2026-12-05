@@ -40,6 +40,8 @@ mod transport;
 #[cfg(feature = "driver")]
 mod checks;
 #[cfg(feature = "driver")]
+mod interop;
+#[cfg(feature = "driver")]
 mod model;
 #[cfg(feature = "driver")]
 mod protocol;
@@ -50,6 +52,8 @@ pub mod cli;
 pub use checks::{cancel_demo_buffex, cancel_demo_compio, cancel_demo_tokio, self_check_compio};
 pub use cli::{Cli, Role, TransportKind};
 pub use config::Case;
+#[cfg(feature = "driver")]
+pub use interop::{emit_canonical, read_results};
 pub use peers::{run_rmp_serde, run_serde_json};
 #[cfg(feature = "driver")]
 pub use protocol::{serve_buffex, serve_compio, serve_sync, serve_tokio};
