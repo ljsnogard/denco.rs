@@ -582,6 +582,8 @@ P2 的顺序与状态：
 
 仍待 P3/后续：
 
-- `Vec<Vec<T>>` 等容器嵌套的派生内联子机形态；
+- `Vec<Vec<T>>` 等容器嵌套的派生内联子机形态——根因与正确抽象已记录于
+  [`2026-12-06-recursive-container-schema.md`](2026-12-06-recursive-container-schema.md)
+  （递归 schema + 可组合容器子机；实施后本项自然关闭）；
 - 泛型用户类型除 allocator 外的参数（P5）。
 

@@ -160,6 +160,8 @@ enum 本来就要适配层；③ 实现要动 `JsonFormatConfig` 公开字段（
 ### C3 P2 残余：只做 enum payload 固定数组/owned 切片
 
 - **(a) 三层嵌套容器**：当前只支持一层内联序列（`NestedSeq`/`MapNestedSeq`），
+- **补充（2026-12-06）**：三层嵌套的根因是 derive 扁平 schema 而非原语限制，正确抽象（递归 schema + 可组合容器子机）与迁移路径已记录于
+  [`2026-12-06-recursive-container-schema.md`](2026-12-06-recursive-container-schema.md)；实施后本条「不做」自然关闭。
   三层在 schema 直接报错；支持它需要新增一层变体或递归化 `WireShape`（失去
   `Copy`，波及数十处生成点），估 1.5–2.5 人日、中风险。**不做**（P2 残余优先级低）。
   触发条件：用户确有 `Vec<Vec<Vec<T>>>` 需求时再按「新增 `NestedSeq3` 变体」实施。
