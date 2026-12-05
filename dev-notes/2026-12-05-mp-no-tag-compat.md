@@ -223,12 +223,29 @@ variant 上特殊化，则同一 enum 内表示不统一，解析方需要靠 wi
 精确 wire 用例需重算）；unit variant 裸字符串（需 union 外层形状按 variant 分叉，
 歧义且与 JSON 不同构）。
 
-## 7. 后果与实施顺序（草案）
+## 7. 实施状态与后果
 
-1. 配置层：`MpVariantRepr` + `MpFormatConfig` 字段/构造器 + 单元测试；
-2. MP 产品机：编码 `WriteVariantTag` 分支、解码 `NeedVariantTag` 分支按表示切换；
-3. 测试：enum 往返（unit/newtype/tuple/struct variant × 三种表示）、1 字节窗口、
-   同步/异步一致、与 rmp-serde/C#/Go/TS 的互操作条件测试（feature 门控）；
-4. 文档：`2026-12-05-cross-language-json-msgpack-interop.md` 更新推荐配置；
-   使用指南补充「MP 兼容 preset」；
-5. 默认表示与 `MapTag` 的定位在本设计定稿后保持现状。
+**已落地（提交 `d0e3cb2`）**：
+
+1. 配置层：`MpVariantRepr{Tagged, NameArray, IndexMin}` + `MpFormatConfig.variant`
+   字段（`new()` 签名不变、默认 `Tagged`）+ `with_variant_repr` +
+   `array_compat()` / `map_name_compat()`；`with_option_repr` 不再重置 variant；
+2. MP 产品机：编码 `WriteVariantTag` 三分支（定宽 tag / MP str / 最小整数）；
+   解码 `NeedVariantTag` 三分支（`TagDec` / `StrDecoder`+`VariantName` /
+   `LeafDecoder`+`VariantTag`），新增私有 `NameTarget` 区分字段名与 variant 名；
+3. 测试：`mp_denco/tests/variant_repr_.rs` 8 用例（四 variant 形态 × 两表示 ×
+   Array/MapName、1 字节窗口、sync/async、默认 wire 不变、错误路径）；
+   `mp_denco/tests/serde_interop_.rs` 新增 3 个条件用例，实测 `NameArray` 的
+   enum wire 与 rmp 元组 `(String, payload)` **逐字节一致**、`map_name_compat`
+   与 `rmp to_vec_named` 元组逐字节一致、`IndexMin` 与 `(index, payload)` 元组
+   逐字节一致（语义互解的最低成本路径有实测证据）；
+4. 默认表示与 `MapTag` 定位保持不变（0 返工：既有 mp/derive 测试一行未改）。
+
+**后续（不在本轮）**：
+
+- `NameMap` / H（`unit→"V"`、payload→`{"V": payload}`）以对齐 rmp-serde 原生
+  enum 零配置双向；需要 union 级动作/事件扩展（breaking）或产品机延迟写头，
+  见 B1 报告 §2.2 的两条路径；
+- 解码自动探测（NameArray/IndexMin 与 Tagged 混读）：以显式配置为主，后续可选；
+- 与主流库的 typed union 互操作：C# `[Union]` 只接受 `[int, []]`/自身 payload
+  约定，`IndexMin` 的 unit 是 `[0, nil]`，需要文档说明或对端手写。
