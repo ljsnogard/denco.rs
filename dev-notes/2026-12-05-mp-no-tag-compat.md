@@ -10,6 +10,13 @@
 > `IndexMin`（最小宽度整数索引），`NameMap`（rmp-serde 风格 `{"Variant": payload}`）
 > 因编码侧需要额外的动作区分/前瞻，列为后续可选。
 
+> **2026-12-05 后续更新（重要）**：本文 §5.2/§6/§7 中「NameMap/H 留后续独立设计、
+> 需要 breaking 或产品机延迟写头」的结论已被
+> [`2026-12-05-mp-enum-orthogonal.md`](2026-12-05-mp-enum-orthogonal.md) 取代：
+> spike 实测表明把 enum 外层表示抽象成 union 级原语（`EnumHead`/`EnumEnd`）后，
+> 全部候选可表达为三维正交配置（包裹 × 标识 × unit），父机不感知 wire，且
+> **rmp-serde H 可零配置双向逐字节一致**。用户已拍板按正交化方案分阶段落地。
+
 ## 1. 背景与目标
 
 - 跨语言实测（`2026-12-05-cross-language-json-msgpack-interop.md` §9）确认：
@@ -179,9 +186,11 @@ variant 上特殊化，则同一 enum 内表示不统一，解析方需要靠 wi
 3. **整数宽度**：六语言默认最小编码一致（fixint/uint8/uint16/uint32；Go `int64`
    需 `UseCompactInts(true)`），`IndexMin` 的整数部分可逐字节对齐；索引值必须显式
    `#[denco(tag = N)]`（denco 默认 FNV 不是 0..N）。
-4. **rmp-serde 的 payload 总被包成数组/单 entry map**（`{"Scalar": 42}` 等），与 denco
-   derive 的「newtype 标量直接写裸值」差一层；这也是 `NameMap` 无法真正逐字节一致的
-   原因（见 §6 第 4 条）。
+4. **rmp-serde 的 enum payload 形状**（2026-12-05 spike 修正）：`rmp-serde` 1.3.1
+   的 newtype/tuple/struct variant 写单 entry map（如 `{"Scalar": 42}`），newtype
+   标量 payload **不**再包一层数组；unit variant 写裸字符串 `"V"`。因此 H
+   （`{wrap=Map1, identity=Name, unit=Bare}`）可与 denco 逐字节一致（spike 已实测），
+   原「payload 总被数组包裹、无法一致」的说法不成立。
 5. **bytes**：rmp-serde 默认把 `Vec<u8>` 写成 u8 数组，需 `serde_bytes` 才是 bin；
    C++/Go/C#/Java/TS 需各自显式 bin API。denco MP bytes=bin 的目标不变，对端需配置。
 6. 其他风险见报告 §8：unit 形态歧义（各库 `"V"`/`nil`/`[]`/裸整数不同）、payload
@@ -193,9 +202,11 @@ variant 上特殊化，则同一 enum 内表示不统一，解析方需要靠 wi
 - 本设计首批 `NameArray`/`IndexMin` 属于「六语言通用 API 可逐字节产生 + 可通用消费」
   的候选，满足「语义互解」验收（对端需手写 array 首元素分派）；与 JSON 同构的
   `NameArray` 还能让对端一套适配同时服务 JSON/MP。
-- **若要 rmp-serde 零配置双向，需要 H（C2+C4）**，即 `NameMap` + unit 字符串；该形状
-  需要 union 级动作/事件扩展或产品机延迟写头（L 级、break 或脆弱），本轮不做，留作
-  后续独立设计（`MpVariantRepr::ExternalTagName`）。
+- **若要 rmp-serde 零配置双向，需要 H（C2+C4）**，即 `NameMap` + unit 字符串；
+  **2026-12-05 更新**：该形状已由
+  [`2026-12-05-mp-enum-orthogonal.md`](2026-12-05-mp-enum-orthogonal.md) 的正交化
+  方案覆盖（`{wrap=Map1, identity=Name, unit=Bare}`，spike 实测零配置双向逐字节
+  一致），不再需要「后续独立设计」。
 - 索引型 `IndexMin` 的 typed 互通仅 C# `[Union]` 部分成立（unit 需 `[]` 且 payload 受限），
   因此文档定位为「整数 enum / 手写 schema 分派」场景，而非开箱即用。
 
@@ -212,10 +223,12 @@ variant 上特殊化，则同一 enum 内表示不统一，解析方需要靠 wi
 3. 新增公开 API（additive）：`MpVariantRepr` 枚举、`MpFormatConfig.variant` 字段、
    `with_variant_repr`、兼容 preset `array_compat()` / `map_name_compat()`；`new()`
    保持原签名（内部默认 `Tagged`）。
-4. `NameMap`（rmp-serde 风格 `{"Variant": payload}`）本轮**不做**：编码侧需扩展封闭
-   公共动作或产品机延迟写头，且 rmp 的 payload 总被数组包裹、无法真正逐字节一致，
-   留作后续单独设计。
-5. 解码采用显式配置、不做自动探测（避免 tag/name/index 混用的歧义）。
+4. `NameMap`（rmp-serde 风格 `{"Variant": payload}`）在本文拍板时**本轮不做**；
+   **2026-12-05 更新**：后续 spike 证明可通过 union 级原语 + 正交配置实现（含 H
+   零配置双向），归属 `2026-12-05-mp-enum-orthogonal.md` 阶段 2。
+5. 解码在本文拍板时采用显式配置、不做自动探测；**2026-12-05 更新**：正交化 spike
+   已验证「首字节运行时识别（Auto）」可行且无字节级歧义，纳入了新设计（仅解码
+   启用，编码显式报错）。
 6. 跨语言验收：`NameArray` 与各语言的「语义互解」（对端手写 array+str 分派）；
    `IndexMin` 与「整数 enum / C# Union 形状」的兼容性以 B2 实测结论为准。
 
@@ -243,9 +256,8 @@ variant 上特殊化，则同一 enum 内表示不统一，解析方需要靠 wi
 
 **后续（不在本轮）**：
 
-- `NameMap` / H（`unit→"V"`、payload→`{"V": payload}`）以对齐 rmp-serde 原生
-  enum 零配置双向；需要 union 级动作/事件扩展（breaking）或产品机延迟写头，
-  见 B1 报告 §2.2 的两条路径；
-- 解码自动探测（NameArray/IndexMin 与 Tagged 混读）：以显式配置为主，后续可选；
+- `NameMap` / H（`unit→"V"`、payload→`{"V": payload}`）与解码自动探测：**已升级
+  为** `2026-12-05-mp-enum-orthogonal.md` 的正交化设计（用户拍板分阶段落地），
+  不再是本文的后续项；
 - 与主流库的 typed union 互操作：C# `[Union]` 只接受 `[int, []]`/自身 payload
   约定，`IndexMin` 的 unit 是 `[0, nil]`，需要文档说明或对端手写。
