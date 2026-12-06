@@ -1,10 +1,11 @@
 //! D0 S2：泛型 `abs_buff` 驱动（`abs_denco::driver::buffex`）的集成测试。
 //!
 //! 覆盖：`SliceBuffRead`/`SliceBuffWrite` 往返、1 字节粒度窗口、与同步驱动的字节
-//! 交叉一致（同时启用 `driver-std` 时）、取消、截断 EOF、设备写满报错、`block_on`，
-//! 以及**写侧手动提交设备段**的取消路径：设备在中途报 `WriteErrTag::Cancelled` 时，
-//! 驱动必须返回 `DriverError::Cancelled`，且状态机在取消前写出的有效前缀已按
-//! `written` 精确提交（不泄漏未初始化字节、不重复提交）。
+//! 交叉一致（同时启用 `driver-std` 时）、取消、截断 EOF、设备写满报错、`block_on`、
+//! **`.await`（不可取消）与 `.may_cancel_with`（可取消）双路径**，以及写侧手动提交
+//! 设备段的取消路径：设备在中途报 `WriteErrTag::Cancelled` 时，驱动必须返回
+//! `DriverError::Cancelled`，且状态机在取消前写出的有效前缀已按 `written` 精确提交
+//! （不泄漏未初始化字节、不重复提交）。
 
 mod driver_support;
 
@@ -21,24 +22,26 @@ use abs_denco::{
     driver::{
         DriverError,
         buffex::{
-            self, CancelledToken, NonCancellableToken, SliceBuffRead, SliceBuffWrite,
-            TrBuffTryWrite, TrBuffWrite,
+            self, CancelledToken, DecodeAsync, EncodeAsync, NonCancellableToken, SliceBuffRead,
+            SliceBuffWrite, TrBuffTryWrite, TrBuffWrite, TrMayCancel,
         },
     },
     en::{EncodeMachineStatus, TrEncodeMachine, TrEncoder},
 };
 use driver_support::{MiniDecoder, MiniEncoder, expected_wire_};
 
-/// 验证 `SliceBuffRead` / `SliceBuffWrite` 内存设备上的编解码往返。
-/// Verify the encode/decode round trip over `SliceBuffRead` / `SliceBuffWrite`.
+/// 验证 `SliceBuffRead` / `SliceBuffWrite` 内存设备上的编解码往返（可取消路径）。
+/// Verify the encode/decode round trip over slice-backed devices (cancellable path).
 ///
 /// - 测试目标 / Goal：泛型驱动能驱动无 runtime 的内存设备，且 wire 与长度前缀
-///   codec 的预期字节一致。
+///   codec 的预期字节一致；公开入口是 `gen_mcf2` 生成的 `EncodeAsync`/`DecodeAsync`。
 ///   / The generic driver works on runtime-free in-memory devices and produces the
-///   expected length-prefixed wire.
-/// - 测试手段 / Method：`block_on` 驱动 `encode` 写进 `SliceBuffWrite`，再用
-///   `SliceBuffRead` 驱动 `decode`。
-///   / Drive `encode` into a `SliceBuffWrite`, then `decode` from a `SliceBuffRead`.
+///   expected length-prefixed wire; the public entries are the generated
+///   `EncodeAsync`/`DecodeAsync` types.
+/// - 测试手段 / Method：`block_on` 驱动 `EncodeAsync::new(...).may_cancel_with(...)`
+///   写进 `SliceBuffWrite`，再用 `DecodeAsync` 从 `SliceBuffRead` 解码。
+///   / Drive `EncodeAsync` into a `SliceBuffWrite` and then `DecodeAsync` from a
+///   `SliceBuffRead` via `block_on`.
 /// - 判定标准 / Criteria：`encode` 返回总字节数、wire 等于预期、`decode` 还原 payload。
 ///   / `encode` returns the total length, the wire matches the expectation, and
 ///   `decode` restores the payload.
@@ -50,23 +53,53 @@ fn slice_buffer_roundtrip_() {
     let written = {
         let mut writer = SliceBuffWrite::new(&mut storage[..]);
         let mut encoder = MiniEncoder::new_(payload);
-        buffex::block_on(buffex::encode::<[u8], _, _, _>(
-            &mut encoder,
-            &mut writer,
-            NonCancellableToken::new(),
-        ))
+        buffex::block_on(
+            EncodeAsync::new(&mut encoder, &mut writer).may_cancel_with(NonCancellableToken::new()),
+        )
         .expect("内存设备编码不应失败")
     };
     assert_eq!(written, payload.len() + 4usize);
     assert_eq!(&storage[..written], expected_wire_(payload).as_slice());
 
     let mut reader = SliceBuffRead::new(&storage[..written]);
-    let decoded = buffex::block_on(buffex::decode(
-        MiniDecoder::new_(),
-        &mut reader,
-        NonCancellableToken::new(),
-    ))
+    let decoded = buffex::block_on(
+        DecodeAsync::new(MiniDecoder::new_(), &mut reader)
+            .may_cancel_with(NonCancellableToken::new()),
+    )
     .expect("内存设备解码不应失败");
+    assert_eq!(decoded, payload);
+}
+
+/// 验证 `.await`（不可取消）路径可直接消费生成类型。
+/// Verify the plain `.await` (non-cancellable) path consumes the generated type.
+///
+/// - 测试目标 / Goal：`DecodeAsync`/`EncodeAsync` 实现 `IntoFuture`，不传取消令牌时
+///   也能用 `.await` 驱动（`NonCancellableToken` 由宏自动补齐）。
+///   / The generated types implement `IntoFuture`, so `.await` works without a token
+///   (the macro supplies `NonCancellableToken`).
+/// - 测试手段 / Method：在 `block_on` 的 async 块里直接 `.await` `EncodeAsync` 与
+///   `DecodeAsync`（不调用 `may_cancel_with`）。
+///   / Inside a `block_on` async block, `.await` `EncodeAsync` and `DecodeAsync`
+///   directly without `may_cancel_with`.
+/// - 判定标准 / Criteria：往返成功，解码值等于原 payload。
+///   / The round trip succeeds and the decoded value equals the payload.
+#[test]
+fn plain_await_roundtrip_() {
+    let payload = b"plain-await".as_slice();
+    let mut storage = [0u8; 64usize];
+    let written = buffex::block_on(async {
+        let mut writer = SliceBuffWrite::new(&mut storage[..]);
+        let mut encoder = MiniEncoder::new_(payload);
+        EncodeAsync::new(&mut encoder, &mut writer).await
+    })
+    .expect("不可取消编码");
+    assert_eq!(written, payload.len() + 4usize);
+
+    let bytes = &storage[..written];
+    let mut reader = SliceBuffRead::new(bytes);
+    let decoded =
+        buffex::block_on(async { DecodeAsync::new(MiniDecoder::new_(), &mut reader).await })
+            .expect("不可取消解码");
     assert_eq!(decoded, payload);
 }
 
@@ -89,11 +122,9 @@ fn one_byte_window_roundtrip_() {
     let written = {
         let mut writer = SliceBuffWrite::new(&mut storage[..]);
         let mut encoder = NulEncoder::new_(payload);
-        buffex::block_on(buffex::encode::<[u8], _, _, _>(
-            &mut encoder,
-            &mut writer,
-            NonCancellableToken::new(),
-        ))
+        buffex::block_on(
+            EncodeAsync::new(&mut encoder, &mut writer).may_cancel_with(NonCancellableToken::new()),
+        )
         .expect("1 字节窗口编码")
     };
     assert_eq!(written, payload.len() + 1usize);
@@ -102,11 +133,10 @@ fn one_byte_window_roundtrip_() {
     assert_eq!(&storage[..written], expected.as_slice());
 
     let mut reader = SliceBuffRead::new(&storage[..written]);
-    let decoded = buffex::block_on(buffex::decode(
-        NulDecoder::new_(),
-        &mut reader,
-        NonCancellableToken::new(),
-    ))
+    let decoded = buffex::block_on(
+        DecodeAsync::new(NulDecoder::new_(), &mut reader)
+            .may_cancel_with(NonCancellableToken::new()),
+    )
     .expect("1 字节窗口解码");
     assert_eq!(decoded, payload);
 }
@@ -118,8 +148,8 @@ fn one_byte_window_roundtrip_() {
 ///   字节（同一状态机 + 同一 codec，不同驱动）。
 ///   / The same payload encoded through the generic abs_buff driver and the sync
 ///   driver yields identical bytes.
-/// - 测试手段 / Method：分别用 `buffex` 与 `driver::sync` 编码同一 payload 到内存。
-///   / Encode the same payload with `buffex` and with `driver::sync` into memory.
+/// - 测试手段 / Method：分别用 `buffex` 与 `driver::sync`（调用方窗口）编码同一 payload。
+///   / Encode the same payload with `buffex` and with `driver::sync` (caller window).
 /// - 判定标准 / Criteria：两次字节逐字节相等。
 ///   / Both byte sequences are identical.
 #[cfg(feature = "driver-std")]
@@ -131,18 +161,17 @@ fn cross_check_with_sync_driver_() {
     let n1 = {
         let mut writer = SliceBuffWrite::new(&mut storage[..]);
         let mut encoder = MiniEncoder::new_(payload);
-        buffex::block_on(buffex::encode::<[u8], _, _, _>(
-            &mut encoder,
-            &mut writer,
-            NonCancellableToken::new(),
-        ))
+        buffex::block_on(
+            EncodeAsync::new(&mut encoder, &mut writer).may_cancel_with(NonCancellableToken::new()),
+        )
         .expect("buffex 编码")
     };
     let buffex_bytes = &storage[..n1];
 
+    let mut window = [0u8; 32usize];
     let mut sync_bytes = Vec::new();
     let mut encoder = MiniEncoder::new_(payload);
-    abs_denco::driver::sync::encode::<[u8], _, _>(&mut encoder, &mut sync_bytes)
+    abs_denco::driver::sync::encode::<[u8], _, _>(&mut encoder, &mut sync_bytes, &mut window)
         .expect("sync 编码");
 
     assert_eq!(buffex_bytes, sync_bytes.as_slice());
@@ -154,20 +183,19 @@ fn cross_check_with_sync_driver_() {
 /// - 测试目标 / Goal：AGENTS #4 的取消约定在泛型驱动上成立（不需要 runtime）。
 ///   / The AGENTS #4 cancellation contract holds for the generic driver (no runtime
 ///   needed).
-/// - 测试手段 / Method：对已取消的令牌（`CancelledToken`）分别调用 `decode`
-///   （空输入）与 `encode`。
-///   / Call `decode` (empty input) and `encode` with an already-cancelled token.
+/// - 测试手段 / Method：对已取消的令牌（`CancelledToken`）分别驱动 `DecodeAsync`
+///   （空输入）与 `EncodeAsync`。
+///   / Drive `DecodeAsync` (empty input) and `EncodeAsync` with an already-cancelled
+///   token.
 /// - 判定标准 / Criteria：两者都返回 `DriverError::Cancelled`，`is_cancelled()` 为真。
 ///   / Both return `DriverError::Cancelled` and `is_cancelled()` is true.
 #[test]
 fn cancel_returns_cancelled_() {
     let bytes = [1u8, 2u8, 3u8];
     let mut reader = SliceBuffRead::new(&bytes[..]);
-    match buffex::block_on(buffex::decode(
-        MiniDecoder::new_(),
-        &mut reader,
-        CancelledToken::new(),
-    )) {
+    match buffex::block_on(
+        DecodeAsync::new(MiniDecoder::new_(), &mut reader).may_cancel_with(CancelledToken::new()),
+    ) {
         Err(err) => assert!(err.is_cancelled(), "decode 应返回 Cancelled，实际：{err:?}"),
         Ok(_) => panic!("已取消令牌下 decode 不应成功"),
     }
@@ -175,11 +203,9 @@ fn cancel_returns_cancelled_() {
     let mut storage = [0u8; 16usize];
     let mut writer = SliceBuffWrite::new(&mut storage[..]);
     let mut encoder = MiniEncoder::new_(b"cancel".as_slice());
-    match buffex::block_on(buffex::encode::<[u8], _, _, _>(
-        &mut encoder,
-        &mut writer,
-        CancelledToken::new(),
-    )) {
+    match buffex::block_on(
+        EncodeAsync::new(&mut encoder, &mut writer).may_cancel_with(CancelledToken::new()),
+    ) {
         Err(err) => assert!(err.is_cancelled(), "encode 应返回 Cancelled，实际：{err:?}"),
         Ok(_) => panic!("已取消令牌下 encode 不应成功"),
     }
@@ -202,11 +228,10 @@ fn truncated_input_reports_unexpected_eof_() {
     let wire = expected_wire_(payload);
     let cut = wire.len() - 2usize;
     let mut reader = SliceBuffRead::new(&wire[..cut]);
-    match buffex::block_on(buffex::decode(
-        MiniDecoder::new_(),
-        &mut reader,
-        NonCancellableToken::new(),
-    )) {
+    match buffex::block_on(
+        DecodeAsync::new(MiniDecoder::new_(), &mut reader)
+            .may_cancel_with(NonCancellableToken::new()),
+    ) {
         Err(DriverError::UnexpectedEof { sum }) => {
             assert_eq!(sum, cut, "EOF 前应已消费全部截断输入");
         }
@@ -227,11 +252,10 @@ fn truncated_input_reports_unexpected_eof_() {
 fn empty_input_reports_unexpected_eof_() {
     let bytes = [0u8; 0];
     let mut reader = SliceBuffRead::new(&bytes[..]);
-    match buffex::block_on(buffex::decode(
-        MiniDecoder::new_(),
-        &mut reader,
-        NonCancellableToken::new(),
-    )) {
+    match buffex::block_on(
+        DecodeAsync::new(MiniDecoder::new_(), &mut reader)
+            .may_cancel_with(NonCancellableToken::new()),
+    ) {
         Err(DriverError::UnexpectedEof { sum }) => assert_eq!(sum, 0usize),
         other => panic!("空输入应报 EOF，实际：{other:?}"),
     }
@@ -254,11 +278,9 @@ fn full_writer_reports_io_() {
     let mut storage = [0u8; 2usize];
     let mut writer = SliceBuffWrite::new(&mut storage[..]);
     let mut encoder = MiniEncoder::new_(payload);
-    match buffex::block_on(buffex::encode::<[u8], _, _, _>(
-        &mut encoder,
-        &mut writer,
-        NonCancellableToken::new(),
-    )) {
+    match buffex::block_on(
+        EncodeAsync::new(&mut encoder, &mut writer).may_cancel_with(NonCancellableToken::new()),
+    ) {
         Err(DriverError::Io(_)) => {}
         other => panic!("写满设备应报 Io，实际：{other:?}"),
     }
@@ -284,6 +306,152 @@ fn block_on_ready_and_pending_() {
         std::panic::catch_unwind(|| buffex::block_on(core::future::pending::<()>())).is_err(),
         "永不就绪的 future 应在轮询上限后 panic"
     );
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 写侧手动提交段：取消路径
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 验证写侧手动提交段在取消路径上只提交有效前缀、不泄漏未初始化字节。
+/// Verify the manual-commit write path only commits the valid prefix on cancellation.
+///
+/// - 测试目标 / Goal：设备在中途报 `WriteErrTag::Cancelled` 时，驱动返回
+///   `DriverError::Cancelled`；取消前状态机写出的有效前缀已按 `written` 提交，
+///   其余槽位保持未写入的初始值（既不被设备当成已初始化数据，也不会重复提交）。
+///   / When the device reports `WriteErrTag::Cancelled`, the driver returns
+///   `DriverError::Cancelled`; the valid prefix written before cancellation is
+///   committed exactly once and the remaining slots stay untouched.
+/// - 测试手段 / Method：`CancelAfterWriter` 只借出一段 4 字节空间，下一次
+///   `write_async` 返回取消标签错误；用大于 4 字节的 payload 驱动 `EncodeAsync`。
+///   / `CancelAfterWriter` lends one four-byte segment and returns a cancellation
+///   error on the next `write_async`; drive `EncodeAsync` with a payload larger than
+///   four bytes.
+/// - 判定标准 / Criteria：返回 `Cancelled`；设备 `offset_ == 4`（提交过一次且只提交
+///   一次）；前 4 字节等于 wire 前缀；第 4 字节之后仍是初始值 0。
+///   / It returns `Cancelled`; the device `offset_` is 4 (committed exactly once);
+///   the first four bytes equal the wire prefix and the bytes after offset four
+///   remain zero.
+#[test]
+fn write_cancel_commits_valid_prefix_() {
+    let payload = b"manual-commit-cancel".as_slice();
+    let mut storage = [0u8; 64usize];
+    // `offset_` 只由「已提交量」的 drop 回写推进：若驱动忘了 commit，它仍是 0。
+    let (committed, result) = {
+        let mut writer = CancelAfterWriter::new_(&mut storage[..]);
+        let result = {
+            let mut encoder = MiniEncoder::new_(payload);
+            buffex::block_on(
+                EncodeAsync::new(&mut encoder, &mut writer)
+                    .may_cancel_with(NonCancellableToken::new()),
+            )
+        };
+        (writer.offset_, result)
+    };
+    match result {
+        Err(err) => assert!(
+            err.is_cancelled(),
+            "设备取消标签应映射为 Cancelled，实际：{err:?}"
+        ),
+        Ok(_) => panic!("设备取消后 encode 不应成功"),
+    }
+    assert_eq!(committed, 4usize, "取消前写出的 4 字节有效前缀应已手动提交");
+    let wire = expected_wire_(payload);
+    assert_eq!(
+        &storage[..4usize],
+        &wire[..4usize],
+        "提交的有效前缀内容应等于 wire 前缀"
+    );
+    assert!(
+        storage[4usize..].iter().all(|b| *b == 0u8),
+        "未提交的槽位不应被当成已初始化数据写出"
+    );
+}
+
+/// 只借出一段 4 字节空间、随后报告「取消」标签的测试写设备。
+///
+/// 用于覆盖 `driver::buffex` 写侧「手动提交设备段 + 取消」的组合：第一段按值
+/// 借出（消费它的 `SegmMut` 在提交后 drop，`TrReclaim` 把提交量写回 `offset_`），
+/// 第二次 `write_async` 返回 [`WriteErrTag::Cancelled`]。
+struct CancelAfterWriter<'a> {
+    /// 设备存储。
+    storage_: &'a mut [u8],
+    /// 已提交的写入偏移（由 `SegmReclaim` 推进）。
+    offset_: usize,
+    /// 还能借出的段数。
+    rounds_: usize,
+}
+
+impl<'a> CancelAfterWriter<'a> {
+    /// 构造只借出一段 `4` 字节空间的设备。
+    fn new_(storage: &'a mut [u8]) -> Self {
+        Self {
+            storage_: storage,
+            offset_: 0usize,
+            rounds_: 1usize,
+        }
+    }
+}
+
+/// 取消标签错误：`TrTaggedError<WriteErrTag>::err_tag()` 返回
+/// `WriteErrTag::Cancelled`，驱动据此返回 `DriverError::Cancelled`。
+#[derive(Debug)]
+struct CancelWriteErr;
+
+impl core::fmt::Display for CancelWriteErr {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("测试设备：写入被取消")
+    }
+}
+
+impl core::error::Error for CancelWriteErr {}
+
+impl TrTaggedError<WriteErrTag> for CancelWriteErr {
+    fn err_tag(&self) -> WriteErrTag {
+        WriteErrTag::Cancelled
+    }
+}
+
+impl TrBuffTryWrite<u8> for CancelAfterWriter<'_> {
+    type SegmMut<'f>
+        = SegmMut<'f, u8, SegmReclaim<'f>>
+    where
+        Self: 'f;
+    type Err = CancelWriteErr;
+
+    fn try_write<'f>(
+        &'f mut self,
+        _demand: &Demand<usize>,
+    ) -> SomeOf<Self::SegmMut<'f>, Self::Err> {
+        if self.rounds_ == 0usize {
+            return SomeOf::new_right(CancelWriteErr);
+        }
+        self.rounds_ -= 1usize;
+        let start = self.offset_;
+        let end = (start + 4usize).min(self.storage_.len());
+        let target = &mut self.storage_[start..end];
+        let len = target.len();
+        let ptr = target.as_mut_ptr().cast::<MaybeUninit<u8>>();
+        // SAFETY:
+        // - `MaybeUninit<u8>` 与 `u8` 同布局同对齐，指针范围来自有效可变切片；
+        // - `u8` 没有 drop 资源，把已初始化的 `u8` 槽位视为 `MaybeUninit<u8>`
+        //   不会泄漏或重复释放；
+        // - 返回的段借用 `self`（`'f`），与 `SegmReclaim`（指向 `self.offset_`）
+        //   一起被 `SegmMut` 独占，不存在别名。
+        let slots: &'f mut [MaybeUninit<u8>] = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
+        let reclaim = SegmReclaim::new(Pin::new(&mut self.offset_));
+        SomeOf::new_left(SegmMut::new(slots, reclaim))
+    }
+}
+
+impl TrBuffWrite<u8> for CancelAfterWriter<'_> {
+    type WriteAsync<'f>
+        = ReadySegm<Self::SegmMut<'f>, Self::Err>
+    where
+        Self: 'f;
+
+    fn write_async<'f>(&'f mut self, demand: &'f Demand<usize>) -> Self::WriteAsync<'f> {
+        ReadySegm::new(<Self as TrBuffTryWrite<u8>>::try_write(self, demand))
+    }
 }
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
@@ -427,151 +595,5 @@ impl TrEncodeMachine for NulEncodeMachine<'_> {
                 needed: 1usize,
             })
         }
-    }
-}
-
-// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
-// 写侧手动提交段：取消路径
-// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
-
-/// 验证写侧手动提交段在取消路径上只提交有效前缀、不泄漏未初始化字节。
-/// Verify the manual-commit write path only commits the valid prefix on cancellation.
-///
-/// - 测试目标 / Goal：设备在中途报 `WriteErrTag::Cancelled` 时，驱动返回
-///   `DriverError::Cancelled`；取消前状态机写出的有效前缀已按 `written` 提交，
-///   其余槽位保持未写入的初始值（既不被设备当成已初始化数据，也不会重复提交）。
-///   / When the device reports `WriteErrTag::Cancelled`, the driver returns
-///   `DriverError::Cancelled`; the valid prefix written before cancellation is
-///   committed exactly once and the remaining slots stay untouched.
-/// - 测试手段 / Method：`CancelAfterWriter` 只借出一段 4 字节空间，下一次
-///   `write_async` 返回取消标签错误；用大于 4 字节的 payload 驱动 `encode`。
-///   / `CancelAfterWriter` lends one four-byte segment and returns a cancellation
-///   error on the next `write_async`; drive `encode` with a payload larger than
-///   four bytes.
-/// - 判定标准 / Criteria：返回 `Cancelled`；设备前 4 字节等于 wire 前缀；第 4 字节
-///   之后仍是初始值 0。
-///   / It returns `Cancelled`; the first four device bytes equal the wire prefix and
-///   the bytes after offset four remain zero.
-#[test]
-fn write_cancel_commits_valid_prefix_() {
-    let payload = b"manual-commit-cancel".as_slice();
-    let mut storage = [0u8; 64usize];
-    // `offset_` 只由「已提交量」的 drop 回写推进：若驱动忘了 commit，它仍是 0。
-    let (committed, result) = {
-        let mut writer = CancelAfterWriter::new_(&mut storage[..]);
-        let result = {
-            let mut encoder = MiniEncoder::new_(payload);
-            buffex::block_on(buffex::encode::<[u8], _, _, _>(
-                &mut encoder,
-                &mut writer,
-                NonCancellableToken::new(),
-            ))
-        };
-        (writer.offset_, result)
-    };
-    match result {
-        Err(err) => assert!(
-            err.is_cancelled(),
-            "设备取消标签应映射为 Cancelled，实际：{err:?}"
-        ),
-        Ok(_) => panic!("设备取消后 encode 不应成功"),
-    }
-    assert_eq!(committed, 4usize, "取消前写出的 4 字节有效前缀应已手动提交");
-    let wire = expected_wire_(payload);
-    assert_eq!(
-        &storage[..4usize],
-        &wire[..4usize],
-        "提交的有效前缀内容应等于 wire 前缀"
-    );
-    assert!(
-        storage[4usize..].iter().all(|b| *b == 0u8),
-        "未提交的槽位不应被当成已初始化数据写出"
-    );
-}
-
-/// 只借出一段 4 字节空间、随后报告「取消」标签的测试写设备。
-///
-/// 用于覆盖 `driver::buffex` 写侧「手动提交设备段 + 取消」的组合：第一段按值
-/// 借出（消费它的 `SegmMut` 在提交后 drop，`TrReclaim` 把提交量写回 `offset_`），
-/// 第二次 `write_async` 返回 [`WriteErrTag::Cancelled`]。
-struct CancelAfterWriter<'a> {
-    /// 设备存储。
-    storage_: &'a mut [u8],
-    /// 已提交的写入偏移（由 `SegmReclaim` 推进）。
-    offset_: usize,
-    /// 还能借出的段数。
-    rounds_: usize,
-}
-
-impl<'a> CancelAfterWriter<'a> {
-    /// 构造只借出一段 `4` 字节空间的设备。
-    fn new_(storage: &'a mut [u8]) -> Self {
-        Self {
-            storage_: storage,
-            offset_: 0usize,
-            rounds_: 1usize,
-        }
-    }
-}
-
-/// 取消标签错误：`TrTaggedError<WriteErrTag>::err_tag()` 返回
-/// `WriteErrTag::Cancelled`，驱动据此返回 `DriverError::Cancelled`。
-#[derive(Debug)]
-struct CancelWriteErr;
-
-impl core::fmt::Display for CancelWriteErr {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("测试设备：写入被取消")
-    }
-}
-
-impl core::error::Error for CancelWriteErr {}
-
-impl TrTaggedError<WriteErrTag> for CancelWriteErr {
-    fn err_tag(&self) -> WriteErrTag {
-        WriteErrTag::Cancelled
-    }
-}
-
-impl<'a> TrBuffTryWrite<u8> for CancelAfterWriter<'a> {
-    type SegmMut<'f>
-        = SegmMut<'f, u8, SegmReclaim<'f>>
-    where
-        Self: 'f;
-    type Err = CancelWriteErr;
-
-    fn try_write<'f>(
-        &'f mut self,
-        _demand: &Demand<usize>,
-    ) -> SomeOf<Self::SegmMut<'f>, Self::Err> {
-        if self.rounds_ == 0usize {
-            return SomeOf::new_right(CancelWriteErr);
-        }
-        self.rounds_ -= 1usize;
-        let start = self.offset_;
-        let end = (start + 4usize).min(self.storage_.len());
-        let target = &mut self.storage_[start..end];
-        let len = target.len();
-        let ptr = target.as_mut_ptr().cast::<MaybeUninit<u8>>();
-        // SAFETY:
-        // - `MaybeUninit<u8>` 与 `u8` 同布局同对齐，指针范围来自有效可变切片；
-        // - `u8` 没有 drop 资源，把已初始化的 `u8` 槽位视为 `MaybeUninit<u8>`
-        //   不会泄漏或重复释放；
-        // - 返回的段借用 `self`（`'f`），与 `SegmReclaim`（指向 `self.offset_`）
-        //   一起被 `SegmMut` 独占，不存在别名。
-        let slots: &'f mut [MaybeUninit<u8>] = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
-        let reclaim = SegmReclaim::new(Pin::new(&mut self.offset_));
-        SomeOf::new_left(SegmMut::new(slots, reclaim))
-    }
-}
-
-impl<'a> TrBuffWrite<u8> for CancelAfterWriter<'a> {
-    type WriteAsync<'f>
-        = ReadySegm<Self::SegmMut<'f>, Self::Err>
-    where
-        Self: 'f;
-
-    fn write_async<'f>(&'f mut self, demand: &'f Demand<usize>) -> Self::WriteAsync<'f> {
-        ReadySegm::new(<Self as TrBuffTryWrite<u8>>::try_write(self, demand))
     }
 }

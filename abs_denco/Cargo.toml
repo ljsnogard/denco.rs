@@ -41,11 +41,25 @@ driver-buffex = ["dep:abs_buff", "dep:abs_cancel", "dep:gen_mcf2"]
 
 # S3：tokio 独立驱动（直接对 `tokio::io::AsyncRead/AsyncWrite` 写驱动循环，
 # **不经 abs_buff / 适配器**，因此本 feature 的依赖树不含 abs_buff）。
-driver-tokio = ["std", "dep:tokio", "dep:abs_cancel", "dep:gen_mcf2"]
+# 设备原生 future 不实现 `TrMayCancel`，取消竞速用 `abs_cancel/ok_or` 的 `OkOr`；
+# `driver-buffex` 不启用该 feature，因此单独启用 buffex 时不会拉入 `pin-project`。
+driver-tokio = [
+    "std",
+    "dep:tokio",
+    "dep:abs_cancel",
+    "abs_cancel/ok_or",
+    "dep:gen_mcf2",
+]
 
 # S4：compio 独立驱动（直接对 `compio::io::AsyncRead/AsyncWrite` 写驱动循环，
-# **不经 abs_buff / 适配器**，因此本 feature 的依赖树不含 abs_buff）。
-driver-compio = ["std", "dep:compio", "dep:abs_cancel", "dep:gen_mcf2"]
+# **不经 abs_buff / 适配器**，因此本 feature 的依赖树不含 abs_buff）；同 tokio 用 `OkOr`。
+driver-compio = [
+    "std",
+    "dep:compio",
+    "dep:abs_cancel",
+    "abs_cancel/ok_or",
+    "dep:gen_mcf2",
+]
 
 # S5：umbrella feature = 四种后端全开（demo/集成测试方便；**不加入 default**）。
 # 库用户建议按需启用细粒度 feature，避免把两个 runtime 都拉进依赖图。
@@ -53,7 +67,10 @@ driver = ["driver-std", "driver-tokio", "driver-compio", "driver-buffex"]
 
 [dependencies]
 abs_buff = { git = "https://gitee.com/lino_snsalias/buffex.rs.git", optional = true }
-abs_cancel = { git = "https://gitee.com/lino_snsalias/cancel_rs.git", optional = true }
+# 关闭默认 feature（默认会启用 `ok_or`、拉入 pin-project）：只有
+# driver-tokio/driver-compio 需要 `abs_cancel/ok_or`（见上面的 feature 列表），
+# driver-buffex 的设备 future 自带 `TrMayCancel`，不需要 OkOr。
+abs_cancel = { git = "https://gitee.com/lino_snsalias/cancel_rs.git", default-features = false, optional = true }
 gen_mcf2 = { git = "https://gitee.com/lino_snsalias/cancel_rs.git", optional = true }
 # 驱动自身只用到 tokio::io::{AsyncRead, AsyncWrite} trait；运行时/设备由用户 crate 提供。
 tokio = { version = "1", default-features = false, features = ["io-util"], optional = true }

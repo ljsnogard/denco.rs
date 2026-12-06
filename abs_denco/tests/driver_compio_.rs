@@ -1,9 +1,9 @@
 //! D0 S4：compio 独立驱动（`abs_denco::driver::compio`）的集成测试。
 //!
 //! compio 没有 tokio 的 `duplex` 内存管道，因此用 Unix domain socket 做真实设备：
-//! 覆盖双向编解码往返、1 字节窗口往返、`encode_close` 的 EOF 语义、截断输入的
-//! `UnexpectedEof`、预先取消与运行中取消。测试**不再**依赖 buffex 适配器、容量
-//! 校验或「不在 runtime 内」初始化错误：设备是真实 compio UDS，驱动直接对它读写。
+//! 覆盖双向编解码往返（窗口由调用方按值提供）、1 字节窗口往返、`.await` 与
+//! `.may_cancel_with` 双路径、`EncodeCloseAsync` 的 EOF 语义、截断输入的
+//! `UnexpectedEof`、预先取消与运行中取消。设备是真实 compio UDS，驱动直接对它读写。
 
 mod driver_support;
 
@@ -11,7 +11,10 @@ use std::time::Duration;
 
 use abs_denco::driver::{
     DriverError,
-    compio::{self as compio_driver, CancelledToken, NonCancellableToken},
+    compio::{
+        CancelledToken, DecodeAsync, EncodeAsync, EncodeCloseAsync, NonCancellableToken,
+        TrMayCancel,
+    },
 };
 use cantok_rs::CancellationSource;
 use compio::{
@@ -26,6 +29,10 @@ const TIMEOUT_: Duration = Duration::from_secs(10u64);
 
 /// 在一条 UDS 连接上跑一次「请求 → 解码 → 响应 → 解码」的双向流程。
 /// Run one request/decode/response/decode exchange over a single UDS connection.
+///
+/// `window` 是每条方向各自由调用方提供的窗口缓冲长度（缓冲按值交给完成式 IO）。
+/// `window` is the caller-provided window buffer length for each direction (the
+/// buffer is moved into the completion-based IO).
 async fn exchange_(window: usize, request: &'static [u8], response: &'static [u8]) {
     let guard = SockGuard::new_("compio");
     let listener = UnixListener::bind(guard.path_())
@@ -36,12 +43,14 @@ async fn exchange_(window: usize, request: &'static [u8], response: &'static [u8
     let server = compio::runtime::spawn(async move {
         let (stream, _) = listener.accept().await.expect("accept");
         let (r, w) = stream.into_split();
-        let got = compio_driver::decode_with_window(MiniDecoder::new_(), r, window, token)
+        let got = DecodeAsync::new(MiniDecoder::new_(), r, vec![0u8; window])
+            .may_cancel_with(token)
             .await
             .expect("服务端解码不应失败");
         assert_eq!(got, request, "服务端解码值不符");
         let mut encoder = MiniEncoder::new_(response);
-        compio_driver::encode_close_with_window::<[u8], _, _, _>(&mut encoder, w, window, token)
+        EncodeCloseAsync::<[u8], _, _, _>::new(&mut encoder, w, vec![0u8; window])
+            .may_cancel_with(token)
             .await
             .expect("服务端编码不应失败");
     });
@@ -50,10 +59,12 @@ async fn exchange_(window: usize, request: &'static [u8], response: &'static [u8
         let stream = UnixStream::connect(guard.path_()).await.expect("connect");
         let (r, w) = stream.into_split();
         let mut encoder = MiniEncoder::new_(request);
-        compio_driver::encode_close_with_window::<[u8], _, _, _>(&mut encoder, w, window, token)
+        EncodeCloseAsync::<[u8], _, _, _>::new(&mut encoder, w, vec![0u8; window])
+            .may_cancel_with(token)
             .await
             .expect("客户端编码不应失败");
-        let got = compio_driver::decode_with_window(MiniDecoder::new_(), r, window, token)
+        let got = DecodeAsync::new(MiniDecoder::new_(), r, vec![0u8; window])
+            .may_cancel_with(token)
             .await
             .expect("客户端解码不应失败");
         assert_eq!(got, response, "客户端解码值不符");
@@ -65,24 +76,24 @@ async fn exchange_(window: usize, request: &'static [u8], response: &'static [u8
     server.await.expect("服务端任务不应 panic");
 }
 
-/// 验证默认窗口下的 UDS 双向编解码往返。
-/// Verify the bidirectional UDS round trip with the default window.
+/// 验证默认大小窗口（8 KiB）下的 UDS 双向编解码往返。
+/// Verify the bidirectional UDS round trip with an 8 KiB caller window.
 ///
-/// - 测试目标 / Goal：compio 驱动 `decode` / `encode_close` 在真实 UDS 设备上完成
-///   「客户端编码 → 服务端解码 → 服务端编码 → 客户端解码」。
-///   / `decode` / `encode_close` complete a client-encode/server-decode then
+/// - 测试目标 / Goal：compio 驱动的 `DecodeAsync` / `EncodeCloseAsync` 在真实 UDS
+///   设备上完成「客户端编码 → 服务端解码 → 服务端编码 → 客户端解码」。
+///   / `DecodeAsync` / `EncodeCloseAsync` complete a client-encode/server-decode then
 ///   server-encode/client-decode exchange over a real UDS device.
 /// - 测试手段 / Method：临时短路径 UDS，服务端用 `compio::runtime::spawn` 并发跑，
-///   窗口取 `DEFAULT_WINDOW`。
+///   两个方向各由调用方提供 8 KiB 窗口缓冲。
 ///   / A short temp UDS path, the server runs concurrently via
-///   `compio::runtime::spawn`, the window is `DEFAULT_WINDOW`.
+///   `compio::runtime::spawn`, and each direction supplies an 8 KiB caller window.
 /// - 判定标准 / Criteria：双方解码值都等于对端发送的 payload，且 10 秒内完成。
 ///   / Each side decodes exactly the peer payload and the exchange finishes within
 ///   ten seconds.
 #[compio::test]
 async fn uds_roundtrip_() {
     exchange_(
-        compio_driver::DEFAULT_WINDOW,
+        8192usize,
         b"compio-request".as_slice(),
         b"compio-response".as_slice(),
     )
@@ -94,8 +105,8 @@ async fn uds_roundtrip_() {
 ///
 /// - 测试目标 / Goal：窗口为 1 时驱动仍能推进到底（分窗路径正确）。
 ///   / The driver still progresses with a window of one (windowing path).
-/// - 测试手段 / Method：`window = 1` 跑与默认窗口相同的双向流程，消息长 16 字节。
-///   / Run the same exchange with `window = 1` and a 16-byte message.
+/// - 测试手段 / Method：调用方 1 字节缓冲跑与默认窗口相同的双向流程，消息长 16 字节。
+///   / Run the same exchange with caller one-byte buffers and a 16-byte message.
 /// - 判定标准 / Criteria：双方解码值等于对端 payload，且 10 秒内完成。
 ///   / Both sides decode the peer payload and the exchange finishes within ten
 ///   seconds.
@@ -109,16 +120,65 @@ async fn small_window_roundtrip_() {
     .await;
 }
 
-/// 验证 `encode_close` 会 shutdown 写半部（对端读到 EOF）。
-/// Verify `encode_close` shuts the write half down so the peer reads EOF.
+/// 验证 `.await`（不可取消）路径：`EncodeAsync`/`EncodeCloseAsync`/`DecodeAsync` 不传
+/// 令牌也能用。
+/// Verify the plain `.await` (non-cancellable) path for the generated types.
 ///
-/// - 测试目标 / Goal：`encode_close` 的收尾语义——写完 `shutdown` 后对端读到 EOF。
-///   / `encode_close`'s finish semantics: after writing it shuts the write half down
-///   so the peer observes EOF.
-/// - 测试手段 / Method：服务端 accept 后用 `read_to_end` 读；客户端 `encode_close`
+/// - 测试目标 / Goal：生成类型实现 `IntoFuture`，不调用 `may_cancel_with` 时可直接
+///   `.await`（`NonCancellableToken` 由宏自动补齐）。
+///   / The generated types implement `IntoFuture`, so `.await` works without
+///   `may_cancel_with` (the macro supplies `NonCancellableToken`).
+/// - 测试手段 / Method：客户端 `EncodeAsync::new(...).await`（只 flush）写出请求后
+///   shutdown；服务端 `DecodeAsync::new(...).await` 解码。
+///   / The client writes the request with `EncodeAsync::new(...).await` (flush only)
+///   then shuts down; the server decodes with `DecodeAsync::new(...).await`.
+/// - 判定标准 / Criteria：服务端解码值等于请求，且 10 秒内完成。
+///   / The server decodes exactly the request within ten seconds.
+#[compio::test]
+async fn plain_await_roundtrip_() {
+    let request = b"plain-await".as_slice();
+    let guard = SockGuard::new_("compio-plain");
+    let listener = UnixListener::bind(guard.path_())
+        .await
+        .expect("绑定临时 UDS");
+
+    let server = compio::runtime::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let (r, _w) = stream.into_split();
+        DecodeAsync::new(MiniDecoder::new_(), r, vec![0u8; 32usize])
+            .await
+            .expect("不可取消解码")
+    });
+
+    let stream = UnixStream::connect(guard.path_()).await.expect("connect");
+    let (_r, mut w) = stream.into_split();
+    timeout(TIMEOUT_, async move {
+        let mut encoder = MiniEncoder::new_(request);
+        EncodeAsync::<[u8], _, _, _>::new(&mut encoder, &mut w, vec![0u8; 32usize])
+            .await
+            .expect("不可取消编码");
+        w.shutdown().await.expect("shutdown");
+    })
+    .await
+    .expect("客户端应在 10 秒内完成");
+
+    let got = timeout(TIMEOUT_, server)
+        .await
+        .expect("服务端应在 10 秒内完成")
+        .expect("服务端任务不应 panic");
+    assert_eq!(got, request);
+}
+
+/// 验证 `EncodeCloseAsync` 会 shutdown 写半部（对端读到 EOF）。
+/// Verify `EncodeCloseAsync` shuts the write half down so the peer reads EOF.
+///
+/// - 测试目标 / Goal：`EncodeCloseAsync` 的收尾语义——写完 `shutdown` 后对端读到 EOF。
+///   / `EncodeCloseAsync`'s finish semantics: after writing it shuts the write half
+///   down so the peer observes EOF.
+/// - 测试手段 / Method：服务端 accept 后用 `read_to_end` 读；客户端 `EncodeCloseAsync`
 ///   写出 payload 并关闭。
 ///   / The server reads with `read_to_end` after accepting; the client writes the
-///   payload with `encode_close`.
+///   payload with `EncodeCloseAsync`.
 /// - 判定标准 / Criteria：服务端读到的字节等于 codec 完整 wire，`read_to_end` 正常
 ///   返回（10 秒内）。
 ///   / The server bytes equal the full codec wire and `read_to_end` returns
@@ -143,7 +203,8 @@ async fn encode_close_signals_eof_() {
     let (_r, w) = stream.into_split();
     timeout(TIMEOUT_, async move {
         let mut encoder = MiniEncoder::new_(payload);
-        compio_driver::encode_close::<[u8], _, _, _>(&mut encoder, w, NonCancellableToken::new())
+        EncodeCloseAsync::<[u8], _, _, _>::new(&mut encoder, w, vec![0u8; 32usize])
+            .may_cancel_with(NonCancellableToken::new())
             .await
             .expect("编码并关闭")
     })
@@ -190,7 +251,8 @@ async fn truncated_input_reports_unexpected_eof_() {
     let (r, _w) = stream.into_split();
     let result = timeout(
         TIMEOUT_,
-        compio_driver::decode(MiniDecoder::new_(), r, NonCancellableToken::new()),
+        DecodeAsync::new(MiniDecoder::new_(), r, vec![0u8; 32usize])
+            .may_cancel_with(NonCancellableToken::new()),
     )
     .await
     .expect("截断输入应在 10 秒内返回");
@@ -218,11 +280,8 @@ async fn truncated_input_reports_unexpected_eof_() {
 async fn pre_cancelled_decode_() {
     let result = timeout(
         TIMEOUT_,
-        compio_driver::decode(
-            MiniDecoder::new_(),
-            compio::io::null(),
-            CancelledToken::new(),
-        ),
+        DecodeAsync::new(MiniDecoder::new_(), compio::io::null(), vec![0u8; 8usize])
+            .may_cancel_with(CancelledToken::new()),
     )
     .await
     .expect("预先取消应立刻返回");
@@ -236,9 +295,9 @@ async fn pre_cancelled_decode_() {
 /// Verify runtime cancellation interrupts decoding while it waits for data.
 ///
 /// - 测试目标 / Goal：future 已 park 在设备等待上时，`CancellationSource` 触发能让
-///   `decode` 返回取消错误（取消安全）。
+///   `DecodeAsync` 返回取消错误（取消安全）。
 ///   / When the future is parked waiting for device data, triggering
-///   `CancellationSource` makes `decode` return a cancellation error.
+///   `CancellationSource` makes `DecodeAsync` return a cancellation error.
 /// - 测试手段 / Method：UDS 服务端接受连接后保持静默，20ms 后取消客户端解码。
 ///   / The UDS server accepts and stays silent; cancel the client decode after 20ms.
 /// - 判定标准 / Criteria：返回 `DriverError::Cancelled`，且 10 秒内结束。
@@ -259,7 +318,8 @@ async fn cancel_while_waiting_() {
     let stream = UnixStream::connect(guard.path_()).await.expect("connect");
     let (r, _w) = stream.into_split();
     let source = CancellationSource::new();
-    let task = compio_driver::decode(MiniDecoder::new_(), r, source.child_token());
+    let task = DecodeAsync::new(MiniDecoder::new_(), r, vec![0u8; 8usize])
+        .may_cancel_with(source.child_token());
     let mut task = core::pin::pin!(task);
     let result = timeout(TIMEOUT_, async {
         sleep(Duration::from_millis(20u64)).await;
