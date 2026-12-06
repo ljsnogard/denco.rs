@@ -1,11 +1,9 @@
 //! S2 CP2/CP3（batch 1 `leaf_seq` / batch 2 `user_seq`）：`Vec<leaf>` /
 //! `Vec<User>`（含元素位置 `Option`）的可组合容器子机端到端测试。
 //!
-//! 本文件验证 `wire_::GEN_FLAGS.leaf_seq_` / `user_seq_` 打开后，
-//! `WireShape::VecLeaf` / `WireShape::VecUser` 形态的字段改走
-//! `dec_machine_` / `enc_machine_` 生成的可组合容器子机，并且
-//! **wire 与旧扁平内联实现逐字节一致**（同一断言在 CP1 基线与 S1 的扁平路径上
-//! 也成立）：
+//! 本文件验证 `Vec<leaf>`（`Wire::Seq`/`Wire::Set` 的元素为 `Wire::Leaf`）与
+//! `Vec<User>`（元素为 `Wire::User`）字段走 `dec_machine_` / `enc_machine_`
+//! 生成的可组合容器子机，并且 **wire 与旧扁平内联实现逐字节一致**：
 //!
 //! - 覆盖 `Vec` / `VecDeque` / `LinkedList` / `BTreeSet` × `Global` / allocator 参数；
 //! - 覆盖 `Vec<Option<leaf>>` 的元素位置显式 null（JSON `null` / MP nil）；
@@ -469,9 +467,9 @@ fn json_leaf_seq_empty_and_single_() {
 /// 验证 `Vec<u8>` 仍是 Bytes 单值而非序列子机。
 /// Verify `Vec<u8>` remains a single Bytes value rather than a sequence submachine.
 ///
-/// - 目标 / Goal：`WireShape::Leaf(Bytes)` 不走 batch 1 的序列子机，wire 不变。
-///   / `WireShape::Leaf(Bytes)` does not use the batch-1 sequence submachine and
-///   its wire is unchanged.
+/// - 目标 / Goal：`Vec<u8>`（`Wire::Bytes` 单值）不走序列子机，wire 不变。
+///   / `Vec<u8>` (`Wire::Bytes`, a single value) does not use the sequence
+///   submachine and its wire is unchanged.
 /// - 手段 / Method：JSON 上 `Vec<u8>` 编码为数字数组、MP 上编码为 bin；分别往返。
 ///   / Encode `Vec<u8>` as a number array in JSON and as bin in MP, and round-trip
 ///   both.

@@ -18,7 +18,10 @@ use zyn::{
     },
 };
 
-use crate::wire_::{ElemPosition, Node, node_from_flat_, project_flat_, same_allocator_kind_};
+use crate::wire_::{
+    BorrowPlan, ElemPosition, ElemSite, Node, Wire, container_wire_, leaf_wire_, map_key_node_,
+    owned_elem_,
+};
 
 /// 类型级 tag 宽度（与 `abs_denco::message::TagWidth` 对应）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -518,20 +521,6 @@ pub(crate) fn is_map_key_kind_(kind: LeafKind) -> bool {
     )
 }
 
-/// 内联序列（嵌套容器）的元素形态。
-///
-/// 用于 `Vec<Vec<T>>` / `Vec<Option<Vec<T>>>` / `BTreeMap<K, Vec<T>>` 的内层
-/// 序列：内层元素可以是 leaf，也可以是已派生用户类型；内层容器种类与内层
-/// 元素 `Option` 由 `NestedSeq` / `MapNestedSeq` 的
-/// `inner_container` / `inner_elem_optional` 表达。三层及以上嵌套不支持。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NestedInnerElem {
-    /// leaf 元素。
-    Leaf(LeafKind),
-    /// 已派生用户类型元素。
-    User,
-}
-
 /// owned 切片容器种类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OwnedSliceContainer {
@@ -570,228 +559,6 @@ impl BorrowedLeaf {
     }
 }
 
-/// 序列元素的自由 map value 形态（`Vec<BTreeMap<K, V>>` 的 `V`）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MapElemValue {
-    /// value 是 leaf（`BTreeMap<K, u64>` 等）。
-    Leaf(LeafKind),
-    /// value 是已派生用户类型（`BTreeMap<K, Inner>`）。
-    User,
-}
-
-/// 字段在 wire 上的形态。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WireShape {
-    /// 单个叶子值。
-    Leaf(LeafKind),
-    /// 未知长度序列，元素是 leaf（`Vec<T>` / `VecDeque<T>` / `BTreeSet<T>` 等
-    /// 与它们的 `Option` 元素形式）。
-    VecLeaf {
-        /// 容器种类。
-        container: SeqContainerKind,
-        /// 元素 kind。
-        kind: LeafKind,
-        /// 元素类型是否 `Option<T>`（元素位置接受显式 null）。
-        elem_optional: bool,
-    },
-    /// 未知长度序列，元素是已派生用户类型（`Vec<Inner>` /
-    /// `VecDeque<Inner>` / `BTreeSet<Inner>` 等与它们的 `Option` 元素形式）。
-    VecUser {
-        /// 容器种类。
-        container: SeqContainerKind,
-        /// 元素类型是否 `Option<Inner>`（元素位置接受容器显式 null）。
-        elem_optional: bool,
-    },
-    /// 嵌套内联序列（`Vec<Vec<T>>` / `Vec<Option<Vec<T>>>` /
-    /// `Vec<VecDeque<T>>` 等）：外层是未知长度序列，元素是内联的序列容器
-    /// （`T` 为 leaf 或已派生用户类型）。
-    ///
-    /// 内层容器种类由 `inner_container` 表达、内层元素可以是 `Option<...>`；
-    /// wire 上是「数组的数组」，解码用 `ElemKind::Seq` 读内层数组头，然后在同一
-    /// parser 内枚举内层元素（不构造子机；内层用户类型元素才复用子机槽）。
-    /// 三层及以上嵌套暂不支持。
-    NestedSeq {
-        /// 外层容器种类。
-        container: SeqContainerKind,
-        /// 外层元素类型是否 `Option<内层序列>`（元素位置接受容器显式 null）。
-        elem_optional: bool,
-        /// 内层容器种类（`Vec` / `VecDeque` / `LinkedList` / 集合等）。
-        inner_container: SeqContainerKind,
-        /// 内层元素类型是否 `Option<...>`（内层元素位置接受显式 null）。
-        inner_elem_optional: bool,
-        /// 内层序列的元素形态。
-        inner: NestedInnerElem,
-    },
-    /// 序列元素是自由 map（`Vec<BTreeMap<K, V>>` / `Vec<Option<BTreeMap<K, V>>>`）。
-    ///
-    /// wire 上是「map 的数组」：外层未知长度序列，每个元素是普通 map 头；
-    /// 解码用 `ElemKind::Map` 让 token 层读 map 头，然后在同一 parser 内枚举
-    /// entry（leaf value 直接插入，用户类型 value 复用子机槽）。
-    VecMap {
-        /// 外层容器种类（只允许 `Vec` / `VecDeque` / `LinkedList`）。
-        container: SeqContainerKind,
-        /// 外层元素类型是否 `Option<Map>`（元素位置接受容器显式 null）。
-        elem_optional: bool,
-        /// map 容器种类。
-        map: MapContainerKind,
-        /// key 的叶子 kind（只允许 String 与整数 kind）。
-        key: LeafKind,
-        /// value 形态。
-        value: MapElemValue,
-    },
-    /// 定长数组 `[T; N]`，元素是 leaf。wire 上是定长数组。
-    ArrayLeaf {
-        /// 元素 kind。
-        kind: LeafKind,
-        /// 数组长度（要求字面量，生成物用常量长度填充）。
-        len: usize,
-    },
-    /// 定长数组 `[T; N]`，元素是已派生用户类型（固定 arity，逐个元素子机）。
-    ArrayUser {
-        /// 数组长度（要求字面量）。
-        len: usize,
-    },
-    /// 借用 leaf 切片 `&'a [T]` / `&'a mut [T]`（元素是 leaf，`T != u8`）。
-    ///
-    /// 编码复用序列写出；解码（P3-4）增量累积到 `Vec<T, A>` 后
-    /// `into_boxed_slice() → Box::leak` 得到 `&'a [T]` / `&'a mut [T]`（arena
-    /// 语义）。命名生命周期与 allocator 参数约束见 `analyze_type_`。
-    BorrowedSliceLeaf {
-        /// 元素 kind。
-        kind: LeafKind,
-        /// 是否为 `&'a mut [T]`。
-        mutable: bool,
-    },
-    /// 借用字节切片 `&'a [u8]` / `&'a mut [u8]`：wire 上是 Bytes（JSON 数字
-    /// 数组 / MP bin），与 `Vec<u8>` 的约定一致。
-    ///
-    /// 编码直接借出字节；解码（P3-3）用 `copy_bytes_in` /
-    /// `copy_slice_mut_in` 即时拷贝到 arena。
-    BorrowedBytes {
-        /// 是否为 `&'a mut [u8]`。
-        mutable: bool,
-    },
-    /// 借用字符串 `&'a str`：wire 上是 String leaf；解码（P3-3）用
-    /// `copy_str_in` 即时拷贝到 arena。
-    BorrowedStr,
-    /// 序列元素是借用 leaf（`Vec<&'a str>` / `Vec<Option<&'a str>>` /
-    /// `Vec<&'a [u8]>` / `Vec<&'a mut [u8]>`）。
-    ///
-    /// wire 与 `Vec<String>` / `Vec<Vec<u8>>` 一致（元素按 String / Bytes leaf）；
-    /// 解码时每个元素用 arena 拷贝（容器自身的 allocator 与 arena allocator 是
-    /// 两个独立概念）。P3-5b。
-    VecBorrowedLeaf {
-        /// 容器种类。
-        container: SeqContainerKind,
-        /// 元素的借用 leaf 形态。
-        elem: BorrowedLeaf,
-        /// 元素是否 `Option<借用 leaf>`（元素位置接受显式 null）。
-        elem_optional: bool,
-    },
-    /// 定长数组元素是借用 leaf（`[&'a str; N]` / `[&'a mut [u8]; N]`）。P3-5b。
-    ArrayBorrowedLeaf {
-        /// 元素的借用 leaf 形态。
-        elem: BorrowedLeaf,
-        /// 数组长度（要求字面量）。
-        len: usize,
-    },
-    /// 单值包装容器内部是借用 leaf（`Box<&'a str>` / `Arc<&'a [u8]>`）。
-    /// P3-5b。
-    WrappedBorrowedLeaf {
-        /// 包装容器种类。
-        container: WrapperKind,
-        /// 元素的借用 leaf 形态。
-        elem: BorrowedLeaf,
-    },
-    /// owned 切片容器 `Box<[T], A>` / `Rc<[T], A>` / `Arc<[T], A>`（元素 leaf；
-    /// `T = u8` 时映射 Bytes）。
-    OwnedSlice {
-        /// 容器种类。
-        container: OwnedSliceContainer,
-        /// 元素 kind（`u8` 元素为 `Bytes`）。
-        kind: LeafKind,
-    },
-    /// owned 切片容器，元素是已派生用户类型。
-    OwnedSliceUser {
-        /// 容器种类。
-        container: OwnedSliceContainer,
-    },
-    /// 借入切片 `&[T]` / `&mut [T]`，元素是已派生用户类型。
-    ///
-    /// 编码复用序列写出（P2 已支持）；解码（P3-5a）复用 `Vec<Inner, A>` 子机，
-    /// `SeqEnd` 后 `into_boxed_slice() → Box::leak` 得到 `&'a [Inner]` /
-    /// `&'a mut [Inner]`。命名生命周期与 allocator 参数约束见 `analyze_type_`。
-    SliceUser {
-        /// 是否为 `&'a mut [Inner]`。
-        mutable: bool,
-    },
-    /// 单值包装容器，内部是 leaf（`Box<T>` / `Rc<T>` / `Arc<T>`）。
-    WrappedLeaf {
-        /// 包装容器种类。
-        container: WrapperKind,
-        /// 元素的叶子 kind。
-        kind: LeafKind,
-    },
-    /// 单值包装容器，内部是已派生用户类型。
-    WrappedUser {
-        /// 包装容器种类。
-        container: WrapperKind,
-    },
-    /// 自由 map，key 与 value 都是 leaf（`BTreeMap<K, V>` 的 leaf 组合）。
-    MapLeaf {
-        /// 容器种类。
-        container: MapContainerKind,
-        /// key 的叶子 kind（只允许 String 与整数 kind）。
-        key: LeafKind,
-        /// value 的叶子 kind。
-        value: LeafKind,
-    },
-    /// 自由 map，key 是 leaf、value 是已派生用户类型。
-    MapUser {
-        /// 容器种类。
-        container: MapContainerKind,
-        /// key 的叶子 kind（只允许 String 与整数 kind）。
-        key: LeafKind,
-    },
-    /// 自由 map，value 是内联序列（`BTreeMap<K, Vec<T>>`）：wire 上 entry 的
-    /// value 是数组，解码在同一 parser 内枚举内层元素。
-    MapNestedSeq {
-        /// 容器种类。
-        container: MapContainerKind,
-        /// key 的叶子 kind（只允许 String 与整数 kind）。
-        key: LeafKind,
-        /// 内层容器种类（`Vec` / `VecDeque` / `LinkedList` / 集合等）。
-        inner_container: SeqContainerKind,
-        /// 内层元素类型是否 `Option<...>`（内层元素位置接受显式 null）。
-        inner_elem_optional: bool,
-        /// 内层序列的元素形态。
-        inner: NestedInnerElem,
-    },
-    /// 嵌套用户类型（子状态机由 derive 生成的 `denco_decoder`/`denco_encoder`
-    /// 提供）。
-    UserType,
-}
-
-impl WireShape {
-    /// 是否是借用输出形态（`&'a str` / `&'a [u8]` / `&'a [T]` / `&'a mut [T]` /
-    /// `&'a [Inner]` / `&'a mut [Inner]`）。
-    ///
-    /// 含借用形态的类型在解码侧必须恰好声明 1 个 allocator 类型参数作为 arena，
-    /// 并生成 `A: 'l` 约束；`SliceUser`（用户类型元素借用切片）自 P3-5a 起纳入。
-    pub(crate) fn is_borrowed_(&self) -> bool {
-        matches!(
-            self,
-            WireShape::BorrowedStr
-                | WireShape::BorrowedBytes { .. }
-                | WireShape::BorrowedSliceLeaf { .. }
-                | WireShape::SliceUser { .. }
-                | WireShape::VecBorrowedLeaf { .. }
-                | WireShape::ArrayBorrowedLeaf { .. }
-                | WireShape::WrappedBorrowedLeaf { .. }
-        )
-    }
-}
-
 /// 字段 presence。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Presence {
@@ -819,17 +586,15 @@ pub(crate) struct FieldSchema {
     pub tag: u32,
     /// presence。
     pub presence: Presence,
-    /// wire 形态。
-    pub wire: WireShape,
     /// 容器 allocator 的类型来源（`Vec<T, A>` / `Vec<u8, A>` / owned 切片容器
     /// 的第二个实参）；见 [`AllocatorKind`]。
-    pub allocator: AllocatorKind,
-    /// 递归 wire 树（S1 起是内部单一表示；`decode_` / `encode_` 在 S1 仍消费
-    /// 上面的扁平 [`WireShape`] 投影，行为零变化）。
     ///
-    /// S1 只写入并经 [`analyzed_node_`] 断言与扁平投影一致；S2 起子机生成器从
-    /// 该树取位置 / allocator / 借用语义。
-    #[allow(dead_code)]
+    /// 与 `node.site_.alloc_` 同源（分析期写入），保留字段以让生成器直接读取。
+    pub allocator: AllocatorKind,
+    /// 递归 wire 树（S3 起是 schema 的唯一表示）。
+    ///
+    /// 生成器（`decode_` / `encode_` / 子机模块）统一从该树读取位置、
+    /// allocator 与借用语义；扁平形态已删除。
     pub node: Node,
     /// 字段在声明顺序中的下标。
     pub index: usize,
@@ -845,14 +610,9 @@ pub(crate) struct StructSchema {
 pub(crate) struct PayloadElement {
     /// 元素 Rust 类型（槽与用户值访问用）。
     pub ty: Type,
-    /// wire 形态。
-    pub wire: WireShape,
     /// 容器 allocator 的类型来源（同 [`FieldSchema::allocator`]）。
     pub allocator: AllocatorKind,
-    /// 递归 wire 树（S1 起是内部单一表示；生成器仍消费扁平 `wire`）。
-    ///
-    /// S2 起 enum payload 子机从该树取位置 / allocator / 借用语义。
-    #[allow(dead_code)]
+    /// 递归 wire 树（S3 起是 schema 的唯一表示）。
     pub node: Node,
 }
 
@@ -1000,9 +760,9 @@ impl TypeSchema {
                     .iter()
                     .any(|variant| match &variant.shape {
                         VariantShape::Unit => false,
-                        VariantShape::Newtype(element) => element.wire.is_borrowed_(),
+                        VariantShape::Newtype(element) => element.node.is_borrowed_(),
                         VariantShape::Tuple(elements) => {
-                            elements.iter().any(|element| element.wire.is_borrowed_())
+                            elements.iter().any(|element| element.node.is_borrowed_())
                         }
                         VariantShape::Struct(struct_schema) => struct_has_borrowed_(struct_schema),
                     })
@@ -1439,20 +1199,7 @@ pub(crate) fn struct_has_borrowed_(struct_schema: &StructSchema) -> bool {
     struct_schema
         .fields
         .iter()
-        .any(|field| field.presence != Presence::Skipped && field.wire.is_borrowed_())
-}
-
-/// 把「借用 leaf」wire 形态（`BorrowedStr` / `BorrowedBytes`）转成
-/// [`BorrowedLeaf`]；其它形态返回 `None`。
-///
-/// P3-5b 的嵌套位置（容器元素 / 数组元素 / 包装内部）用它识别可即时拷贝的
-/// 借用元素；`&'a [T]` / `&'a [Inner]`（元素为序列）不属于本 helper 的范围。
-pub(crate) fn borrowed_leaf_from_wire_(wire: WireShape) -> Option<BorrowedLeaf> {
-    match wire {
-        WireShape::BorrowedStr => Some(BorrowedLeaf::Str),
-        WireShape::BorrowedBytes { mutable } => Some(BorrowedLeaf::Bytes { mutable }),
-        _ => None,
-    }
+        .any(|field| field.presence != Presence::Skipped && field.node.is_borrowed_())
 }
 
 /// 借用切片类型 `&'l [T]` / `&'l mut [T]`（可带外层 `Option`）的声明生命周期
@@ -1496,38 +1243,58 @@ fn leaf_kind_(ty: &Type) -> Option<LeafKind> {
     Some(kind)
 }
 
-/// 字段类型分析结果：外层是否 `Option` + 内层 wire 形态。
-struct AnalyzedType {
+/// 字段 / 元素类型分析结果：外层是否 `Option` + 递归 wire 树节点。
+///
+/// 树节点自身记录位置语义、allocator（[`ElemSite::alloc_`]）与借用策略
+/// （[`ElemSite::borrow_`]），因此不再有独立的「扁平 wire 形态 + 内层
+/// allocator」字段；`optional` 只表示该位置外层 `Option`（与
+/// `site_.optional_` 同步，便于 presence 判定）。
+struct AnalyzedNode {
     optional: bool,
-    wire: WireShape,
-    /// 容器 allocator 的类型来源：`None` 表示类型没有显式 allocator 实参（用
-    /// `Global`），`Param(A)` 表示 `Vec<T, A>` / `String<A>` 等声明参数的
-    /// allocator（解码侧经隐藏 provider 取值），`Concrete(ty)` 表示具体 allocator
-    /// （解码侧继续用 `<ty as Default>::default()`）。
-    allocator: AllocatorKind,
-    /// 内层容器的 allocator（P3-5d：嵌套内联序列 `Vec<Vec<T, A>>` /
-    /// `BTreeMap<K, Vec<T, A>>` 的内层显式 allocator）。
-    ///
-    /// 与外层 `allocator` 分开保存：`WireShape` 需要保持 `Copy`，而
-    /// [`AllocatorKind::Concrete`] 含 `syn::Type`（非 `Copy`），故放在分析结果上、
-    /// 由 [`FieldSchema::inner_allocator`] 透传给生成器。
-    pub(crate) inner_allocator: Option<AllocatorKind>,
+    node: Node,
 }
 
-impl AnalyzedType {
-    /// 不携带 allocator 的分析结果。
-    fn plain_(wire: WireShape) -> Self {
-        AnalyzedType {
-            optional: false,
-            wire,
-            allocator: AllocatorKind::None,
-            inner_allocator: None,
-        }
+impl AnalyzedNode {
+    /// 该节点自身构造用的 allocator（容器 / `String<A>` / owned 切片 / 包装）。
+    fn allocator_(&self) -> AllocatorKind {
+        self.node.site_.alloc_.clone()
     }
 }
 
-/// 分析字段/元素类型。
-fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
+/// 构造一个 wire 树节点（位置 + 可选性 + allocator + 借用策略）。
+fn tree_node_(
+    wire: Wire,
+    position: ElemPosition,
+    optional: bool,
+    allocator: AllocatorKind,
+    borrow: BorrowPlan,
+) -> Node {
+    Node {
+        site_: ElemSite {
+            position_: position,
+            optional_: optional,
+            alloc_: allocator,
+            borrow_: borrow,
+        },
+        wire_: wire,
+    }
+}
+
+/// 把分析结果标记为「外层 `Option`」：`optional` 与节点 `site_.optional_` 同步。
+fn optional_node_(mut analyzed: AnalyzedNode) -> AnalyzedNode {
+    analyzed.optional = true;
+    analyzed.node.site_.optional_ = true;
+    analyzed
+}
+
+/// 分析字段 / 元素类型并构造递归 wire 树节点（S3 起是唯一 schema 表示）。
+///
+/// `position` 是该节点在父结构里的语义位置；递归子节点的位置由容器位置语义
+/// 决定（序列元素 → [`ElemPosition::SeqElem`]，数组元素 →
+/// [`ElemPosition::ArrayElem`]，map key/value → `MapKey` / `MapValue`，包装内部
+/// → `WrapperInner`）。门禁 / 错误消息 / span 与 S1 扁平分析保持一致（S3 不
+/// 放开新形态）。
+fn analyze_node_(ty: &Type, type_params: &[Ident], position: ElemPosition) -> Result<AnalyzedNode> {
     // `PhantomData<...>`：只允许作为 `#[denco(skip)]` 字段（allocator witness），
     // 由 `struct_schema_` 特判为无 wire 的跳过字段；其余位置没有 wire 语义。
     if is_phantom_data_(ty) {
@@ -1540,11 +1307,20 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
     if let Type::Tuple(tuple) = ty
         && tuple.elems.is_empty()
     {
-        return Ok(AnalyzedType::plain_(WireShape::Leaf(LeafKind::Unit)));
+        return Ok(AnalyzedNode {
+            optional: false,
+            node: tree_node_(
+                leaf_wire_(LeafKind::Unit),
+                position,
+                false,
+                AllocatorKind::None,
+                BorrowPlan::Owned,
+            ),
+        });
     }
     // 定长数组 `[T; N]`（元素 leaf / 用户类型 / P3-5b 借用 leaf）。
     if let Type::Array(array) = ty {
-        let element = analyze_type_(&array.elem, type_params)?;
+        let element = analyze_node_(&array.elem, type_params, ElemPosition::ArrayElem)?;
         if element.optional {
             return Err(Error::new_spanned(
                 ty,
@@ -1554,29 +1330,46 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
         let len = array_len_(&array.len)?;
         // P3-5b：借用 leaf 元素（`&'a str` / `&'a [u8]` / `&'a mut [u8]`）
         // 即时拷贝到 arena，数组本身是定长槽。
-        if let Some(elem) = borrowed_leaf_from_wire_(element.wire) {
-            return Ok(AnalyzedType::plain_(WireShape::ArrayBorrowedLeaf {
-                elem,
-                len,
-            }));
+        if element.node.borrowed_leaf_().is_some() {
+            return Ok(AnalyzedNode {
+                optional: false,
+                node: tree_node_(
+                    Wire::Array {
+                        len,
+                        elem: Box::new(element.node),
+                    },
+                    position,
+                    false,
+                    AllocatorKind::None,
+                    BorrowPlan::Owned,
+                ),
+            });
         }
-        if element.wire.is_borrowed_() {
+        if element.node.is_borrowed_() {
             return Err(Error::new_spanned(
                 ty,
                 "denco derive 暂不支持数组元素位置的借用切片（`&[T]` / `&[Inner]` 作为数组元素留后续阶段；`&'a str` / `&'a [u8]` 已支持）",
             ));
         }
-        let wire = match element.wire {
-            WireShape::Leaf(kind) => WireShape::ArrayLeaf { kind, len },
-            WireShape::UserType => WireShape::ArrayUser { len },
-            _ => {
-                return Err(Error::new_spanned(
-                    ty,
-                    "denco derive 暂不支持嵌套容器作为数组元素",
-                ));
-            }
-        };
-        return Ok(AnalyzedType::plain_(wire));
+        if element.node.leaf_kind_().is_some() || element.node.is_user_() {
+            return Ok(AnalyzedNode {
+                optional: false,
+                node: tree_node_(
+                    Wire::Array {
+                        len,
+                        elem: Box::new(element.node),
+                    },
+                    position,
+                    false,
+                    AllocatorKind::None,
+                    BorrowPlan::Owned,
+                ),
+            });
+        }
+        return Err(Error::new_spanned(
+            ty,
+            "denco derive 暂不支持嵌套容器作为数组元素",
+        ));
     }
     // 借用字段 `&'a str` / `&'a [u8]` / `&'a [T]` / `&'a mut [T]`（P3-3/P3-4）。
     //
@@ -1593,28 +1386,43 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
         let mutable = reference.mutability.is_some();
         if let Type::Slice(slice) = &*reference.elem {
             if is_u8_(&slice.elem) {
-                return Ok(AnalyzedType::plain_(WireShape::BorrowedBytes { mutable }));
+                return Ok(AnalyzedNode {
+                    optional: false,
+                    node: tree_node_(
+                        Wire::Bytes { mutable },
+                        position,
+                        false,
+                        AllocatorKind::None,
+                        BorrowPlan::CopyIntoArena,
+                    ),
+                });
             }
-            let element = analyze_type_(&slice.elem, type_params)?;
+            let element = analyze_node_(&slice.elem, type_params, ElemPosition::SeqElem)?;
             if element.optional {
                 return Err(Error::new_spanned(
                     ty,
                     "denco derive 暂不支持 Option<...> 作为借用切片元素",
                 ));
             }
-            let wire = match element.wire {
-                WireShape::Leaf(kind) => WireShape::BorrowedSliceLeaf { kind, mutable },
-                // 用户类型元素切片：编码与解码都支持（解码 P3-5a 起复用
-                // `Vec<Inner, A>` 子机 + `Box::leak`）。
-                WireShape::UserType => WireShape::SliceUser { mutable },
-                _ => {
-                    return Err(Error::new_spanned(
-                        ty,
-                        "denco derive 暂不支持嵌套容器作为借用切片元素",
-                    ));
-                }
-            };
-            return Ok(AnalyzedType::plain_(wire));
+            if element.node.leaf_kind_().is_none() && !element.node.is_user_() {
+                return Err(Error::new_spanned(
+                    ty,
+                    "denco derive 暂不支持嵌套容器作为借用切片元素",
+                ));
+            }
+            return Ok(AnalyzedNode {
+                optional: false,
+                node: tree_node_(
+                    Wire::Slice {
+                        mutable,
+                        elem: Box::new(element.node),
+                    },
+                    position,
+                    false,
+                    AllocatorKind::None,
+                    BorrowPlan::AccumulateAndLeak,
+                ),
+            });
         }
         if path_last_ident_(&reference.elem).is_some_and(|ident| ident == "str") {
             if mutable {
@@ -1623,7 +1431,16 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                     "denco derive 暂不支持 `&mut str`（只支持 `&'a str` / `&'a [T]` / `&'a mut [T]`）",
                 ));
             }
-            return Ok(AnalyzedType::plain_(WireShape::BorrowedStr));
+            return Ok(AnalyzedNode {
+                optional: false,
+                node: tree_node_(
+                    Wire::Str,
+                    position,
+                    false,
+                    AllocatorKind::None,
+                    BorrowPlan::CopyIntoArena,
+                ),
+            });
         }
         return Err(Error::new_spanned(
             ty,
@@ -1638,25 +1455,19 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
     };
     let args = path_type_args_types_(ty)
         .ok_or_else(|| Error::new_spanned(ty, "denco derive 暂不支持带非类型泛型实参的类型"))?;
-    // Option<T>：外层 optional；allocator 信息从内层继承。
+    // Option<T>：外层 optional；树节点沿用内部分析结果。
     if ident == "Option" {
         let [inner] = args.as_slice() else {
             return Err(Error::new_spanned(ty, "Option 必须恰好有一个类型实参"));
         };
-        let inner_analyzed = analyze_type_(inner, type_params)?;
+        let inner_analyzed = analyze_node_(inner, type_params, position)?;
         if inner_analyzed.optional {
             return Err(Error::new_spanned(
                 ty,
                 "denco derive 暂不支持 Option<Option<T>>（三态表示仍待定）",
             ));
         }
-        return Ok(AnalyzedType {
-            optional: true,
-            wire: inner_analyzed.wire,
-            allocator: inner_analyzed.allocator,
-            // P3-5d：`Option<Vec<Vec<T, A>>>` 的内层 allocator 随内层分析结果透传。
-            inner_allocator: inner_analyzed.inner_allocator.clone(),
-        });
+        return Ok(optional_node_(inner_analyzed));
     }
     // 序列 / 集合容器：`Vec<T> / VecDeque<T> / LinkedList<T> / BinaryHeap<T> /
     // BTreeSet<T>`（可选 allocator 实参；集合暂不支持 allocator 参数）。
@@ -1692,14 +1503,18 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
         }
         // 只有 `Vec<u8>` 映射 Bytes（与既有约定一致）；其余容器 u8 仍是元素序列。
         if container == SeqContainerKind::Vec && is_u8_(first) {
-            return Ok(AnalyzedType {
+            return Ok(AnalyzedNode {
                 optional: false,
-                wire: WireShape::Leaf(LeafKind::Bytes),
-                allocator,
-                inner_allocator: None,
+                node: tree_node_(
+                    Wire::Bytes { mutable: false },
+                    position,
+                    false,
+                    allocator,
+                    BorrowPlan::Owned,
+                ),
             });
         }
-        let element = analyze_type_(first, type_params)?;
+        let element = analyze_node_(first, type_params, ElemPosition::SeqElem)?;
         if container.is_set_() && element.optional {
             return Err(Error::new_spanned(
                 ty,
@@ -1709,93 +1524,55 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
         // P3-5b：容器元素是借用 leaf（`Vec<&'a str>` / `Vec<Option<&'a str>>` /
         // `Vec<&'a [u8]>`）。wire 与 `Vec<String>` / `Vec<Vec<u8>>` 一致，元素在
         // 解码时用 arena 拷贝；容器 allocator 与 arena allocator 相互独立。
-        if let Some(elem) = borrowed_leaf_from_wire_(element.wire) {
-            return Ok(AnalyzedType {
+        if element.node.borrowed_leaf_().is_some() {
+            return Ok(AnalyzedNode {
                 optional: false,
-                wire: WireShape::VecBorrowedLeaf {
-                    container,
-                    elem,
-                    elem_optional: element.optional,
-                },
-                allocator,
-                inner_allocator: None,
+                node: tree_node_(
+                    container_wire_(container, Box::new(element.node)),
+                    position,
+                    false,
+                    allocator,
+                    BorrowPlan::Owned,
+                ),
             });
         }
-        if element.wire.is_borrowed_() {
+        if element.node.is_borrowed_() {
             return Err(Error::new_spanned(
                 ty,
                 "denco derive 暂不支持容器元素位置的借用切片（`&[T]` / `&[Inner]` 作为容器元素留后续阶段；`&'a str` / `&'a [u8]` 已支持）",
             ));
         }
-        // 嵌套容器：外层序列的元素是一层内联 `Vec<T>`（`Vec<Vec<T>>` /
-        // `Vec<Option<Vec<T>>>`）。内层只允许 `Vec<T>`，T 为 leaf 或已派生用户
-        // 类型；内层再嵌套、内层 Option 元素、内层显式 allocator 都拒绝。
-        match element.wire {
-            WireShape::VecLeaf {
-                container: inner_container,
-                kind,
-                elem_optional: inner_elem_optional,
-            } => {
-                if inner_container.is_set_() && inner_elem_optional {
-                    return Err(Error::new_spanned(
-                        ty,
-                        "denco derive 暂不支持集合作为内层容器时元素再为 Option<...>",
-                    ));
-                }
-                return Ok(AnalyzedType {
-                    optional: false,
-                    wire: WireShape::NestedSeq {
-                        container,
-                        elem_optional: element.optional,
-                        inner_container,
-                        inner_elem_optional,
-                        inner: NestedInnerElem::Leaf(kind),
-                    },
-                    allocator,
-                    inner_allocator: Some(element.allocator.clone()),
-                });
+        // 嵌套容器：外层序列的元素是一层内联序列（`Vec<Vec<T>>` /
+        // `Vec<Option<Vec<T>>>`）。内层只允许 leaf 或已派生用户类型元素；内层再
+        // 嵌套（三层及以上）拒绝。
+        if let Some((inner_container, inner_elem)) = element.node.seq_parts_() {
+            if inner_container.is_set_() && inner_elem.site_.optional_ {
+                return Err(Error::new_spanned(
+                    ty,
+                    "denco derive 暂不支持集合作为内层容器时元素再为 Option<...>",
+                ));
             }
-            WireShape::VecUser {
-                container: inner_container,
-                elem_optional: inner_elem_optional,
-            } => {
-                if inner_container.is_set_() && inner_elem_optional {
-                    return Err(Error::new_spanned(
-                        ty,
-                        "denco derive 暂不支持集合作为内层容器时元素再为 Option<...>",
-                    ));
-                }
-                return Ok(AnalyzedType {
-                    optional: false,
-                    wire: WireShape::NestedSeq {
-                        container,
-                        elem_optional: element.optional,
-                        inner_container,
-                        inner_elem_optional,
-                        inner: NestedInnerElem::User,
-                    },
-                    allocator,
-                    inner_allocator: Some(element.allocator.clone()),
-                });
+            if inner_elem.leaf_kind_().is_none() && !inner_elem.is_user_() {
+                return Err(Error::new_spanned(
+                    ty,
+                    "denco derive 的序列容器元素只支持 leaf、已派生用户类型或一层内联序列（Vec<Vec<T>> / 内层任意序列容器）；三层及以上嵌套（如 Vec<Vec<Vec<T>>>）与数组元素暂不支持",
+                ));
             }
-            _ => {}
+            return Ok(AnalyzedNode {
+                optional: false,
+                node: tree_node_(
+                    container_wire_(container, Box::new(element.node)),
+                    position,
+                    false,
+                    allocator,
+                    BorrowPlan::Owned,
+                ),
+            });
         }
         // 序列元素是自由 map：`Vec<BTreeMap<K, V>>` /
         // `Vec<Option<BTreeMap<K, V>>>`。外层只允许顺序容器；map 的
         // allocator 与更深的 value 容器留后续阶段。
-        let map_element = match element.wire {
-            WireShape::MapLeaf {
-                container: map,
-                key,
-                value,
-            } => Some((map, key, MapElemValue::Leaf(value))),
-            WireShape::MapUser {
-                container: map,
-                key,
-            } => Some((map, key, MapElemValue::User)),
-            _ => None,
-        };
-        if let Some((map, key, value)) = map_element {
+        if element.node.map_parts_().is_some() {
             if matches!(
                 container,
                 SeqContainerKind::BinaryHeap
@@ -1807,53 +1584,39 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                     "denco derive 暂不支持 map 作为集合/堆元素（可用 Vec / VecDeque / LinkedList）",
                 ));
             }
-            if !element.allocator.is_none_() {
+            if !element.node.site_.alloc_.is_none_() {
                 return Err(Error::new_spanned(
                     ty,
                     "denco derive 暂不支持 map 元素的显式 allocator（如 Vec<BTreeMap<K, V, A>>，属 P3）",
                 ));
             }
-            return Ok(AnalyzedType {
+            return Ok(AnalyzedNode {
                 optional: false,
-                wire: WireShape::VecMap {
-                    container,
-                    elem_optional: element.optional,
-                    map,
-                    key,
-                    value,
-                },
-                allocator,
-                inner_allocator: None,
+                node: tree_node_(
+                    container_wire_(container, Box::new(element.node)),
+                    position,
+                    false,
+                    allocator,
+                    BorrowPlan::Owned,
+                ),
             });
         }
-        let wire = match (element.optional, element.wire) {
-            (true, WireShape::Leaf(kind)) => WireShape::VecLeaf {
-                container,
-                kind,
-                elem_optional: true,
-            },
-            (false, WireShape::Leaf(kind)) => WireShape::VecLeaf {
-                container,
-                kind,
-                elem_optional: false,
-            },
-            (elem_optional, WireShape::UserType) => WireShape::VecUser {
-                container,
-                elem_optional,
-            },
-            _ => {
-                return Err(Error::new_spanned(
-                    ty,
-                    "denco derive 的序列容器元素只支持 leaf、已派生用户类型或一层内联序列（Vec<Vec<T>> / 内层任意序列容器）；三层及以上嵌套（如 Vec<Vec<Vec<T>>>）与数组元素暂不支持",
-                ));
-            }
-        };
-        return Ok(AnalyzedType {
-            optional: false,
-            wire,
-            allocator,
-            inner_allocator: None,
-        });
+        if element.node.leaf_kind_().is_some() || element.node.is_user_() {
+            return Ok(AnalyzedNode {
+                optional: false,
+                node: tree_node_(
+                    container_wire_(container, Box::new(element.node)),
+                    position,
+                    false,
+                    allocator,
+                    BorrowPlan::Owned,
+                ),
+            });
+        }
+        return Err(Error::new_spanned(
+            ty,
+            "denco derive 的序列容器元素只支持 leaf、已派生用户类型或一层内联序列（Vec<Vec<T>> / 内层任意序列容器）；三层及以上嵌套（如 Vec<Vec<Vec<T>>>）与数组元素暂不支持",
+        ));
     }
     // 自由 map 容器 `BTreeMap<K, V>` / `HashMap<K, V, S>`（P2 只支持默认
     // allocator；value 支持 leaf 与已派生用户类型）。
@@ -1888,85 +1651,68 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                 "denco derive 的 map key 只支持 String 与整数标量",
             ));
         }
-        let value = analyze_type_(value_ty, type_params)?;
+        let value = analyze_node_(value_ty, type_params, ElemPosition::MapValue)?;
         if value.optional {
             return Err(Error::new_spanned(
                 value_ty,
                 "denco derive 暂不支持 Option<...> 作为 map value",
             ));
         }
-        if value.wire.is_borrowed_() {
+        if value.node.is_borrowed_() {
             return Err(Error::new_spanned(
                 value_ty,
                 "denco derive 暂不支持 map value 位置的借用类型（map 内借用的后续阶段；struct 字段 / 容器元素 / 数组元素 / 包装内部已支持）",
             ));
         }
-        // 嵌套容器：map value 是一层内联 `Vec<T>`（`BTreeMap<K, Vec<T>>`）。
-        match value.wire {
-            WireShape::VecLeaf {
-                container: inner_container,
-                kind,
-                elem_optional: inner_elem_optional,
-            } => {
-                if inner_container.is_set_() && inner_elem_optional {
-                    return Err(Error::new_spanned(
-                        value_ty,
-                        "denco derive 暂不支持集合作为 map 内联序列的内层容器时元素再为 Option<...>",
-                    ));
-                }
-                return Ok(AnalyzedType {
-                    optional: false,
-                    wire: WireShape::MapNestedSeq {
-                        container,
-                        key,
-                        inner_container,
-                        inner_elem_optional,
-                        inner: NestedInnerElem::Leaf(kind),
-                    },
-                    allocator: AllocatorKind::None,
-                    inner_allocator: Some(value.allocator.clone()),
-                });
+        // 嵌套容器：map value 是一层内联序列（`BTreeMap<K, Vec<T>>`）。
+        if let Some((inner_container, inner_elem)) = value.node.seq_parts_() {
+            if inner_container.is_set_() && inner_elem.site_.optional_ {
+                return Err(Error::new_spanned(
+                    value_ty,
+                    "denco derive 暂不支持集合作为 map 内联序列的内层容器时元素再为 Option<...>",
+                ));
             }
-            WireShape::VecUser {
-                container: inner_container,
-                elem_optional: inner_elem_optional,
-            } => {
-                if inner_container.is_set_() && inner_elem_optional {
-                    return Err(Error::new_spanned(
-                        value_ty,
-                        "denco derive 暂不支持集合作为 map 内联序列的内层容器时元素再为 Option<...>",
-                    ));
-                }
-                return Ok(AnalyzedType {
-                    optional: false,
-                    wire: WireShape::MapNestedSeq {
-                        container,
-                        key,
-                        inner_container,
-                        inner_elem_optional,
-                        inner: NestedInnerElem::User,
-                    },
-                    allocator: AllocatorKind::None,
-                    inner_allocator: Some(value.allocator.clone()),
-                });
-            }
-            _ => {}
-        }
-        let wire = match value.wire {
-            WireShape::Leaf(value) => WireShape::MapLeaf {
-                container,
-                key,
-                value,
-            },
-            WireShape::UserType => WireShape::MapUser { container, key },
-            _ => {
+            if inner_elem.leaf_kind_().is_none() && !inner_elem.is_user_() {
                 return Err(Error::new_spanned(
                     value_ty,
                     "denco derive 的 map value 目前只支持 leaf、已派生用户类型或一层内联序列（内层任意序列容器）；三层及以上嵌套暂不支持",
                 ));
             }
-        };
-        return Ok(AnalyzedType::plain_(wire));
+            return Ok(AnalyzedNode {
+                optional: false,
+                node: tree_node_(
+                    Wire::Map {
+                        container,
+                        key: Box::new(map_key_node_(key)),
+                        value: Box::new(value.node),
+                    },
+                    position,
+                    false,
+                    AllocatorKind::None,
+                    BorrowPlan::Owned,
+                ),
+            });
+        }
+        if value.node.leaf_kind_().is_some() || value.node.is_user_() {
+            return Ok(AnalyzedNode {
+                optional: false,
+                node: tree_node_(
+                    Wire::Map {
+                        container,
+                        key: Box::new(map_key_node_(key)),
+                        value: Box::new(value.node),
+                    },
+                    position,
+                    false,
+                    AllocatorKind::None,
+                    BorrowPlan::Owned,
+                ),
+            });
+        }
+        return Err(Error::new_spanned(
+            value_ty,
+            "denco derive 的 map value 目前只支持 leaf、已派生用户类型或一层内联序列（内层任意序列容器）；三层及以上嵌套暂不支持",
+        ));
     }
     // owned 切片容器 `Box<[T], A>` / `Rc<[T], A>` / `Arc<[T], A>`。
     if matches!(ident.to_string().as_str(), "Box" | "Rc" | "Arc") {
@@ -1994,7 +1740,7 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                     "denco derive 暂不支持 allocator 泛型的 Rc<T> / Arc<T>（nightly allocator_ext，P3）",
                 ));
             }
-            let inner = analyze_type_(first, type_params)?;
+            let inner = analyze_node_(first, type_params, ElemPosition::WrapperInner)?;
             if inner.optional {
                 return Err(Error::new_spanned(
                     ty,
@@ -2003,66 +1749,76 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
             }
             // P3-5b：包装内部是借用 leaf（`Box<&'a str>` / `Arc<&'a [u8]>`）。
             // 内部借用值先即时拷贝进 arena，再由包装容器自身的 allocator 装箱。
-            if let Some(elem) = borrowed_leaf_from_wire_(inner.wire) {
-                return Ok(AnalyzedType {
+            if inner.node.borrowed_leaf_().is_some() {
+                return Ok(AnalyzedNode {
                     optional: false,
-                    wire: WireShape::WrappedBorrowedLeaf {
-                        container: wrapper,
-                        elem,
-                    },
-                    allocator,
-                    inner_allocator: None,
+                    node: tree_node_(
+                        Wire::Wrapper {
+                            container: wrapper,
+                            inner: Box::new(inner.node),
+                        },
+                        position,
+                        false,
+                        allocator,
+                        BorrowPlan::Owned,
+                    ),
                 });
             }
-            if inner.wire.is_borrowed_() {
+            if inner.node.is_borrowed_() {
                 return Err(Error::new_spanned(
                     ty,
                     "denco derive 暂不支持包装容器内部的借用切片（`Box<&[T]>` 等留后续阶段；`Box<&'a str>` / `Arc<&'a [u8]>` 已支持）",
                 ));
             }
-            let wire = match inner.wire {
-                WireShape::Leaf(kind) => WireShape::WrappedLeaf {
-                    container: wrapper,
-                    kind,
-                },
-                WireShape::UserType => WireShape::WrappedUser { container: wrapper },
-                _ => {
-                    return Err(Error::new_spanned(
-                        ty,
-                        "denco derive 的 Box/Rc/Arc 元素只支持 leaf 或已派生用户类型（切片形式为 owned 切片容器）",
-                    ));
-                }
-            };
-            return Ok(AnalyzedType {
+            if inner.node.leaf_kind_().is_none() && !inner.node.is_user_() {
+                return Err(Error::new_spanned(
+                    ty,
+                    "denco derive 的 Box/Rc/Arc 元素只支持 leaf 或已派生用户类型（切片形式为 owned 切片容器）",
+                ));
+            }
+            return Ok(AnalyzedNode {
                 optional: false,
-                wire,
-                allocator,
-                inner_allocator: None,
+                node: tree_node_(
+                    Wire::Wrapper {
+                        container: wrapper,
+                        inner: Box::new(inner.node),
+                    },
+                    position,
+                    false,
+                    allocator,
+                    BorrowPlan::Owned,
+                ),
             });
         };
-        let wire = if is_u8_(&slice.elem) {
-            WireShape::OwnedSlice {
-                container,
-                kind: LeafKind::Bytes,
-            }
+        // `u8` 元素按既有约定映射为 Bytes 单值：树里记录元素类型 `u8`
+        // （生成器经 `owned_slice_leaf_parts_` 映射回 Bytes）。
+        let elem_wire = if is_u8_(&slice.elem) {
+            Wire::Leaf(LeafKind::U8)
         } else if let Some(kind) = leaf_kind_(&slice.elem) {
-            WireShape::OwnedSlice { container, kind }
+            Wire::Leaf(kind)
         } else {
-            WireShape::OwnedSliceUser { container }
+            Wire::User
         };
-        return Ok(AnalyzedType {
+        return Ok(AnalyzedNode {
             optional: false,
-            wire,
-            allocator,
-            inner_allocator: None,
+            node: tree_node_(
+                Wire::OwnedSlice {
+                    container,
+                    elem: Box::new(owned_elem_(elem_wire, ElemPosition::SeqElem)),
+                },
+                position,
+                false,
+                allocator,
+                BorrowPlan::Owned,
+            ),
         });
     }
     // 标量 / String（`abs_str::String<A>` 也走 leaf；其 allocator 实参记录成
     // `AllocatorKind`，解码侧改经 provider 构造，不再依赖
     // `String<A>: From<&str>` 隐含的 `A: Default` 约束。
     if let Some(kind) = leaf_kind_(ty) {
-        if kind == LeafKind::String {
-            let allocator = match args.as_slice() {
+        let allocator = if kind == LeafKind::String {
+            match args.as_slice() {
                 [] => AllocatorKind::None,
                 [allocator] => classify_allocator_(allocator, type_params),
                 _ => {
@@ -2071,15 +1827,20 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
                         "denco derive 的 String 最多支持一个 allocator 泛型实参",
                     ));
                 }
-            };
-            return Ok(AnalyzedType {
-                optional: false,
-                wire: WireShape::Leaf(kind),
+            }
+        } else {
+            AllocatorKind::None
+        };
+        return Ok(AnalyzedNode {
+            optional: false,
+            node: tree_node_(
+                leaf_wire_(kind),
+                position,
+                false,
                 allocator,
-                inner_allocator: None,
-            });
-        }
-        return Ok(AnalyzedType::plain_(WireShape::Leaf(kind)));
+                BorrowPlan::Owned,
+            ),
+        });
     }
     // 其余视为已派生用户类型。P2 起允许带泛型实参（allocator 泛型用户类型，
     // 如 `Foo<A>`），实参必须是本类型声明的 allocator 类型参数。
@@ -2095,53 +1856,25 @@ fn analyze_type_(ty: &Type, type_params: &[Ident]) -> Result<AnalyzedType> {
             ));
         }
     }
-    Ok(AnalyzedType::plain_(WireShape::UserType))
+    Ok(AnalyzedNode {
+        optional: false,
+        node: tree_node_(
+            Wire::User,
+            position,
+            false,
+            AllocatorKind::None,
+            BorrowPlan::Owned,
+        ),
+    })
 }
 
-/// 由扁平类型分析结果构建递归 wire 树（S1 归一化）。
-///
-/// 这是 S1 的「双路径等价」保险：`analyze_type_` 保持原样（门禁 / 错误消息 /
-/// span 全部不变），生成器继续消费它产出的扁平 [`WireShape`]；本函数把同一份
-/// 分析结果额外归一化成递归 [`Node`] 存进 schema，供 S2 起逐步切换。
-///
-/// debug 构建下断言 `project_flat_(node_from_flat_(x)) == x`（allocator 按
-/// 结构比较）：若归一化映射丢语义，derive 展开期立即报出内部一致性错误。
-fn analyzed_node_(analyzed: &AnalyzedType, position: ElemPosition) -> Node {
-    let node = node_from_flat_(
-        analyzed.wire,
-        analyzed.optional,
-        position,
-        &analyzed.allocator,
-        analyzed.inner_allocator.as_ref(),
-    );
-    debug_assert_eq!(
-        node.site_.position_, position,
-        "递归 wire 树节点位置与调用方语义不一致"
-    );
-    debug_assert!(
-        project_flat_(&node).is_some_and(|projected| {
-            projected.optional_ == analyzed.optional
-                && projected.wire_ == analyzed.wire
-                && same_allocator_kind_(&projected.allocator_, &analyzed.allocator)
-                && match (&projected.inner_allocator_, &analyzed.inner_allocator) {
-                    (None, None) => true,
-                    (Some(left), Some(right)) => same_allocator_kind_(left, right),
-                    _ => false,
-                }
-        }),
-        "递归 wire 树与扁平 wire 形态不一致（S1 归一化映射 bug）"
-    );
-    node
-}
-
-/// 构造 enum payload 元素 schema（附带递归 wire 树）。
-fn payload_element_(ty: Type, analyzed: AnalyzedType, position: ElemPosition) -> PayloadElement {
-    let node = analyzed_node_(&analyzed, position);
+/// 构造 enum payload 元素 schema（携带递归 wire 树节点）。
+fn payload_element_(ty: Type, analyzed: AnalyzedNode) -> PayloadElement {
+    let allocator = analyzed.allocator_();
     PayloadElement {
         ty,
-        wire: analyzed.wire,
-        allocator: analyzed.allocator,
-        node,
+        allocator,
+        node: analyzed.node,
     }
 }
 
@@ -2167,16 +1900,25 @@ fn struct_schema_(
             "denco derive 目前只支持具名字段 struct；tuple struct 暂不支持",
         ));
     };
-    let mut parsed: Vec<(Field, FieldAttrs, AnalyzedType)> = Vec::new();
+    let mut parsed: Vec<(Field, FieldAttrs, AnalyzedNode)> = Vec::new();
     for field in &named.named {
         let attrs = field_attrs_(&field.attrs)?;
         // `#[denco(skip)]` 的 `PhantomData<A>` 是「allocator 参数 witness」：
         // 它没有 wire 语义，只用于让只有借用字段的类型在声明处使用 allocator
         // 参数；按无 wire 的跳过字段处理（存在性/编解码都跳过）。
         let analyzed = if attrs.skip && is_phantom_data_(&field.ty) {
-            AnalyzedType::plain_(WireShape::Leaf(LeafKind::Unit))
+            AnalyzedNode {
+                optional: false,
+                node: tree_node_(
+                    leaf_wire_(LeafKind::Unit),
+                    position,
+                    false,
+                    AllocatorKind::None,
+                    BorrowPlan::Owned,
+                ),
+            }
         } else {
-            analyze_type_(&field.ty, type_params)?
+            analyze_node_(&field.ty, type_params, position)?
         };
         parsed.push((field.clone(), attrs, analyzed));
     }
@@ -2223,7 +1965,7 @@ fn struct_schema_(
         } else {
             Presence::Required
         };
-        let node = analyzed_node_(&analyzed, position);
+        let allocator = analyzed.allocator_();
         fields.push(FieldSchema {
             ident,
             ty: field.ty.clone(),
@@ -2231,9 +1973,8 @@ fn struct_schema_(
             aliases: attrs.aliases,
             tag: tags[index],
             presence,
-            wire: analyzed.wire,
-            allocator: analyzed.allocator,
-            node,
+            allocator,
+            node: analyzed.node,
             index,
         });
     }
@@ -2253,9 +1994,14 @@ fn enum_schema_(
         let shape = match &variant.fields {
             Fields::Unit => VariantShape::Unit,
             Fields::Unnamed(unnamed) => {
-                let mut analyzed_elements: Vec<(Type, AnalyzedType)> = Vec::new();
+                let mut analyzed_elements: Vec<(Type, AnalyzedNode)> = Vec::new();
                 for field in &unnamed.unnamed {
-                    let analyzed = analyze_type_(&field.ty, type_params)?;
+                    let position = if unnamed.unnamed.len() == 1usize {
+                        ElemPosition::EnumNewtypePayload
+                    } else {
+                        ElemPosition::EnumTupleElem
+                    };
+                    let analyzed = analyze_node_(&field.ty, type_params, position)?;
                     if analyzed.optional {
                         return Err(Error::new_spanned(
                             &field.ty,
@@ -2266,12 +2012,9 @@ fn enum_schema_(
                     // （`&'a str` / `&'a [u8]`）与「借用切片（leaf 元素）」
                     // （`N(&'a [u32])`）；用户类型元素借用切片（`&'a [Inner]`）
                     // 与借用容器仍留后续阶段。
-                    if analyzed.wire.is_borrowed_()
-                        && borrowed_leaf_from_wire_(analyzed.wire).is_none()
-                        && !matches!(
-                            analyzed.wire,
-                            WireShape::BorrowedSliceLeaf { .. } | WireShape::SliceUser { .. }
-                        )
+                    if analyzed.node.is_borrowed_()
+                        && analyzed.node.borrowed_leaf_().is_none()
+                        && analyzed.node.slice_parts_().is_none()
                     {
                         return Err(Error::new_spanned(
                             &field.ty,
@@ -2289,18 +2032,12 @@ fn enum_schema_(
                     }
                     1usize => {
                         let (ty, analyzed) = analyzed_elements.remove(0usize);
-                        VariantShape::Newtype(payload_element_(
-                            ty,
-                            analyzed,
-                            ElemPosition::EnumNewtypePayload,
-                        ))
+                        VariantShape::Newtype(payload_element_(ty, analyzed))
                     }
                     _ => VariantShape::Tuple(
                         analyzed_elements
                             .into_iter()
-                            .map(|(ty, analyzed)| {
-                                payload_element_(ty, analyzed, ElemPosition::EnumTupleElem)
-                            })
+                            .map(|(ty, analyzed)| payload_element_(ty, analyzed))
                             .collect(),
                     ),
                 }
@@ -2319,12 +2056,9 @@ fn enum_schema_(
                 // （`Vec<&'a str>` 等）仍留后续阶段。
                 for field in &schema.fields {
                     if field.presence != Presence::Skipped
-                        && field.wire.is_borrowed_()
-                        && borrowed_leaf_from_wire_(field.wire).is_none()
-                        && !matches!(
-                            field.wire,
-                            WireShape::BorrowedSliceLeaf { .. } | WireShape::SliceUser { .. }
-                        )
+                        && field.node.is_borrowed_()
+                        && field.node.borrowed_leaf_().is_none()
+                        && field.node.slice_parts_().is_none()
                     {
                         return Err(Error::new_spanned(
                             &field.ty,

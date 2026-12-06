@@ -4,16 +4,20 @@
 //! macros: every `tests/ui/*.rs` must fail to compile exactly as recorded in
 //! its sibling `.stderr` snapshot.
 //!
-//! 覆盖当前**有意不支持**的形状：三层及以上嵌套容器、enum payload 的
-//! `Option<容器>` 与用户类型元素固定数组（leaf 元素的定长数组 / owned 切片已由
-//! C3(c-1) 支持，不再作为 compile-fail 边界）、借用输出字段对 allocator 类型
-//! 参数个数的约束。这些边界与 P3-5 正在放开的借用能力无关，因此快照应保持稳定。
+//! 覆盖当前**有意不支持**的形状（S3 收口后的支持面）：
 //!
-//! Covers shapes that are intentionally unsupported today: three-level nested
-//! containers, `Option<container>` and user-type-element fixed-array enum
-//! payloads (leaf-element arrays / owned slices are supported by C3(c-1) and are
-//! no longer compile-fail boundaries), and the allocator type parameter arity
-//! required by borrowed output fields.
+//! - 三层及以上嵌套容器（`Vec<Vec<Vec<T>>>`）；
+//! - enum payload 的 `Option<容器>`（三态语义未定）与嵌套序列 / map 序列；
+//! - 借用输出字段对 allocator 类型参数个数的约束（0 个 / ≥2 个无法表达 arena）。
+//!
+//! S3 只删除扁平实现、**不开新门禁**：以上边界与 S2 保持一致，ui 快照在 S3
+//! 未发生漂移。S4 放开能力时再同步删除/更新对应用例。
+//!
+//! Covers the shapes that are intentionally unsupported today (S3 support
+//! surface): three-or-more-level nested containers, `Option<container>` and
+//! nested sequence/map enum payloads, and the allocator type parameter arity
+//! required by borrowed output fields. S3 removes the flat implementation
+//! without opening new gates, so the snapshots stay unchanged.
 
 /// 验证 derive 在不支持的类型形状上给出稳定、可读的编译错误。
 /// Verify that derive reports stable, readable compile errors for unsupported
