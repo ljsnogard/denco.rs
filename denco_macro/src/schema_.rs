@@ -107,25 +107,6 @@ impl AllocatorKind {
             }
         }
     }
-
-    /// 在 parser 的 `new_`（provider 形参在作用域内）里构造 allocator 值。
-    pub(crate) fn alloc_value_new_(&self) -> TokenStream2 {
-        match self {
-            AllocatorKind::None => quote! { ::abs_denco::allocator::Global },
-            AllocatorKind::Param { ident, index } => {
-                let provider = provider_generic_ident_(*index);
-                let param = provider_param_ident_(*index);
-                quote! {
-                    <#provider as ::abs_denco::message::__alloc::AllocProvider<#ident>>::alloc(
-                        &#param,
-                    )
-                }
-            }
-            AllocatorKind::Concrete(ty) => {
-                quote! { <#ty as ::core::default::Default>::default() }
-            }
-        }
-    }
 }
 
 /// provider 的 parser 泛型参数名（`__P_0`）。
@@ -843,9 +824,6 @@ pub(crate) struct FieldSchema {
     /// 容器 allocator 的类型来源（`Vec<T, A>` / `Vec<u8, A>` / owned 切片容器
     /// 的第二个实参）；见 [`AllocatorKind`]。
     pub allocator: AllocatorKind,
-    /// 内层容器的 allocator（P3-5d：`Vec<Vec<T, A>>` / `BTreeMap<K, Vec<T, A>>`
-    /// 的内层显式 allocator；非嵌套容器为 `None`）。
-    pub inner_allocator: Option<AllocatorKind>,
     /// 递归 wire 树（S1 起是内部单一表示；`decode_` / `encode_` 在 S1 仍消费
     /// 上面的扁平 [`WireShape`] 投影，行为零变化）。
     ///
@@ -2255,7 +2233,6 @@ fn struct_schema_(
             presence,
             wire: analyzed.wire,
             allocator: analyzed.allocator,
-            inner_allocator: analyzed.inner_allocator,
             node,
             index,
         });
