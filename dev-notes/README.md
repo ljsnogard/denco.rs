@@ -30,6 +30,11 @@
   - [#5](https://github.com/ljsnogard/denco.rs/issues/5) 递归容器重构后续：语义未定项
     （map value 借用、enum payload Option、`Option<Option>`、包装内嵌套容器等）、
     旧路径收尾与性能优化；见该 issue 正文。
+  - [#6](https://github.com/ljsnogard/denco.rs/issues/6) 驱动层 API 返工：调用方自备
+    窗口缓冲、复用 `abs_cancel::OkOr` 取消竞速、直接暴露 `gen_mcf2` 生成的
+    `*Async`/`*Future` 可取消类型；分支
+    `feat/driver-caller-buffer-okor-async`。稳定结论摘要见
+    [`2026-12-06-abs-denco-driver-layer.md`](2026-12-06-abs-denco-driver-layer.md) §5/§9。
 
 ## 命名规则
 

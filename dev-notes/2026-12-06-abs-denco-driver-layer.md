@@ -17,8 +17,18 @@
 >    `driver-buffex` 写侧改为「直接手动提交设备可写段」，省掉那次额外拷贝，安全性由
 >    库内部的不变量论证（`// SAFETY:` 注释）承担。
 >
-> 实现细节见 `abs_denco/src/driver/`；两轮返工提交说明见
-> `.tmp/commit-d0-rework-cp1.txt` / `.tmp/commit-d0-rework-cp2.txt`。
+> 3. **driver API 再次返工（issue #6，2026-12-06）**：
+>    a) 窗口缓冲改由**调用方提供**（`sync`/`tokio` 传 `&mut [u8]`，compio 传
+>    `IoBufMut` 所有权缓冲），删除 `DEFAULT_WINDOW` 与 `*_with_window`，驱动内部不再
+>    `alloc::vec!`；
+>    b) 取消竞速改用 `abs_cancel::ok_or::XtOkOr`，删除自研的 `driver/cancel_.rs`；
+>    c) 公开面直接暴露 `gen_mcf2` 生成的 `*Async`/`*Future` 类型，让调用方自行选择
+>    `.await`（不可取消）或 `.may_cancel_with(token).await`（可取消），不再返回
+>    `impl Future`。
+>
+> 实现细节见 `abs_denco/src/driver/`；前两轮返工提交说明见
+> `.tmp/commit-d0-rework-cp1.txt` / `.tmp/commit-d0-rework-cp2.txt`，本轮见
+> issue #6 与对应 PR。
 
 ---
 
@@ -62,8 +72,8 @@ feature。
 | --- | --- | --- | --- |
 | `driver-std` | 同步 `std::io::{Read,Write}` | `std` | 否 |
 | `driver-buffex` | 泛型 over `abs_buff` 的 sans-io 异步驱动 + `block_on` | `abs_buff`、`abs_cancel`、`gen_mcf2` | 是 |
-| `driver-tokio` | tokio 设备**独立驱动**（不依赖 buffex） | `std`、`tokio`、`abs_cancel`、`gen_mcf2` | 是 |
-| `driver-compio` | compio 设备**独立驱动**（不依赖 buffex） | `std`、`compio`、`abs_cancel`、`gen_mcf2` | 是 |
+| `driver-tokio` | tokio 设备**独立驱动**（不依赖 buffex） | `std`、`tokio`、`abs_cancel/ok_or`、`gen_mcf2` | 是 |
+| `driver-compio` | compio 设备**独立驱动**（不依赖 buffex） | `std`、`compio`、`abs_cancel/ok_or`、`gen_mcf2` | 是 |
 | `driver` | umbrella（四者全开） | 全部 | 是 |
 
 **feature 真隔离是返工的第一动机**（不是代码量）：复用一个泛型驱动 + 适配器确实
@@ -94,6 +104,11 @@ abs_buff 命中数：1（对照组：只有显式 driver-buffex 才拉入 abs_bu
 
 - **`driver-buffex` 不隐含 `std`**：驱动本身只用 `core` + `abs_buff`（no_std）+
   `abs_cancel`（no_std）；`block_on` 用 `core::task::Waker::noop`，也不需要 std。
+- **`abs_cancel` 的 `ok_or` feature 只在 `driver-tokio` / `driver-compio` 启用**
+  （`abs_denco` 对 `abs_cancel` 声明 `default-features = false`）：`driver-buffex`
+  的设备 future 本身实现 `TrMayCancel`，不需要 `OkOr`。注意 `abs_buff` 自身以默认
+  feature 依赖 `abs_cancel`，所以 buffex 依赖树里仍会出现 `pin-project`——那是
+  abs_buff 的既有依赖，不是本 crate 新增的。
 - **`driver-std` 不需要 nightly**；其余三个需要 nightly，来源是 `abs_buff` 的
   nightly features 与 `gen_mcf2` 生成物本身（`impl_trait_in_assoc_type`）。因此
   `abs_denco/src/lib.rs` 的 `#![cfg_attr(...)]` 门控覆盖 `driver-buffex` /
@@ -110,20 +125,23 @@ abs_buff 命中数：1（对照组：只有显式 driver-buffex 才拉入 abs_bu
 **语义**：`decode` 读并解出**恰好一条**完整消息（成功即返回，不多读）；`encode`
 写完一个值的全部字节。多消息/流式/长度前缀 framing 属于上层协议，不进驱动。
 
-**四后端各自的实现形态**（返工后）：
+**四后端各自的实现形态**（issue #6 之后）：
 
-- `sync`：`std::io::{Read,Write}` + 本地窗口（默认 8192，可 `*_with_window`）；
-  读 → `feed`，或 `feed` → `write_all`；编码结束 `flush`，不 close。设备 API 就是
-  `&mut [u8]`，本地窗口是必需的、也只有这一次拷贝。
-- `buffex`：以 `TrBuffRead`/`TrBuffWrite` 泛化；读侧把设备段直接 `feed` 并安全
-  `commit(read)`；写侧把设备可写段直接交给 `feed` 并**手动提交** `written`
-  （无额外 memcpy，见 §6）。
-- `tokio`：直接对 `tokio::io::{AsyncRead,AsyncWrite}` 设备写循环；本地窗口
-  （`DEFAULT_WINDOW`，可 `*_with_window`）；内部不 spawn。
+- `sync`：`std::io::{Read,Write}` + **调用方提供的** `&mut [u8]` 窗口；
+  读 → `feed`，或 `feed` → `write_all`；编码结束 `flush`，不 close。驱动自身不做
+  堆分配；空窗口在需要进展时返回 `Contract`。
+- `buffex`：以 `TrBuffRead`/`TrBuffWrite` 泛化；设备自己借出/归还段，**无窗口
+  参数**；读侧把设备段直接 `feed` 并安全 `commit(read)`；写侧把设备可写段直接交给
+  `feed` 并**手动提交** `written`（无额外 memcpy，见 §6）。
+- `tokio`：直接对 `tokio::io::{AsyncRead,AsyncWrite}` 设备写循环；窗口由调用方
+  传 `&mut [u8]`；内部不 spawn。
 - `compio`：直接对 `compio::io::{AsyncRead,AsyncWrite}` 设备写循环；完成式
-  `read` 只能写缓冲区**开头**，因此读侧用自有 `Vec` 窗口 + `carry` 未消费尾巴；
-  写侧用 `write_all(buf.slice(..written))` + `IntoInner` 归还窗口；内部不 spawn、
-  不要求设备 `'static`；必须在 compio runtime 内轮询。
+  `read` 只能写缓冲区**开头**，因此窗口由调用方按值传入 `B: IoBufMut`（缓冲被
+  future 消费），读侧用内部 `carry` 承接「状态机一次消费不完」的尾巴（正常路径
+  零拷贝）；写侧用 `write_all(buf.slice(..written))` + `IntoInner` 归还缓冲；
+  内部不 spawn、不要求设备 `'static`；必须在 compio runtime 内轮询。
+- 异步后端的公开接口都是 `gen_mcf2` 生成的 `DecodeAsync` / `EncodeAsync` /
+  `EncodeCloseAsync`（及对应 `*Future`），见 §5。
 
 **错误形状**：`DriverError<TyMachineErr, TyIoErr>` 共五个变体：
 
@@ -160,35 +178,50 @@ panic/报错），因此**整体删除** `InitError` 与 `DriverError::Init`：�
 `UnexpectedEof`。这是泛型驱动侧的已知限制（长期可在 buffex 侧区分 tag）；
 `tokio`/`compio` 独立实现直接用设备 `read` 返回 0 判 EOF，没有这个歧义。
 
-## 5. 取消：`gen_mcf2` 契约与 E0309
+## 5. 取消：直接暴露可取消类型，竞速复用 `abs_cancel::OkOr`
 
 AGENTS #4 要求公开异步方法用 `gen_may_cancel_future` 封装、且不得假定调用者不会
-取消。实现取舍：
+取消；同时 `TrMayCancel` 的设计意图是**让调用方自行选择取消路径**。issue #6 之后
+的实现：
 
-- **公开面是普通 `fn`，返回 `impl Future`**，取消令牌是**入参**。原因：若直接公开
-  宏生成的 `{Prefix}Async`/`{Prefix}Future` 类型，四种后端 × 两方向 × 多套泛型会
-  产生大量公开类型；而「令牌入参 + `.await`」对用户是最短路径，也隐藏生成细节。
-- **内部 async fn 用宏生成可取消 future**，令牌按值传递，`child_token()` 便宜。
+- **公开面直接暴露宏生成的类型**（不再返回 `impl Future`）：异步后端 re-export
+  `DecodeAsync` / `DecodeFuture` / `EncodeAsync` / `EncodeFuture`（tokio/compio 还有
+  `EncodeCloseAsync` / `EncodeCloseFuture`）。调用方写：
+  - `DecodeAsync::new(decoder, reader, window).await`：不可取消（`IntoFuture` 用
+    `NonCancellableToken`）；
+  - `DecodeAsync::new(...).may_cancel_with(token).await`：可取消。
+  这样类型可命名、可放进泛型/容器，也完全符合 `TrMayCancel` 的设计初衷。
+  `new` 的形参就是原 async fn 的参数（不含令牌），生成类型的额外生命周期
+  `'lt_fut__` 由调用点的上下文推断。
+- **内部 async fn 用宏生成**，令牌按值传入、`child_token()` 便宜；循环头查
+  `is_cancelled()` 快速失败。
 - **`driver-buffex`**：设备 future（`abs_buff` 的 `read_async`/`write_async`）本身
-  实现了 `TrMayCancel`，每个 await 点 `.may_cancel_with(cancel.child_token())`，
-  循环头再查 `is_cancelled()` 快速失败。
+  实现 `TrMayCancel`，每个 await 点 `.may_cancel_with(cancel.child_token())`。
 - **`driver-tokio` / `driver-compio`**：runtime 原生 IO future **不实现**
-  `TrMayCancel`，无法直接 `.may_cancel_with(...)`。因此新增 `driver/cancel_.rs`：
-  用 `core::future::poll_fn` 在**安全代码**内把「设备 future」与令牌的
-  `cancellation()` future 竞速（每个 poll 先查取消），令牌先就绪就丢弃设备 future
-  并返回 `Cancelled`。这达到与 `may_cancel_with` 相同的「每个 await 点可取消」
-  效果，且不需要 unsafe。两个 runtime 对「丢弃未完成 IO future」的安全性：
-  tokio 的 `AsyncReadExt::read` 等是取消安全的；compio 的完成式 future 在 `drop`
-  时向 runtime 发起取消，缓冲区由 runtime 持有到操作真正结束，不会出现「缓冲区
-  被释放、内核仍在写」的悬垂。
-- **E0309 的实现细节**：gen_mcf2 对「以值传入的泛型参数」不生成 outlives 谓词，
-  而 `TrMayCancel` impl 需要 `Self: 'lt_fut__`，因此内部 async fn 增加
-  `PhantomData<...>` 见证参数（`'a` 绑定）并在 where 里给 `T/W: 'a`，由公开入口
-  传入。这是宏的已知限制的规避，不进入公开签名；宏未来修正后可移除。
+  `TrMayCancel`。竞速直接复用 `abs_cancel::ok_or::XtOkOr`：
 
-**取消后不可续**：`decode` 消费 decoder（成功才 `try_into_output`），取消/EOF 时
-消息不完整、decoder 随 future 释放。这是「一连接一条消息」场景的取舍；若将来要
-「可续读」，需要 decoder 状态恢复/机器 clone 语义，属独立议题。
+  ```rust
+  device_future
+      .ok_or(cancel.child_token().cancellation())
+      .await
+  ```
+
+  `OkOr` 先 poll 设备 future、再 poll 取消 future，任意一方就绪即返回；令牌先触发
+  时丢弃设备 future 并映射为 `DriverError::Cancelled`。这是 abs_cancel 专门提供的
+  组合子，**不再**自研 `driver/cancel_.rs`（该模块已删除）。两个 runtime 对「丢弃
+  未完成 IO future」的安全性：tokio 的 `AsyncReadExt::read` 等是取消安全的；
+  compio 的完成式 future 在 `drop` 时向 runtime 发起取消，缓冲区由 runtime 持有到
+  操作真正结束，不会出现「缓冲区被释放、内核仍在写」的悬垂。
+  `OkOr` 的 `Err` 负载类型由令牌的 `Cancellation::Output` 决定（trait 未约束为
+  `()`），因此驱动用 `let Ok(...) = ... else { Cancelled }` 的写法忽略负载。
+- **E0309 的实现细节**：gen_mcf2 对「以值传入的泛型参数」不生成 outlives 谓词，
+  而 `TrMayCancel` impl 需要 `Self: 'lt_fut__`，因此内部 async fn 在 where 里显式
+  写 `T/W/D/R: 'a`；无引用参数的 compio 解码还额外声明一个仅用于生成类型的
+  `'a` 生命周期。这些调整不进入调用方可见的 `new` 形参。
+
+**取消后不可续**：解码器成功才 `try_into_output`；取消/EOF 时消息不完整、decoder
+随 future 释放。这是「一连接一条消息」场景的取舍；若将来要「可续读」，需要
+decoder 状态恢复/机器 clone 语义，属独立议题。
 
 ## 6. unsafe 取舍：手动提交设备段，去掉每调用一次 memcpy
 
@@ -274,7 +307,7 @@ decode(公共 API buffex::decode)  227 µs/op
 
 **可复用边界**：
 
-- **可以共享（与 IO 无关）**：取消竞速样板（`driver/cancel_.rs`，纯 `poll_fn`）、
+- **可以共享（与 IO 无关）**：取消竞速直接复用 `abs_cancel::ok_or`（无需自研样板）、
   令牌类型 re-export、错误类型与错误构造、`block_on`（只服务 buffex 的内存设备）、
   文档中的契约表格。这些不含设备读写语义，共享不会重新引入依赖耦合。
 - **不能共享**：驱动主循环（读/写窗口策略、`carry`/段借用方式、EOF 判定、错误
@@ -291,48 +324,46 @@ decode(公共 API buffex::decode)  227 µs/op
   `use abs_denco::driver::tokio as tokio_driver;`（compio 同理）。S3 测试首版曾因
   `tokio::io` 解析到驱动模块而失败，证明该提示必要。
 
-## 9. 公开 API 清单（返工后）
+## 9. 公开 API 清单（issue #6 之后）
 
 ```rust
 // 统一错误（五个变体：Machine / Io / Cancelled / UnexpectedEof{sum} / Contract）
 pub use abs_denco::driver::DriverError;
 
-// 同步
+// 同步：窗口由调用方提供（&mut [u8]），无堆分配、无取消令牌
 pub mod sync {
-    pub const DEFAULT_WINDOW: usize;
-    pub fn decode(..) -> Result<D::Output, DriverError<D::Error, std::io::Error>>;
-    pub fn decode_with_window(.., window: usize) -> ...;
-    pub fn encode(..) -> Result<usize, ...>;
-    pub fn encode_with_window(.., window: usize) -> ...;
+    pub fn decode(decoder, &mut reader, &mut [u8])
+        -> Result<D::Output, DriverError<D::Error, std::io::Error>>;
+    pub fn encode::<T, _, _>(&mut encoder, &mut writer, &mut [u8]) -> Result<usize, ...>;
 }
 
-// 泛型 abs_buff（no_std；写侧手动提交设备段）
+// 泛型 abs_buff（no_std；设备自带缓冲；写侧手动提交设备段）
 pub mod buffex {
     pub use abs_buff::{Demand, SliceBuffRead, SliceBuffWrite, TrBuffRead, TrBuffTryRead,
                        TrBuffTryWrite, TrBuffWrite};
     pub use abs_cancel::{CancelledToken, NonCancellableToken, TrCancellationToken, TrMayCancel};
+    pub use /* gen_mcf2 生成 */ DecodeAsync, DecodeFuture, EncodeAsync, EncodeFuture;
     pub fn block_on(future) -> F::Output;
-    pub fn decode(decoder, &mut reader, cancel) -> impl Future<...>;
-    pub fn encode::<T, ..>(&mut encoder, &mut writer, cancel) -> impl Future<Result<usize, ..>>;
 }
 
-// tokio / compio：同构的独立驱动（compio 需在 runtime 内轮询）
+// tokio / compio：同构的独立驱动；窗口由调用方提供
+// （compio 的窗口按值传入并实现 compio::buf::IoBufMut，缓冲被 future 消费）
 pub mod tokio / pub mod compio {
-    pub const DEFAULT_WINDOW: usize;
-    pub use abs_cancel::{CancelledToken, NonCancellableToken};
-    pub fn decode(decoder, reader, cancel) -> impl Future<...>;
-    pub fn decode_with_window(decoder, reader, window, cancel) -> impl Future<...>;
-    pub fn encode::<T, ..>(&mut encoder, writer, cancel) -> impl Future<Result<usize, ..>>;
-    pub fn encode_with_window::<T, ..>(&mut encoder, writer, window, cancel) -> ...;
-    pub fn encode_close::<T, ..>(&mut encoder, writer, cancel) -> ...;   // flush + shutdown
-    pub fn encode_close_with_window::<T, ..>(&mut encoder, writer, window, cancel) -> ...;
+    pub use abs_cancel::{CancelledToken, NonCancellableToken, TrCancellationToken, TrMayCancel};
+    pub use /* gen_mcf2 生成 */ DecodeAsync, DecodeFuture, EncodeAsync, EncodeFuture,
+                               EncodeCloseAsync, EncodeCloseFuture;
+    // 用法：
+    //   DecodeAsync::new(decoder, reader, window).await          // 不可取消
+    //   DecodeAsync::new(decoder, reader, window).may_cancel_with(token).await // 可取消
+    //   EncodeCloseAsync::<T, _, _>::new(&mut encoder, writer, window)         // flush + shutdown
 }
 ```
 
-已删除（相对首版）：`InitError`、`DriverError::Init`、`DEFAULT_RING_CAP`
-（改名 `DEFAULT_WINDOW`）、`tokio::/compio::adapt`、`buffered_read`、
-`buffered_write`、`AllocConfig`、`ReadIoError`、`WriteIoError`、
-`AdapterInitError`（它们只在「复用 buffex 适配器」方案下有意义）。
+已删除：`InitError` / `DriverError::Init`（`04050d4`，无适配器后不再需要）；
+`DEFAULT_RING_CAP`→`DEFAULT_WINDOW`→**本轮连 `DEFAULT_WINDOW` 一并删除**
+（缓冲由调用方提供）；`tokio::/compio::adapt`、`buffered_read`、`buffered_write`、
+`AllocConfig`、`ReadIoError`、`WriteIoError`、`AdapterInitError`；以及本轮删除的
+`driver/cancel_.rs`（改用 `abs_cancel::ok_or`）。
 
 ## 10. 已知限制与待决项
 
@@ -343,7 +374,14 @@ pub mod tokio / pub mod compio {
   给参数会造成「以为可取消」的错觉。
 - **tokio/compio 的取消竞速依赖 native future 的「drop 即安全」承诺**：tokio 的
   `read`/`write_all` 是取消安全的；compio 的完成式 future drop 会向 runtime 发起
-  取消、缓冲区随操作归还。若未来 runtime 改变该语义，`driver/cancel_.rs` 需要复核。
+  取消、缓冲区随操作归还。若未来 runtime 改变该语义，需要复核 `OkOr` 竞速的用法。
+- **窗口缓冲由调用方提供**：空缓冲在需要进展时返回 `Contract`；compio 的缓冲会被
+  future 消费（完成式所有权要求），调用方不能在 future 结束后继续使用同一块内存。
+- **compio 解码的 carry 拷贝**：只有「状态机一次消费不完读入数据」的罕见路径才会把
+  尾巴复制进内部 `Vec`，正常路径零额外拷贝；该缓冲在取消时随 future 释放。
+- **生成类型的 rustdoc**：`gen_mcf2` 目前不给生成的 `*Async` / `*Future` 类型附加
+  文档（手册级说明写在各 driver 模块的模块文档里）。长期可向 gen_mcf2 提议
+  文档透传，或在宏外再包一层手写文档类型（后者会重新引入类型爆炸，暂不做）。
 - **EOF 归属**：当前由驱动层合成 `UnexpectedEof{sum}`。待决：未来是否给
   `TrDecodeMachine` 增加 `end()` 收尾 API（会简化错误类型、但改跨 crate trait）。
 - **取消/EOF 标签歧义**（仅 `driver-buffex`）：依赖 `cancel.is_cancelled()` 启发式；
@@ -358,9 +396,12 @@ pub mod tokio / pub mod compio {
 
 ---
 
-**与 demo 的衔接**：demo 只需 `abs_denco = { path, features = ["driver"] }`，四条路径
-直接调用 `driver::sync::{decode,encode}`、`driver::tokio::{decode,encode_close}`、
-`driver::compio::{decode,encode_close}`、`driver::buffex::{block_on,decode,encode}`；
-`decode` 无需 turbofish；`encode` 只需一次 `T` 锚点
-（`encode::<Record, _, _, _>(...)`，格式 wrapper 的 blanket impl 无法反推 `T`）。
-窗口用默认值即可，需要 1 字节回归路径时用 `*_with_window(..., 1)`。
+**与 demo 的衔接**：demo（`denco_demo`）需要按 issue #6 迁移：四条路径改为
+`driver::sync::{decode,encode}(.., &mut window)`、
+`driver::buffex::{DecodeAsync,EncodeAsync}::new(..)`（`block_on` 驱动）、
+`driver::tokio::{DecodeAsync,EncodeAsync,EncodeCloseAsync}::new(decoder, device, &mut window)`
+与 compio 同构（窗口按值传入 `[u8; N]`/`Vec<u8>`，缓冲被 future 消费）。
+不可取消路径直接 `.await`；可取消路径 `.may_cancel_with(token).await`（需
+`use abs_denco::driver::tokio::TrMayCancel`）。`EncodeAsync` 的 `T` 锚点仍需一次
+turbofish：`EncodeAsync::<Record, _, _>::new(...)`（tokio 3 个类型参数；compio 因为
+多一个缓冲类型 `B`，写 `EncodeAsync::<Record, _, _, _>::new(...)`）。
