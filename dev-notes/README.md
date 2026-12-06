@@ -30,6 +30,12 @@
   - [#5](https://github.com/ljsnogard/denco.rs/issues/5) 递归容器重构后续：语义未定项
     （map value 借用、enum payload Option、`Option<Option>`、包装内嵌套容器等）、
     旧路径收尾与性能优化；见该 issue 正文。
+  - [#6](https://github.com/ljsnogard/denco.rs/issues/6) 驱动层 API 返工：设备侧扩展
+    trait + 命名 `*Async`、调用方窗口缓冲、`OkOr` 取消竞速、删除
+    `buffex::block_on`、新增 smol 驱动。
+    **状态：已关闭（2026-12-06，最终形状提交 `02108c7`，测试 / demo 迁移完成）**；
+    技术摘要见
+    [`2026-12-06-abs-denco-driver-layer.md`](2026-12-06-abs-denco-driver-layer.md)
 
 ## 命名规则
 

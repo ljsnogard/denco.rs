@@ -1,9 +1,9 @@
 //! D0 S3：tokio 独立驱动（`abs_denco::driver::tokio`）的集成测试。
 //!
 //! 用 `tokio::io::duplex`（无需 `net` feature）覆盖：双向编解码往返、1 字节窗口
-//! 往返、`encode_close` 的 EOF 语义、截断输入的 `UnexpectedEof`、预先取消与
+//! 往返、`encode_close_async` 的 EOF 语义、截断输入的 `UnexpectedEof`、预先取消与
 //! 运行中取消。测试**不再**依赖 buffex 适配器与初始化错误：设备是真实 tokio 设备，
-//! 驱动直接对它读写。
+//! 驱动直接对它读写；窗口由测试提供。
 
 mod driver_support;
 
@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use abs_denco::driver::{
     DriverError,
-    tokio::{self as driver_tokio, CancelledToken, NonCancellableToken},
+    tokio::{CancelledToken, TrMayCancel, XtReadDecode, XtWriteEncode},
 };
 use cantok_rs::CancellationSource;
 use driver_support::{MiniDecoder, MiniEncoder, expected_wire_};
@@ -20,42 +20,41 @@ use tokio::{
     time::{sleep, timeout},
 };
 
+/// 测试用默认窗口大小（与旧 `DEFAULT_WINDOW` 同值，仅测试侧常量）。
+const WINDOW_: usize = 8192usize;
 const TIMEOUT_: Duration = Duration::from_secs(5u64);
 
 /// 在两条 `duplex` 管上跑一次「请求 → 解码 → 响应 → 解码」的双向流程。
 /// Run one bidirectional request/decode/response/decode exchange over two duplex pipes.
 async fn exchange_(window: usize, request: &[u8], response: &[u8]) {
-    let (c2s_tx, c2s_rx) = duplex(64usize);
-    let (s2c_tx, s2c_rx) = duplex(64usize);
-    let token = NonCancellableToken::new();
+    let (c2s_tx, mut c2s_rx) = duplex(64usize);
+    let (s2c_tx, mut s2c_rx) = duplex(64usize);
 
     let server = async move {
-        let got = driver_tokio::decode_with_window(MiniDecoder::new_(), c2s_rx, window, token)
+        let mut window = vec![0u8; window];
+        let got = c2s_rx
+            .decode_async(MiniDecoder::new_(), &mut window)
             .await
             .expect("服务端解码不应失败");
         assert_eq!(got, request, "服务端解码值不符");
+        let mut s2c_tx = s2c_tx;
         let mut encoder = MiniEncoder::new_(response);
-        driver_tokio::encode_close_with_window::<[u8], _, _, _>(
-            &mut encoder,
-            s2c_tx,
-            window,
-            token,
-        )
-        .await
-        .expect("服务端编码不应失败");
+        s2c_tx
+            .encode_close_async::<_, [u8]>(&mut encoder, &mut window)
+            .await
+            .expect("服务端编码不应失败");
     };
 
     let client = async move {
+        let mut c2s_tx = c2s_tx;
+        let mut window = vec![0u8; window];
         let mut encoder = MiniEncoder::new_(request);
-        driver_tokio::encode_close_with_window::<[u8], _, _, _>(
-            &mut encoder,
-            c2s_tx,
-            window,
-            token,
-        )
-        .await
-        .expect("客户端编码不应失败");
-        let got = driver_tokio::decode_with_window(MiniDecoder::new_(), s2c_rx, window, token)
+        c2s_tx
+            .encode_close_async::<_, [u8]>(&mut encoder, &mut window)
+            .await
+            .expect("客户端编码不应失败");
+        let got = s2c_rx
+            .decode_async(MiniDecoder::new_(), &mut window)
             .await
             .expect("客户端解码不应失败");
         assert_eq!(got, response, "客户端解码值不符");
@@ -71,21 +70,22 @@ async fn exchange_(window: usize, request: &[u8], response: &[u8]) {
 /// 验证默认窗口下的双向编解码往返。
 /// Verify the bidirectional round trip with the default window.
 ///
-/// - 测试目标 / Goal：tokio 驱动 `decode` / `encode_close` 在一对 duplex 设备上
-///   完成「客户端编码 → 服务端解码 → 服务端编码 → 客户端解码」。
-///   / `decode` / `encode_close` complete a client-encode/server-decode then
-///   server-encode/client-decode exchange over duplex devices.
-/// - 测试手段 / Method：两条 `duplex(64)` 分别承载请求与响应，窗口取
-///   [`driver_tokio::DEFAULT_WINDOW`]，用 `tokio::join!` 并发跑两端。
-///   / Two `duplex(64)` pipes carry request and response; the window is
-///   [`driver_tokio::DEFAULT_WINDOW`]; both sides run concurrently with `tokio::join!`.
+/// - 测试目标 / Goal：tokio 扩展 `decode_async` / `encode_close_async` 在一对 duplex
+///   设备上完成「客户端编码 → 服务端解码 → 服务端编码 → 客户端解码」。
+///   / The tokio `decode_async` / `encode_close_async` extensions complete a
+///   client-encode/server-decode then server-encode/client-decode exchange over duplex
+///   devices.
+/// - 测试手段 / Method：两条 `duplex(64)` 分别承载请求与响应，窗口取测试常量
+///   `WINDOW_`，用 `tokio::join!` 并发跑两端。
+///   / Two `duplex(64)` pipes carry request and response; the window is the test
+///   constant `WINDOW_`; both sides run concurrently with `tokio::join!`.
 /// - 判定标准 / Criteria：双方解码值都等于对端发送的 payload，且 5 秒内完成。
 ///   / Each side decodes exactly the peer payload and the exchange finishes within
 ///   five seconds.
 #[tokio::test(flavor = "current_thread")]
 async fn duplex_roundtrip_() {
     exchange_(
-        driver_tokio::DEFAULT_WINDOW,
+        WINDOW_,
         b"tokio-request".as_slice(),
         b"tokio-response".as_slice(),
     )
@@ -114,16 +114,17 @@ async fn small_window_roundtrip_() {
     .await;
 }
 
-/// 验证 `encode_close` 会 shutdown 写半部（对端读到 EOF）。
-/// Verify `encode_close` shuts the write half down so the peer reads EOF.
+/// 验证 `encode_close_async` 会 shutdown 写半部（对端读到 EOF）。
+/// Verify `encode_close_async` shuts the write half down so the peer reads EOF.
 ///
-/// - 测试目标 / Goal：`encode_close` 的收尾语义——写完 `shutdown` 后设备返回 EOF。
-///   / `encode_close`'s finish semantics: after writing it shuts the write half down
-///   so the device returns EOF.
-/// - 测试手段 / Method：对 `duplex` 写半部调用 `encode_close`，然后在读半部
+/// - 测试目标 / Goal：`encode_close_async` 的收尾语义——写完 `shutdown` 后设备返回
+///   EOF。
+///   / `encode_close_async`'s finish semantics: after writing it shuts the write half
+///   down so the device returns EOF.
+/// - 测试手段 / Method：对 `duplex` 写半部调用 `encode_close_async`，然后在读半部
 ///   `read_to_end`。
-///   / Call `encode_close` on the duplex write half, then `read_to_end` on the read
-///   half.
+///   / Call `encode_close_async` on the duplex write half, then `read_to_end` on the
+///   read half.
 /// - 判定标准 / Criteria：读到的字节等于 codec 的完整 wire，且 `read_to_end` 因 EOF
 ///   正常返回（5 秒内完成）。
 ///   / The bytes read equal the codec's full wire and `read_to_end` returns normally
@@ -131,10 +132,11 @@ async fn small_window_roundtrip_() {
 #[tokio::test(flavor = "current_thread")]
 async fn encode_close_signals_eof_() {
     let payload = b"closing".as_slice();
-    let (tx, mut rx) = duplex(64usize);
+    let (mut tx, mut rx) = duplex(64usize);
+    let mut window = [0u8; WINDOW_];
     let written = timeout(TIMEOUT_, async move {
         let mut encoder = MiniEncoder::new_(payload);
-        driver_tokio::encode_close::<[u8], _, _, _>(&mut encoder, tx, NonCancellableToken::new())
+        tx.encode_close_async::<_, [u8]>(&mut encoder, &mut window)
             .await
             .expect("编码并关闭")
     })
@@ -165,16 +167,14 @@ async fn truncated_input_reports_unexpected_eof_() {
     let payload = b"truncated".as_slice();
     let wire = expected_wire_(payload);
     let cut = wire.len() - 2usize;
-    let (mut tx, rx) = duplex(64usize);
+    let (mut tx, mut rx) = duplex(64usize);
     tx.write_all(&wire[..cut]).await.expect("写截断 wire");
     drop(tx);
 
-    let result = timeout(
-        TIMEOUT_,
-        driver_tokio::decode(MiniDecoder::new_(), rx, NonCancellableToken::new()),
-    )
-    .await
-    .expect("截断输入应在 5 秒内返回");
+    let mut window = [0u8; WINDOW_];
+    let result = timeout(TIMEOUT_, rx.decode_async(MiniDecoder::new_(), &mut window))
+        .await
+        .expect("截断输入应在 5 秒内返回");
     match result {
         Err(DriverError::UnexpectedEof { sum }) => {
             assert_eq!(sum, cut, "EOF 前应已消费全部截断输入");
@@ -194,10 +194,12 @@ async fn truncated_input_reports_unexpected_eof_() {
 ///   / It returns `DriverError::Cancelled` within five seconds.
 #[tokio::test(flavor = "current_thread")]
 async fn pre_cancelled_decode_() {
-    let (_tx, rx) = duplex(16usize);
+    let (_tx, mut rx) = duplex(16usize);
+    let mut window = [0u8; WINDOW_];
     let result = timeout(
         TIMEOUT_,
-        driver_tokio::decode(MiniDecoder::new_(), rx, CancelledToken::new()),
+        rx.decode_async(MiniDecoder::new_(), &mut window)
+            .may_cancel_with(CancelledToken::new()),
     )
     .await
     .expect("预先取消应立刻返回");
@@ -211,18 +213,21 @@ async fn pre_cancelled_decode_() {
 /// Verify runtime cancellation interrupts decoding while it waits for data.
 ///
 /// - 测试目标 / Goal：future 已 park 在设备等待上时，`CancellationSource` 触发能让
-///   `decode` 返回取消错误（取消安全）。
+///   `decode_async` 返回取消错误（取消安全）。
 ///   / When the future is parked waiting for device data, triggering
-///   `CancellationSource` makes `decode` return a cancellation error.
+///   `CancellationSource` makes `decode_async` return a cancellation error.
 /// - 测试手段 / Method：`duplex` 保持打开但不发送数据，20ms 后取消，等待 future。
 ///   / Keep the duplex open but silent, cancel after 20ms, then await the future.
 /// - 判定标准 / Criteria：返回 `DriverError::Cancelled`，且 5 秒内结束。
 ///   / It returns `DriverError::Cancelled` and finishes within five seconds.
 #[tokio::test(flavor = "current_thread")]
 async fn cancel_while_waiting_() {
-    let (_tx, rx) = duplex(16usize);
+    let (_tx, mut rx) = duplex(16usize);
+    let mut window = [0u8; WINDOW_];
     let source = CancellationSource::new();
-    let task = driver_tokio::decode(MiniDecoder::new_(), rx, source.child_token());
+    let task = rx
+        .decode_async(MiniDecoder::new_(), &mut window)
+        .may_cancel_with(source.child_token());
     let mut task = core::pin::pin!(task);
     let result = timeout(TIMEOUT_, async {
         sleep(Duration::from_millis(20u64)).await;

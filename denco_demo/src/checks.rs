@@ -1,7 +1,7 @@
 //! 驱动**取消路径**与**运行时自检**（CP2 验收：至少一条 token + 异步取消路径）。
 //!
-//! * [`cancel_demo_buffex`]：预先取消的令牌让 buffex 解码立即返回
-//!   `DriverError::Cancelled`（无 runtime 路径）；
+//! * [`cancel_demo_buffex`]：预先取消的令牌让 buffex `decode_async` 立即返回
+//!   `DriverError::Cancelled`（在 compio runtime 内轮询）；
 //! * [`cancel_demo_tokio`]：① 预先取消；② `tokio::io::duplex` 保持静默，20ms 后用
 //!   `CancellationSource` 触发取消，解码 future 返回 `DriverError::Cancelled`；
 //! * [`cancel_demo_compio`]：① 预先取消（`compio::io::null()` 设备）；② UDS 服务端
@@ -21,9 +21,11 @@ use std::{
 };
 
 use abs_denco::driver::{
-    buffex::{self, CancelledToken as BuffexCancelledToken, SliceBuffRead},
-    compio::{self as compio_driver, CancelledToken as CompioCancelledToken},
-    tokio::{self as tokio_driver, CancelledToken as TokioCancelledToken},
+    buffex::{
+        CancelledToken as BuffexCancelledToken, SliceBuffRead, TrMayCancel, XtBuffReadDecode as _,
+    },
+    compio::{CancelledToken as CompioCancelledToken, XtReadDecode as _},
+    tokio::{CancelledToken as TokioCancelledToken, XtReadDecode as _},
 };
 use cantok_rs::CancellationSource;
 use json_denco::message::{JsonDecoder, JsonFormatConfig};
@@ -52,23 +54,25 @@ fn json_record_config_() -> Result<JsonFormatConfig, String> {
 
 /// buffex 取消自检：预先取消的令牌 → 解码立即返回 `Cancelled`。
 ///
+/// buffex 体系优先匹配 compio，因此本入口在运行中的 compio runtime 内调用。
+///
 /// # Errors
 ///
-/// 未返回 `Cancelled` 时返回可读错误。
+/// 未返回 `Cancelled` 时返回可读错误；必须在 compio runtime 内调用。
 ///
-/// Buffex cancellation self-check: a pre-cancelled token makes `decode` return
-/// `Cancelled` immediately.
-pub fn cancel_demo_buffex() -> Result<(), String> {
+/// Buffex cancellation self-check: a pre-cancelled token makes `decode_async`
+/// return `Cancelled` immediately. Runs inside the compio runtime.
+pub async fn cancel_demo_buffex() -> Result<(), String> {
     let config = json_record_config_()?;
     let parser = Record::denco_decoder(&config.message);
     let decoder = JsonDecoder::new(parser, config);
     let bytes: [u8; 0] = [];
     let mut reader = SliceBuffRead::new(&bytes[..]);
-    match buffex::block_on(buffex::decode::<_, Record, _, _>(
-        decoder,
-        &mut reader,
-        BuffexCancelledToken::new(),
-    )) {
+    match reader
+        .decode_async(decoder)
+        .may_cancel_with(BuffexCancelledToken::new())
+        .await
+    {
         Err(err) if err.is_cancelled() => {
             eprintln!("OK demo driver=buffex case=cancel token=pre_cancelled cancelled=ok");
             Ok(())
@@ -89,19 +93,27 @@ pub async fn cancel_demo_tokio() -> Result<(), String> {
     let config = json_record_config_()?;
     let parser = Record::denco_decoder(&config.message);
     let decoder = JsonDecoder::new(parser, config);
-    let (_hold_tx, rx) = tokio::io::duplex(64usize);
-    match tokio_driver::decode::<_, Record, _, _>(decoder, rx, TokioCancelledToken::new()).await {
+    let (_hold_tx, mut rx) = tokio::io::duplex(64usize);
+    let mut window = [0u8; 8192usize];
+    match rx
+        .decode_async(decoder, &mut window)
+        .may_cancel_with(TokioCancelledToken::new())
+        .await
+    {
         Err(err) if err.is_cancelled() => {}
         _ => return Err("tokio 取消自检（预先取消）失败：未返回 Cancelled".to_string()),
     }
 
-    // ② 运行中取消：静默 duplex + CancellationSource。
+    // ② 运行中取消：静默 duplex + CancellationSource；扩展 `decode_async` 按住等待。
     let config = json_record_config_()?;
     let parser = Record::denco_decoder(&config.message);
     let decoder = JsonDecoder::new(parser, config);
-    let (_silent_tx, silent_rx) = tokio::io::duplex(64usize);
+    let (_silent_tx, mut silent_rx) = tokio::io::duplex(64usize);
     let source = CancellationSource::new();
-    let task = tokio_driver::decode::<_, Record, _, _>(decoder, silent_rx, source.child_token());
+    let mut window = [0u8; 8192usize];
+    let task = silent_rx
+        .decode_async(decoder, &mut window)
+        .may_cancel_with(source.child_token());
     let mut task = pin!(task);
     let result = tokio::time::timeout(CANCEL_TIMEOUT_, async {
         tokio::time::sleep(CANCEL_DELAY_).await;
@@ -132,12 +144,11 @@ pub async fn cancel_demo_compio() -> Result<(), String> {
     let config = json_record_config_()?;
     let parser = Record::denco_decoder(&config.message);
     let decoder = JsonDecoder::new(parser, config);
-    match compio_driver::decode::<_, Record, _, _>(
-        decoder,
-        compio::io::null(),
-        CompioCancelledToken::new(),
-    )
-    .await
+    let mut null = compio::io::null();
+    match null
+        .decode_async(decoder, vec![0u8; 8192usize])
+        .may_cancel_with(CompioCancelledToken::new())
+        .await
     {
         Err(err) if err.is_cancelled() => {}
         _ => return Err("compio 取消自检（预先取消）失败：未返回 Cancelled".to_string()),
@@ -157,13 +168,15 @@ pub async fn cancel_demo_compio() -> Result<(), String> {
     let stream = compio::net::UnixStream::connect(&path)
         .await
         .map_err(|err| format!("compio 取消自检连接 UDS 失败：{err}"))?;
-    let (reader, _writer) = stream.into_split();
+    let (mut reader, _writer) = stream.into_split();
 
     let config = json_record_config_()?;
     let parser = Record::denco_decoder(&config.message);
     let decoder = JsonDecoder::new(parser, config);
     let source = CancellationSource::new();
-    let task = compio_driver::decode::<_, Record, _, _>(decoder, reader, source.child_token());
+    let task = reader
+        .decode_async(decoder, vec![0u8; 8192usize])
+        .may_cancel_with(source.child_token());
     let mut task = pin!(task);
     let result = compio::time::timeout(CANCEL_TIMEOUT_, async {
         compio::time::sleep(CANCEL_DELAY_).await;

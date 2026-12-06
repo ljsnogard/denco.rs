@@ -20,7 +20,7 @@
 
 use std::{fs, path::Path};
 
-use abs_denco::driver::sync;
+use abs_denco::driver::sync::{XtReadDecode, XtWriteEncode};
 use json_denco::message::{JsonDecoder, JsonEncoder, JsonFormatConfig};
 use mp_denco::message::{MpDecoder, MpEncoder, MpFormatConfig};
 
@@ -77,45 +77,52 @@ fn mp_mapname_config_() -> Result<MpFormatConfig, String> {
     }
 }
 
-/// 用 `driver::sync::encode` 编码 canonical `Record` 为 JSON 字节。
-/// Encode the canonical record to JSON bytes with `driver::sync::encode`.
+/// 用 `driver::sync::XtWriteEncode::encode` 编码 canonical `Record` 为 JSON 字节。
+/// Encode the canonical record to JSON bytes with the sync `encode` extension.
 fn encode_json_(config: JsonFormatConfig) -> Result<Vec<u8>, String> {
     let value = record_sample_();
     let mut out: Vec<u8> = Vec::new();
     let mut encoder = JsonEncoder::new(value.denco_encoder(&config.message), config);
-    sync::encode::<Record, _, _>(&mut encoder, &mut out)
+    let mut window = [0u8; 8192usize];
+    out.encode::<Record, _>(&mut encoder, &mut window)
         .map_err(|err| format!("JSON 编码失败：{err}"))?;
     Ok(out)
 }
 
-/// 用 `driver::sync::encode` 编码 canonical `Record` 为 MP `MapName` 字节。
-/// Encode the canonical record to MP MapName bytes with `driver::sync::encode`.
+/// 用 `driver::sync::XtWriteEncode::encode` 编码 canonical `Record` 为 MP `MapName` 字节。
+/// Encode the canonical record to MP MapName bytes with the sync `encode` extension.
 fn encode_mp_(config: MpFormatConfig) -> Result<Vec<u8>, String> {
     let value = record_sample_();
     let mut out: Vec<u8> = Vec::new();
     let mut encoder = MpEncoder::new(value.denco_encoder(&config.message), config);
-    sync::encode::<Record, _, _>(&mut encoder, &mut out)
+    let mut window = [0u8; 8192usize];
+    out.encode::<Record, _>(&mut encoder, &mut window)
         .map_err(|err| format!("MP 编码失败：{err}"))?;
     Ok(out)
 }
 
-/// 用 `driver::sync::decode` 解码 JSON 字节为 canonical `Record`。
-/// Decode JSON bytes to the canonical record with `driver::sync::decode`.
+/// 用 `driver::sync::XtReadDecode::decode` 解码 JSON 字节为 canonical `Record`。
+/// Decode JSON bytes to the canonical record with the sync `decode` extension.
 fn decode_json_(config: JsonFormatConfig, bytes: &[u8]) -> Result<Record, String> {
     let mut reader = bytes;
     let parser = Record::denco_decoder(&config.message);
     let decoder = JsonDecoder::new(parser, config);
-    sync::decode::<_, Record, _>(decoder, &mut reader)
+    let mut window = [0u8; 8192usize];
+    reader
+        .decode(decoder, &mut window)
         .map_err(|err| format!("JSON 解码失败：{err}"))
 }
 
-/// 用 `driver::sync::decode` 解码 MP `MapName` 字节为 canonical `Record`。
-/// Decode MP MapName bytes to the canonical record with `driver::sync::decode`.
+/// 用 `driver::sync::XtReadDecode::decode` 解码 MP `MapName` 字节为 canonical `Record`。
+/// Decode MP MapName bytes to the canonical record with the sync `decode` extension.
 fn decode_mp_(config: MpFormatConfig, bytes: &[u8]) -> Result<Record, String> {
     let mut reader = bytes;
     let parser = Record::denco_decoder(&config.message);
     let decoder = MpDecoder::new(parser, config);
-    sync::decode::<_, Record, _>(decoder, &mut reader).map_err(|err| format!("MP 解码失败：{err}"))
+    let mut window = [0u8; 8192usize];
+    reader
+        .decode(decoder, &mut window)
+        .map_err(|err| format!("MP 解码失败：{err}"))
 }
 
 /// 校验解码值与 canonical 语义一致。

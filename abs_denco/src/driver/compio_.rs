@@ -171,6 +171,15 @@ where
     // 缓冲区按值在 `Option` 里传递：`append` 会取走它、完成后退还；取消时 runtime
     // 侧会丢弃未完成的缓冲，本函数随 future 一起结束。
     let mut buffer = Some(buffer);
+    // 调用方缓冲只作为「窗口」使用，初始长度被忽略（`vec![0u8; N]` / `[u8; N]`
+    // 都会以满长度传入）。把长度清 0 后，`append` 才能从容量开头开始读。
+    // SAFETY: 缩短长度不会向调用方暴露未初始化内存，只是丢弃旧窗口内容。
+    unsafe {
+        buffer
+            .as_mut()
+            .expect("缓冲在函数开始时存在")
+            .set_len(0usize)
+    };
     let mut total = 0usize;
     let mut machine = decoder.machine();
     let outcome = 'drive: loop {

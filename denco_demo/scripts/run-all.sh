@@ -297,17 +297,27 @@ fi
 
 # ---- compio 可用性 ----------------------------------------------------------
 COMPIO_OK=0
-if has_driver_ compio; then
+# buffex demo 优先使用 compio runtime（#[compio::main]，不使用 block_on），因此只选
+# buffex 时也要先确认 compio runtime 可用。
+if has_driver_ compio || has_driver_ buffex; then
     if [[ "$NO_COMPIO" -eq 1 ]]; then
-        skip_ "driver=compio（--no-compio：验收第 3 条 compio 项不通过）"
+        if has_driver_ compio; then
+            skip_ "driver=compio（--no-compio：验收第 3 条 compio 项不通过）"
+        fi
     else
         mkdir -p "$RUN_DIR/self-check"
         if timeout 30 "$BINS/demo_compio" --self-check --case json-null \
             >"$RUN_DIR/self-check/compio.log" 2>&1; then
             COMPIO_OK=1
-            pass_ "driver=compio transport=memory case=self-check io_uring=ok"
+            if has_driver_ compio; then
+                pass_ "driver=compio transport=memory case=self-check io_uring=ok"
+            else
+                echo "==> compio runtime 可用（buffex demo 依赖 compio）"
+            fi
         else
-            skip_ "driver=compio（self-check 失败：环境无 io_uring/compio runtime；验收第 3 条 compio 项不通过，见 $RUN_DIR/self-check/compio.log）"
+            if has_driver_ compio; then
+                skip_ "driver=compio（self-check 失败：环境无 io_uring/compio runtime；验收第 3 条 compio 项不通过，见 $RUN_DIR/self-check/compio.log）"
+            fi
         fi
     fi
 fi
@@ -516,7 +526,8 @@ fi
 echo "==> 驱动=$DRIVERS 对端=$PEERS case=${CASE_LIST[*]}"
 for case_id in "${CASE_LIST[@]}"; do
     for driver in "${DRIVER_LIST[@]}"; do
-        if [[ "$driver" == "compio" && "$COMPIO_OK" -ne 1 ]]; then
+        if [[ ("$driver" == "compio" || "$driver" == "buffex") && "$COMPIO_OK" -ne 1 ]]; then
+            skip_ "driver=$driver transport=uds case=$case_id（compio runtime 不可用；buffex demo 优先使用 compio）"
             continue
         fi
         for lang in "${PEER_LIST[@]}"; do
@@ -548,7 +559,8 @@ fi
 # `sync` 驱动按 D0 设计**没有取消令牌**（靠设备读超时/信号），因此显式 SKIP 而不是
 # 假装演示；取消能力由 buffex/tokio/compio 三条 token 路径覆盖。
 for driver in "${DRIVER_LIST[@]}"; do
-    if [[ "$driver" == "compio" && "$COMPIO_OK" -ne 1 ]]; then
+    if [[ ("$driver" == "compio" || "$driver" == "buffex") && "$COMPIO_OK" -ne 1 ]]; then
+        skip_ "driver=$driver transport=memory case=cancel-demo（compio runtime 不可用；buffex demo 优先使用 compio）"
         continue
     fi
     if [[ "$driver" == "sync" ]]; then

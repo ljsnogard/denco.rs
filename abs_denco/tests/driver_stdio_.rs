@@ -1,7 +1,8 @@
 //! D0 S1：同步 `std::io` 驱动（`abs_denco::driver::sync`）的集成测试。
 //!
 //! 使用 `driver_support` 里的最小「长度前缀」codec 覆盖驱动契约：内存设备往返、
-//! 1 字节窗口、EOF 合成、状态机错误偏移、设备写错误、阻塞 UDS 往返。
+//! 1 字节窗口、EOF 合成、状态机错误偏移、设备写错误、空窗口契约、阻塞 UDS 往返。
+//! 窗口缓冲由测试自己提供（`[0u8; N]`），驱动不再内部分配。
 
 mod driver_support;
 
@@ -9,16 +10,22 @@ use std::io::Cursor;
 
 use abs_denco::{
     de::TrDecodeError,
-    driver::{DriverError, sync},
+    driver::{
+        DriverError,
+        sync::{XtReadDecode, XtWriteEncode},
+    },
 };
 
 use driver_support::{FailingWriter, MiniDecoder, MiniEncoder, bad_length_header_, expected_wire_};
 
+/// 测试用默认窗口大小（与旧 `DEFAULT_WINDOW` 同值，仅测试侧常量）。
+const WINDOW_: usize = 8192usize;
+
 /// 验证内存设备（`Vec<u8>` 写端 + `Cursor` 读端）的编码/解码往返。
 /// Verify encode/decode round trip over in-memory devices (`Vec<u8>` + `Cursor`).
 ///
-/// - 测试目标 / Goal：同步驱动的 `encode` 写出合法 wire，`decode` 能还原原 payload。
-///   / `encode` emits a valid wire and `decode` restores the original payload.
+/// - 测试目标 / Goal：同步扩展 `encode` 写出合法 wire，`decode` 能还原原 payload。
+///   / The sync `encode` extension emits a valid wire and `decode` restores the payload.
 /// - 测试手段 / Method：用最小长度前缀 codec 编码一段 payload，再对同一条 wire 解码。
 ///   / Encode a payload with the mini length-prefixed codec, then decode the same wire.
 /// - 判定标准 / Criteria：编码字节等于预期 wire、返回值等于总字节数、解码值等于原 payload。
@@ -27,14 +34,19 @@ use driver_support::{FailingWriter, MiniDecoder, MiniEncoder, bad_length_header_
 #[test]
 fn memory_roundtrip_() {
     let payload = b"hello denco driver".as_slice();
+    let mut window = [0u8; WINDOW_];
     let mut wire = Vec::new();
     let mut encoder = MiniEncoder::new_(payload);
-    let n = sync::encode::<[u8], _, _>(&mut encoder, &mut wire).expect("内存设备编码不应失败");
+    let n = wire
+        .encode::<[u8], _>(&mut encoder, &mut window)
+        .expect("内存设备编码不应失败");
     assert_eq!(n, payload.len() + 4usize);
     assert_eq!(wire, expected_wire_(payload));
 
     let mut reader = Cursor::new(wire);
-    let out = sync::decode(MiniDecoder::new_(), &mut reader).expect("内存设备解码不应失败");
+    let out = reader
+        .decode(MiniDecoder::new_(), &mut window)
+        .expect("内存设备解码不应失败");
     assert_eq!(out, payload);
 }
 
@@ -49,13 +61,17 @@ fn memory_roundtrip_() {
 ///   / The wire equals `[0, 0, 0, 0]` and the decoded value is an empty `Vec`.
 #[test]
 fn empty_payload_roundtrip_() {
+    let mut window = [0u8; WINDOW_];
     let mut wire = Vec::new();
     let mut encoder = MiniEncoder::new_(&[]);
-    sync::encode::<[u8], _, _>(&mut encoder, &mut wire).expect("空 payload 编码");
+    wire.encode::<[u8], _>(&mut encoder, &mut window)
+        .expect("空 payload 编码");
     assert_eq!(wire, vec![0u8, 0u8, 0u8, 0u8]);
 
     let mut reader = Cursor::new(wire);
-    let out = sync::decode(MiniDecoder::new_(), &mut reader).expect("空 payload 解码");
+    let out = reader
+        .decode(MiniDecoder::new_(), &mut window)
+        .expect("空 payload 解码");
     assert!(out.is_empty());
 }
 
@@ -71,46 +87,57 @@ fn empty_payload_roundtrip_() {
 #[test]
 fn one_byte_window_matches_default_() {
     let payload = b"denco-1byte-window".as_slice();
+    let mut default_window = [0u8; WINDOW_];
+    let mut one_window = [0u8; 1usize];
 
     let mut wire_default = Vec::new();
     let mut encoder = MiniEncoder::new_(payload);
-    sync::encode::<[u8], _, _>(&mut encoder, &mut wire_default).expect("默认窗口编码");
+    wire_default
+        .encode::<[u8], _>(&mut encoder, &mut default_window)
+        .expect("默认窗口编码");
 
     let mut wire_one = Vec::new();
     let mut encoder = MiniEncoder::new_(payload);
-    sync::encode_with_window::<[u8], _, _>(&mut encoder, &mut wire_one, 1usize)
+    wire_one
+        .encode::<[u8], _>(&mut encoder, &mut one_window)
         .expect("1 字节窗口编码");
     assert_eq!(wire_one, wire_default);
     assert_eq!(wire_one, expected_wire_(payload));
 
     let mut reader = Cursor::new(wire_one);
-    let out =
-        sync::decode_with_window(MiniDecoder::new_(), &mut reader, 1usize).expect("1 字节窗口解码");
+    let out = reader
+        .decode(MiniDecoder::new_(), &mut one_window)
+        .expect("1 字节窗口解码");
     assert_eq!(out, payload);
 }
 
-/// 验证 `window = 0` 按 1 处理（不 panic、不写出空窗口）。
-/// Verify `window = 0` is treated as 1 (no panic, no zero-size window).
+/// 验证空窗口在需要进展时报告 `Contract`（不再把 0 当作 1）。
+/// Verify an empty window reports `Contract` when progress is required.
 ///
-/// - 测试目标 / Goal：窗口参数为 0 时驱动按最小窗口 1 继续工作。
-///   / A zero window is clamped to the minimum window of 1.
-/// - 测试手段 / Method：用 `window = 0` 编码，再与 1 字节窗口的输出比较。
-///   / Encode with `window = 0` and compare with the 1-byte-window output.
-/// - 判定标准 / Criteria：两者 wire 相等，编码成功。
-///   / Both wires are equal and encoding succeeds.
+/// - 测试目标 / Goal：调用方必须提供非空窗口；空窗口不能静默变成最小窗口。
+///   / Callers must provide a non-empty window; an empty window must not silently
+///   become the minimum window.
+/// - 测试手段 / Method：分别用空窗口解码一条非空消息、编码一段非空 payload。
+///   / Decode a non-empty message and encode a non-empty payload with an empty window.
+/// - 判定标准 / Criteria：两次都返回 `DriverError::Contract`。
+///   / Both return `DriverError::Contract`.
 #[test]
-fn window_zero_treated_as_one_() {
-    let payload = b"zero-window".as_slice();
-    let mut wire_zero = Vec::new();
-    let mut encoder = MiniEncoder::new_(payload);
-    sync::encode_with_window::<[u8], _, _>(&mut encoder, &mut wire_zero, 0usize)
-        .expect("window=0 编码");
+fn empty_window_reports_contract_() {
+    let mut empty_window = [0u8; 0usize];
 
-    let mut wire_one = Vec::new();
-    let mut encoder = MiniEncoder::new_(payload);
-    sync::encode_with_window::<[u8], _, _>(&mut encoder, &mut wire_one, 1usize)
-        .expect("1 字节窗口编码");
-    assert_eq!(wire_zero, wire_one);
+    let wire = expected_wire_(b"x");
+    let mut reader = Cursor::new(wire);
+    match reader.decode(MiniDecoder::new_(), &mut empty_window) {
+        Err(DriverError::Contract) => {}
+        other => panic!("空窗口解码应报 Contract，实际：{other:?}"),
+    }
+
+    let mut out = Vec::new();
+    let mut encoder = MiniEncoder::new_(b"x");
+    match out.encode::<[u8], _>(&mut encoder, &mut empty_window) {
+        Err(DriverError::Contract) => {}
+        other => panic!("空窗口编码应报 Contract，实际：{other:?}"),
+    }
 }
 
 /// 验证空输入与截断输入都报告 `UnexpectedEof`，且 `sum` 是已消费字节数。
@@ -127,8 +154,9 @@ fn window_zero_treated_as_one_() {
 ///   `is_unexpected_eof()` is true.
 #[test]
 fn decode_eof_reports_unexpected_eof_() {
+    let mut window = [0u8; WINDOW_];
     let mut empty: &[u8] = &[];
-    match sync::decode(MiniDecoder::new_(), &mut empty) {
+    match empty.decode(MiniDecoder::new_(), &mut window) {
         Err(err) => {
             assert!(err.is_unexpected_eof(), "空输入应报 EOF，实际：{err:?}");
             assert_eq!(err.to_string(), "输入提前结束（EOF 前已消费 0 字节）");
@@ -137,7 +165,7 @@ fn decode_eof_reports_unexpected_eof_() {
     }
 
     let mut partial: &[u8] = &[5u8, 0u8];
-    match sync::decode(MiniDecoder::new_(), &mut partial) {
+    match partial.decode(MiniDecoder::new_(), &mut window) {
         Err(DriverError::UnexpectedEof { sum }) => assert_eq!(sum, 2usize),
         other => panic!("截断输入应报 EOF（sum=2），实际：{other:?}"),
     }
@@ -154,9 +182,10 @@ fn decode_eof_reports_unexpected_eof_() {
 ///   / The `Machine` variant is returned with `read()` and `sum()` both equal to 4.
 #[test]
 fn machine_error_carries_offset_() {
+    let mut window = [0u8; WINDOW_];
     let bad = bad_length_header_();
     let mut input: &[u8] = &bad;
-    match sync::decode(MiniDecoder::new_(), &mut input) {
+    match input.decode(MiniDecoder::new_(), &mut window) {
         Err(DriverError::Machine(err)) => {
             assert_eq!(TrDecodeError::read(&err), 4usize);
             assert_eq!(TrDecodeError::sum(&err), 4usize);
@@ -176,10 +205,11 @@ fn machine_error_carries_offset_() {
 ///   / The result is `DriverError::Io` wrapping a `BrokenPipe` error.
 #[test]
 fn write_error_reports_io_() {
+    let mut window = [0u8; WINDOW_];
     let payload = b"payload longer than the writer limit".as_slice();
     let mut writer = FailingWriter::new_(2usize);
     let mut encoder = MiniEncoder::new_(payload);
-    match sync::encode::<[u8], _, _>(&mut encoder, &mut writer) {
+    match writer.encode::<[u8], _>(&mut encoder, &mut window) {
         Err(DriverError::Io(err)) => assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe),
         other => panic!("写失败应报 Io(BrokenPipe)，实际：{other:?}"),
     }
@@ -216,11 +246,14 @@ fn uds_roundtrip_() {
     let server = thread::spawn(move || -> Result<(), String> {
         let (mut stream, _) = listener.accept().map_err(|e| e.to_string())?;
         driver_support::set_timeouts_(&stream).map_err(|e| e.to_string())?;
-        let got = sync::decode_with_window(MiniDecoder::new_(), &mut stream, 1usize)
+        let mut window = [0u8; 1usize];
+        let got = stream
+            .decode(MiniDecoder::new_(), &mut window)
             .map_err(|e| format!("服务端解码失败：{e:?}"))?;
         assert_eq!(got, request, "服务端解码值不符");
         let mut encoder = MiniEncoder::new_(response);
-        sync::encode_with_window::<[u8], _, _>(&mut encoder, &mut stream, 1usize)
+        stream
+            .encode::<[u8], _>(&mut encoder, &mut window)
             .map_err(|e| format!("服务端编码失败：{e:?}"))?;
         stream
             .shutdown(Shutdown::Write)
@@ -230,11 +263,14 @@ fn uds_roundtrip_() {
 
     let mut client = std::os::unix::net::UnixStream::connect(guard.path_()).expect("连接临时 UDS");
     driver_support::set_timeouts_(&client).expect("客户端设置超时");
+    let mut window = [0u8; 1usize];
     let mut encoder = MiniEncoder::new_(request);
-    sync::encode_with_window::<[u8], _, _>(&mut encoder, &mut client, 1usize)
+    client
+        .encode::<[u8], _>(&mut encoder, &mut window)
         .expect("客户端编码请求");
-    let got =
-        sync::decode_with_window(MiniDecoder::new_(), &mut client, 1usize).expect("客户端解码响应");
+    let got = client
+        .decode(MiniDecoder::new_(), &mut window)
+        .expect("客户端解码响应");
     assert_eq!(got, response, "客户端解码值不符");
 
     server

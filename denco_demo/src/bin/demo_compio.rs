@@ -1,7 +1,7 @@
 //! compio 驱动的 demo 服务端。
 //!
 //! 本 bin 是 [`denco_demo::serve_compio`] 的薄封装（`#[compio::main]`）：compio UDS
-//! `into_split()` 后按值交给 `abs_denco::driver::compio::{decode, encode_close}`。
+//! `into_split()` 后借用给 `abs_denco::driver::compio` 的扩展 `decode_async` / `encode_close_async`。
 //! 必须在 compio runtime 内轮询（completion-based IO）。
 //!
 //! `--self-check`：最小 io_uring/UDS 探测（`run-all.sh` 用它在跑矩阵前判断 compio

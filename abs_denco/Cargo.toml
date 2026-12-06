@@ -72,6 +72,11 @@ cantok_rs = { git = "https://gitee.com/lino_snsalias/cancel_rs.git" }
 tokio = { version = "1", features = ["macros", "rt", "io-util", "time"] }
 # S4 测试：compio 运行时/测试宏 + UnixStream（compio 无内存 duplex，UDS 作设备）。
 compio = { version = "0.19.*", features = ["macros", "runtime", "io", "net", "time"] }
+# S5 测试：smol 执行器 + futures-lite 设备。smol 不做 IO，UDS 设备来自 async-net；
+# `async-io::Timer` 用于给 smol 测试加超时（smol 自己不重导出 Timer）。
+smol = "2.0.*"
+async-net = "2.0.*"
+async-io = "2.6.*"
 
 # D0 S1：同步 std::io 驱动的集成测试。默认不跑（required-features 未满足时
 # 测试目标被跳过），因此 `cargo test --workspace` 的默认目标数不增。
@@ -81,10 +86,13 @@ path = "tests/driver_stdio_.rs"
 required-features = ["driver-std"]
 
 # D0 S2：泛型 abs_buff 驱动的集成测试；默认不跑。
+# buffex 的 future 本身与 runtime 无关，但测试必须在真实执行器里跑：这里固定要求
+# umbrella `driver`，让同一批场景在 tokio / smol / compio 三个执行器下各跑一遍
+# （不再提供 `block_on` 这类「假装异步」的测试执行器）。
 [[test]]
 name = "driver_buffex_"
 path = "tests/driver_buffex_.rs"
-required-features = ["driver-buffex"]
+required-features = ["driver"]
 
 # D0 S3：tokio 便捷层的集成测试；默认不跑。
 [[test]]
@@ -97,6 +105,12 @@ required-features = ["driver-tokio"]
 name = "driver_compio_"
 path = "tests/driver_compio_.rs"
 required-features = ["driver-compio"]
+
+# D0 S5：smol（futures-lite 设备）便捷层的集成测试；默认不跑。
+[[test]]
+name = "driver_smol_"
+path = "tests/driver_smol_.rs"
+required-features = ["driver-smol"]
 
 [package.metadata.docs.rs]
 all-features = true

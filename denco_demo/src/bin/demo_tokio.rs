@@ -1,8 +1,8 @@
 //! tokio 驱动的 demo 服务端。
 //!
 //! 本 bin 是 [`denco_demo::serve_tokio`] 的薄封装：tokio UDS `into_split()` 后按值
-//! 交给 `abs_denco::driver::tokio::{decode, encode_close}`；`encode_close` 负责
-//! flush + shutdown，让对端读到 EOF。
+//! 交给 `abs_denco::driver::tokio` 的扩展 `decode_async` / `encode_close_async`；
+//! `encode_close_async` 负责 flush + shutdown，让对端读到 EOF。
 //!
 //! `--cancel-demo` 时运行 tokio 取消自检（预先取消 + 20ms 后运行中取消，均返回
 //! `DriverError::Cancelled`）。
