@@ -24,26 +24,42 @@
 //! - `Option<leaf>` / `Option<用户类型>`（容器型 Option 用 `...OrNull` 析取）；
 //! - 序列：`Vec<T>`（`T = u8`→Bytes）、`Vec<Option<T>>`、`Vec<用户类型>` /
 //!   `Vec<Option<用户类型>>`、`VecDeque`/`LinkedList`/`BinaryHeap`/`BTreeSet`/
-//!   `HashSet`（leaf 或用户类型元素）；
-//! - 自由 map：`BTreeMap<K, V>` / `HashMap<K, V>`（K = String 或整数，
-//!   V = leaf 或用户类型）；map value 位置的借用输出暂不支持（见下）；
-//! - 数组/切片：`[T; N]`（leaf / 用户类型）、
-//!   `Box<[T], A>`/`Rc<[T], A>`/`Arc<[T], A>`（leaf / 用户类型）；
-//! - **arena 借用输出**（P3-3/P3-4/P3-5）：解码把值拷贝进调用方 arena
+//!   `HashSet`（元素为 leaf / 用户类型 / 下列任意受支持的嵌套容器）；
+//! - 定长数组 `[T; N]`：元素可以是 leaf、借用 leaf（`&'a str` / `&'a [u8]`）、
+//!   借用切片（`&'a [U]`）、用户类型或**任意受支持的嵌套容器**——
+//!   `[[U; M]; N]`、`[Vec<T>; N]`、`[BTreeMap<K, V>; N]`、`[&'a [U]; N]` 等；
+//! - 自由 map：`BTreeMap<K, V>` / `HashMap<K, V>`（K = String 或整数标量；
+//!   V = leaf、用户类型或**任意受支持的嵌套容器**，如
+//!   `BTreeMap<K, Vec<Vec<T>>>` / `BTreeMap<K, [T; N]>`）；
+//! - 包装：`Box<T>`/`Box<T, A>`/`Rc<T>`/`Arc<T>`（内部为 leaf / 用户类型 /
+//!   借用 leaf / **借用切片** `Box<&'a [T]>` / `Box<&'a [Inner]>`）；
+//! - **任意深度嵌套容器**（S4 起）：序列 / 集合 / 自由 map / 定长数组 / owned
+//!   切片 / 包装可在任意受支持位置递归组合——`Vec<Vec<Vec<T>>>`、四层以上、
+//!   `Vec<Vec<[T; N]>>`、`Vec<Vec<BTreeMap<K, Vec<T>>>>`、
+//!   `BTreeMap<K, Vec<Vec<T>>>` 等都由递归 schema（`Wire` 树是唯一表示）与
+//!   可组合容器子机表达；wire 与手写同样结构的嵌套容器一致，无「一层」限制；
+//! - **arena 借用输出**（P3-3/P3-4/P3-5/P3-5b/S4）：解码把值拷贝进调用方 arena
 //!   （不是零拷贝输入借用），编码直接借出：
 //!   - 支持的位置：struct 字段；**容器元素**（`Vec<&'a str>` /
 //!     `Vec<Option<&'a str>>` / `Vec<&'a [u8]>` / `Vec<&'a mut [u8]>`）；
-//!     **定长数组元素**（`[&'a str; N]` / `[&'a mut [u8]; N]`）；
-//!     **`Box`/`Rc`/`Arc` 包装内部**（`Box<&'a str>` / `Arc<&'a [u8]>`）；
-//!     **enum payload**（newtype/tuple payload 与 struct variant 字段的借用
-//!     leaf 与借用切片 `&'a [T]`，以及 `&'a [Inner]` / `&'a mut [Inner]`）；
+//!     **容器的借用切片元素**（`Vec<&'a [T]>` / `Vec<&'a [Inner]>`，语义见下）；
+//!     **定长数组元素**（`[&'a str; N]` / `[&'a mut [u8]; N]` / `[&'a [T]; N]`）；
+//!     **`Box`/`Rc`/`Arc` 包装内部**（借用 leaf 与 `Box<&'a [T]>` /
+//!     `Box<&'a [Inner]>`）；**enum payload**（newtype/tuple payload 与 struct
+//!     variant 字段的借用 leaf、借用切片 `&'a [T]` / `&'a [Inner]`，以及
+//!     `Option<&'a [Inner]>`；payload 的借用容器仍拒绝，见下）；
 //!   - 借用形态：`&'a str`、`&'a [u8]` / `&'a mut [u8]`、`&'a [T]` /
-//!     `&'a mut [T]`（`T` 为 leaf）、`&'a [Inner]` / `&'a mut [Inner]`，以及
-//!     它们的 `Option<...>` 包装（`Option<&'a [Inner]>` 亦支持）；
+//!     `&'a mut [T]`（`T` 为 leaf 或已派生用户类型），以及它们的
+//!     `Option<...>` 包装（字段 / 数组元素 / 包装位置）；
+//!   - **每元素一份借用切片**（S4 定稿语义）：`Vec<&'a [T]>` /
+//!     `Vec<&'a [Inner]>` 的**每个元素独立累积后 `Box::leak`**——N 个元素即 N 份
+//!     独立 arena 分配，各自永久泄漏到 arena 生命周期结束（不共享一段切片）；
+//!     类型需恰好声明 1 个 allocator 类型参数作为 arena，并满足 `A: 'a` 与
+//!     元素类型 `'a` 约束；
 //!   - 拷贝策略：`&'a str` / `&'a [u8]` 用 `copy_str_in` / `copy_bytes_in`
-//!     即时拷贝；`&'a [T]` / `&'a [Inner]` 增量累积到 `Vec<_, A>` 后
-//!     `into_boxed_slice() → Box::leak`（永久泄漏、arena 生命周期内有效，
-//!     `&mut` 切片返回后仍可原地修改）；
+//!     即时拷贝；`&'a [T]` / `&'a [Inner]`（含每元素借用切片）增量累积到
+//!     `Vec<_, A>` 后 `into_boxed_slice() → Box::leak`（`&mut` 切片返回后仍可
+//!     原地修改）；
 //!   - **约束**（由生成物强制）：借用必须写**命名生命周期**；类型必须**恰好
 //!     声明 1 个 allocator 类型参数**作为 arena（如 `Foo<'a, A: Allocator>`），
 //!     解码时用 `denco_decoder_in(alloc, config)`（`A: Allocator + Clone`）；
@@ -58,15 +74,15 @@
 //! - **enum payload 容器**（P3-5c / batch 7）：借用 leaf / 借用切片 /
 //!   `&'a [Inner]`（见上），序列容器（`Vec` / `VecDeque` / ... × leaf /
 //!   用户类型元素）、自由 map、`Box`/`Rc`/`Arc` 包装，以及固定数组 `[T; N]` 与
-//!   owned 切片 `Box<[T], A>`/`Rc<[T], A>`/`Arc<[T], A>`（leaf / 用户类型元素；
+//!   owned 切片 `Box<[T], A]`/`Rc<[T], A>`/`Arc<[T], A>`（leaf / 用户类型元素；
 //!   `Box<[u8]>` 映射 Bytes 单值）；
-//! - 包装：`Box<T>`/`Box<T, A>`/`Rc<T>`/`Arc<T>`（leaf / 用户类型）；
-//! - 嵌套容器一层：`Vec<Vec<T>>`、`Vec<Option<Vec<T>>>`、
-//!   `Option<Vec<Vec<T>>>`、`BTreeMap/HashMap<K, Vec<T>>`；
 //! - 嵌套用户类型：struct 字段与 enum payload（newtype / tuple 元素 / struct
 //!   variant 字段）可以是另一个同样派生了本宏的用户类型；父机以泛型静态子机
 //!   组合（无 `dyn`、无堆分配），子机构造通过用户类型的 `denco_decoder` /
-//!   `denco_encoder` 入口完成，因此生成物始终无需被命名；
+//!   `denco_encoder` 入口完成，因此生成物始终无需被命名。**用户类型元素**目前
+//!   支持的位置：struct 字段、`Vec` / 序列容器元素、`Vec<Vec<User>>`、数组
+//!   元素、owned 切片元素、借用切片元素、map value、`Vec<map>` value、
+//!   `Box<User>`；更深组合（如 `Vec<Vec<Vec<User>>>`）见「暂不支持」；
 //! - allocator 投影：`Vec<T, A>`、`String<A>`、`Box<T, A>`/owned 切片 allocator
 //!   与 allocator 泛型用户类型 `Foo<A: Allocator>`：
 //!   - 旧入口 `denco_decoder` 要求 `A: Default`（既有 P2 兼容路径）；
@@ -77,8 +93,8 @@
 //!   - 具体 allocator 字段（如 `Vec<u8, MyArena>`，不来自类型参数）仍走
 //!     `Default`，`denco_decoder_in` 不接管；
 //!   - provider 每次 `alloc()` 在 `A = &'a Arena` 时返回同一 arena 的句柄副本，
-//!     因此同一类型内的所有分配点（含子机与内层容器）天然共用同一 arena，无需
-//!     额外机制；
+//!     因此同一类型内的所有分配点（含子机、内层容器、每元素借用切片）天然共用
+//!     同一 arena，无需额外机制；
 //!   - **嵌套内层容器可显式 allocator**（P3-5d）：`Vec<Vec<T, A>, A>`（内层
 //!     `A` 与 arena 同源）、`Vec<Vec<T, Global>, A>`（内层具体 allocator 用
 //!     `Default` 构造）、`BTreeMap<K, Vec<T, A>>` 与 `Option<Vec<Vec<T, A>>>`
@@ -89,11 +105,22 @@
 //! # 暂不支持
 //!
 //! - tuple struct、union、`where` 子句、非 allocator 的泛型参数；
-//! - 借用输出的剩余边界：**map value 位置的借用**；**借用容器**
-//!   （`Vec<&'a str>` 作为容器元素/payload，即「每元素一份借用容器」）；
-//!   **`Option<容器>` payload**（三态语义未定）；借用 `BTreeSet` 等集合；
-//!   `&mut [T]` 的 `#[denco(default)]`；
-//! - 三层及以上嵌套容器（`Vec<Vec<Vec<T>>>`）；
+//! - **map value 位置的借用输出**（任意深度：`BTreeMap<K, &'a str>`、value 内
+//!   含借用切片的容器等）；借用 `BTreeSet` 等集合；`&mut [T]` 的
+//!   `#[denco(default)]`；
+//! - **enum payload 的借用容器**（`Vec<&'a str>` / `Vec<&'a [T]>` 等「每元素
+//!   借用」payload）、**payload 位置的 `Option<容器>`**（三态语义未定）、
+//!   payload 的嵌套序列 / map 序列（`Vec<Vec<T>>` / `BTreeMap<K, Vec<T>>` /
+//!   `Vec<BTreeMap<..>>`）；
+//! - **包装容器内部的嵌套容器**（`Box<Vec<T>>` 等；包装内部只放开 leaf / 用户
+//!   类型 / 借用 leaf / 借用切片）；
+//! - **三层以上容器里的用户类型元素尚未接线**（`Vec<Vec<Vec<User>>>`、
+//!   `Vec<[User; N]>`、`Vec<Box<User>>` 等；递归子机本身已具备，属后续阶段，
+//!   derive 会给出明确编译错误）；
+//! - `Option<Option<T>>`（三态表示未定）；`Option<...>` 作为借用切片元素 /
+//!   数组元素 / 集合元素 / map value（容器型 Option 只支持字段 / 元素位置）；
+//! - `Box<[u8]>` / `Rc<[u8], A>` / `Arc<[u8], A>`（wire 上的 Bytes 单值）作为
+//!   容器元素 / 数组元素 / map value（Bytes 单值不参与嵌套容器）；
 //! - `Vec<map>`（map 作序列元素）的 map allocator 参数、集合容器
 //!   （`BTreeSet`/`HashSet`）的 allocator 参数（内层容器显式 allocator 已支持，
 //!   见 `dev-notes/2026-12-01-v0.2-sans-io-and-allocator.md` §8.7 A3 与

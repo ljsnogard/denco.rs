@@ -1167,13 +1167,15 @@ pub(crate) fn array_len_(len: &zyn::syn::Expr) -> Result<usize> {
 
 /// `Box<[u8]>` / `Rc<[u8], A>` 等 u8 owned 切片在 wire 上是 **Bytes 单值**
 /// 特判（[`Node::owned_slice_leaf_parts_`] 映射回 `LeafKind::Bytes`），不参与
-/// 序列子机。作为容器元素 / 数组元素 / map value 出现时语义不明确，保持拒绝。
-fn reject_owned_bytes_single_(node: &Node, ty: &Type, where_: &str) -> Result<()> {
+/// 序列子机。作为容器元素 / 数组元素 / map value 出现时语义不明确，保持拒绝；
+/// 错误消息用节点的 [`ElemPosition`] 描述定位（S4 起该位置的读取用途之一）。
+fn reject_owned_bytes_single_(node: &Node, ty: &Type) -> Result<()> {
     if matches!(node.owned_slice_leaf_parts_(), Some((_, LeafKind::Bytes))) {
+        let position = node.site_.position_.description_();
         return Err(Error::new_spanned(
             ty,
             format!(
-                "denco derive 暂不支持 `Box<[u8]>` / `Rc<[u8], A>` / `Arc<[u8], A>` 作为{where_}（Bytes 单值不参与嵌套容器；请改用 `Vec<u8>` 元素或展开为多字段）"
+                "denco derive 暂不支持 `Box<[u8]>` / `Rc<[u8], A>` / `Arc<[u8], A>` 作为{position}（Bytes 单值不参与嵌套容器；请改用 `Vec<u8>` 元素或展开为多字段）"
             ),
         ));
     }
@@ -1344,7 +1346,7 @@ fn analyze_node_(ty: &Type, type_params: &[Ident], position: ElemPosition) -> Re
             ));
         }
         let len = array_len_(&array.len)?;
-        reject_owned_bytes_single_(&element.node, ty, "数组元素")?;
+        reject_owned_bytes_single_(&element.node, ty)?;
         return Ok(AnalyzedNode {
             optional: false,
             node: tree_node_(
@@ -1533,7 +1535,7 @@ fn analyze_node_(ty: &Type, type_params: &[Ident], position: ElemPosition) -> Re
         }
         // S4：其余元素形态（leaf / 借用 leaf / 借用切片 / 用户类型 / 任意深度
         // 嵌套容器）全部递归接受；`Option<...>` 元素已在上方按容器种类拒绝。
-        reject_owned_bytes_single_(&element.node, ty, "容器元素")?;
+        reject_owned_bytes_single_(&element.node, ty)?;
         return Ok(AnalyzedNode {
             optional: false,
             node: tree_node_(
@@ -1593,7 +1595,7 @@ fn analyze_node_(ty: &Type, type_params: &[Ident], position: ElemPosition) -> Re
                 "denco derive 暂不支持 map value 位置的借用类型（map 内借用的后续阶段；struct 字段 / 容器元素 / 数组元素 / 包装内部已支持）",
             ));
         }
-        reject_owned_bytes_single_(&value.node, value_ty, "map value")?;
+        reject_owned_bytes_single_(&value.node, value_ty)?;
         // S4：value 可以是 leaf / 用户类型 / 任意深度嵌套容器（序列 / 集合 /
         // 自由 map / 数组 / owned 切片）。
         return Ok(AnalyzedNode {

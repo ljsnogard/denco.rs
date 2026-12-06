@@ -341,15 +341,17 @@ P2 收尾会话（基线 `a211ed9` 起）已经落地：
   元素 `Option`（`Vec<Vec<Option<T>>>` / `Vec<Vec<Option<Inner>>>`）与
   map value 内联序列同构支持。
 
-仍缺口（按交接文档 §4 价值排序推进）：
+仍缺口（按交接文档 §4 价值排序推进；**2026-12-06 S4 回填**）：
 
-- **嵌套残余组合**：三层及以上嵌套（`Vec<Vec<Vec<T>>>`）、内层显式
-  allocator（`Vec<Vec<T, A>>`）、内层集合 + 元素 `Option` 组合；enum payload
-  位置的嵌套内联序列/`Vec<map>` 仍显式拒绝。
-- **enum payload 剩余组合**：数组、借用/owned 切片、嵌套内联序列、
-  payload 位置 `Option<容器>`（`schema_.rs` 的 `enum_schema_` 门禁）。
-- **`BTreeMap<K, V, A>` 等容器 allocator 上下文**：需要 P3 的 allocator/arena
-  入口（见 §4.5）。
+- ~~嵌套残余组合：三层及以上嵌套、内层显式 allocator~~：内层显式 allocator 已由
+  P3-5d 落地（§4.5）；三层及以上嵌套与数组元素容器、`Vec<&'a [T]>`（每元素一份
+  借用切片）等由 issue #1 的 S1–S4 落地（递归 schema + 可组合容器子机；见
+  [`2026-12-06-recursive-container-schema.md`](2026-12-06-recursive-container-schema.md)）。
+- **enum payload 剩余组合**：数组 / 借用切片 / owned 切片已由 batch 7（S2e）支持；
+  仍显式拒绝的是 payload 位置的 `Option<容器>`（三态语义未定）、嵌套内联序列 /
+  `Vec<map>`、借用容器（`Vec<&'a str>` 等）。
+- ~~`BTreeMap<K, V, A>` 等容器 allocator 上下文~~：P3-0/P3-2 的
+  `denco_decoder_in(alloc, config)` 已落地（见 §4.5）。
 - **`HashMap`/`HashSet` 的 no_std 等价物**：P2 只接 std；hashbrown 适配与
   feature 设计留 P3。
 - **重复 key 策略**：map 解码按容器 `insert` 语义（后写覆盖），不应用
@@ -544,11 +546,13 @@ P3-2 `a823430`、P3-3/4 `9cd7dc7`）：`denco_decoder_in(alloc, config)` 仅对
   `new_in`/`replace`（`Vec<T, A>` 无 `Default`，不能用 `mem::take`）。测试见
   `denco_macro/tests/nested_alloc_.rs`。仍拒绝：`Vec<map>` 的 map allocator、
   集合容器的 allocator 参数。
-- **残留限制不变**：三层及以上嵌套容器仍拒绝（见 §2.4）；`Rc`/`Arc` 与
-  `BTree*` 的自定义 allocator 依赖 nightly `allocator_ext`/`btreemap_alloc`，
-  仍属 P3 后续；`HashMap`/`HashSet` 的 no_std 等价物不新增（见
-  `2026-12-05-enum-quality-and-tooling.md` 的 C3 讨论与 `denco_macro/src/lib.rs`
-  的 crate 文档）。
+- **2026-12-06 S4 回填**：三层及以上嵌套容器、数组元素容器、`Vec<&'a [T]>` /
+  `Vec<&'a [Inner]>`（每元素一份借用切片）、map value 多层嵌套、包装内部借用
+  切片已由 issue #1 的 S4 放开（递归 schema + 可组合容器子机，`WireShape`/
+  `GEN_FLAGS` 已删除）；`Rc`/`Arc` 与 `BTree*` 的自定义 allocator 依赖 nightly
+  `allocator_ext`/`btreemap_alloc`，仍属 P3 后续；`HashMap`/`HashSet` 的 no_std
+  等价物不新增（见 `2026-12-05-enum-quality-and-tooling.md` 的 C3 讨论与
+  `denco_macro/src/lib.rs` 的 crate 文档）。
 
 ## 5. 落地顺序（已完成/待做）
 
@@ -582,8 +586,11 @@ P2 的顺序与状态：
 
 仍待 P3/后续：
 
-- `Vec<Vec<T>>` 等容器嵌套的派生内联子机形态——根因与正确抽象已记录于
-  [`2026-12-06-recursive-container-schema.md`](2026-12-06-recursive-container-schema.md)
-  （递归 schema + 可组合容器子机；实施后本项自然关闭）；
+- ~~`Vec<Vec<T>>` 等容器嵌套的派生内联子机形态~~：已由 issue #1 的 S1–S4
+  实施（递归 schema + 可组合容器子机；`WireShape` 与 `GEN_FLAGS` 删除，任意
+  深度 / 位置组合在 S4 放开），原理与迁移记录见
+  [`2026-12-06-recursive-container-schema.md`](2026-12-06-recursive-container-schema.md)；
+- map value 位置的借用、enum payload 的 `Option<容器>` / 借用容器 / 嵌套序列等
+  语义未定项仍拒绝（清单见 `denco_macro/src/lib.rs` crate 文档与 #1）；
 - 泛型用户类型除 allocator 外的参数（P5）。
 

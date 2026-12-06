@@ -1016,9 +1016,14 @@ fn collect_seq_machines_(
                 .iter()
                 .find(|child| child.field_index == field.index)
                 .ok_or_else(|| {
+                    let position = node
+                        .first_user_position_description_()
+                        .unwrap_or("未知位置");
                     Error::new_spanned(
                         &field.ty,
-                        "denco derive 暂不支持该位置组合下的已派生用户类型元素（当前支持：Vec/序列容器元素、Vec<Vec<User>>、数组元素、owned 切片元素、借用切片元素、map value、Vec<map> value、Box<User>；更深的用户类型嵌套属后续阶段）",
+                        format!(
+                            "denco derive 暂不支持该位置组合下的已派生用户类型元素（用户类型元素位于{position}；当前支持：Vec/序列容器元素、Vec<Vec<User>>、数组元素、owned 切片元素、借用切片元素、map value、Vec<map> value、Box<User>；更深的用户类型嵌套属后续阶段）"
+                        ),
                     )
                 })?;
             (
@@ -3610,9 +3615,15 @@ fn enum_payload_machines_decode_(
         // `Vec<&'a [Inner]>` / 深层用户嵌套）：宏期给出明确错误，避免生成无法
         // 编译的机器。
         if pair.is_none() && site.node.contains_user_() {
+            let position = site
+                .node
+                .first_user_position_description_()
+                .unwrap_or("未知位置");
             return Err(Error::new_spanned(
                 site.ty,
-                "denco derive 暂不支持该位置组合下的已派生用户类型 enum payload（当前支持：Vec/序列容器元素、数组元素、owned 切片元素、借用切片元素、map value、Box<User>；更深的用户类型嵌套属后续阶段）",
+                format!(
+                    "denco derive 暂不支持该位置组合下的已派生用户类型 enum payload（用户类型元素位于{position}；当前支持：Vec/序列容器元素、数组元素、owned 切片元素、借用切片元素、map value、Box<User>；更深的用户类型嵌套属后续阶段）"
+                ),
             ));
         }
         let ctx = crate::dec_machine_::DecMachineCtx {

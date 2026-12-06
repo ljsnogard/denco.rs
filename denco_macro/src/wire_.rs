@@ -56,6 +56,26 @@ pub(crate) enum ElemPosition {
     EnumStructField,
 }
 
+impl ElemPosition {
+    /// 该位置的中文描述（错误定位与树单测使用）。
+    ///
+    /// S4 收口时把 `ElemPosition` 从「只写不读」改为实际参与宏期错误消息：
+    /// 未支持的用户类型元素组合会报出该元素所在位置，便于定位类型。
+    pub(crate) fn description_(self) -> &'static str {
+        match self {
+            ElemPosition::Field => "struct 字段",
+            ElemPosition::SeqElem => "序列/集合元素",
+            ElemPosition::ArrayElem => "定长数组元素",
+            ElemPosition::MapKey => "map key",
+            ElemPosition::MapValue => "map value",
+            ElemPosition::WrapperInner => "包装容器内部",
+            ElemPosition::EnumNewtypePayload => "enum newtype payload",
+            ElemPosition::EnumTupleElem => "enum tuple 元素",
+            ElemPosition::EnumStructField => "enum struct variant 字段",
+        }
+    }
+}
+
 /// 借用的落点（解码侧如何取得 `'l` 借用、编码侧是否只读借出）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BorrowPlan {
@@ -73,8 +93,7 @@ pub(crate) enum BorrowPlan {
 /// 节点位置语义：位置 × 可选性 × allocator 来源 × 借用策略。
 #[derive(Clone, Debug)]
 pub(crate) struct ElemSite {
-    /// 父结构中的位置（S4 递归门禁 / 错误定位与树单测使用）。
-    #[allow(dead_code)]
+    /// 父结构中的位置（递归门禁 / 宏期错误定位与树单测使用）。
     pub position_: ElemPosition,
     /// 该位置接受 / 表达显式 null（`Option<T>`）；与字段缺省语义区分。
     pub optional_: bool,
@@ -464,6 +483,33 @@ impl Node {
         }
     }
 
+    /// 子树中第一个已派生用户类型节点的位置（没有用户类型时返回 `None`）。
+    ///
+    /// 生成器在「用户类型元素接线不支持」时用它把宏期错误定位到具体位置
+    ///（S4 起 `ElemPosition` 的真实用途）。
+    pub(crate) fn first_user_position_(&self) -> Option<ElemPosition> {
+        if matches!(self.wire_, Wire::User) {
+            return Some(self.site_.position_);
+        }
+        match &self.wire_ {
+            Wire::Seq { elem, .. } | Wire::Set { elem, .. } | Wire::Array { elem, .. } => {
+                elem.first_user_position_()
+            }
+            Wire::Slice { elem, .. } => elem.first_user_position_(),
+            Wire::Map { key, value, .. } => key
+                .first_user_position_()
+                .or_else(|| value.first_user_position_()),
+            Wire::Wrapper { inner, .. } => inner.first_user_position_(),
+            Wire::OwnedSlice { elem, .. } => elem.first_user_position_(),
+            Wire::Leaf(_) | Wire::Bytes { .. } | Wire::Str | Wire::User => None,
+        }
+    }
+
+    /// 子树中第一个已派生用户类型节点的中文位置描述（错误消息使用）。
+    pub(crate) fn first_user_position_description_(&self) -> Option<&'static str> {
+        self.first_user_position_().map(ElemPosition::description_)
+    }
+
     /// 子树中是否存在已派生用户类型节点（[`Wire::User`]，任意深度）。
     ///
     /// 生成器用它检查「该形态的用户类型元素是否有父机泛型 / 工厂接线」：
@@ -607,6 +653,48 @@ mod tests_ {
                 .position_,
             ElemPosition::WrapperInner
         );
+        // 位置描述供宏期错误定位（S4 起 `ElemPosition` 的真实读取）。
+        assert_eq!(ElemPosition::Field.description_(), "struct 字段");
+        assert_eq!(ElemPosition::SeqElem.description_(), "序列/集合元素");
+        assert_eq!(ElemPosition::ArrayElem.description_(), "定长数组元素");
+        assert_eq!(ElemPosition::MapValue.description_(), "map value");
+    }
+
+    /// 测试 `first_user_position_` 递归定位用户类型元素的位置（错误定位用）。
+    /// Test that `first_user_position_` recursively locates the user-typed
+    /// element position (used for macro-time error localization).
+    ///
+    /// - 目标 / Goal：深层容器里的用户类型元素能报出它自己的 `ElemPosition`。
+    ///   / A user-typed element nested in containers reports its own
+    ///   `ElemPosition`.
+    /// - 手段 / Method：构造 `Seq(Seq(User /* SeqElem */))` 与无用户类型的树。
+    ///   / Build `Seq(Seq(User /* SeqElem */))` and a tree without user types.
+    /// - 判定 / Criteria：前者返回 `Some(SeqElem)` 且描述为「序列/集合元素」；
+    ///   后者返回 `None`。
+    ///   / The former yields `Some(SeqElem)` and its description; the latter
+    ///   yields `None`.
+    #[test]
+    fn tree_first_user_position_() {
+        let user = owned_elem_(Wire::User, ElemPosition::SeqElem);
+        let inner = elem_node_(
+            container_wire_(SeqContainerKind::Vec, Box::new(user)),
+            ElemPosition::SeqElem,
+            false,
+            BorrowPlan::Owned,
+        );
+        let root = seq_node_(SeqContainerKind::Vec, inner, AllocatorKind::None);
+        assert_eq!(root.first_user_position_(), Some(ElemPosition::SeqElem));
+        assert_eq!(
+            root.first_user_position_description_(),
+            Some("序列/集合元素")
+        );
+        let leaf_root = seq_node_(
+            SeqContainerKind::Vec,
+            owned_elem_(leaf_wire_(LeafKind::U64), ElemPosition::SeqElem),
+            AllocatorKind::None,
+        );
+        assert_eq!(leaf_root.first_user_position_(), None);
+        assert_eq!(leaf_root.first_user_position_description_(), None);
     }
 
     /// 测试借用策略落点（Str/Bytes 即时拷贝、Slice 累积 leak、容器 Owned）。
