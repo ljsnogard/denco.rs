@@ -21,11 +21,15 @@
 - **issue 索引**（新增 issue 时在此登记一行；关闭的保留编号并标注状态）：
   - [#1](https://github.com/ljsnogard/denco.rs/issues/1) 设计债：容器嵌套只能逐层扩展
     （derive 扁平 WireShape）→ 递归 schema + 可组合容器子机。
-    **状态：已实施（S1–S4，2026-12-06），待合并**；技术摘要与最终能力见
+    **状态：已关闭（2026-12-06，S1–S4 已实施并合并，PR #4 / `acfdedf`）**；
+    技术摘要与最终能力见
     [`2026-12-06-recursive-container-schema.md`](2026-12-06-recursive-container-schema.md)
   - [#2](https://github.com/ljsnogard/denco.rs/issues/2) MP 整数标识/计数字段的跨语言兼容
     缺口：Go int64 tag（`0xd3`）与 denco 无符号严格性；现状与边界见
     [`denco_demo/docs/MATRIX.md`](../denco_demo/docs/MATRIX.md) §4 #6
+  - [#5](https://github.com/ljsnogard/denco.rs/issues/5) 递归容器重构后续：语义未定项
+    （map value 借用、enum payload Option、`Option<Option>`、包装内嵌套容器等）、
+    旧路径收尾与性能优化；见该 issue 正文。
 
 ## 命名规则
 
