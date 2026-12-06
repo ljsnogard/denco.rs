@@ -1,5 +1,0 @@
-error: denco derive 的序列容器元素只支持 leaf、已派生用户类型或一层内联序列（Vec<Vec<T>> / 内层任意序列容器）；三层及以上嵌套（如 Vec<Vec<Vec<T>>>）与数组元素暂不支持
- --> tests/ui/three_level_nesting_.rs:5:13
-  |
-5 |     values: Vec<Vec<Vec<u64>>>,
-  |             ^^^^^^^^^^^^^^^^^^

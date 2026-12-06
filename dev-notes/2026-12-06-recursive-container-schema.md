@@ -1,13 +1,23 @@
 # 递归容器 schema 与可组合容器子机（任意层嵌套容器的正确抽象）
 
-> **当前结论（2026-12-06）**：denco 的**原语层本来就支持任意层嵌套容器**——token 动作
-> 协议（`TokenEvent` / `DecodeAction` / `ElemKind`）与格式产品机内部都是递归栈结构。
-> 现有「一层层支持嵌套容器」的限制来自 **derive 的扁平 schema（`WireShape` 枚举）与
-> 内联状态机生成方式**，不是 wire 或原语的限制。正确的收口方向是：把 schema 改成
-> **递归代数**，并把容器解码/编码做成**可组合的子机**（与用户类型子机同一套
-> `TrMessageDecoder` / `TrMessageEncoder` 组合方式），从而线性地支持任意深度、消除
-> 「位置 × 容器 × 元素」的笛卡尔积变体。**本轮只记录设计与迁移路径，不改代码**
-> （用户 2026-12-06 决定：先出设计文档，实施另排期）。
+> **当前结论（2026-12-06，定稿于
+> [#1](https://github.com/ljsnogard/denco.rs/issues/1)；S1–S4 已实施）**：denco 的
+> **原语层本来就支持任意层嵌套容器**——token 动作协议（`TokenEvent` /
+> `DecodeAction` / `ElemKind`）与格式产品机内部都是递归栈结构。历史上「一层层支持
+> 嵌套容器」的限制来自 **derive 的扁平 schema（`WireShape` 枚举）与内联状态机生成
+> 方式**，不是 wire 或原语的限制。收口方向是：把 schema 改成**递归代数**，并把容器
+> 解码/编码做成**可组合的子机**（与用户类型子机同一套 `TrMessageDecoder` /
+> `TrMessageEncoder` 组合方式），从而线性支持任意深度、消除「位置 × 容器 × 元素」
+> 的笛卡尔积变体。
+>
+> **实施结果**：S1–S4 全部完成（分支 `feat/recursive-container-schema`，基线
+> `2677359` → S1 `f30b781` / S2a–S2e 7 批 / S3 CP1–CP3 / S4 CP1 `861033b`）。
+> `Wire` 递归树是唯一 schema 表示、`WireShape` 与 `GEN_FLAGS` 已删除；容器
+> 解码/编码全部由可组合子机承担；三层及以上嵌套、数组元素容器、`Vec<&'a [T]>`
+> （每元素一份借用切片）、map value 多层嵌套、包装内部借用切片均已放开（S4）。
+> 最终验收：`cargo test --workspace --offline` **440 passed / 0 failed / 6 ignored**，
+> clippy 0 warning、doc `-D warnings` 通过、ui 8/8。详见本文 §0/§4 与
+> `.tmp/recursive-container/PLAN.md`（未跟踪的实施计划）。
 
 > **问题跟踪与定稿（2026-12-06 起 issue-first）**：本问题由
 > [#1](https://github.com/ljsnogard/denco.rs/issues/1) 跟踪；**方案取舍、范围与最终
@@ -15,6 +25,36 @@
 > 阅读指引；与 issue 或最新代码冲突时，以 issue 与代码为准。
 
 ---
+
+## 0. 实施状态与最终结果（S1–S4，2026-12-06）
+
+| 步 | 内容 | 结果 |
+| --- | --- | --- |
+| S0 | 手写 probe 验证方案 A（递归 schema + 可组合子机、`A: 'l`、工厂泛型） | 11 probe 测试绿；计划/风险定稿于 #1 |
+| S1 | 递归 `Wire` + `ElemSite` 内部替换；生成器暂走扁平兼容投影 | 全量零回归；`f30b781` |
+| S2 | 子机并存 + 7 批切换（`leaf_seq` / `user_seq` / `borrowed_slice` / `nested` / `map` / `array_wrapper` / `enum_payload`），每批双路径对照 | 7 批全切；`42f8534`…`12a89cd` |
+| S3 | 删除扁平表示：`GEN_FLAGS` → 扁平专用收集器/状态/arm → `WireShape` | `WireShape`/`GEN_FLAGS` 归零；净 −10k 行；`4766d69`/`da212a0`/`7113e51` |
+| S4 | 放开任意深度/位置组合 + 文档/bench 收口 | ①–⑥ 放开、语义未定项保持拒绝；`861033b`（CP1）+ 本 CP2 |
+
+**最终能力（定稿于 #1）**：
+
+- 任意深度嵌套容器：`Vec<Vec<Vec<T>>>`、四层、`Vec<Vec<[T;N]>>`、`[Vec<T>;N]`、
+  `Vec<Vec<BTreeMap<K,Vec<T>>>>`、`BTreeMap<K,Vec<Vec<T>>>` 等（递归树 +
+  逐节点子机，wire 与手写嵌套一致）；
+- 数组元素容器 / 借用切片元素（`[&'a [T]; N]`、`Vec<&'a [T]>` /
+  `Vec<&'a [Inner]>`「每元素一份借用切片」）/ 包装内部借用切片
+  （`Box<&'a [T]>` / `Box<&'a [Inner]>`）；
+- map value 多层嵌套（不含借用：map value 借用仍为语义未定项）；
+- 剩余语义未定项**保持拒绝**（未随重构放开）：map value 借用、enum payload
+  `Option<容器>` / 借用容器 / 嵌套序列、`Option<Option<T>>`、包装内部嵌套容器、
+  三层以上容器里的用户类型元素（接线属后续阶段）——完整清单与理由见
+  [`denco_macro/src/lib.rs`](../../denco_macro/src/lib.rs) 的 crate 文档
+  「暂不支持」段与 #1 的 S4 收口评论。
+
+**代价与后续优化**：每节点一份子机定义使同一 derive 的生成代码比扁平内联路径大
+（同形态 probe：展开字节约 +45%，见 `.tmp/issue-comments/s4.md` bench 段）；
+后续优化方向是「每 derive 按容器种类共享一份机器定义」（同一 `Vec` 模板复用到多个
+字段/类型），不在 S4 实施。
 
 ## 1. 背景：限制在哪一层
 
@@ -44,7 +84,7 @@
 因此「3 层嵌套」在协议上**没有任何歧义或不可表达能力**：`NeedElemOrEnd{elem: Seq}` →
 `SeqBegin` → 再请求子序列……递归即可。
 
-### 1.2 derive 层是扁平的（限制真正的来源）
+### 1.2 derive 层是扁平的（限制真正的来源；S1–S3 已删除该表示，本节为历史）
 
 [`denco_macro/src/schema_.rs`](../../denco_macro/src/schema_.rs) 的类型分析结果
 `WireShape` 是**封闭扁平枚举**：每一种嵌套形态是一个专门变体，而不是递归结构：
@@ -84,7 +124,7 @@ P2/P3 的交付顺序是：`Vec<leaf>` → `Vec<User>` → `Vec<Option<User>>` �
 当时已在文档里把三层嵌套、`[Inner;N]`、`Vec<&'a [T]>` 等列为「暂不支持」并标注属
 P2 残余，但未成体系地归因到「容器不可组合」这一根因。
 
-### 1.5 由同一根因派生的限制清单（全部应随重构消失）
+### 1.5 由同一根因派生的限制清单（历史；前四项已随 S1–S4 消除，最后一项文档面已更新）
 
 | 现状限制 | 根因 |
 | --- | --- |
@@ -238,25 +278,27 @@ impl<E, A, P> TrMessageDecoder for SeqDecoder<E, A, P> {
 - wire 完全不变：所有现有测试（310+ 回归、1 字节窗口、异步、serde-interop、
   enum 24 组合、借用全矩阵）是等价性判据。
 
-### 3.5 与当前限制的关系
+### 3.5 与当前限制的关系（S4 实施后回填）
 
-- 任意层嵌套容器：递归自然支持，删除「三层及以上」门禁与 ui 用例；
-- `[Inner; N]` / `Box<[Inner]>` / `Vec<&'a [T]>` / map value 借用 / 数组元素容器：
-  不再需要「位置 × 元素」的新变体，而是由 `ElemSite` 递归携带；
-- `Option<容器>` payload 等**语义未定**项不因重构自动放开：语义决策与代码能力解耦，
-  仍按既定边界显式拒绝，直到单独拍板。
+- 任意层嵌套容器：递归自然支持，「三层及以上」门禁与 ui 用例已删除；
+- `[Inner; N]` / `Box<[Inner]>`（S2 batch 6/7 已支持）、`Vec<&'a [T]>` /
+  `Box<&'a [T]>` / 数组元素容器（S4 放开）：不再需要「位置 × 元素」的新变体，
+  由 `ElemSite` 递归携带 + 逐节点子机组合；
+- `Option<容器>` payload、map value 借用、enum payload 借用容器等**语义未定**项
+  不因重构自动放开：语义决策与代码能力解耦，仍按既定边界显式拒绝，直到单独拍板
+  （#1 已记录为遗留项）。
 
 ---
 
 ## 4. 分步迁移路径（每步可独立验证、wire 不变）
 
-| 步 | 内容 | 验收 |
+| 步 | 内容 | 验收 / 状态 |
 | --- | --- | --- |
-| **S0 probe**（`.tmp`，不入库） | 手写验证：一个泛型 `SeqDecoder<Leaf/User/子容器>` 实现 `TrMessageDecoder`，被父机以字段子机方式组合；`Vec<Vec<Vec<u64>>>` 的 JSON/MP 1 字节窗口往返；`A = &Bump` 与借用叶子组合；`Output = Vec<T, A>` 的 allocator 传播 | probe crate 测试绿；确认生命周期/`A: 'l`/工厂泛型可行 |
-| **S1 递归 schema（内部替换，行为不变）** | 新增递归 `Wire` 与 `ElemSite`；把现有 `analyze_type_` 的产物**归一化映射**成递归树；生成器暂时仍走旧扁平路径（用「递归树→旧形态」的兼容投影） | 全量测试零回归；此步不改变任何限制 |
-| **S2 子机并存 + 逐类切换** | 实现叶子机/序列机/包装机/map 机；按「leaf 序列 → 用户类型序列 → 一层嵌套 → map → enum payload」逐类切换到递归路径，每类双路径对照（wire、1 字节、异步） | 每类切换后全量绿；新增三层嵌套用例在两个路径上对照 |
-| **S3 删除扁平嵌套实现** | 删除 `NestedSeq`/`VecMap`/`MapNestedSeq`/`StructNestedChildDec` 等专用变体、状态与 arm；递归路径唯一 | 全量绿；ui 快照更新（删除「三层嵌套/数组元素容器」拒绝用例） |
-| **S4 放开与收口** | 放开任意深度与位置组合；逐项评估 `[Inner;N]`、`Vec<&'a [T]>`、map value 借用（能力已具备，语义边界单独决策）；bench 对比编译时间/生成代码体积；文档承诺面（`denco_macro/src/lib.rs`、allocator §8.7、p2 §4）更新 | 全量 + 条件互操作 + bench + doc 全绿；限制清单收敛 |
+| **S0 probe**（`.tmp`，不入库） | 手写验证：一个泛型 `SeqDecoder<Leaf/User/子容器>` 实现 `TrMessageDecoder`，被父机以字段子机方式组合；`Vec<Vec<Vec<u64>>>` 的 JSON/MP 1 字节窗口往返；`A = &Bump` 与借用叶子组合；`Output = Vec<T, A>` 的 allocator 传播 | ✅ 完成（probe 11 测试绿；结论定稿于 #1） |
+| **S1 递归 schema（内部替换，行为不变）** | 新增递归 `Wire` 与 `ElemSite`；把现有 `analyze_type_` 的产物**归一化映射**成递归树；生成器暂时仍走旧扁平路径（用「递归树→旧形态」的兼容投影） | ✅ `f30b781`；全量零回归 |
+| **S2 子机并存 + 逐类切换** | 实现叶子机/序列机/包装机/map 机；按「leaf 序列 → 用户类型序列 → 一层嵌套 → map → enum payload」逐类切换到递归路径，每类双路径对照（wire、1 字节、异步） | ✅ 7 批全切（`42f8534`…`12a89cd`）；每批全量绿 + 旧/新对照 |
+| **S3 删除扁平嵌套实现** | 删除 `NestedSeq`/`VecMap`/`MapNestedSeq`/`StructNestedChildDec` 等专用变体、状态与 arm；递归路径唯一 | ✅ `4766d69`/`da212a0`/`7113e51`；`WireShape`/`GEN_FLAGS` 归零、ui 零 diff |
+| **S4 放开与收口** | 放开任意深度与位置组合；逐项评估 `[Inner;N]`、`Vec<&'a [T]>`、map value 借用（能力已具备，语义边界单独决策）；bench 对比编译时间/生成代码体积；文档承诺面（`denco_macro/src/lib.rs`、allocator §8.7、p2 §4）更新 | ✅ ①–⑥ 放开、语义未定项保持拒绝；`861033b` + CP2；全量 440 passed、条件互操作/clippy/doc 全绿 |
 
 **回退策略**：S1–S2 期间保留旧扁平生成路径作为内部开关（不必是公开 feature，
 可用宏内部 cfg/双入口）；任一形态切换出现回归，回退该形态到旧路径，不影响已切换部分。
@@ -299,9 +341,10 @@ S3 之后回退需 revert 提交。
   ~295、`DecodeAction` ~336、`elem_kind()` ~492、`or_null()` ~502、
   `EncodeAction` ~557）
 - 用户类型子机组合：`dev-notes/2026-12-05-derive-user-entry.md` §6.1–§6.2
-- derive 扁平 schema：`denco_macro/src/schema_.rs`（`NestedSeq` ~616、`VecMap` ~641、
-  `MapNestedSeq` ~769、拒绝消息 ~1840/~1958）；`decode_.rs`（`StructNestedChildDec`
-  ~646、`build_nested_*`）
+- 递归 schema 与子机（现行）：`denco_macro/src/wire_.rs`（`Wire`/`Node`/`ElemSite`）、
+  `schema_.rs`（`analyze_node_`）、`dec_machine_.rs` / `enc_machine_.rs`（可组合容器
+  子机）。历史扁平实现的 `NestedSeq`/`VecMap`/`MapNestedSeq`/`StructNestedChildDec`
+  等已在 S3 删除（行号引用仅对基线 `2677359` 有效）
 - 格式产品机容器栈：`json_denco/src/message/decode_.rs` ~458/921/939、
   `mp_denco/src/message/decode_.rs` ~611
 - allocator 上下文与内层 allocator：`dev-notes/2026-12-01-v0.2-sans-io-and-allocator.md`

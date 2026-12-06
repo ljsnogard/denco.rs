@@ -1,0 +1,5 @@
+error: denco derive 暂不支持 map value 位置的借用类型（map 内借用的后续阶段；struct 字段 / 容器元素 / 数组元素 / 包装内部已支持）
+ --> tests/ui/map_value_borrow_.rs:9:31
+  |
+9 |     by_name: BTreeMap<String, &'a str>,
+  |                               ^^^^^^^

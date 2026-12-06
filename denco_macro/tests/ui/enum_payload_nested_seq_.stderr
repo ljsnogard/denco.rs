@@ -1,0 +1,5 @@
+error: denco derive 暂不支持 enum payload 的嵌套序列 / map 序列容器（当前 payload 容器支持 Vec/序列容器、自由 map、Box/Rc/Arc 包装、定长数组 / owned 切片与借用切片）
+ --> tests/ui/enum_payload_nested_seq_.rs:5:12
+  |
+5 |     Nested(Vec<Vec<u64>>),
+  |            ^^^^^^^^^^^^^

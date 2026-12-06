@@ -4,16 +4,25 @@
 //! macros: every `tests/ui/*.rs` must fail to compile exactly as recorded in
 //! its sibling `.stderr` snapshot.
 //!
-//! 覆盖当前**有意不支持**的形状：三层及以上嵌套容器、enum payload 的
-//! `Option<容器>` 与用户类型元素固定数组（leaf 元素的定长数组 / owned 切片已由
-//! C3(c-1) 支持，不再作为 compile-fail 边界）、借用输出字段对 allocator 类型
-//! 参数个数的约束。这些边界与 P3-5 正在放开的借用能力无关，因此快照应保持稳定。
+//! 覆盖当前**有意不支持**的形状（S4 收口后的支持面）：
 //!
-//! Covers shapes that are intentionally unsupported today: three-level nested
-//! containers, `Option<container>` and user-type-element fixed-array enum
-//! payloads (leaf-element arrays / owned slices are supported by C3(c-1) and are
-//! no longer compile-fail boundaries), and the allocator type parameter arity
-//! required by borrowed output fields.
+//! - enum payload 的 `Option<容器>`（三态语义未定）与嵌套序列 / map 序列 /
+//!   借用容器（payload 的借用容器属语义未定项，S4 保持拒绝）；
+//! - map value 位置的借用输出（语义未定，S4 保持拒绝）；
+//! - 包装容器内部只放开借用切片（`Box<&'a [T]>`）；`Box<Vec<T>>` 等嵌套容器
+//!   仍按「语义未定」拒绝；
+//! - 已知用户类型元素位置的接线边界：`Vec<Vec<Vec<Inner>>>` 这类「三层以上
+//!   容器里的用户类型元素」尚未接线（机器递归本身具备，属后续阶段）；
+//! - 借用输出字段对 allocator 类型参数个数的约束（0 个 / ≥2 个无法表达 arena）。
+//!
+//! S4 放开「任意深度 / 位置组合」（三层及以上嵌套容器、数组元素容器、
+//! `Vec<&'a [T]>` / `Box<&'a [T]>` 等）后，删除了旧的 `three_level_nesting_`
+//! 用例，并新增上述剩余边界的快照。
+//!
+//! Covers the shapes that are intentionally unsupported after S4: enum-payload
+//! `Option<container>` / nested sequences / borrowed containers, borrowed map
+//! values, nested containers inside wrappers, unwired deep user-typed elements,
+//! and the allocator type parameter arity required by borrowed output fields.
 
 /// 验证 derive 在不支持的类型形状上给出稳定、可读的编译错误。
 /// Verify that derive reports stable, readable compile errors for unsupported
