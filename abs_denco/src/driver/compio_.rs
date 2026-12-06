@@ -45,11 +45,12 @@
 
 use core::{future::Future, marker::PhantomData};
 
-use abs_cancel::{TrCancellationToken, TrMayCancel};
 use compio::{
     buf::{BufResult, IntoInner, IoBuf},
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
 };
+
+use abs_cancel::{TrCancellationToken, TrMayCancel};
 use gen_mcf2::gen_may_cancel_future;
 
 use crate::{

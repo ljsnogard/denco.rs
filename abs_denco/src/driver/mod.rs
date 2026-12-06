@@ -121,9 +121,6 @@
 
 mod error_;
 
-#[cfg(any(feature = "driver-compio", feature = "driver-tokio"))]
-mod cancel_;
-
 #[cfg(feature = "driver-buffex")]
 mod buffex_;
 

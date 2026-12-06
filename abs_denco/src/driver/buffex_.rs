@@ -65,12 +65,12 @@
 //!
 //! 见 [`decode`] / [`encode`] / [`block_on`] 的 `# Examples`。
 
-use core::{future::Future, ops::DerefMut};
-
-use crate::{
-    de::{DecodeMachineStatus, TrDecodeError, TrDecodeMachine, TrDecoder},
-    en::{TrEncodeError, TrEncodeMachine, TrEncoder},
+use core::{
+    future::Future,
+    marker::PhantomData,
+    ops::DerefMut,
 };
+
 use abs_buff::{
     Demand, TrBuffRead, TrBuffTryRead, TrBuffTryWrite, TrBuffWrite,
     buffer::{TrSegmMut, TrSegmRef},
@@ -79,27 +79,61 @@ use abs_buff::{
 use abs_cancel::{TrCancellationToken, TrMayCancel};
 use gen_mcf2::gen_may_cancel_future;
 
+use crate::{
+    de::{DecodeMachineStatus, TrDecodeError, TrDecodeMachine, TrDecoder},
+    en::{TrEncodeError, TrEncodeMachine, TrEncoder},
+};
 use super::error_::DriverError;
-
-/// `block_on` 的最大轮询次数（与现有测试驱动一致）。
-const MAX_POLLS_: usize = 16384usize;
 
 //== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 // 解码
 //== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
+/// 为所有 TrBuffRead<u8> 提供的解码扩展
+pub trait XtBuffReadDecode
+where
+    Self: TrBuffRead<u8>,
+{
+    fn decode_async<'f, D, T>(
+        &'f mut self,
+        decoder: D,
+    ) -> BuffReadDecodeAsync<'f, 'f, Self, D, T>
+    where
+        D: TrDecoder<T>,
+        T: 'f + ?Sized,
+    {
+        BuffReadDecodeAsync::new(self, decoder)
+    }
+}
+
+pub trait XtBuffWriteEncode
+where
+    Self: TrBuffWrite<u8>,
+{
+    fn encode_async<'f, E, T>(
+        &'f mut self,
+        encoder: &'f mut E,
+    ) -> BuffWriteEncodeAsync<'f, 'f, Self, E, T>
+    where
+        E: TrEncoder<T>,
+        T: 'f + ?Sized,
+    {
+        BuffWriteEncodeAsync::new(self, encoder)
+    }
+}
+
+
 /// 读取并解码一条完整消息（取消安全实现，`gen_may_cancel_future` 生成类型）。
-#[gen_may_cancel_future(Decode, pub(crate), new(pub(crate)))]
-async fn decode_driver_<'a, D, T, R, C>(
-    mut decoder: D,
+#[gen_may_cancel_future(BuffReadDecode, pub(crate), new(pub(crate)))]
+async fn buff_read_decode_async_<'a, R, D, T, C>(
     reader: &'a mut R,
-    _outlive: core::marker::PhantomData<(&'a D, &'a T)>,
+    mut decoder: D,
     cancel: C,
 ) -> Result<D::Output, DriverError<D::Error, <R as TrBuffTryRead<u8>>::Err>>
 where
+    R: TrBuffRead<u8>,
     D: TrDecoder<T>,
     T: ?Sized,
-    R: TrBuffRead<u8>,
     C: TrCancellationToken,
 {
     let mut machine = decoder.machine();
@@ -186,97 +220,6 @@ where
     }
 }
 
-/// 读取并解码**一条完整消息**（泛型 `abs_buff` 设备）。
-///
-/// `decoder` 按值传入（成功后再从它取出输出）；`reader` 是任意
-/// `TrBuffRead<u8>` 设备；`cancel` 是任意取消令牌。成功返回 decoder 的输出，
-/// 被取消返回 `DriverError::Cancelled`，输入提前结束返回
-/// `DriverError::UnexpectedEof { sum }`。
-///
-/// 驱动只保证「一条消息」：成功时不会多读；取消/EOF 时消息不完整。
-///
-/// # Errors
-///
-/// * [`DriverError::Machine`](super::DriverError::Machine)：格式/状态机错误（带偏移）；
-/// * [`DriverError::Io`](super::DriverError::Io)：设备/适配器错误；
-/// * [`DriverError::Cancelled`](super::DriverError::Cancelled)：取消令牌触发；
-/// * [`DriverError::UnexpectedEof`](super::DriverError::UnexpectedEof)：输入提前结束；
-/// * [`DriverError::Contract`](super::DriverError::Contract)：驱动与状态机契约不符。
-///
-/// # Examples
-///
-/// 用 `SliceBuffRead` 内存设备驱动一个立即完成的 decoder（真实 decoder 来自格式
-/// crate 或 derive 用户入口）：
-///
-/// ```
-/// use abs_denco::{
-///     de::{DecodeMachineStatus, TrDecodeMachine, TrDecoder},
-///     driver::buffex::{self, NonCancellableToken, SliceBuffRead},
-/// };
-///
-/// struct DoneDecoder;
-///
-/// impl TrDecoder<()> for DoneDecoder {
-///     type Error = core::convert::Infallible;
-///     type Machine<'a>
-///         = DoneMachine
-///     where
-///         Self: 'a;
-///     type Output = ();
-///
-///     fn machine(&mut self) -> Self::Machine<'_> {
-///         DoneMachine
-///     }
-///
-///     fn try_into_output(self) -> Result<(), Self> {
-///         Ok(())
-///     }
-/// }
-///
-/// struct DoneMachine;
-///
-/// impl TrDecodeMachine for DoneMachine {
-///     type Error = core::convert::Infallible;
-///
-///     fn feed(&mut self, _rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
-///         Ok(DecodeMachineStatus::Success { read: 0, sum: 0 })
-///     }
-/// }
-///
-/// let bytes = [0u8; 0];
-/// let mut reader = SliceBuffRead::new(&bytes[..]);
-/// let () = buffex::block_on(buffex::decode(
-///     DoneDecoder,
-///     &mut reader,
-///     NonCancellableToken::new(),
-/// ))
-/// .expect("零长消息无需输入");
-/// ```
-// 公开入口保持普通 `fn`（内部组装 gen_mcf2 生成的可取消 future），不写成
-// `async fn`：取消令牌是显式入参、内部每个 await 都可取消（AGENTS #4）。
-#[allow(clippy::manual_async_fn)]
-#[allow(clippy::type_complexity)]
-pub fn decode<'a, D, T, R, C>(
-    decoder: D,
-    reader: &'a mut R,
-    cancel: C,
-) -> impl Future<Output = Result<D::Output, DriverError<D::Error, <R as TrBuffTryRead<u8>>::Err>>>
-where
-    D: TrDecoder<T> + 'a,
-    T: ?Sized + 'a,
-    R: TrBuffRead<u8> + 'a,
-    C: TrCancellationToken + 'a,
-{
-    async move {
-        DecodeAsync::<'a, 'a, D, T, R>::new(
-            decoder,
-            reader,
-            core::marker::PhantomData::<(&'a D, &'a T)>,
-        )
-        .may_cancel_with(cancel)
-        .await
-    }
-}
 
 //== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 // 编码
@@ -290,17 +233,16 @@ where
 ///
 /// 写侧直接把设备借出的可写段交给状态机 `feed`，再按 `written` 手动提交，
 /// 正常路径只有「状态机写入设备段」这一次写，没有额外的 machine→窗口→段拷贝。
-#[gen_may_cancel_future(Encode, pub(crate), new(pub(crate)))]
-async fn encode_driver_<'a, T, E, W, C>(
-    encoder: &'a mut E,
+#[gen_may_cancel_future(BuffWriteEncode, pub(crate), new(pub(crate)))]
+async fn buff_write_encode_async_<'a, W, E, T, C>(
     writer: &'a mut W,
-    _outlive: core::marker::PhantomData<&'a T>,
+    encoder: &'a mut E,
     cancel: C,
 ) -> Result<usize, DriverError<E::Error, <W as TrBuffTryWrite<u8>>::Err>>
 where
-    T: ?Sized,
-    E: TrEncoder<T>,
     W: TrBuffWrite<u8>,
+    E: TrEncoder<T>,
+    T: ?Sized,
     C: TrCancellationToken,
 {
     let mut machine = encoder.machine();
@@ -403,134 +345,4 @@ where
             return Err(DriverError::Contract);
         }
     }
-}
-
-/// 编码一个值并把全部字节写进泛型 `abs_buff` 设备，返回累计字节数。
-///
-/// **不自动 flush/close**：泛型驱动不知道设备收尾语义，需要收尾的用户自行对
-/// `W: TrBuffFlush` 调用 `flush_async`/`close_async`（`driver::tokio` /
-/// `driver::compio` 的便捷入口已内置收尾）。
-///
-/// # 泛型锚点
-///
-/// `T` 只出现在 `E: TrEncoder<T>` 约束里：格式 wrapper（`JsonEncoder`/`MpEncoder`）
-/// 是 `impl<G, T> TrEncoder<T>` 的 blanket 实现，`T` 无法从 `E` 反推，调用点需写
-/// 一次自己的类型：`encode::<Record, _, _, _>(&mut encoder, &mut writer, token)`。
-///
-/// # Errors
-///
-/// * [`DriverError::Machine`](super::DriverError::Machine)：格式/状态机错误（带偏移）；
-/// * [`DriverError::Io`](super::DriverError::Io)：设备/适配器错误；
-/// * [`DriverError::Cancelled`](super::DriverError::Cancelled)：取消令牌触发；
-/// * [`DriverError::Contract`](super::DriverError::Contract)：驱动与状态机契约不符。
-///
-/// # Examples
-///
-/// 用 `SliceBuffWrite` 内存设备驱动一个不产生字节的 encoder：
-///
-/// ```
-/// use abs_denco::{
-///     driver::buffex::{self, NonCancellableToken, SliceBuffWrite},
-///     en::{EncodeMachineStatus, TrEncodeMachine, TrEncoder},
-/// };
-///
-/// struct EmptyEncoder;
-///
-/// impl TrEncoder<[u8]> for EmptyEncoder {
-///     type Error = core::convert::Infallible;
-///     type Machine<'a>
-///         = EmptyMachine
-///     where
-///         Self: 'a;
-///
-///     fn machine(&mut self) -> Self::Machine<'_> {
-///         EmptyMachine
-///     }
-/// }
-///
-/// struct EmptyMachine;
-///
-/// impl TrEncodeMachine for EmptyMachine {
-///     type Error = core::convert::Infallible;
-///
-///     fn feed(&mut self, _tx: &mut [u8]) -> Result<EncodeMachineStatus, Self::Error> {
-///         Ok(EncodeMachineStatus::Success { written: 0, sum: 0 })
-///     }
-/// }
-///
-/// let mut storage = [0u8; 8];
-/// let mut writer = SliceBuffWrite::new(&mut storage[..]);
-/// let n = buffex::block_on(buffex::encode::<[u8], _, _, _>(
-///     &mut EmptyEncoder,
-///     &mut writer,
-///     NonCancellableToken::new(),
-/// ))
-/// .expect("编码");
-/// assert_eq!(n, 0usize);
-/// ```
-// 同 `decode`：保持普通 `fn` 返回可取消 future，而不是 `async fn`。
-#[allow(clippy::manual_async_fn)]
-#[allow(clippy::type_complexity)]
-pub fn encode<'a, T, E, W, C>(
-    encoder: &'a mut E,
-    writer: &'a mut W,
-    cancel: C,
-) -> impl Future<Output = Result<usize, DriverError<E::Error, <W as TrBuffTryWrite<u8>>::Err>>>
-where
-    T: ?Sized + 'a,
-    E: TrEncoder<T> + 'a,
-    W: TrBuffWrite<u8> + 'a,
-    C: TrCancellationToken + 'a,
-{
-    async move {
-        EncodeAsync::<'a, 'a, T, E, W>::new(encoder, writer, core::marker::PhantomData::<&'a T>)
-            .may_cancel_with(cancel)
-            .await
-    }
-}
-
-//== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
-// 无 runtime 执行器
-//== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
-
-/// 用 noop waker 把「永远立即就绪」的 future 轮询到完成。
-///
-/// 用途：`SliceBuffRead` / `SliceBuffWrite` 等内存设备的 future 每次 poll 都
-/// 立即就绪，因此**没有 async runtime** 也能驱动 [`decode`]/[`encode`]。
-///
-/// 本函数只用 `core`（[`core::task::Waker::noop`]），因此 `no_std` 可用；它不
-/// 依赖 `std`，所以与 `driver-buffex` 的 no_std 边界一致。
-///
-/// **不要**用它驱动真实 IO 的 future（tokio/compio 适配器会 Pending，本函数会
-/// 空转到上限后 panic）；真实运行时请用该运行时的 `block_on`。
-///
-/// # Panics
-///
-/// future 在 `MAX_POLLS_`（16384）次轮询后仍未完成时 panic：用于尽早暴露「误用
-/// 真实 IO future」而不是静默挂起。
-///
-/// # Examples
-///
-/// ```
-/// use core::future::ready;
-///
-/// use abs_denco::driver::buffex::block_on;
-///
-/// assert_eq!(block_on(ready(7usize)), 7usize);
-/// ```
-pub fn block_on<F>(future: F) -> F::Output
-where
-    F: Future,
-{
-    let mut future = core::pin::pin!(future);
-    let waker = core::task::Waker::noop();
-    let mut cx = core::task::Context::from_waker(waker);
-    for _ in 0usize..MAX_POLLS_ {
-        if let core::task::Poll::Ready(output) = future.as_mut().poll(&mut cx) {
-            return output;
-        }
-    }
-    panic!(
-        "driver::buffex::block_on: future 在 {MAX_POLLS_} 次轮询内未完成（只能用于永远就绪的内存设备）"
-    );
 }
