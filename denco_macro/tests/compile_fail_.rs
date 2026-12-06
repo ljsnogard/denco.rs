@@ -4,20 +4,25 @@
 //! macros: every `tests/ui/*.rs` must fail to compile exactly as recorded in
 //! its sibling `.stderr` snapshot.
 //!
-//! 覆盖当前**有意不支持**的形状（S3 收口后的支持面）：
+//! 覆盖当前**有意不支持**的形状（S4 收口后的支持面）：
 //!
-//! - 三层及以上嵌套容器（`Vec<Vec<Vec<T>>>`）；
-//! - enum payload 的 `Option<容器>`（三态语义未定）与嵌套序列 / map 序列；
+//! - enum payload 的 `Option<容器>`（三态语义未定）与嵌套序列 / map 序列 /
+//!   借用容器（payload 的借用容器属语义未定项，S4 保持拒绝）；
+//! - map value 位置的借用输出（语义未定，S4 保持拒绝）；
+//! - 包装容器内部只放开借用切片（`Box<&'a [T]>`）；`Box<Vec<T>>` 等嵌套容器
+//!   仍按「语义未定」拒绝；
+//! - 已知用户类型元素位置的接线边界：`Vec<Vec<Vec<Inner>>>` 这类「三层以上
+//!   容器里的用户类型元素」尚未接线（机器递归本身具备，属后续阶段）；
 //! - 借用输出字段对 allocator 类型参数个数的约束（0 个 / ≥2 个无法表达 arena）。
 //!
-//! S3 只删除扁平实现、**不开新门禁**：以上边界与 S2 保持一致，ui 快照在 S3
-//! 未发生漂移。S4 放开能力时再同步删除/更新对应用例。
+//! S4 放开「任意深度 / 位置组合」（三层及以上嵌套容器、数组元素容器、
+//! `Vec<&'a [T]>` / `Box<&'a [T]>` 等）后，删除了旧的 `three_level_nesting_`
+//! 用例，并新增上述剩余边界的快照。
 //!
-//! Covers the shapes that are intentionally unsupported today (S3 support
-//! surface): three-or-more-level nested containers, `Option<container>` and
-//! nested sequence/map enum payloads, and the allocator type parameter arity
-//! required by borrowed output fields. S3 removes the flat implementation
-//! without opening new gates, so the snapshots stay unchanged.
+//! Covers the shapes that are intentionally unsupported after S4: enum-payload
+//! `Option<container>` / nested sequences / borrowed containers, borrowed map
+//! values, nested containers inside wrappers, unwired deep user-typed elements,
+//! and the allocator type parameter arity required by borrowed output fields.
 
 /// 验证 derive 在不支持的类型形状上给出稳定、可读的编译错误。
 /// Verify that derive reports stable, readable compile errors for unsupported

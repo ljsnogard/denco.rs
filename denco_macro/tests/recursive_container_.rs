@@ -3320,3 +3320,397 @@ fn json_enum_payload_async_matches_sync_() {
     ));
     assert_eq!(async_bytes, sync_bytes, "异步编码字节应等于同步编码字节");
 }
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// S4（任意深度 / 位置组合）被测类型
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// S4：任意深度嵌套容器组合（Global allocator）。
+///
+/// 覆盖 S4 放开的「任意深度 / 位置组合」：三层 / 四层序列、内层定长数组、
+/// 数组元素是序列容器 / 嵌套数组、序列 → 序列 → 自由 map → 序列、map value
+/// 位置的多层嵌套序列。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct DeepNestRow {
+    /// `Vec<Vec<Vec<u64>>>`：三层嵌套序列。
+    rows3: Vec<Vec<Vec<u64>>>,
+    /// `Vec<Vec<Vec<Vec<u64>>>>`：四层嵌套序列。
+    rows4: Vec<Vec<Vec<Vec<u64>>>>,
+    /// `Vec<Vec<[u64; 2]>>`：序列元素是「序列套定长数组」。
+    arrays: Vec<Vec<[u64; 2]>>,
+    /// `[Vec<u64>; 2]`：数组元素是序列容器。
+    vecs: [Vec<u64>; 2],
+    /// `[[u64; 2]; 2]`：数组元素是嵌套数组。
+    matrix: [[u64; 2]; 2],
+    /// `Vec<Vec<BTreeMap<String, Vec<u64>>>>`：序列 → 序列 → map → 序列。
+    maps: Vec<Vec<BTreeMap<String, Vec<u64>>>>,
+    /// `BTreeMap<String, Vec<Vec<u64>>>`：map value 是两层嵌套序列。
+    by_name: BTreeMap<String, Vec<Vec<u64>>>,
+}
+
+/// 构造 `DeepNestRow` 样本。
+fn deep_nest_sample_() -> DeepNestRow {
+    DeepNestRow {
+        rows3: vec![vec![vec![1u64, 2], vec![], vec![3u64]], vec![]],
+        rows4: vec![vec![vec![vec![4u64], vec![5u64, 6u64]]]],
+        arrays: vec![vec![[7u64, 8u64], [9u64, 10u64]]],
+        vecs: [vec![11u64], vec![]],
+        matrix: [[12u64, 13u64], [14u64, 15u64]],
+        maps: vec![vec![BTreeMap::from([("a".to_owned(), vec![16u64, 17u64])])]],
+        by_name: BTreeMap::from([("b".to_owned(), vec![vec![18u64], vec![19u64, 20u64]])]),
+    }
+}
+
+/// `DeepNestRow` 样本的期望紧凑 JSON（声明顺序）。
+fn deep_nest_json_() -> &'static [u8] {
+    concat!(
+        r#"{"rows3":[[[1,2],[],[3]],[]],"rows4":[[[[4],[5,6]]]],"#,
+        r#""arrays":[[[7,8],[9,10]]],"vecs":[[11],[]],"matrix":[[12,13],[14,15]],"#,
+        r#""maps":[[{"a":[16,17]}]],"by_name":{"b":[[18],[19,20]]}}"#,
+    )
+    .as_bytes()
+}
+
+/// S4：借用切片位于「容器元素 / 数组元素 / 包装内部」的新组合。
+///
+/// 覆盖 `Vec<&'a [T]>`、`Vec<&'a [Inner]>`（每元素一份借用切片，逐元素累积后
+/// `Box::leak`）、`[&'a [T]; N]`、`Option<[&'a [T]; N]>`、`Box<&'a [T]>`、
+/// `Box<&'a [Inner]>` 与字段位置 `Option<Box<&'a [T]>>`。
+/// `Box<&'a [T]>` 虽会触发 `clippy::redundant_allocation`（引用本身已是指针），
+/// 但该形状正是 S4 要验证的「包装内部借用切片」，故显式放行并说明理由。
+#[allow(clippy::redundant_allocation)]
+#[derive(Debug, Encode, Decode)]
+struct BorrowSliceSeqRow<'a, A: Allocator> {
+    /// `Vec<&'a [u64]>`：每元素一份借用切片。
+    nums: Vec<&'a [u64]>,
+    /// `Vec<&'a [SliceRowInner]>`：每元素一份借用用户切片。
+    inners: Vec<&'a [SliceRowInner]>,
+    /// `[&'a [u64]; 2]`：数组元素是借用切片。
+    fixed: [&'a [u64]; 2],
+    /// `Option<[&'a [u64]; 2]>`：字段位置 Option，`None` 编码为 null。
+    maybe_fixed: Option<[&'a [u64]; 2]>,
+    /// `Box<&'a [u16]>`：包装内部是借用切片。
+    boxed: Box<&'a [u16]>,
+    /// `Box<&'a [SliceRowInner]>`：包装内部是借用用户切片。
+    boxed_inners: Box<&'a [SliceRowInner]>,
+    /// `Option<Box<&'a [u64]>>`：字段位置 Option 包装借用切片。
+    maybe_boxed: Option<Box<&'a [u64]>>,
+    /// allocator 参数 witness。
+    #[denco(skip)]
+    _alloc: PhantomData<A>,
+}
+
+/// 跨 allocator 类型的值比较（`BorrowSliceSeqRow<&Bump>` 与
+/// `BorrowSliceSeqRow<Global>` 解出的值应对应一致；`A` 不参与比较）。
+impl<'a, 'b, A: Allocator, B: Allocator> PartialEq<BorrowSliceSeqRow<'b, B>>
+    for BorrowSliceSeqRow<'a, A>
+{
+    fn eq(&self, other: &BorrowSliceSeqRow<'b, B>) -> bool {
+        self.nums == other.nums
+            && self.inners == other.inners
+            && self.fixed == other.fixed
+            && self.maybe_fixed == other.maybe_fixed
+            && self.boxed == other.boxed
+            && self.boxed_inners == other.boxed_inners
+            && self.maybe_boxed == other.maybe_boxed
+    }
+}
+
+/// S4 借用切片样本（全字段 `Some`；借用数据用 `Box::leak` 得到 `'static`）。
+fn borrow_slice_seq_sample_() -> BorrowSliceSeqRow<'static, Global> {
+    /// 泄漏一份 `u64` 切片，得到 `'static` 借用。
+    fn nums_(values: &[u64]) -> &'static [u64] {
+        Box::leak(values.to_vec().into_boxed_slice())
+    }
+    /// 泄漏一份 `u16` 切片，得到 `'static` 借用。
+    fn nums16_(values: &[u16]) -> &'static [u16] {
+        Box::leak(values.to_vec().into_boxed_slice())
+    }
+    /// 泄漏一份用户类型切片，得到 `'static` 借用。
+    fn inner_(value: SliceRowInner) -> &'static [SliceRowInner] {
+        Box::leak(vec![value].into_boxed_slice())
+    }
+    let first = inner_(SliceRowInner {
+        id: 1u64,
+        name: "a".to_owned(),
+    });
+    let second = inner_(SliceRowInner {
+        id: 2u64,
+        name: "b".to_owned(),
+    });
+    let fixed_nums: [&'static [u64]; 2] = [nums_(&[21u64, 22u64]), nums_(&[])];
+    BorrowSliceSeqRow {
+        nums: vec![nums_(&[1u64, 2u64]), nums_(&[]), nums_(&[3u64])],
+        inners: vec![first],
+        fixed: fixed_nums,
+        maybe_fixed: Some(fixed_nums),
+        boxed: Box::new(nums16_(&[4u16, 5u16])),
+        boxed_inners: Box::new(second),
+        maybe_boxed: Some(Box::new(nums_(&[6u64, 7u64]))),
+        _alloc: PhantomData,
+    }
+}
+
+/// 验证 S4 任意深度嵌套容器的 JSON 整块编码 / 解码与精确 wire。
+/// Verify the JSON full-block encoding/decoding and exact wire of the S4
+/// arbitrary-depth nested containers.
+///
+/// - 目标 / Goal：三层 / 四层序列、内层定长数组、数组元素是序列 / 嵌套数组、
+///   序列 → map → 序列与 map value 多层嵌套序列经递归子机组合后，wire 与手写
+///   紧凑 JSON 完全一致，解码值等于样本。
+///   / Three/four-level sequences, nested arrays as elements, sequence → map →
+///   sequence and multi-level map-value sequences produce exactly the hand-written
+///   compact JSON and decode back to the sample.
+/// - 手段 / Method：`DeepNestRow` 样本整块编码 → 逐字节比对期望 JSON；再整块
+///   解码断言值。
+///   / Full-block encode the `DeepNestRow` sample, compare byte-wise with the
+///   expected JSON, then decode in one block and assert the value.
+/// - 判定 / Criteria：编码字节等于期望 JSON；解码值等于样本。
+///   / Encoded bytes equal the expected JSON; the decoded value equals the sample.
+#[test]
+fn json_s4_deep_nest_whole_block_() {
+    let config = JsonFormatConfig::compact_default();
+    let sample = deep_nest_sample_();
+    let mut encoder = JsonEncoder::new(sample.denco_encoder(&config.message), config);
+    let bytes = encode_all_::<_, DeepNestRow>(&mut encoder);
+    assert_eq!(
+        bytes.as_slice(),
+        deep_nest_json_(),
+        "S4 任意深度嵌套的 JSON wire 应与期望字面量一致"
+    );
+    let decoder = JsonDecoder::new(DeepNestRow::denco_decoder(&config.message), config);
+    let decoded = decode_all_::<_, DeepNestRow>(decoder, &bytes).expect("S4 深层嵌套解码不应失败");
+    assert_eq!(decoded, sample);
+}
+
+/// 验证 S4 任意深度嵌套容器在 1 字节窗口下的往返。
+/// Verify the 1-byte-window round-trip of the S4 arbitrary-depth nested
+/// containers.
+///
+/// - 目标 / Goal：深层嵌套子机在最小输入 / 输出窗口下逐字节推进，wire 与整块
+///   一致且不挂起。
+///   / Deep nesting submachines advance byte by byte under the smallest windows,
+///   produce the same wire as the full block, and never hang.
+/// - 手段 / Method：1 字节窗口编码 → 与整块 wire 比对；1 字节窗口解码 → 断言值；
+///   再用解码值 1 字节窗口重编码比对字节。
+///   / Encode with a 1-byte window, compare with the full-block wire; decode with
+///   a 1-byte window and assert the value; re-encode the decoded value with a
+///   1-byte window and compare bytes.
+/// - 判定 / Criteria：编码字节与整块一致；解码值等于样本；重编码字节一致。
+///   / Encoded bytes equal the full block; decoded value equals the sample;
+///   re-encoded bytes match.
+#[test]
+fn json_s4_deep_nest_1byte_() {
+    let config = JsonFormatConfig::compact_default();
+    let sample = deep_nest_sample_();
+    let mut encoder = JsonEncoder::new(sample.denco_encoder(&config.message), config);
+    let bytes = encode_1byte_::<_, DeepNestRow>(&mut encoder);
+    assert_eq!(bytes.as_slice(), deep_nest_json_());
+    let decoder = JsonDecoder::new(DeepNestRow::denco_decoder(&config.message), config);
+    let decoded =
+        decode_1byte_::<_, DeepNestRow>(decoder, &bytes).expect("S4 深层嵌套 1 字节解码不应失败");
+    assert_eq!(decoded, sample);
+    let mut encoder = JsonEncoder::new(decoded.denco_encoder(&config.message), config);
+    let again = encode_1byte_::<_, DeepNestRow>(&mut encoder);
+    assert_eq!(again.as_slice(), bytes, "重编码字节应与输入一致");
+}
+
+/// 验证 S4 任意深度嵌套容器在 MP 三种布局下的往返。
+/// Verify the round-trip of the S4 arbitrary-depth nested containers under the
+/// three MP layouts.
+///
+/// - 目标 / Goal：MP `MapTag` / `MapName` / `Array` 三种 struct 布局与
+///   `OptionRepr` 占位下，深层嵌套子机均可编码并解回原值。
+///   / Under MP `MapTag` / `MapName` / `Array` struct layouts and their option
+///   placeholders, the deep nesting submachines encode and decode back.
+/// - 手段 / Method：三种配置分别 1 字节窗口编码 / 解码 `DeepNestRow`。
+///   / 1-byte encode/decode `DeepNestRow` under all three configs.
+/// - 判定 / Criteria：解码值等于样本；同一配置下整块与 1 字节编码字节一致。
+///   / Decoded values equal the sample; full-block and 1-byte bytes agree per
+///   config.
+#[test]
+fn mp_s4_deep_nest_layouts_() {
+    let sample = deep_nest_sample_();
+    let configs = [
+        MpFormatConfig::map_tag_default(),
+        MpFormatConfig::map_name_default(),
+        MpFormatConfig::array_compat(),
+    ];
+    for config in configs {
+        let full = {
+            let mut encoder = MpEncoder::new(sample.denco_encoder(&config.message), config);
+            encode_all_::<_, DeepNestRow>(&mut encoder)
+        };
+        let one_byte = {
+            let mut encoder = MpEncoder::new(sample.denco_encoder(&config.message), config);
+            encode_1byte_::<_, DeepNestRow>(&mut encoder)
+        };
+        assert_eq!(full, one_byte, "MP 整块与 1 字节窗口 wire 必须一致");
+        let decoder = MpDecoder::new(DeepNestRow::denco_decoder(&config.message), config);
+        let decoded = decode_1byte_::<_, DeepNestRow>(decoder, &full)
+            .unwrap_or_else(|_| panic!("布局 {config:?} 的深层嵌套 MP 解码不应失败"));
+        assert_eq!(decoded, sample);
+    }
+}
+
+/// 验证 S4 借用切片位于容器元素 / 数组元素 / 包装内部时的 arena 解码。
+/// Verify the arena decoding when S4 borrowed slices sit in container elements,
+/// array elements and wrapper inners.
+///
+/// - 目标 / Goal：`Vec<&'a [u64]>` / `Vec<&'a [SliceRowInner]>` 每元素一份借用
+///   切片（逐元素累积后 `Box::leak`）；`[&'a [u64]; 2]` / `Box<&'a [u16]>` /
+///   `Box<&'a [SliceRowInner]>` / 字段位置 `Option<Box<&'a [u64]>>` 的借用值都
+///   进入调用方 arena，解码值正确、可重编码。
+///   / Every element of `Vec<&'a [u64]>` / `Vec<&'a [SliceRowInner]>` gets its
+///   own leaked slice; borrowed values in arrays, wrapper inners and an optional
+///   boxed slice all land in the caller arena, decode correctly and re-encode.
+/// - 手段 / Method：`A = &Bump`，`denco_decoder_in(&bump, config)` 1 字节窗口
+///   解码预置 JSON；断言字段、`allocated_bytes()` 增长，再 1 字节窗口重编码。
+///   另解码 `maybe_fixed` / `maybe_boxed` 为 null 的输入并断言 `None`。
+///   / With `A = &Bump`, decode preset JSON 1 byte at a time via
+///   `denco_decoder_in`; assert fields and arena growth, then re-encode. Also
+///   decode an input whose optional fields are null and assert `None`.
+/// - 判定 / Criteria：字段值正确、arena 有分配、重编码字节等于输入。
+///   / Fields are correct, the arena grew, and re-encoding equals the input.
+#[test]
+fn json_s4_borrow_slice_positions_arena_() {
+    let config = JsonFormatConfig::compact_default();
+    let bytes = concat!(
+        r#"{"nums":[[1,2],[],[3]],"inners":[[{"id":1,"name":"a"}]],"#,
+        r#""fixed":[[21,22],[]],"maybe_fixed":[[21,22],[]],"boxed":[4,5],"#,
+        r#""boxed_inners":[{"id":2,"name":"b"}],"maybe_boxed":[6,7]}"#,
+    )
+    .as_bytes();
+    let bump = Bump::new();
+    let parser = BorrowSliceSeqRow::<&Bump>::denco_decoder_in(&bump, &config.message);
+    let decoder = JsonDecoder::new(parser, config);
+    let decoded = decode_1byte_::<_, BorrowSliceSeqRow<&Bump>>(decoder, bytes)
+        .expect("S4 借用切片位置解码不应失败");
+    assert_eq!(decoded.nums[0usize], &[1u64, 2u64]);
+    assert_eq!(decoded.nums[1usize], &[] as &[u64]);
+    assert_eq!(decoded.nums[2usize], &[3u64]);
+    assert_eq!(decoded.inners[0usize][0usize].id, 1u64);
+    assert_eq!(decoded.inners[0usize][0usize].name, "a");
+    assert_eq!(decoded.fixed[0usize], &[21u64, 22u64]);
+    assert_eq!(decoded.fixed[1usize], &[] as &[u64]);
+    assert_eq!(
+        decoded.maybe_fixed.expect("maybe_fixed 应为 Some")[0usize],
+        &[21u64, 22u64]
+    );
+    assert_eq!(&*decoded.boxed, &[4u16, 5u16]);
+    assert_eq!(decoded.boxed_inners[0usize].id, 2u64);
+    assert_eq!(
+        &**decoded.maybe_boxed.as_ref().expect("maybe_boxed 应为 Some"),
+        &[6u64, 7u64]
+    );
+    assert!(
+        bump.allocated_bytes() > 0usize,
+        "借用切片位置应分配进 arena"
+    );
+    let mut encoder = JsonEncoder::new(decoded.denco_encoder(&config.message), config);
+    let again = encode_1byte_::<_, BorrowSliceSeqRow<&Bump>>(&mut encoder);
+    assert_eq!(again.as_slice(), bytes, "借用切片位置重编码字节应一致");
+
+    // 可选字段为 null：`Option<[&'a [u64]; 2]>` / `Option<Box<&'a [u64]>>`。
+    let null_bytes = concat!(
+        r#"{"nums":[],"inners":[],"fixed":[[],[]],"maybe_fixed":null,"boxed":[],"#,
+        r#""boxed_inners":[],"maybe_boxed":null}"#,
+    )
+    .as_bytes();
+    // 显式 null 需要 `OptionRepr::Null`（紧凑默认配置对 `None` 省略字段）。
+    let null_config = JsonFormatConfig::new(MessageConfig {
+        option_repr: OptionRepr::Null,
+        ..config.message
+    });
+    let bump = Bump::new();
+    let parser = BorrowSliceSeqRow::<&Bump>::denco_decoder_in(&bump, &null_config.message);
+    let decoder = JsonDecoder::new(parser, null_config);
+    let decoded = decode_1byte_::<_, BorrowSliceSeqRow<&Bump>>(decoder, null_bytes)
+        .expect("可选借用切片位置 null 解码不应失败");
+    assert_eq!(decoded.maybe_fixed, None);
+    assert_eq!(decoded.maybe_boxed, None);
+    let mut encoder = JsonEncoder::new(decoded.denco_encoder(&null_config.message), null_config);
+    let again = encode_1byte_::<_, BorrowSliceSeqRow<&Bump>>(&mut encoder);
+    assert_eq!(again.as_slice(), null_bytes, "null 形态重编码字节应一致");
+}
+
+/// 验证 S4 借用切片位置在 MP 布局下的往返。
+/// Verify the round-trip of the S4 borrowed-slice positions under MP layouts.
+///
+/// - 目标 / Goal：MP `MapTag` / `Array` 布局下 `[&'a [u64]; 2]` 等借用切片位置
+///   可编码并解回原值；`&mut [u8]` 之外的借用切片在 MP 下行为一致。
+///   / Borrowed-slice positions such as `[&'a [u64]; 2]` encode and decode back
+///   under MP `MapTag` / `Array` layouts.
+/// - 手段 / Method：`Global` allocator 的借用样本在两种配置下 1 字节窗口编码 /
+///   解码；`&Bump` 解码路径另用 `denco_decoder_in` 断言 arena 分配。
+///   / 1-byte encode/decode the `Global`-allocator sample under both configs; the
+///   `&Bump` decode path uses `denco_decoder_in` and asserts arena growth.
+/// - 判定 / Criteria：解码值等于样本；arena 路径有分配。
+///   / Decoded values equal the sample; the arena path allocates.
+#[test]
+fn mp_s4_borrow_slice_positions_layouts_() {
+    let sample = borrow_slice_seq_sample_();
+    let configs = [
+        MpFormatConfig::map_tag_default(),
+        MpFormatConfig::array_compat(),
+    ];
+    for config in configs {
+        let bytes = {
+            let mut encoder = MpEncoder::new(sample.denco_encoder(&config.message), config);
+            encode_1byte_::<_, BorrowSliceSeqRow<'_, Global>>(&mut encoder)
+        };
+        let decoder = MpDecoder::new(
+            BorrowSliceSeqRow::<Global>::denco_decoder(&config.message),
+            config,
+        );
+        let decoded = decode_1byte_::<_, BorrowSliceSeqRow<Global>>(decoder, &bytes)
+            .unwrap_or_else(|_| panic!("布局 {config:?} 的借用切片位置 MP 解码不应失败"));
+        assert_eq!(decoded, sample);
+
+        // 同一 wire 用 arena handle 解码：借用值应落进 arena。
+        let bump = Bump::new();
+        let parser = BorrowSliceSeqRow::<&Bump>::denco_decoder_in(&bump, &config.message);
+        let decoder = MpDecoder::new(parser, config);
+        let decoded = decode_1byte_::<_, BorrowSliceSeqRow<&Bump>>(decoder, &bytes)
+            .unwrap_or_else(|_| panic!("布局 {config:?} 的借用切片 arena 解码不应失败"));
+        assert_eq!(decoded.nums[0usize], &[1u64, 2u64]);
+        assert!(
+            bump.allocated_bytes() > 0usize,
+            "arena 路径应有分配（布局 {config:?}）"
+        );
+    }
+}
+
+/// 验证 S4 任意深度嵌套容器的异步驱动与同步结果一致。
+/// Verify that the async driver matches the sync result for the S4
+/// arbitrary-depth nested containers.
+///
+/// - 目标 / Goal：深层嵌套子机不依赖驱动方式；真实异步解码 / 编码与同步一致。
+///   / Deep nesting submachines are driver-agnostic; real async decoding and
+///   encoding match the sync path.
+/// - 手段 / Method：同一 JSON 输入分别走同步整块与真实异步驱动解码；再用异步
+///   编码器编码，与同步编码字节对比。
+///   / Decode the same JSON via the sync full-block driver and the real async
+///   driver; then async-encode and compare with the sync bytes.
+/// - 判定 / Criteria：两种驱动的解码值相同；异步编码字节等于同步编码字节。
+///   / Both drivers yield the same value; async bytes equal the sync bytes.
+#[test]
+fn json_s4_deep_nest_async_matches_sync_() {
+    let config = JsonFormatConfig::compact_default();
+    let sample = deep_nest_sample_();
+    let sync_bytes = {
+        let mut encoder = JsonEncoder::new(sample.denco_encoder(&config.message), config);
+        encode_all_::<_, DeepNestRow>(&mut encoder)
+    };
+    let async_value = decode_async_json_(
+        DeepNestRow::denco_decoder(&config.message),
+        JsonFormatConfig::compact_default(),
+        &sync_bytes,
+    );
+    assert_eq!(async_value, sample);
+    let async_bytes = encode_async_json_::<DeepNestRow, _>(JsonEncoder::new(
+        async_value.denco_encoder(&config.message),
+        config,
+    ));
+    assert_eq!(async_bytes, sync_bytes, "异步编码字节应等于同步编码字节");
+}

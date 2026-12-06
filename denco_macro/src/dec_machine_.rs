@@ -491,9 +491,10 @@ fn emit_dec_seq_machine_(
                 + ::core::marker::Copy
         });
         ChildPlan {
-            output_ty_: quote! {
-                <#child_ident as ::abs_denco::message::TrMessageDecoder>::Output
-            },
+            // 元素输出类型直接写**声明类型**（机器契约保证 `Output = 声明类型`）：
+            // 用 `<C as TrMessageDecoder>::Output` 投影会把子机 impl 的额外谓词
+            // （如 `A: 'l`）泄漏到父机 struct 定义（E0309）。
+            output_ty_: quote! { #elem_decl_ty },
             ty_: quote! { #child_ident },
             factory_ty_: Some(quote! { #factory_ident }),
             child_provider_ty_: user_child_provider_option_(&child_provider_ty),
@@ -544,9 +545,7 @@ fn emit_dec_seq_machine_(
             &child_factory_expr,
         );
         ChildPlan {
-            output_ty_: quote! {
-                <#child_ty as ::abs_denco::message::TrMessageDecoder>::Output
-            },
+            output_ty_: quote! { #elem_decl_ty },
             ty_: child_ty,
             factory_ty_: child.factory_ty_.clone(),
             child_provider_ty_: child.child_provider_ty_.clone(),
@@ -699,7 +698,9 @@ fn emit_dec_seq_machine_(
             done_: ::core::option::Option<#container_ty>,
         }
 
-        impl<#(#generics),*> #name<#(#args),*> {
+        impl<#(#generics),*> #name<#(#args),*>
+        #where_tokens
+        {
             /// 构造序列容器子机。
             fn new_(
                 config: ::abs_denco::message::MessageConfig,
@@ -936,9 +937,7 @@ fn emit_dec_slice_machine_(
                 + ::core::marker::Copy
         });
         ChildPlan {
-            output_ty_: quote! {
-                <#child_ident as ::abs_denco::message::TrMessageDecoder>::Output
-            },
+            output_ty_: quote! { #elem_decl_ty },
             ty_: quote! { #child_ident },
             factory_ty_: Some(quote! { #factory_ident }),
             child_provider_ty_: user_child_provider_option_(&child_provider_ty),
@@ -986,9 +985,7 @@ fn emit_dec_slice_machine_(
             &child_factory_expr,
         );
         ChildPlan {
-            output_ty_: quote! {
-                <#child_ty as ::abs_denco::message::TrMessageDecoder>::Output
-            },
+            output_ty_: quote! { #elem_decl_ty },
             ty_: child_ty,
             factory_ty_: child.factory_ty_.clone(),
             child_provider_ty_: child.child_provider_ty_.clone(),
@@ -1330,9 +1327,7 @@ fn emit_dec_map_machine_(
                 + ::core::marker::Copy
         });
         ChildPlan {
-            output_ty_: quote! {
-                <#child_ident as ::abs_denco::message::TrMessageDecoder>::Output
-            },
+            output_ty_: quote! { #value_ty },
             ty_: quote! { #child_ident },
             factory_ty_: Some(quote! { #factory_ident }),
             child_provider_ty_: user_child_provider_option_(&child_provider_ty),
@@ -1380,9 +1375,7 @@ fn emit_dec_map_machine_(
             &child_factory_expr,
         );
         ChildPlan {
-            output_ty_: quote! {
-                <#child_ty as ::abs_denco::message::TrMessageDecoder>::Output
-            },
+            output_ty_: quote! { #value_ty },
             ty_: child_ty,
             factory_ty_: child.factory_ty_.clone(),
             child_provider_ty_: child.child_provider_ty_.clone(),
@@ -2281,7 +2274,9 @@ fn emit_dec_list_machine_(
             done_: ::core::option::Option<#decl_ty>,
         }
 
-        impl<#(#generics),*> #name<#(#args),*> {
+        impl<#(#generics),*> #name<#(#args),*>
+        #where_tokens
+        {
             /// 构造列表型容器子机。
             fn new_(
                 config: ::abs_denco::message::MessageConfig,
@@ -2556,7 +2551,9 @@ fn emit_dec_wrapper_machine_(
             done_: ::core::option::Option<#decl_ty>,
         }
 
-        impl<#(#generics),*> #name<#(#args),*> {
+        impl<#(#generics),*> #name<#(#args),*>
+        #where_tokens
+        {
             /// 构造单值包装子机（内部子机在此一次性构造）。
             fn new_(
                 config: ::abs_denco::message::MessageConfig,
@@ -2925,6 +2922,12 @@ pub(crate) fn emit_dec_option_field_machine_(
             .map(|_| quote! { self.__factory_ })
             .unwrap_or_else(|| quote! { () }),
     );
+    let adapter_predicates: Vec<TokenStream2> = inner.predicates_.clone();
+    let adapter_where = if adapter_predicates.is_empty() {
+        quote! {}
+    } else {
+        quote! { where #(#adapter_predicates),* }
+    };
     let definition = quote! {
         /// denco 内部：字段位置 `Option<容器>` 解码适配器（S2 可组合容器子机）。
         #[allow(non_camel_case_types)]
@@ -2937,7 +2940,9 @@ pub(crate) fn emit_dec_option_field_machine_(
             done_: ::core::option::Option<::core::option::Option<#inner_output_ty>>,
         }
 
-        impl<#(#generics),*> #name<#(#args),*> {
+        impl<#(#generics),*> #name<#(#args),*>
+        #adapter_where
+        {
             /// 构造字段位置 Option 适配器子机。
             fn new_(
                 config: ::abs_denco::message::MessageConfig,
@@ -2956,7 +2961,9 @@ pub(crate) fn emit_dec_option_field_machine_(
             }
         }
 
-        impl<#(#generics),*> ::abs_denco::message::TrMessageDecoder for #name<#(#args),*> {
+        impl<#(#generics),*> ::abs_denco::message::TrMessageDecoder for #name<#(#args),*>
+        #adapter_where
+        {
             type Output = ::core::option::Option<#inner_output_ty>;
 
             const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
@@ -3147,11 +3154,17 @@ impl ProviderSpec {
                 let inner_ty = schema_::wrapper_inner_ty_(decl_ty);
                 self.collect_into_(inner, &inner_ty, ctx)
             }
+            // 借用切片 `&'l [T]`：累积缓冲用 arena allocator（与借用 leaf 同源），
+            // 元素自身若含 provider 也一并收集。
+            Wire::Slice { elem, .. } => {
+                let elem_ty = schema_::borrowed_slice_elem_ty_(decl_ty);
+                self.collect_into_(elem, &elem_ty, ctx)?;
+                self.merge_borrowed_arena_(ctx)
+            }
             // 借用 leaf（`&'l str` / `&'l [u8]`）即时拷贝进 arena：arena
             // allocator 来自 `AllocContext::borrowed_allocator_kind_()`（恰好 1 个
             // allocator 参数的约定）。
             Wire::Str => self.merge_borrowed_arena_(ctx),
-            _ => Ok(()),
         }
     }
 

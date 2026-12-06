@@ -1,0 +1,5 @@
+error: denco derive 暂不支持该位置组合下的已派生用户类型元素（当前支持：Vec/序列容器元素、Vec<Vec<User>>、数组元素、owned 切片元素、借用切片元素、map value、Vec<map> value、Box<User>；更深的用户类型嵌套属后续阶段）
+  --> tests/ui/deep_user_nesting_.rs:10:11
+   |
+10 |     rows: Vec<Vec<Vec<Inner>>>,
+   |           ^^^^^^^^^^^^^^^^^^^^

@@ -404,13 +404,46 @@ struct StructVecChildDec {
     user_ty: Type,
 }
 
-/// 收集 struct 的 `Vec<用户类型>` / `Vec<Option<用户类型>>` 字段。
+/// 取「容器元素 / 数组元素 / 包装内部是借用切片，且切片元素是用户类型」形态的
+/// 用户类型 `Inner`（`Vec<&'a [Inner]>` / `[&'a [Inner]; N]` /
+/// `Box<&'a [Inner]>` 中的 `Inner`）。
+///
+/// 仅识别**一层**容器套借用切片；更深的组合（`Vec<Vec<&'a [Inner]>>` 等）返回
+/// `None`，由机器接线的「用户类型未接线」错误明确拒绝。
+fn container_slice_user_ty_(node: &crate::wire_::Node, ty: &Type) -> Option<Type> {
+    let (slice_ty, slice_elem_is_user) = if let Some((_, elem)) = node.seq_parts_() {
+        let (_, slice_elem) = elem.slice_parts_()?;
+        (schema_::sequence_elem_ty_(ty), slice_elem.is_user_())
+    } else if let Some((_, elem)) = node.array_parts_() {
+        let (_, slice_elem) = elem.slice_parts_()?;
+        (schema_::array_elem_decl_ty_(ty), slice_elem.is_user_())
+    } else if let Some((_, inner)) = node.wrapper_parts_() {
+        let (_, slice_elem) = inner.slice_parts_()?;
+        (schema_::wrapper_inner_ty_(ty), slice_elem.is_user_())
+    } else {
+        return None;
+    };
+    // 只有切片元素确实是用户类型（`Wire::User`）才由本收集器接管；leaf 借用
+    // 切片（`Vec<&'a [u64]>`）不需要用户子机。
+    slice_elem_is_user.then(|| schema_::borrowed_slice_elem_ty_(&slice_ty))
+}
+
+/// 收集 struct 的 `Vec<用户类型>` / `Vec<Option<用户类型>>` 字段，以及 S4 新增的
+/// 「容器 / 数组 / 包装内部是借用切片，切片元素是用户类型」形态
+/// （`Vec<&'a [Inner]>` / `[&'a [Inner]; N]` / `Box<&'a [Inner]>`）。
 fn struct_vec_children_decode_(fields: &[FieldSchema]) -> Vec<StructVecChildDec> {
     let mut children = Vec::new();
     for field in fields {
-        if field.node.seq_user_parts_().is_none() || field.presence == Presence::Skipped {
+        if field.presence == Presence::Skipped {
             continue;
         }
+        let user_ty = if field.node.seq_user_parts_().is_some() {
+            schema_::sequence_user_ty_(&field.ty)
+        } else if let Some(user_ty) = container_slice_user_ty_(&field.node, &field.ty) {
+            user_ty
+        } else {
+            continue;
+        };
         let ordinal = children.len();
         children.push(StructVecChildDec {
             field_index: field.index,
@@ -418,7 +451,7 @@ fn struct_vec_children_decode_(fields: &[FieldSchema]) -> Vec<StructVecChildDec>
             generic_ident: format_ident!("__CV{}", ordinal),
             factory_generic_ident: format_ident!("__CVF{}", ordinal),
             factory_slot: format_ident!("__child_vec_factory_{}_", ordinal),
-            user_ty: schema_::sequence_user_ty_(&field.ty),
+            user_ty,
         });
     }
     children
@@ -738,6 +771,21 @@ fn collect_seq_machines_(
         let is_map_nested = node.map_nested_parts_().is_some();
         let is_map = node.map_leaf_parts_().is_some() || node.map_user_parts_().is_some();
         let is_vec_map = node.seq_map_parts_().is_some();
+        // S4：序列元素是借用切片（`Vec<&'a [T]>` / `Vec<&'a [Inner]>`）。
+        let is_seq_borrowed_slice = node
+            .seq_parts_()
+            .is_some_and(|(_, elem)| elem.slice_parts_().is_some());
+        // S4：序列元素是其它容器（数组 / 单值包装 / owned 切片），由递归子机
+        // 组合。`Box<[u8]>` 等 u8 owned 切片是 Bytes 单值特判，不参与嵌套容器
+        // （schema 已拒绝该形态）。
+        let is_seq_nested_container = node.seq_parts_().is_some_and(|(_, elem)| {
+            elem.array_parts_().is_some()
+                || elem.wrapper_parts_().is_some()
+                || matches!(elem.owned_slice_leaf_parts_(), Some((_, kind)) if kind != LeafKind::Bytes)
+        });
+        // S4：map value 是其它容器（数组 / 包装 / owned 切片 / 自由 map）。
+        let is_map_container_value =
+            node.map_parts_().is_some() && !is_map && !is_map_nested && !is_vec_map;
         // 批次 6：定长数组 / owned 切片 / 单值包装。
         let is_array = node.array_parts_().is_some();
         let is_owned = node.owned_slice_user_parts_().is_some()
@@ -760,6 +808,9 @@ fn collect_seq_machines_(
             && !is_map_nested
             && !is_map
             && !is_vec_map
+            && !is_seq_borrowed_slice
+            && !is_seq_nested_container
+            && !is_map_container_value
             && !is_array
             && !is_owned
             && !is_wrapped
@@ -954,6 +1005,31 @@ fn collect_seq_machines_(
             }
         } else {
             (None, None)
+        };
+        // S4：新放开的容器组合（如 `Vec<&'a [Inner]>` / `[&'a [Inner]; N]` /
+        // `Box<&'a [Inner]>`）里的用户类型元素复用 `vec_children_` 收集到的
+        // 泛型对与工厂槽；其余「含用户类型但接线不支持」的深层组合（如
+        // `Vec<Vec<Vec<Inner>>>`）在宏期给出明确错误，而不是生成无法编译的机器。
+        let (pair, factory_slot) = if pair.is_none() && node.contains_user_() {
+            let child = children
+                .vec_children_
+                .iter()
+                .find(|child| child.field_index == field.index)
+                .ok_or_else(|| {
+                    Error::new_spanned(
+                        &field.ty,
+                        "denco derive 暂不支持该位置组合下的已派生用户类型元素（当前支持：Vec/序列容器元素、Vec<Vec<User>>、数组元素、owned 切片元素、借用切片元素、map value、Vec<map> value、Box<User>；更深的用户类型嵌套属后续阶段）",
+                    )
+                })?;
+            (
+                Some((
+                    child.generic_ident.clone(),
+                    child.factory_generic_ident.clone(),
+                )),
+                Some(child.factory_slot.clone()),
+            )
+        } else {
+            (pair, factory_slot)
         };
         let ctx = crate::dec_machine_::DecMachineCtx {
             owner_ident_: &schema.ident,
@@ -3530,6 +3606,15 @@ fn enum_payload_machines_decode_(
         } else {
             None
         };
+        // 含用户类型但现有 payload 接线不支持的组合（如 payload
+        // `Vec<&'a [Inner]>` / 深层用户嵌套）：宏期给出明确错误，避免生成无法
+        // 编译的机器。
+        if pair.is_none() && site.node.contains_user_() {
+            return Err(Error::new_spanned(
+                site.ty,
+                "denco derive 暂不支持该位置组合下的已派生用户类型 enum payload（当前支持：Vec/序列容器元素、数组元素、owned 切片元素、借用切片元素、map value、Box<User>；更深的用户类型嵌套属后续阶段）",
+            ));
+        }
         let ctx = crate::dec_machine_::DecMachineCtx {
             owner_ident_: &schema.ident,
             tag_width_: schema.tag_width.tokens(),

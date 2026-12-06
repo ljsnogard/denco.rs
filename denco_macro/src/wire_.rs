@@ -442,6 +442,47 @@ impl Node {
         Some((container, key, value_kind))
     }
 
+    /// 子树中是否存在**任意深度**的借用落点（`&'l str` / `&'l [u8]` /
+    /// `&'l [T]` 等）。
+    ///
+    /// 与 [`Node::is_borrowed_`] 不同：后者只看本节点与直接容器元素（旧门禁
+    /// 语义），本 helper 递归整棵树，供「类型是否需要 arena allocator 参数」的
+    /// 判定使用（S4 放开任意深度组合后，深层借用同样需要 arena）。
+    pub(crate) fn contains_borrow_(&self) -> bool {
+        if self.site_.borrow_ != BorrowPlan::Owned {
+            return true;
+        }
+        match &self.wire_ {
+            Wire::Seq { elem, .. } | Wire::Set { elem, .. } | Wire::Array { elem, .. } => {
+                elem.contains_borrow_()
+            }
+            Wire::Slice { elem, .. } => elem.contains_borrow_(),
+            Wire::Map { key, value, .. } => key.contains_borrow_() || value.contains_borrow_(),
+            Wire::Wrapper { inner, .. } => inner.contains_borrow_(),
+            Wire::OwnedSlice { elem, .. } => elem.contains_borrow_(),
+            Wire::Leaf(_) | Wire::Bytes { .. } | Wire::Str | Wire::User => false,
+        }
+    }
+
+    /// 子树中是否存在已派生用户类型节点（[`Wire::User`]，任意深度）。
+    ///
+    /// 生成器用它检查「该形态的用户类型元素是否有父机泛型 / 工厂接线」：
+    /// 未接线的深层用户类型组合会在宏期给出明确错误，而不是生成无法编译的
+    /// 机器（S4 放开任意深度后新增的组合）。
+    pub(crate) fn contains_user_(&self) -> bool {
+        match &self.wire_ {
+            Wire::User => true,
+            Wire::Seq { elem, .. } | Wire::Set { elem, .. } | Wire::Array { elem, .. } => {
+                elem.contains_user_()
+            }
+            Wire::Slice { elem, .. } => elem.contains_user_(),
+            Wire::Map { key, value, .. } => key.contains_user_() || value.contains_user_(),
+            Wire::Wrapper { inner, .. } => inner.contains_user_(),
+            Wire::OwnedSlice { elem, .. } => elem.contains_user_(),
+            Wire::Leaf(_) | Wire::Bytes { .. } | Wire::Str => false,
+        }
+    }
+
     /// 该节点自身或其直接容器元素 / 数组元素 / 包装内部是否是借用输出
     /// （与旧扁平 `is_borrowed_` 的门禁语义一致，不递归更深层）。
     pub(crate) fn is_borrowed_(&self) -> bool {
