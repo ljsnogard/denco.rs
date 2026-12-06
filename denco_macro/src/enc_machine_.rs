@@ -19,11 +19,11 @@
 //! - **用户类型元素**：不生成新 generator，复用父 parser 的 `__C{k}` / `__F{k}`
 //!   泛型（工厂 `Fn(&'v E, &MessageConfig) -> C + Copy`）。
 //!
-//! # 批次开关与接线
+//! # 接线
 //!
-//! `wire_::GEN_FLAGS` 全关时本模块不生成任何东西，生成物与 S1 一致。CP2 起由
-//! `encode_.rs` 按 flag 调用 [`emit_enc_machines_`]，用 [`EncMachineTokens`] 的
-//! 四部分接线：类型 tokens、构造表达式、注入父 generator 的泛型、定义 tokens。
+//! S3 起所有容器形态都经本模块生成机器（批次开关已删除），由 `encode_.rs`
+//! 调用 [`emit_enc_machines_`]，用 [`EncMachineTokens`] 的四部分接线：类型
+//! tokens、构造表达式、注入父 generator 的泛型、定义 tokens。
 #![allow(dead_code)]
 
 use zyn::{

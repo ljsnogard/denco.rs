@@ -20,11 +20,10 @@
 //! - **用户类型元素**：不生成新子机，复用父 parser 的 `__C{k}` / `__F{k}`
 //!   泛型（工厂 `Fn(&P, &MessageConfig) -> C + Copy`，无捕获）。
 //!
-//! # 批次开关与接线
+//! # 接线
 //!
-//! 本模块是 S2 基础设施：`wire_::GEN_FLAGS` 全关时**不生成任何机器定义**，
-//! 生成物与 S1 完全一致。CP2 起由 `decode_.rs` 按 flag 调用
-//! [`emit_dec_machines_`]，用 [`DecMachineTokens`] 的四部分接线：
+//! S3 起所有容器形态都经本模块生成机器（批次开关已删除），由 `decode_.rs`
+//! 调用 [`emit_dec_machines_`]，用 [`DecMachineTokens`] 的四部分接线：
 //!
 //! - [`DecMachineTokens::machine_ty_tokens_`]：parser 槽类型；
 //! - [`DecMachineTokens::machine_ctor_expr_`]：构造表达式（父机提供 4 个实参）；

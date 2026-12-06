@@ -845,10 +845,10 @@ fn struct_map_nested_children_decode_(fields: &[FieldSchema]) -> Vec<StructMapNe
     out
 }
 
-/// CP2 batch 1：`Vec<leaf>` / `Vec<Option<leaf>>` 字段的容器子机接线信息。
+/// 已切换容器子机的 struct 字段接线信息（批次 1–6）。
 ///
-/// 仅在 `wire_::GEN_FLAGS.leaf_seq_` 打开时收集；关闭时为空，字段仍走 S1 的扁平
-/// `SeqBegin` / `SeqElem` / `SeqEnd` arm（旧路径可回退）。
+/// S3 起所有支持形态都走可组合容器子机；未接入机器的字段（如字段位置
+/// `Option<Box<leaf>>`）仍走扁平内联 arm（见 `build_field_dispatch_arms_`）。
 struct SeqMachineDec {
     /// 字段下标。
     field_index_: usize,
@@ -915,37 +915,29 @@ fn collect_seq_machines_(
         // 批次 3：借用切片（leaf / user 元素，累积后 leak）。
         // 批次 4：内联嵌套序列 / map 内联序列（外层容器机递归组合内层容器机）。
         // 批次 5：自由 map（`MapLeaf` / `MapUser`）与 `Vec<map>`。
-        let is_leaf =
-            matches!(field.wire, WireShape::VecLeaf { .. }) && crate::wire_::GEN_FLAGS.leaf_seq_;
-        let is_user =
-            matches!(field.wire, WireShape::VecUser { .. }) && crate::wire_::GEN_FLAGS.user_seq_;
-        let is_borrowed_leaf = matches!(field.wire, WireShape::BorrowedSliceLeaf { .. })
-            && crate::wire_::GEN_FLAGS.borrowed_slice_;
-        let is_borrowed_user = matches!(field.wire, WireShape::SliceUser { .. })
-            && crate::wire_::GEN_FLAGS.borrowed_slice_;
-        let is_nested =
-            matches!(field.wire, WireShape::NestedSeq { .. }) && crate::wire_::GEN_FLAGS.nested_;
-        let is_map_nested =
-            matches!(field.wire, WireShape::MapNestedSeq { .. }) && crate::wire_::GEN_FLAGS.nested_;
+        let is_leaf = matches!(field.wire, WireShape::VecLeaf { .. });
+        let is_user = matches!(field.wire, WireShape::VecUser { .. });
+        let is_borrowed_leaf = matches!(field.wire, WireShape::BorrowedSliceLeaf { .. });
+        let is_borrowed_user = matches!(field.wire, WireShape::SliceUser { .. });
+        let is_nested = matches!(field.wire, WireShape::NestedSeq { .. });
+        let is_map_nested = matches!(field.wire, WireShape::MapNestedSeq { .. });
         let is_map = matches!(
             field.wire,
             WireShape::MapLeaf { .. } | WireShape::MapUser { .. }
-        ) && crate::wire_::GEN_FLAGS.map_;
-        let is_vec_map =
-            matches!(field.wire, WireShape::VecMap { .. }) && crate::wire_::GEN_FLAGS.map_;
+        );
+        let is_vec_map = matches!(field.wire, WireShape::VecMap { .. });
         // 批次 6：定长数组 / owned 切片 / 单值包装。
         let is_array = matches!(
             field.wire,
             WireShape::ArrayLeaf { .. }
                 | WireShape::ArrayUser { .. }
                 | WireShape::ArrayBorrowedLeaf { .. }
-        ) && crate::wire_::GEN_FLAGS.array_wrapper_;
-        let is_owned = (matches!(field.wire, WireShape::OwnedSliceUser { .. })
+        );
+        let is_owned = matches!(field.wire, WireShape::OwnedSliceUser { .. })
             || matches!(
                 field.wire,
                 WireShape::OwnedSlice { kind, .. } if kind != LeafKind::Bytes
-            ))
-            && crate::wire_::GEN_FLAGS.array_wrapper_;
+            );
         // 字段位置 `Option<Box<T>>`（内部是 leaf 形态）的 null 由 token 层发
         // `Value { kind, ValueRef::Null }`，`or_null()` 不覆盖 `NeedValue`，因此
         // 该组合暂继续走旧扁平路径（值为 `Some` 时新旧 wire 一致）。
@@ -954,12 +946,11 @@ fn collect_seq_machines_(
             WireShape::WrappedLeaf { .. }
                 | WireShape::WrappedUser { .. }
                 | WireShape::WrappedBorrowedLeaf { .. }
-        ) && crate::wire_::GEN_FLAGS.array_wrapper_
-            && !(field.presence == Presence::Optional
-                && matches!(
-                    field.wire,
-                    WireShape::WrappedLeaf { .. } | WireShape::WrappedBorrowedLeaf { .. }
-                ));
+        ) && !(field.presence == Presence::Optional
+            && matches!(
+                field.wire,
+                WireShape::WrappedLeaf { .. } | WireShape::WrappedBorrowedLeaf { .. }
+            ));
         if !is_leaf
             && !is_user
             && !is_borrowed_leaf
@@ -1478,7 +1469,7 @@ fn expand_struct_decode_(
         .collect();
     // 批次 1–6：`Vec<leaf>` / `Vec<User>` / 借用切片 / 内联嵌套序列 /
     // map 内联序列 / 自由 map / `Vec<map>` / 定长数组 / owned 切片 / 单值包装
-    // 走可组合容器子机；旧扁平 arm 保留在对应 flag 关闭分支。
+    // 全部走可组合容器子机；未接入机器的字段仍走扁平内联 arm（S3 CP2 收尾）。
     let machine_children = SeqMachineChildren {
         vec_children_: &vec_children,
         borrowed_user_slices_: &borrowed_user_slices,
@@ -3354,8 +3345,8 @@ fn build_field_dispatch_arms_(
             continue;
         }
         let field_index = field.index;
-        // CP2 batch 1：`Vec<leaf>` 字段改走可组合容器子机（旧扁平 arm 在
-        // `GEN_FLAGS.leaf_seq_` 关闭时继续生效）。
+        // 已接入容器子机的字段：先构造机器并返回其 `start()`；未接入的形态
+        // （如字段位置 `Option<Box<leaf>>`）继续走下方旧扁平 arm。
         if let Some(machine) = seq_machines
             .iter()
             .find(|machine| machine.field_index_ == field_index)
@@ -4459,6 +4450,10 @@ struct EnumPayloadBorrowedSeqDec {
 /// newtype payload 的 `Vec<leaf>` 仍走既有 `PayloadSeqBegin`/`PayloadSeqElem`
 /// 状态（保持原实现），这里不收集；tuple 元素与 struct 字段的 leaf 序列走本
 /// 状态机，用户类型元素在三种上下文都走本状态机。
+///
+/// S3 CP1 起 payload 容器全部由容器子机接管，本收集器不再被调用；旧 payload
+/// 状态 / arm 与它一起在 S3 CP2 删除。
+#[allow(dead_code)]
 fn enum_payload_vec_children_decode_(enum_schema: &EnumSchema) -> Vec<EnumPayloadVecChildDec> {
     let mut children: Vec<EnumPayloadVecChildDec> = Vec::new();
     for site in enum_payload_sites_(enum_schema) {
@@ -4592,6 +4587,10 @@ struct EnumPayloadMapChildDec {
 }
 
 /// 收集 enum payload 位置的自由 map 容器。
+///
+/// S3 CP1 起 payload 容器全部由容器子机接管，本收集器不再被调用；旧 payload
+/// 状态 / arm 与它一起在 S3 CP2 删除。
+#[allow(dead_code)]
 fn enum_payload_map_children_decode_(enum_schema: &EnumSchema) -> Vec<EnumPayloadMapChildDec> {
     let mut children: Vec<EnumPayloadMapChildDec> = Vec::new();
     for site in enum_payload_sites_(enum_schema) {
@@ -4950,25 +4949,17 @@ fn build_enum_payload_machine_null_arm_(
 
 /// 收集 enum 各 variant 里的嵌套用户类型 payload（含 `Box<T>` 等单值包装容器）。
 ///
-/// `enum_payload` 打开（batch 7）时，用户元素数组 / owned 切片改由容器子机接管，
-/// 不再在收集阶段报宏期错误；其余形态的门禁保持不变。
-fn enum_children_decode_(
-    enum_schema: &EnumSchema,
-    enum_payload: bool,
-) -> Result<Vec<EnumChildDec>> {
+/// batch 7 起用户元素数组 / owned 切片改由容器子机接管，不再在这里收集，也不再
+/// 在收集阶段报宏期错误；其余形态的门禁保持不变。
+fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> {
     let mut children: Vec<EnumChildDec> = Vec::new();
     for site in enum_payload_sites_(enum_schema) {
         let user_ty = match site.wire {
             WireShape::UserType => schema_::inner_user_ty_(site.ty),
             WireShape::WrappedUser { .. } => crate::schema_::wrapper_inner_ty_(site.ty),
-            // batch 7：用户元素数组 / owned 切片改由容器子机接管（`enum_payload_`
-            // 打开时不再在收集阶段报宏期错误）。
-            WireShape::ArrayUser { .. } | WireShape::OwnedSliceUser { .. } if enum_payload => {
-                continue;
-            }
-            WireShape::ArrayUser { .. }
-            | WireShape::OwnedSliceUser { .. }
-            | WireShape::NestedSeq { .. }
+            // batch 7：用户元素数组 / owned 切片改由容器子机接管。
+            WireShape::ArrayUser { .. } | WireShape::OwnedSliceUser { .. } => continue,
+            WireShape::NestedSeq { .. }
             | WireShape::VecMap { .. }
             | WireShape::VecBorrowedLeaf { .. }
             | WireShape::ArrayBorrowedLeaf { .. }
@@ -5023,22 +5014,13 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         .collect();
     let variant_name_fn_ident = format_ident!("__denco_decode_match_variant_{}", ident);
     let variants = &enum_schema.variants;
-    let children = enum_children_decode_(enum_schema, crate::wire_::GEN_FLAGS.enum_payload_)?;
-    // batch 7：`enum_payload_` 打开时 payload 容器全部由容器子机接管，旧的
-    // payload 序列 / map 专用状态机不再收集（保留在关闭分支，可整批回退）。
-    let (vec_children, map_children) = if crate::wire_::GEN_FLAGS.enum_payload_ {
-        (Vec::new(), Vec::new())
-    } else {
-        (
-            enum_payload_vec_children_decode_(enum_schema),
-            enum_payload_map_children_decode_(enum_schema),
-        )
-    };
-    let payload_machines = if crate::wire_::GEN_FLAGS.enum_payload_ {
-        enum_payload_machines_decode_(enum_schema, &children, &alloc_ctx, schema)?
-    } else {
-        Vec::new()
-    };
+    let children = enum_children_decode_(enum_schema)?;
+    // batch 7 起 payload 容器全部由容器子机接管，旧的 payload 序列 / map 专用
+    // 状态机不再收集；旧状态与 arm 的删除由 S3 CP2 处理。
+    let vec_children: Vec<EnumPayloadVecChildDec> = Vec::new();
+    let map_children: Vec<EnumPayloadMapChildDec> = Vec::new();
+    let payload_machines =
+        enum_payload_machines_decode_(enum_schema, &children, &alloc_ctx, schema)?;
     // payload 子机的槽 / 泛型 / 工厂 / 定义，以及事件转发 / null / 收尾 arm。
     let payload_machine_definitions: Vec<TokenStream2> = payload_machines
         .iter()
@@ -7342,19 +7324,15 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
     let old_entry_doc = old_entry_doc_tokens_(schema);
     // batch 7：payload 借用切片（用户类型元素 `&'l [Inner]`）的容器子机 impl 带
     // `元素类型: 'l` 谓词（`Box::leak` 要求）；父机 trait impl 需同步该约束。
-    let payload_borrowed_bounds: Vec<TokenStream2> = if crate::wire_::GEN_FLAGS.enum_payload_ {
-        enum_payload_sites_(enum_schema)
-            .iter()
-            .filter(|site| matches!(site.wire, WireShape::SliceUser { .. }))
-            .filter_map(|site| {
-                let (lifetime, _) = crate::schema_::borrowed_slice_ty_parts_(site.ty)?;
-                let elem_ty = crate::schema_::borrowed_slice_elem_ty_(site.ty);
-                Some(quote! { #elem_ty: #lifetime })
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    let payload_borrowed_bounds: Vec<TokenStream2> = enum_payload_sites_(enum_schema)
+        .iter()
+        .filter(|site| matches!(site.wire, WireShape::SliceUser { .. }))
+        .filter_map(|site| {
+            let (lifetime, _) = crate::schema_::borrowed_slice_ty_parts_(site.ty)?;
+            let elem_ty = crate::schema_::borrowed_slice_elem_ty_(site.ty);
+            Some(quote! { #elem_ty: #lifetime })
+        })
+        .collect();
     let entry_tokens = build_decode_entry_tokens_(
         schema,
         &decoder_ident,
