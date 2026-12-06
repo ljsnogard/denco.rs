@@ -2740,6 +2740,8 @@ struct EnumPayloadSite<'a> {
     context: EnumChildContext,
     ty: &'a Type,
     wire: &'a WireShape,
+    /// 递归 wire 树（batch 7 的容器子机从该树生成）。
+    node: &'a crate::wire_::Node,
     /// struct variant 字段是 `Option<...>`（newtype/tuple payload 元素不允许
     /// `Option`，见 `enum_schema_` 的校验）。
     optional: bool,
@@ -2755,6 +2757,7 @@ fn enum_payload_sites_(enum_schema: &EnumSchema) -> Vec<EnumPayloadSite<'_>> {
                 context: EnumChildContext::Newtype(variant_index),
                 ty: &element.ty,
                 wire: &element.wire,
+                node: &element.node,
                 optional: false,
             }),
             VariantShape::Tuple(elements) => {
@@ -2763,6 +2766,7 @@ fn enum_payload_sites_(enum_schema: &EnumSchema) -> Vec<EnumPayloadSite<'_>> {
                         context: EnumChildContext::Tuple(variant_index, element_index),
                         ty: &element.ty,
                         wire: &element.wire,
+                        node: &element.node,
                         optional: false,
                     });
                 }
@@ -2776,6 +2780,7 @@ fn enum_payload_sites_(enum_schema: &EnumSchema) -> Vec<EnumPayloadSite<'_>> {
                         context: EnumChildContext::StructField(variant_index, field.index),
                         ty: &field.ty,
                         wire: &field.wire,
+                        node: &field.node,
                         optional: field.presence == Presence::Optional,
                     });
                 }
@@ -2915,6 +2920,273 @@ fn enum_map_ordinal_(map_children: &[EnumMapChild], context: EnumChildContext) -
         .map(|child| child.ordinal)
 }
 
+/// batch 7（`enum_payload_`）：enum payload 位置的容器子 generator 接线信息。
+///
+/// 编码侧 payload 位置没有 `WriteFieldBegin` 协议，newtype payload 直接以容器
+/// begin 动作开始，tuple 元素 / struct variant 字段各自在自己的状态里构造子
+/// generator。新增 `PayloadMachineActive` 状态：机器 `Done` 后由位置相关的收尾
+/// 代码推进（newtype → `UnionEnd`；tuple → 下一个元素 / `TupleValue(arity)`；
+/// struct 字段 → `FieldEnd` 写 `WriteFieldEnd`），保证每个收尾状态都会推进（避免
+/// 死循环）。
+struct EnumPayloadMachineEnc {
+    /// 所属 payload 位置。
+    context_: EnumChildContext,
+    /// 扁平序号（状态机按序号分发）。
+    ordinal_: usize,
+    /// generator 槽 ident（`Option<机器类型>`）。
+    machine_slot_: Ident,
+    /// 机器类型 tokens。
+    machine_ty_: TokenStream2,
+    /// 机器定义 tokens。
+    definitions_: Vec<TokenStream2>,
+    /// 机器生成结果（按位置定制数据表达式后构造）。
+    tokens_: crate::enc_machine_::EncMachineTokens,
+    /// payload 的扁平 wire 形态（决定数据引用表达式）。
+    wire_: WireShape,
+    /// struct variant 字段是 `Option<容器>`（`None` 写显式 null）。
+    optional_: bool,
+    /// 机器 ctor 的 factory 实参（工厂槽值或 wrapper-user 的子 generator 值）。
+    factory_ctor_arg_: Option<TokenStream2>,
+    /// 机器用户元素新增的泛型声明（非 wrapper-user 形态）。
+    generics_: Vec<TokenStream2>,
+    /// 上述泛型的 ident 顺序（注入 generator `impl<...>` 用）。
+    generic_idents_: Vec<Ident>,
+    /// 机器用户元素工厂槽（parser 字段 + `new_` 形参；wrapper-user 为 `None`）。
+    factory_slot_: Option<Ident>,
+    /// 工厂泛型 ident。
+    factory_generic_: Option<Ident>,
+    /// 传给 generator `new_` 的工厂实参（无捕获闭包；wrapper-user 为 `None`）。
+    new_param_arg_: Option<TokenStream2>,
+}
+
+/// payload 位置的 wire 形态是否由容器子 generator 接管（batch 7 支持面）。
+fn enum_payload_machine_eligible_(site: &EnumPayloadSite<'_>) -> bool {
+    match site.wire {
+        WireShape::VecLeaf { .. }
+        | WireShape::VecUser { .. }
+        | WireShape::MapLeaf { .. }
+        | WireShape::MapUser { .. }
+        | WireShape::BorrowedSliceLeaf { .. }
+        | WireShape::SliceUser { .. }
+        | WireShape::ArrayLeaf { .. }
+        | WireShape::ArrayUser { .. }
+        | WireShape::OwnedSliceUser { .. } => true,
+        WireShape::OwnedSlice { kind, .. } => *kind != LeafKind::Bytes,
+        WireShape::WrappedLeaf { .. } | WireShape::WrappedUser { .. } => {
+            // 字段位置 `Option<Box<T>>`（内部 leaf 形态）在编码侧同 struct 字段：
+            // 继续走旧扁平路径（`None` 的 null 语义与旧路径一致）。
+            !(site.optional
+                && matches!(
+                    site.wire,
+                    WireShape::WrappedLeaf { .. } | WireShape::WrappedBorrowedLeaf { .. }
+                ))
+        }
+        _ => false,
+    }
+}
+
+/// 收集 enum payload 位置的容器子 generator（batch 7）。
+fn enum_payload_machines_encode_(
+    enum_schema: &EnumSchema,
+    children: &[EnumChild],
+    schema: &TypeSchema,
+) -> Result<Vec<EnumPayloadMachineEnc>> {
+    let alloc_ctx = crate::schema_::AllocContext::new_(schema);
+    let mut machines: Vec<EnumPayloadMachineEnc> = Vec::new();
+    let mut ordinal = 0usize;
+    for site in enum_payload_sites_(enum_schema) {
+        if !enum_payload_machine_eligible_(&site) {
+            continue;
+        }
+        let machine_ordinal = machines.len();
+        let context = site.context;
+        let mut generics: Vec<TokenStream2> = Vec::new();
+        let mut generic_idents: Vec<Ident> = Vec::new();
+        let mut factory_slot: Option<Ident> = None;
+        let mut factory_generic: Option<Ident> = None;
+        let mut factory_ctor_arg: Option<TokenStream2> = None;
+        let mut new_param_arg: Option<TokenStream2> = None;
+        let pair: Option<(Ident, Ident)> = match site.wire {
+            WireShape::WrappedUser { .. } => {
+                let child = children
+                    .iter()
+                    .find(|child| child.context == context)
+                    .ok_or_else(|| {
+                        Error::new_spanned(
+                            site.ty,
+                            "内部错误：包装用户 payload 缺少既有用户 generator 槽信息（batch 7 接线不一致）",
+                        )
+                    })?;
+                let child_slot_ident = &child.slot_ident;
+                factory_ctor_arg = Some(quote! { self.#child_slot_ident.take() });
+                let child_ident = child.generic_ident.clone();
+                Some((child_ident.clone(), child_ident))
+            }
+            WireShape::VecUser { .. }
+            | WireShape::SliceUser { .. }
+            | WireShape::ArrayUser { .. }
+            | WireShape::OwnedSliceUser { .. }
+            | WireShape::MapUser { .. } => {
+                let user_ty = match site.wire {
+                    WireShape::MapUser { .. } => crate::schema_::map_value_ty_(site.ty),
+                    _ => crate::schema_::seq_user_elem_ty_(site.ty),
+                };
+                let pair_ident = format_ident!("__PME{}", machine_ordinal);
+                let factory_ident = format_ident!("__PMEF{}", machine_ordinal);
+                generics.push(quote! {
+                    #pair_ident: ::abs_denco::message::TrMessageEncoder<'v>
+                });
+                generics.push(quote! {
+                    #factory_ident: ::core::ops::Fn(
+                        &'v #user_ty,
+                        &::abs_denco::message::MessageConfig,
+                    ) -> #pair_ident
+                        + ::core::marker::Copy
+                });
+                let slot = format_ident!("__pm_factory_{}_", machine_ordinal);
+                let user_ty_for_ctor = user_ty.clone();
+                factory_slot = Some(slot.clone());
+                factory_generic = Some(factory_ident.clone());
+                factory_ctor_arg = Some(quote! { self.#slot });
+                new_param_arg = Some(quote! {
+                    |__elem: &'v #user_ty_for_ctor,
+                     __config: &::abs_denco::message::MessageConfig| {
+                        __elem.denco_encoder(__config)
+                    }
+                });
+                generic_idents.push(pair_ident.clone());
+                generic_idents.push(factory_ident.clone());
+                Some((pair_ident, factory_ident))
+            }
+            _ => None,
+        };
+        let ctx = crate::enc_machine_::EncMachineCtx {
+            owner_ident_: &schema.ident,
+            tag_width_: schema.tag_width.tokens(),
+            alloc_ctx_: &alloc_ctx,
+            user_pair_names_: pair.as_ref().map(|(child, factory)| (child, factory)),
+        };
+        let tokens =
+            crate::enc_machine_::emit_enc_machines_(site.node, site.ty, &mut ordinal, &ctx)?;
+        machines.push(EnumPayloadMachineEnc {
+            context_: context,
+            ordinal_: machine_ordinal,
+            machine_slot_: format_ident!("__pm_machine_{}_", machine_ordinal),
+            machine_ty_: tokens.machine_ty_tokens_(),
+            definitions_: tokens.definitions_().to_vec(),
+            tokens_: tokens,
+            wire_: *site.wire,
+            optional_: site.optional,
+            factory_ctor_arg_: factory_ctor_arg,
+            generics_: generics,
+            generic_idents_: generic_idents,
+            factory_slot_: factory_slot,
+            factory_generic_: factory_generic,
+            new_param_arg_: new_param_arg,
+        });
+    }
+    Ok(machines)
+}
+
+/// 按 context 查 payload 容器子 generator。
+fn enum_payload_machine_for_(
+    machines: &[EnumPayloadMachineEnc],
+    context: EnumChildContext,
+) -> Option<&EnumPayloadMachineEnc> {
+    machines.iter().find(|machine| machine.context_ == context)
+}
+
+/// payload 容器子 generator 的数据引用表达式（`binding` 是 `&'v payload`）。
+fn enum_payload_machine_data_expr_(wire: WireShape, binding: &TokenStream2) -> TokenStream2 {
+    match wire {
+        // 单值包装在 wire 上就是内部值本身：`Box<T>` / `Box<[T]>` 一次解引用。
+        WireShape::WrappedUser { .. } => quote! { () },
+        WireShape::WrappedLeaf { .. } | WireShape::WrappedBorrowedLeaf { .. } => {
+            quote! { (&**#binding) }
+        }
+        WireShape::OwnedSlice { .. } | WireShape::OwnedSliceUser { .. } => {
+            quote! { (&**#binding) }
+        }
+        // 定长数组的 generator 数据源是 `&'v [E]`。
+        WireShape::ArrayLeaf { .. }
+        | WireShape::ArrayUser { .. }
+        | WireShape::ArrayBorrowedLeaf { .. } => quote! { (&(#binding)[..]) },
+        _ => quote! { #binding },
+    }
+}
+
+/// 生成「构造 payload 子 generator 并返回首个动作」的代码块（以 `return` 结束）。
+fn build_enum_payload_machine_begin_block_(
+    machine: &EnumPayloadMachineEnc,
+    state_ident: &Ident,
+    binding: &TokenStream2,
+) -> TokenStream2 {
+    let ordinal = machine.ordinal_;
+    let machine_slot = &machine.machine_slot_;
+    let data_expr = enum_payload_machine_data_expr_(machine.wire_, binding);
+    let factory_expr = machine
+        .factory_ctor_arg_
+        .clone()
+        .unwrap_or_else(|| quote! { () });
+    let ctor = machine
+        .tokens_
+        .machine_ctor_expr_(&crate::enc_machine_::EncMachineCtorArgs {
+            data_: data_expr,
+            config_: quote! { self.config_.clone() },
+            factory_: factory_expr,
+        });
+    quote! {
+        let mut __machine = #ctor;
+        let __action = __machine.next();
+        self.#machine_slot = ::core::option::Option::Some(__machine);
+        self.state_ = #state_ident::PayloadMachineActive(#ordinal);
+        return __action;
+    }
+}
+
+/// 生成 payload 子 generator 的 `next()` 推进 arm（`Done` 后执行 `after` 并继续）。
+///
+/// `after` 只负责设置收尾状态（不 `continue`），arm 末尾统一 `continue;`，因此
+/// 每个「机器 Done → 收尾状态」都会推进状态，不会死循环。
+fn build_enum_payload_machine_active_arm_(
+    machine: &EnumPayloadMachineEnc,
+    state_ident: &Ident,
+    after: &TokenStream2,
+) -> TokenStream2 {
+    let ordinal = machine.ordinal_;
+    let machine_slot = &machine.machine_slot_;
+    quote! {
+        #ordinal => {
+            let __action = match self.#machine_slot.as_mut() {
+                ::core::option::Option::Some(__machine) => __machine.next(),
+                ::core::option::Option::None => {
+                    self.state_ = #state_ident::Done;
+                    return ::abs_denco::message::EncodeAction::Done;
+                }
+            };
+            if matches!(__action, ::abs_denco::message::EncodeAction::Done) {
+                let _ = self.#machine_slot.take();
+                #after
+                continue;
+            }
+            return __action;
+        }
+    }
+}
+
+/// 生成 payload 子 generator 的 ack 转发 arm。
+fn build_enum_payload_machine_ack_arm_(machine: &EnumPayloadMachineEnc) -> TokenStream2 {
+    let ordinal = machine.ordinal_;
+    let machine_slot = &machine.machine_slot_;
+    quote! {
+        #ordinal => {
+            if let ::core::option::Option::Some(__machine) = self.#machine_slot.as_mut() {
+                __machine.ack(__ack);
+            }
+        }
+    }
+}
+
 /// enum payload 序列容器（用户类型元素）的编码臂数据（按扁平序号索引）。
 struct EnumVecEncodeArm {
     /// 每个臂开头重建的 variant 绑定语句。
@@ -2939,11 +3211,15 @@ struct EnumMapEncodeArm {
 }
 
 /// 收集 enum 各 variant 里的嵌套用户类型 payload（含 `Box<T>` 等单值包装容器）。
-fn enum_children_(enum_schema: &EnumSchema) -> Result<Vec<EnumChild>> {
+fn enum_children_(enum_schema: &EnumSchema, enum_payload: bool) -> Result<Vec<EnumChild>> {
     let mut children: Vec<EnumChild> = Vec::new();
     for site in enum_payload_sites_(enum_schema) {
         match site.wire {
             WireShape::UserType | WireShape::WrappedUser { .. } => {}
+            // batch 7：用户元素数组 / owned 切片改由容器子 generator 接管。
+            WireShape::ArrayUser { .. } | WireShape::OwnedSliceUser { .. } if enum_payload => {
+                continue;
+            }
             WireShape::ArrayUser { .. }
             | WireShape::OwnedSliceUser { .. }
             | WireShape::NestedSeq { .. }
@@ -2954,7 +3230,7 @@ fn enum_children_(enum_schema: &EnumSchema) -> Result<Vec<EnumChild>> {
             | WireShape::MapNestedSeq { .. } => {
                 return Err(Error::new_spanned(
                     site.ty,
-                    "denco derive 暂不支持 enum payload 为固定数组/切片/owned 切片/嵌套序列/map 序列（当前 payload 容器支持 Vec/序列容器、自由 map 与 Box/Rc/Arc 包装容器）",
+                    "denco derive 暂不支持 enum payload 的嵌套序列 / map 序列容器（当前 payload 容器支持 Vec/序列容器、自由 map、Box/Rc/Arc 包装、定长数组 / owned 切片与借用切片）",
                 ));
             }
             WireShape::Leaf(_)
@@ -2997,7 +3273,7 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         quote! { 'v, #(#user_generic_args),* }
     };
     let variants = &enum_schema.variants;
-    let children = enum_children_(enum_schema)?;
+    let children = enum_children_(enum_schema, crate::wire_::GEN_FLAGS.enum_payload_)?;
 
     let generic_params: Vec<TokenStream2> = children
         .iter()
@@ -3034,8 +3310,77 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         .iter()
         .map(|child| enum_child_ctor_arg_(ident, variants, child))
         .collect();
-    let vec_children = enum_vec_children_(enum_schema);
-    let map_children = enum_map_children_(enum_schema);
+    // batch 7：`enum_payload_` 打开时 payload 容器全部由容器子 generator 接管，
+    // 旧的 payload 序列 / map 专用状态机不再收集（关闭分支保留，可整批回退）。
+    let (vec_children, map_children) = if crate::wire_::GEN_FLAGS.enum_payload_ {
+        (Vec::new(), Vec::new())
+    } else {
+        (
+            enum_vec_children_(enum_schema),
+            enum_map_children_(enum_schema),
+        )
+    };
+    let payload_machines = if crate::wire_::GEN_FLAGS.enum_payload_ {
+        enum_payload_machines_encode_(enum_schema, &children, schema)?
+    } else {
+        Vec::new()
+    };
+    let payload_machine_definitions: Vec<TokenStream2> = payload_machines
+        .iter()
+        .flat_map(|machine| machine.definitions_.iter().cloned())
+        .collect();
+    let payload_machine_slot_decls: Vec<TokenStream2> = payload_machines
+        .iter()
+        .map(|machine| {
+            let slot = &machine.machine_slot_;
+            let ty = &machine.machine_ty_;
+            quote! { #slot: ::core::option::Option<#ty>, }
+        })
+        .collect();
+    let payload_machine_slot_inits: Vec<TokenStream2> = payload_machines
+        .iter()
+        .map(|machine| {
+            let slot = &machine.machine_slot_;
+            quote! { #slot: ::core::option::Option::None, }
+        })
+        .collect();
+    let payload_machine_generic_params: Vec<TokenStream2> = payload_machines
+        .iter()
+        .flat_map(|machine| machine.generics_.iter().cloned())
+        .collect();
+    let payload_machine_generic_idents: Vec<Ident> = payload_machines
+        .iter()
+        .flat_map(|machine| machine.generic_idents_.iter().cloned())
+        .collect();
+    let payload_machine_factory_decls: Vec<TokenStream2> = payload_machines
+        .iter()
+        .filter_map(|machine| {
+            let slot = machine.factory_slot_.as_ref()?;
+            let generic = machine.factory_generic_.as_ref()?;
+            Some(quote! { #slot: #generic, })
+        })
+        .collect();
+    let payload_machine_factory_params: Vec<TokenStream2> = payload_machines
+        .iter()
+        .filter_map(|machine| {
+            let slot = machine.factory_slot_.as_ref()?;
+            let generic = machine.factory_generic_.as_ref()?;
+            Some(quote! { #slot: #generic })
+        })
+        .collect();
+    let payload_machine_factory_inits: Vec<TokenStream2> = payload_machines
+        .iter()
+        .filter_map(|machine| {
+            let slot = machine.factory_slot_.as_ref()?;
+            Some(quote! { #slot, })
+        })
+        .collect();
+    let payload_machine_new_param_args: Vec<TokenStream2> = payload_machines
+        .iter()
+        .filter_map(|machine| machine.new_param_arg_.clone())
+        .collect();
+    let mut payload_machine_active_arms: Vec<TokenStream2> = Vec::new();
+    let mut payload_machine_ack_arms: Vec<TokenStream2> = Vec::new();
     let vec_generic_params: Vec<TokenStream2> = vec_children
         .iter()
         .filter_map(|child| child.user_ty.as_ref().map(|_| child))
@@ -3181,6 +3526,7 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         .chain(vec_factory_generic_params.iter().cloned())
         .chain(map_generic_params.iter().cloned())
         .chain(map_factory_generic_params.iter().cloned())
+        .chain(payload_machine_generic_params.iter().cloned())
         .collect();
     // 泛型实参顺序必须与 `all_generic_params` 完全一致：先是各自全部子机泛型，
     // 再是全部工厂泛型（交错会导致 impl 泛型实参错位）。
@@ -3212,29 +3558,36 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
             .filter(|child| child.user_ty.is_some())
             .map(|child| child.factory_generic_ident.clone()),
     );
+    all_generic_idents.extend(payload_machine_generic_idents.iter().cloned());
     let all_child_slot_decls: Vec<TokenStream2> = child_slot_decls
         .iter()
         .cloned()
         .chain(vec_child_slot_decls.iter().cloned())
         .chain(map_child_slot_decls.iter().cloned())
+        .chain(payload_machine_slot_decls.iter().cloned())
+        .chain(payload_machine_factory_decls.iter().cloned())
         .collect();
     let all_child_params: Vec<TokenStream2> = child_params
         .iter()
         .cloned()
         .chain(vec_child_params.iter().cloned())
         .chain(map_child_params.iter().cloned())
+        .chain(payload_machine_factory_params.iter().cloned())
         .collect();
     let all_child_inits: Vec<TokenStream2> = child_inits
         .iter()
         .cloned()
         .chain(vec_child_inits.iter().cloned())
         .chain(map_child_inits.iter().cloned())
+        .chain(payload_machine_slot_inits.iter().cloned())
+        .chain(payload_machine_factory_inits.iter().cloned())
         .collect();
     let all_child_ctor_args: Vec<TokenStream2> = child_ctor_args
         .iter()
         .cloned()
         .chain(vec_child_ctor_args.iter().cloned())
         .chain(map_child_ctor_args.iter().cloned())
+        .chain(payload_machine_new_param_args.iter().cloned())
         .collect();
     let mut vec_arm_data: Vec<Option<EnumVecEncodeArm>> =
         (0usize..vec_children.len()).map(|_| None).collect();
@@ -3310,58 +3663,81 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     }
                 });
             }
-            VariantShape::Newtype(element) => match element.wire {
-                // P3-5c：newtype payload 是可即时拷贝的借用 leaf。
-                WireShape::BorrowedStr | WireShape::BorrowedBytes { .. } => {
-                    let elem = crate::schema_::borrowed_leaf_from_wire_(element.wire)
-                        .expect("借用 leaf 形态必须可识别");
-                    let kind = elem.leaf_kind_();
-                    let kind_tokens = kind.token_kind();
-                    let value_expr = leaf_payload_from_ref_(kind, quote! { __inner });
+            VariantShape::Newtype(element) => {
+                if let Some(machine) = enum_payload_machine_for_(
+                    &payload_machines,
+                    EnumChildContext::Newtype(variant_index),
+                ) {
+                    let binding = quote! { __inner };
+                    let begin =
+                        build_enum_payload_machine_begin_block_(machine, &state_ident, &binding);
                     payload_arms.push(quote! {
                         #variant_index => {
                             #bindings
-                            self.state_ = #state_ident::UnionEnd;
-                            return ::abs_denco::message::EncodeAction::WriteValue {
-                                kind: #kind_tokens,
-                                value: #value_expr,
-                            };
+                            #begin
                         }
                     });
-                }
-                WireShape::VecBorrowedLeaf { .. }
-                | WireShape::ArrayBorrowedLeaf { .. }
-                | WireShape::WrappedBorrowedLeaf { .. } => {
-                    return Err(Error::new_spanned(
-                        &element.ty,
-                        "denco derive 暂不支持 enum payload 的借用容器（`Vec<&'a str>` 等 payload 留后续阶段；`&'a str` / `&'a [u8]` payload 已支持）",
+                    let after = quote! { self.state_ = #state_ident::UnionEnd; };
+                    payload_machine_active_arms.push(build_enum_payload_machine_active_arm_(
+                        machine,
+                        &state_ident,
+                        &after,
                     ));
+                    payload_machine_ack_arms.push(build_enum_payload_machine_ack_arm_(machine));
+                    continue;
                 }
-                WireShape::Leaf(kind) => {
-                    let kind_tokens = kind.token_kind();
-                    let value_expr = if kind == LeafKind::Unit {
-                        quote! { ::abs_denco::message::ValueRef::Null }
-                    } else {
-                        leaf_payload_from_ref_(kind, quote! { __inner })
-                    };
-                    payload_arms.push(quote! {
-                        #variant_index => {
-                            #bindings
-                            self.state_ = #state_ident::UnionEnd;
-                            return ::abs_denco::message::EncodeAction::WriteValue {
-                                kind: #kind_tokens,
-                                value: #value_expr,
-                            };
-                        }
-                    });
-                }
-                WireShape::VecLeaf {
-                    container,
-                    kind,
-                    elem_optional,
-                } => {
-                    let kind_tokens = kind.token_kind();
-                    payload_arms.push(quote! {
+                match element.wire {
+                    // P3-5c：newtype payload 是可即时拷贝的借用 leaf。
+                    WireShape::BorrowedStr | WireShape::BorrowedBytes { .. } => {
+                        let elem = crate::schema_::borrowed_leaf_from_wire_(element.wire)
+                            .expect("借用 leaf 形态必须可识别");
+                        let kind = elem.leaf_kind_();
+                        let kind_tokens = kind.token_kind();
+                        let value_expr = leaf_payload_from_ref_(kind, quote! { __inner });
+                        payload_arms.push(quote! {
+                            #variant_index => {
+                                #bindings
+                                self.state_ = #state_ident::UnionEnd;
+                                return ::abs_denco::message::EncodeAction::WriteValue {
+                                    kind: #kind_tokens,
+                                    value: #value_expr,
+                                };
+                            }
+                        });
+                    }
+                    WireShape::VecBorrowedLeaf { .. }
+                    | WireShape::ArrayBorrowedLeaf { .. }
+                    | WireShape::WrappedBorrowedLeaf { .. } => {
+                        return Err(Error::new_spanned(
+                            &element.ty,
+                            "denco derive 暂不支持 enum payload 的借用容器（`Vec<&'a str>` 等 payload 留后续阶段；`&'a str` / `&'a [u8]` payload 已支持）",
+                        ));
+                    }
+                    WireShape::Leaf(kind) => {
+                        let kind_tokens = kind.token_kind();
+                        let value_expr = if kind == LeafKind::Unit {
+                            quote! { ::abs_denco::message::ValueRef::Null }
+                        } else {
+                            leaf_payload_from_ref_(kind, quote! { __inner })
+                        };
+                        payload_arms.push(quote! {
+                            #variant_index => {
+                                #bindings
+                                self.state_ = #state_ident::UnionEnd;
+                                return ::abs_denco::message::EncodeAction::WriteValue {
+                                    kind: #kind_tokens,
+                                    value: #value_expr,
+                                };
+                            }
+                        });
+                    }
+                    WireShape::VecLeaf {
+                        container,
+                        kind,
+                        elem_optional,
+                    } => {
+                        let kind_tokens = kind.token_kind();
+                        payload_arms.push(quote! {
                         #variant_index => {
                             #bindings
                             let __len = __inner.len();
@@ -3369,10 +3745,11 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             return ::abs_denco::message::EncodeAction::WriteSeqBegin { count: __len };
                         }
                     });
-                    let element = enum_seq_element_expr_(kind, elem_optional, quote! { __elem });
-                    let elem_ref =
-                        container.elem_ref_expr_(quote! { __inner }, quote! { __offset });
-                    payload_seq_arms.push(quote! {
+                        let element =
+                            enum_seq_element_expr_(kind, elem_optional, quote! { __elem });
+                        let elem_ref =
+                            container.elem_ref_expr_(quote! { __inner }, quote! { __offset });
+                        payload_seq_arms.push(quote! {
                         #variant_index => {
                             #bindings
                             if __offset < __inner.len() {
@@ -3387,188 +3764,138 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             return ::abs_denco::message::EncodeAction::WriteSeqEnd;
                         }
                     });
-                }
-                // P3-5c/c2a：newtype payload 是借用切片（leaf 元素）——payload
-                // 直接按 `&'a [T]` 的长度/下标写出序列。
-                WireShape::BorrowedSliceLeaf { kind, mutable: _ } => {
-                    let kind_tokens = kind.token_kind();
-                    payload_arms.push(quote! {
-                        #variant_index => {
-                            #bindings
-                            let __len = __inner.len();
-                            self.state_ = #state_ident::PayloadSeq(#variant_index, 0usize);
-                            return ::abs_denco::message::EncodeAction::WriteSeqBegin {
-                                count: __len,
-                            };
-                        }
-                    });
-                    let element = enum_seq_element_expr_(kind, false, quote! { __elem });
-                    payload_seq_arms.push(quote! {
-                        #variant_index => {
-                            #bindings
-                            if __offset < __inner.len() {
-                                let __elem = &__inner[__offset];
-                                self.state_ = #state_ident::PayloadSeq(
-                                    #variant_index,
-                                    __offset + 1usize,
-                                );
-                                return ::abs_denco::message::EncodeAction::WriteValue {
-                                    kind: #kind_tokens,
-                                    value: #element,
+                    }
+                    // P3-5c/c2a：newtype payload 是借用切片（leaf 元素）——payload
+                    // 直接按 `&'a [T]` 的长度/下标写出序列。
+                    WireShape::BorrowedSliceLeaf { kind, mutable: _ } => {
+                        let kind_tokens = kind.token_kind();
+                        payload_arms.push(quote! {
+                            #variant_index => {
+                                #bindings
+                                let __len = __inner.len();
+                                self.state_ = #state_ident::PayloadSeq(#variant_index, 0usize);
+                                return ::abs_denco::message::EncodeAction::WriteSeqBegin {
+                                    count: __len,
                                 };
                             }
-                            self.state_ = #state_ident::UnionEnd;
-                            return ::abs_denco::message::EncodeAction::WriteSeqEnd;
-                        }
-                    });
-                }
-                // P3-5c/c2c：借用切片（用户类型元素 `&'a [Inner]`）复用每元素
-                // 子 generator；`&'a [T]` 没有容器 allocator，元素引用用下标取。
-                WireShape::VecUser { .. } | WireShape::SliceUser { .. } => {
-                    let context = EnumChildContext::Newtype(variant_index);
-                    let ordinal =
-                        enum_vec_ordinal_(&vec_children, context).expect("序列容器子机必须存在");
-                    let (elem_ref, elem_optional) = match element.wire {
-                        WireShape::VecUser {
-                            container,
-                            elem_optional,
-                        } => (
-                            container.elem_ref_expr_(quote! { __vec }, quote! { __offset }),
-                            elem_optional,
-                        ),
-                        _ => (quote! { &__vec[__offset] }, false),
-                    };
-                    payload_arms.push(quote! {
-                        #variant_index => {
-                            #bindings
-                            let __len = __inner.len();
-                            self.state_ = #state_ident::PayloadVecStart(#ordinal, 0usize);
-                            return ::abs_denco::message::EncodeAction::WriteSeqBegin {
-                                count: __len,
-                            };
-                        }
-                    });
-                    vec_arm_data[ordinal] = Some(EnumVecEncodeArm {
-                        bindings: bindings.clone(),
-                        access: quote! { __inner },
-                        elem_ref,
-                        elem_optional,
-                        after: quote! {
-                            self.state_ = #state_ident::UnionEnd;
-                            return ::abs_denco::message::EncodeAction::WriteSeqEnd;
-                        },
-                    });
-                }
-                WireShape::MapLeaf { .. } | WireShape::MapUser { .. } => {
-                    let context = EnumChildContext::Newtype(variant_index);
-                    let ordinal =
-                        enum_map_ordinal_(&map_children, context).expect("map 子机必须存在");
-                    payload_arms.push(quote! {
-                        #variant_index => {
-                            #bindings
-                            let __len = __inner.len();
-                            self.state_ = #state_ident::PayloadMapEntry(#ordinal, 0usize);
-                            return ::abs_denco::message::EncodeAction::WriteMapBegin {
-                                count: __len,
-                            };
-                        }
-                    });
-                    map_arm_data[ordinal] = Some(EnumMapEncodeArm {
-                        bindings: bindings.clone(),
-                        access: quote! { __inner },
-                        after: quote! {
-                            self.state_ = #state_ident::UnionEnd;
-                            return ::abs_denco::message::EncodeAction::WriteMapEnd;
-                        },
-                    });
-                }
-                WireShape::WrappedLeaf { kind, .. } => {
-                    let kind_tokens = kind.token_kind();
-                    let value_expr = if kind == LeafKind::Unit {
-                        quote! { ::abs_denco::message::ValueRef::Null }
-                    } else {
-                        leaf_payload_from_ref_(kind, quote! { (&**__inner) })
-                    };
-                    payload_arms.push(quote! {
-                        #variant_index => {
-                            #bindings
-                            self.state_ = #state_ident::UnionEnd;
-                            return ::abs_denco::message::EncodeAction::WriteValue {
-                                kind: #kind_tokens,
-                                value: #value_expr,
-                            };
-                        }
-                    });
-                }
-                WireShape::ArrayUser { .. }
-                | WireShape::OwnedSliceUser { .. }
-                | WireShape::NestedSeq { .. }
-                | WireShape::VecMap { .. }
-                | WireShape::MapNestedSeq { .. } => {
-                    return Err(Error::new_spanned(
-                        &element.ty,
-                        "denco derive 暂不支持 enum newtype payload 为固定数组/切片/owned 切片/嵌套序列/map 序列（当前 payload 容器支持 Vec/序列容器、自由 map 与 Box/Rc/Arc 包装容器）",
-                    ));
-                }
-                // P3-5c/C3(c-1)：newtype payload 是定长数组（leaf 元素）。
-                WireShape::ArrayLeaf { kind, len } => {
-                    let kind_tokens = kind.token_kind();
-                    payload_arms.push(quote! {
-                        #variant_index => {
-                            #bindings
-                            self.state_ = #state_ident::PayloadSeq(#variant_index, 0usize);
-                            return ::abs_denco::message::EncodeAction::WriteSeqBegin {
-                                count: #len,
-                            };
-                        }
-                    });
-                    let value_expr = enum_seq_element_expr_(kind, false, quote! { __elem });
-                    payload_seq_arms.push(quote! {
-                        #variant_index => {
-                            #bindings
-                            if __offset < #len {
-                                let __elem = &__inner[__offset];
-                                self.state_ = #state_ident::PayloadSeq(
-                                    #variant_index,
-                                    __offset + 1usize,
-                                );
-                                return ::abs_denco::message::EncodeAction::WriteValue {
-                                    kind: #kind_tokens,
-                                    value: #value_expr,
+                        });
+                        let element = enum_seq_element_expr_(kind, false, quote! { __elem });
+                        payload_seq_arms.push(quote! {
+                            #variant_index => {
+                                #bindings
+                                if __offset < __inner.len() {
+                                    let __elem = &__inner[__offset];
+                                    self.state_ = #state_ident::PayloadSeq(
+                                        #variant_index,
+                                        __offset + 1usize,
+                                    );
+                                    return ::abs_denco::message::EncodeAction::WriteValue {
+                                        kind: #kind_tokens,
+                                        value: #element,
+                                    };
+                                }
+                                self.state_ = #state_ident::UnionEnd;
+                                return ::abs_denco::message::EncodeAction::WriteSeqEnd;
+                            }
+                        });
+                    }
+                    // P3-5c/c2c：借用切片（用户类型元素 `&'a [Inner]`）复用每元素
+                    // 子 generator；`&'a [T]` 没有容器 allocator，元素引用用下标取。
+                    WireShape::VecUser { .. } | WireShape::SliceUser { .. } => {
+                        let context = EnumChildContext::Newtype(variant_index);
+                        let ordinal = enum_vec_ordinal_(&vec_children, context)
+                            .expect("序列容器子机必须存在");
+                        let (elem_ref, elem_optional) = match element.wire {
+                            WireShape::VecUser {
+                                container,
+                                elem_optional,
+                            } => (
+                                container.elem_ref_expr_(quote! { __vec }, quote! { __offset }),
+                                elem_optional,
+                            ),
+                            _ => (quote! { &__vec[__offset] }, false),
+                        };
+                        payload_arms.push(quote! {
+                            #variant_index => {
+                                #bindings
+                                let __len = __inner.len();
+                                self.state_ = #state_ident::PayloadVecStart(#ordinal, 0usize);
+                                return ::abs_denco::message::EncodeAction::WriteSeqBegin {
+                                    count: __len,
                                 };
                             }
-                            self.state_ = #state_ident::UnionEnd;
-                            return ::abs_denco::message::EncodeAction::WriteSeqEnd;
-                        }
-                    });
-                }
-                // P3-5c/C3(c-1)：newtype payload 是 owned 切片
-                // （`Box<[T],A>` / `Rc<[T],A>` / `Arc<[T],A>`，leaf 元素）。
-                WireShape::OwnedSlice { container: _, kind } => {
-                    let kind_tokens = kind.token_kind();
-                    if kind == LeafKind::Bytes {
-                        // `Box<[u8]>` 等映射 Bytes 单值。
+                        });
+                        vec_arm_data[ordinal] = Some(EnumVecEncodeArm {
+                            bindings: bindings.clone(),
+                            access: quote! { __inner },
+                            elem_ref,
+                            elem_optional,
+                            after: quote! {
+                                self.state_ = #state_ident::UnionEnd;
+                                return ::abs_denco::message::EncodeAction::WriteSeqEnd;
+                            },
+                        });
+                    }
+                    WireShape::MapLeaf { .. } | WireShape::MapUser { .. } => {
+                        let context = EnumChildContext::Newtype(variant_index);
+                        let ordinal =
+                            enum_map_ordinal_(&map_children, context).expect("map 子机必须存在");
+                        payload_arms.push(quote! {
+                            #variant_index => {
+                                #bindings
+                                let __len = __inner.len();
+                                self.state_ = #state_ident::PayloadMapEntry(#ordinal, 0usize);
+                                return ::abs_denco::message::EncodeAction::WriteMapBegin {
+                                    count: __len,
+                                };
+                            }
+                        });
+                        map_arm_data[ordinal] = Some(EnumMapEncodeArm {
+                            bindings: bindings.clone(),
+                            access: quote! { __inner },
+                            after: quote! {
+                                self.state_ = #state_ident::UnionEnd;
+                                return ::abs_denco::message::EncodeAction::WriteMapEnd;
+                            },
+                        });
+                    }
+                    WireShape::WrappedLeaf { kind, .. } => {
+                        let kind_tokens = kind.token_kind();
+                        let value_expr = if kind == LeafKind::Unit {
+                            quote! { ::abs_denco::message::ValueRef::Null }
+                        } else {
+                            leaf_payload_from_ref_(kind, quote! { (&**__inner) })
+                        };
                         payload_arms.push(quote! {
                             #variant_index => {
                                 #bindings
                                 self.state_ = #state_ident::UnionEnd;
                                 return ::abs_denco::message::EncodeAction::WriteValue {
-                                    kind: ::abs_denco::message::TokenKind::Bytes,
-                                    value: ::abs_denco::message::ValueRef::Bytes(
-                                        &**__inner,
-                                    ),
+                                    kind: #kind_tokens,
+                                    value: #value_expr,
                                 };
                             }
                         });
-                    } else {
+                    }
+                    WireShape::ArrayUser { .. }
+                    | WireShape::OwnedSliceUser { .. }
+                    | WireShape::NestedSeq { .. }
+                    | WireShape::VecMap { .. }
+                    | WireShape::MapNestedSeq { .. } => {
+                        return Err(Error::new_spanned(
+                            &element.ty,
+                            "denco derive 暂不支持 enum newtype payload 为固定数组/切片/owned 切片/嵌套序列/map 序列（当前 payload 容器支持 Vec/序列容器、自由 map 与 Box/Rc/Arc 包装容器）",
+                        ));
+                    }
+                    // P3-5c/C3(c-1)：newtype payload 是定长数组（leaf 元素）。
+                    WireShape::ArrayLeaf { kind, len } => {
+                        let kind_tokens = kind.token_kind();
                         payload_arms.push(quote! {
                             #variant_index => {
                                 #bindings
-                                let __len = __inner.len();
-                                self.state_ =
-                                    #state_ident::PayloadSeq(#variant_index, 0usize);
+                                self.state_ = #state_ident::PayloadSeq(#variant_index, 0usize);
                                 return ::abs_denco::message::EncodeAction::WriteSeqBegin {
-                                    count: __len,
+                                    count: #len,
                                 };
                             }
                         });
@@ -3576,7 +3903,7 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         payload_seq_arms.push(quote! {
                             #variant_index => {
                                 #bindings
-                                if __offset < __inner.len() {
+                                if __offset < #len {
                                     let __elem = &__inner[__offset];
                                     self.state_ = #state_ident::PayloadSeq(
                                         #variant_index,
@@ -3592,42 +3919,93 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             }
                         });
                     }
-                }
-                WireShape::UserType | WireShape::WrappedUser { .. } => {
-                    let context = EnumChildContext::Newtype(variant_index);
-                    let slot = child_slot_for(context).expect("嵌套子槽必须存在");
-                    payload_arms.push(quote! {
-                        #variant_index => {
-                            #bindings
-                            let _ = __inner;
-                            self.state_ = #state_ident::ChildPayload(#variant_index);
-                            let _ = &self.#slot;
-                        }
-                    });
-                    child_payload_arms.push(quote! {
-                        #variant_index => {
-                            let __action = match self.#slot.as_mut() {
-                                ::core::option::Option::Some(__child) => __child.next(),
-                                ::core::option::Option::None => {
-                                    return ::abs_denco::message::EncodeAction::Done;
+                    // P3-5c/C3(c-1)：newtype payload 是 owned 切片
+                    // （`Box<[T],A>` / `Rc<[T],A>` / `Arc<[T],A>`，leaf 元素）。
+                    WireShape::OwnedSlice { container: _, kind } => {
+                        let kind_tokens = kind.token_kind();
+                        if kind == LeafKind::Bytes {
+                            // `Box<[u8]>` 等映射 Bytes 单值。
+                            payload_arms.push(quote! {
+                                #variant_index => {
+                                    #bindings
+                                    self.state_ = #state_ident::UnionEnd;
+                                    return ::abs_denco::message::EncodeAction::WriteValue {
+                                        kind: ::abs_denco::message::TokenKind::Bytes,
+                                        value: ::abs_denco::message::ValueRef::Bytes(
+                                            &**__inner,
+                                        ),
+                                    };
                                 }
-                            };
-                            if matches!(__action, ::abs_denco::message::EncodeAction::Done) {
-                                self.state_ = #state_ident::UnionEnd;
-                                continue;
-                            }
-                            return __action;
+                            });
+                        } else {
+                            payload_arms.push(quote! {
+                                #variant_index => {
+                                    #bindings
+                                    let __len = __inner.len();
+                                    self.state_ =
+                                        #state_ident::PayloadSeq(#variant_index, 0usize);
+                                    return ::abs_denco::message::EncodeAction::WriteSeqBegin {
+                                        count: __len,
+                                    };
+                                }
+                            });
+                            let value_expr = enum_seq_element_expr_(kind, false, quote! { __elem });
+                            payload_seq_arms.push(quote! {
+                                #variant_index => {
+                                    #bindings
+                                    if __offset < __inner.len() {
+                                        let __elem = &__inner[__offset];
+                                        self.state_ = #state_ident::PayloadSeq(
+                                            #variant_index,
+                                            __offset + 1usize,
+                                        );
+                                        return ::abs_denco::message::EncodeAction::WriteValue {
+                                            kind: #kind_tokens,
+                                            value: #value_expr,
+                                        };
+                                    }
+                                    self.state_ = #state_ident::UnionEnd;
+                                    return ::abs_denco::message::EncodeAction::WriteSeqEnd;
+                                }
+                            });
                         }
-                    });
-                    child_payload_ack_arms.push(quote! {
-                        #variant_index => {
-                            if let ::core::option::Option::Some(__child) = self.#slot.as_mut() {
-                                __child.ack(__ack);
+                    }
+                    WireShape::UserType | WireShape::WrappedUser { .. } => {
+                        let context = EnumChildContext::Newtype(variant_index);
+                        let slot = child_slot_for(context).expect("嵌套子槽必须存在");
+                        payload_arms.push(quote! {
+                            #variant_index => {
+                                #bindings
+                                let _ = __inner;
+                                self.state_ = #state_ident::ChildPayload(#variant_index);
+                                let _ = &self.#slot;
                             }
-                        }
-                    });
+                        });
+                        child_payload_arms.push(quote! {
+                            #variant_index => {
+                                let __action = match self.#slot.as_mut() {
+                                    ::core::option::Option::Some(__child) => __child.next(),
+                                    ::core::option::Option::None => {
+                                        return ::abs_denco::message::EncodeAction::Done;
+                                    }
+                                };
+                                if matches!(__action, ::abs_denco::message::EncodeAction::Done) {
+                                    self.state_ = #state_ident::UnionEnd;
+                                    continue;
+                                }
+                                return __action;
+                            }
+                        });
+                        child_payload_ack_arms.push(quote! {
+                            #variant_index => {
+                                if let ::core::option::Option::Some(__child) = self.#slot.as_mut() {
+                                    __child.ack(__ack);
+                                }
+                            }
+                        });
+                    }
                 }
-            },
+            }
             VariantShape::Tuple(elements) => {
                 let arity = elements.len();
                 payload_arms.push(quote! {
@@ -3639,6 +4017,37 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                 });
                 let mut element_arms: Vec<TokenStream2> = Vec::new();
                 for (element_index, element) in elements.iter().enumerate() {
+                    if let Some(machine) = enum_payload_machine_for_(
+                        &payload_machines,
+                        EnumChildContext::Tuple(variant_index, element_index),
+                    ) {
+                        let binding = format_ident!("__e{}", element_index);
+                        let binding_tokens = quote! { #binding };
+                        let begin = build_enum_payload_machine_begin_block_(
+                            machine,
+                            &state_ident,
+                            &binding_tokens,
+                        );
+                        element_arms.push(quote! {
+                            #element_index => {
+                                #bindings
+                                #begin
+                            }
+                        });
+                        let after = quote! {
+                            self.state_ = #state_ident::TupleValue(
+                                #variant_index,
+                                #element_index + 1usize,
+                            );
+                        };
+                        payload_machine_active_arms.push(build_enum_payload_machine_active_arm_(
+                            machine,
+                            &state_ident,
+                            &after,
+                        ));
+                        payload_machine_ack_arms.push(build_enum_payload_machine_ack_arm_(machine));
+                        continue;
+                    }
                     match element.wire {
                         // P3-5c：tuple payload 元素是可即时拷贝的借用 leaf。
                         WireShape::BorrowedStr | WireShape::BorrowedBytes { .. } => {
@@ -3968,6 +4377,86 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         }
                     };
                     let binding = format_ident!("__f{}", field_index);
+                    if let Some(machine) = enum_payload_machine_for_(
+                        &payload_machines,
+                        EnumChildContext::StructField(variant_index, field_index),
+                    ) {
+                        dispatch_arms.push(quote! {
+                            #field_index => {
+                                self.state_ = #state_ident::FieldBegin(
+                                    #variant_index,
+                                    #field_index,
+                                );
+                                return ::abs_denco::message::EncodeAction::WriteFieldBegin {
+                                    field: #field_ref,
+                                    key_width: __tag_width,
+                                };
+                            }
+                        });
+                        let begin = if machine.optional_ {
+                            let inner_binding = quote! { __inner };
+                            let begin_inner = build_enum_payload_machine_begin_block_(
+                                machine,
+                                &state_ident,
+                                &inner_binding,
+                            );
+                            quote! {
+                                #bindings
+                                match #binding.as_ref() {
+                                    ::core::option::Option::Some(__inner) => {
+                                        #begin_inner
+                                    }
+                                    ::core::option::Option::None => {
+                                        self.state_ = #state_ident::FieldEnd(
+                                            #variant_index,
+                                            #field_index,
+                                        );
+                                        return ::abs_denco::message::EncodeAction::WriteValue {
+                                            kind: ::abs_denco::message::TokenKind::Unit,
+                                            value: ::abs_denco::message::ValueRef::Null,
+                                        };
+                                    }
+                                }
+                            }
+                        } else {
+                            let binding_tokens = quote! { #binding };
+                            let begin_inner = build_enum_payload_machine_begin_block_(
+                                machine,
+                                &state_ident,
+                                &binding_tokens,
+                            );
+                            quote! {
+                                #bindings
+                                #begin_inner
+                            }
+                        };
+                        field_begin_arms.push(quote! {
+                            (#variant_index, #field_index) => { #begin }
+                        });
+                        let after = quote! {
+                            self.state_ = #state_ident::FieldEnd(
+                                #variant_index,
+                                #field_index,
+                            );
+                        };
+                        payload_machine_active_arms.push(build_enum_payload_machine_active_arm_(
+                            machine,
+                            &state_ident,
+                            &after,
+                        ));
+                        field_end_arms.push(quote! {
+                            (#variant_index, #field_index) => {
+                                #bindings
+                                self.state_ = #state_ident::Fields(
+                                    #variant_index,
+                                    #field_index + 1usize,
+                                );
+                                return ::abs_denco::message::EncodeAction::WriteFieldEnd;
+                            }
+                        });
+                        payload_machine_ack_arms.push(build_enum_payload_machine_ack_arm_(machine));
+                        continue;
+                    }
                     match field.wire {
                         // P3-5c：struct variant 字段是可即时拷贝的借用 leaf
                         // （`V { text: &'a str }`，含 `Option<&'a str>`）。
@@ -4565,6 +5054,8 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         .collect();
 
     Ok(quote! {
+        #(#payload_machine_definitions)*
+
         #[allow(non_camel_case_types)]
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         enum #state_ident {
@@ -4576,6 +5067,8 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
             PayloadVecChild(usize, usize),
             PayloadMapEntry(usize, usize),
             PayloadMapChild(usize, usize),
+            /// batch 7：payload 容器子 generator 正在输出（`Done` 后按位置收尾）。
+            PayloadMachineActive(usize),
             TupleValue(usize, usize),
             Fields(usize, usize),
             FieldBegin(usize, usize),
@@ -4674,6 +5167,10 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 _ => return EncodeAction::Done,
                             }
                         }
+                        #state_ident::PayloadMachineActive(__ordinal) => match __ordinal {
+                            #(#payload_machine_active_arms)*
+                            _ => return EncodeAction::Done,
+                        },
                         #state_ident::TupleValue(__variant, __offset) => {
                             match __variant {
                                 #(#tuple_arms)*
@@ -4740,6 +5237,10 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                     },
                     #state_ident::PayloadMapChild(__ordinal, _) => match __ordinal {
                         #(#payload_map_ack_arms)*
+                        _ => {}
+                    },
+                    #state_ident::PayloadMachineActive(__ordinal) => match __ordinal {
+                        #(#payload_machine_ack_arms)*
                         _ => {}
                     },
                     #state_ident::ChildPayload(__variant) => match __variant {

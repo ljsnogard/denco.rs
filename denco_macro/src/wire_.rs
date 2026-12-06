@@ -234,7 +234,7 @@ pub(crate) const GEN_FLAGS: GenFlags = GenFlags {
     nested_: true,
     map_: true,
     array_wrapper_: true,
-    enum_payload_: false,
+    enum_payload_: true,
 };
 
 /// 递归树的扁平投影结果（旧 [`WireShape`] + allocator 语义）。

@@ -55,9 +55,11 @@
 //!     `A::default()` 分配的 arena 泄漏；生产环境建议用 `_in`，旧入口主要保留
 //!     兼容性（`A = Global` 时可用但会永久泄漏）；
 //!   - `&'a mut [T]` 不支持 `#[denco(default)]`（`&mut [T]` 没有 `Default` 值）；
-//! - **enum payload 容器**（P3-5c）：借用 leaf / 借用切片 / `&'a [Inner]`（见上），
-//!   以及固定数组 `[T; N]` 与 owned 切片 `Box<[T], A>`/`Rc<[T], A>`/
-//!   `Arc<[T], A>`（**仅 leaf 元素**，`Box<[u8]>` 映射 Bytes 单值）；
+//! - **enum payload 容器**（P3-5c / batch 7）：借用 leaf / 借用切片 /
+//!   `&'a [Inner]`（见上），序列容器（`Vec` / `VecDeque` / ... × leaf /
+//!   用户类型元素）、自由 map、`Box`/`Rc`/`Arc` 包装，以及固定数组 `[T; N]` 与
+//!   owned 切片 `Box<[T], A>`/`Rc<[T], A>`/`Arc<[T], A>`（leaf / 用户类型元素；
+//!   `Box<[u8]>` 映射 Bytes 单值）；
 //! - 包装：`Box<T>`/`Box<T, A>`/`Rc<T>`/`Arc<T>`（leaf / 用户类型）；
 //! - 嵌套容器一层：`Vec<Vec<T>>`、`Vec<Option<Vec<T>>>`、
 //!   `Option<Vec<Vec<T>>>`、`BTreeMap/HashMap<K, Vec<T>>`；
@@ -89,8 +91,7 @@
 //! - tuple struct、union、`where` 子句、非 allocator 的泛型参数；
 //! - 借用输出的剩余边界：**map value 位置的借用**；**借用容器**
 //!   （`Vec<&'a str>` 作为容器元素/payload，即「每元素一份借用容器」）；
-//!   **`Option<容器>` payload**（三态语义未定）；**用户类型元素的数组/owned
-//!   切片**（`[Inner; N]` / `Box<[Inner]>`）；借用 `BTreeSet` 等集合；
+//!   **`Option<容器>` payload**（三态语义未定）；借用 `BTreeSet` 等集合；
 //!   `&mut [T]` 的 `#[denco(default)]`；
 //! - 三层及以上嵌套容器（`Vec<Vec<Vec<T>>>`）；
 //! - `Vec<map>`（map 作序列元素）的 map allocator 参数、集合容器

@@ -37,7 +37,7 @@ use abs_str::String as AbsString;
 use bumpalo::Bump;
 use denco_macro::{Decode, Encode};
 use json_denco::message::{JsonDecoder, JsonEncoder, JsonFormatConfig};
-use mp_denco::message::{MpDecoder, MpEncoder, MpFormatConfig};
+use mp_denco::message::{MpDecoder, MpEncoder, MpEnumRepr, MpFormatConfig};
 
 #[path = "../../json_denco/tests/support/mod.rs"]
 mod support;
@@ -2885,4 +2885,440 @@ fn json_array_wrapper_async_matches_sync_() {
         async_bytes, sync_bytes,
         "包装异步编码字节应等于同步编码字节"
     );
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// S2e（batch 7 `enum_payload`）被测类型
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// enum newtype payload 的容器形态集合（batch 7 切到可组合容器子机）。
+///
+/// 覆盖既有 payload 容器（`Vec<leaf>` / `Vec<User>` / 自由 map / `Box<User>` /
+/// 定长数组 leaf 元素 / owned 切片 leaf 元素）与 batch 7 新放开的用户元素数组 /
+/// owned 切片（`[RowInner;2]` / `Box<[RowInner]>`）。
+#[derive(Debug, PartialEq, Encode, Decode)]
+enum PayloadNewtype {
+    /// `Vec<leaf>` payload。
+    Leaves(Vec<u64>),
+    /// `Vec<User>` payload。
+    Items(Vec<RowInner>),
+    /// 自由 map（leaf value）payload。
+    Counts(BTreeMap<std::string::String, u64>),
+    /// 单值包装用户类型 payload（`Box<User>`）。
+    BoxedItem(Box<RowInner>),
+    /// 定长数组（leaf 元素）payload。
+    Fixed([u64; 3]),
+    /// owned 切片（leaf 元素）payload。
+    BoxedSlice(Box<[u64]>),
+    /// 定长数组（用户元素）payload（batch 7 放开）。
+    FixedItems([RowInner; 2]),
+    /// owned 切片（用户元素）payload（batch 7 放开）。
+    BoxedItems(Box<[RowInner]>),
+}
+
+/// enum tuple / struct variant 的容器 payload 组合。
+#[derive(Debug, PartialEq, Encode, Decode)]
+enum PayloadMixed {
+    /// tuple variant：多元素、至少两种容器（序列 / map / 数组 / owned 切片 / 包装）。
+    Mix(
+        u64,
+        Vec<u64>,
+        BTreeMap<std::string::String, u64>,
+        [u64; 2],
+        Box<RowInner>,
+    ),
+    /// tuple variant：两个序列容器。
+    Many(Vec<u64>, Vec<RowInner>),
+    /// struct variant：字段容器 + `Option<Vec<u64>>` 字段。
+    Row {
+        items: Vec<RowInner>,
+        counts: BTreeMap<std::string::String, u64>,
+        maybe_items: Option<Vec<u64>>,
+    },
+}
+
+/// enum payload 借用切片（`&'l [T]` / `&'l [Inner]`）的容器子机形状。
+///
+/// `ArenaVec` 让 allocator 参数 `A` 出现在类型里（借用 payload 的解码 arena 来自
+/// `denco_decoder_in` 的 arena handle）。
+#[derive(Debug, PartialEq, Encode, Decode)]
+enum PayloadBorrowed<'a, A: Allocator> {
+    /// `&'a [u64]`：借用 leaf 切片 payload。
+    Nums(&'a [u64]),
+    /// `&'a [RowInner]`：借用用户元素切片 payload。
+    Items(&'a [RowInner]),
+    /// `Vec<u64, A>`：让 `A` 出现在类型里（arena allocator）。
+    ArenaVec(Vec<u64, A>),
+}
+
+/// 构造 `RowInner` 样例。
+fn row_inner_(id: u64, name: &str, tags: &[u64]) -> RowInner {
+    RowInner {
+        id,
+        name: name.to_owned(),
+        tags: tags.to_vec(),
+    }
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// S2e（batch 7 `enum_payload`）测试
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 验证 JSON 整块窗口下 enum newtype payload 容器的精确 wire 与往返。
+/// Verify exact JSON wire and round-trip of container newtype enum payloads
+/// (full-block window).
+///
+/// - 目标 / Goal：newtype payload 的 `Vec<leaf>` / `Vec<User>` / map /
+///   `Box<User>` / 定长数组 / owned 切片 / 用户元素数组 / 用户元素 owned 切片
+///   全部经 payload 容器子机编码，wire 与旧扁平实现一致（`["Variant", value]`），
+///   并能解回原值。
+///   / Newtype container payloads (leaf/user sequences, map, boxed user, fixed
+///   arrays, owned slices, user-element arrays/owned slices) all encode through
+///   payload container submachines with the flat-impl wire (`["Variant", value]`)
+///   and decode back.
+/// - 手段 / Method：整块 JSON 编码每个 variant → 与手算字面量逐字节比较；再整块
+///   解码断言值。
+///   / Full-block JSON encode each variant, compare byte-wise with hand-written
+///   literals, then full-block decode and assert the value.
+/// - 判定 / Criteria：字节等于紧凑 JSON 字面量；解码值等于样本值。
+///   / Bytes equal the compact JSON literal; decoded value equals the sample.
+#[test]
+fn json_enum_payload_newtype_whole_block_() {
+    let config = JsonFormatConfig::compact_default();
+    let cases: [(PayloadNewtype, &str); 8usize] = [
+        (PayloadNewtype::Leaves(vec![1u64, 2]), r#"["Leaves",[1,2]]"#),
+        (
+            PayloadNewtype::Items(vec![row_inner_(1u64, "a", &[2u64])]),
+            r#"["Items",[{"id":1,"name":"a","tags":[2]}]]"#,
+        ),
+        (
+            PayloadNewtype::Counts(BTreeMap::from([("a".to_owned(), 3u64)])),
+            r#"["Counts",{"a":3}]"#,
+        ),
+        (
+            PayloadNewtype::BoxedItem(Box::new(row_inner_(5u64, "b", &[]))),
+            r#"["BoxedItem",{"id":5,"name":"b","tags":[]}]"#,
+        ),
+        (PayloadNewtype::Fixed([6u64, 7, 8]), r#"["Fixed",[6,7,8]]"#),
+        (
+            PayloadNewtype::BoxedSlice(vec![9u64, 10].into_boxed_slice()),
+            r#"["BoxedSlice",[9,10]]"#,
+        ),
+        (
+            PayloadNewtype::FixedItems([
+                row_inner_(11u64, "c", &[12u64]),
+                row_inner_(13u64, "d", &[]),
+            ]),
+            r#"["FixedItems",[{"id":11,"name":"c","tags":[12]},{"id":13,"name":"d","tags":[]}]]"#,
+        ),
+        (
+            PayloadNewtype::BoxedItems(vec![row_inner_(14u64, "e", &[15u64])].into_boxed_slice()),
+            r#"["BoxedItems",[{"id":14,"name":"e","tags":[15]}]]"#,
+        ),
+    ];
+    for (value, want) in &cases {
+        let mut encoder = JsonEncoder::new(value.denco_encoder(&config.message), config);
+        let bytes = encode_all_::<_, PayloadNewtype>(&mut encoder);
+        assert_eq!(
+            bytes.as_slice(),
+            want.as_bytes(),
+            "enum newtype payload JSON wire 不符合预期：{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let decoder = JsonDecoder::new(PayloadNewtype::denco_decoder(&config.message), config);
+        let decoded = decode_all_::<_, PayloadNewtype>(decoder, &bytes)
+            .expect("enum newtype payload 解码不应失败");
+        assert_eq!(&decoded, value);
+    }
+}
+
+/// 验证 JSON 1 字节窗口下 enum payload 容器往返与整块 wire 一致。
+/// Verify 1-byte-window JSON round-trips of enum payload containers reproduce
+/// the full-block wire.
+///
+/// - 目标 / Goal：payload 子机在最小输入/输出窗口下与整块一致；若某处「机器
+///   Done → 收尾状态」不推进，1 字节窗口会 hang（本条是死循环兜底）。
+///   / Payload submachines behave identically under the smallest windows; a
+///   missing "machine Done → finalize state" arm would hang here (deadlock
+///   guard).
+/// - 手段 / Method：对 tuple / struct variant 的容器 payload 分别 1 字节编码 +
+///   1 字节解码，并与整块编码字节对比。
+///   / 1-byte encode and decode tuple/struct container payloads and compare with
+///   the full-block bytes.
+/// - 判定 / Criteria：1 字节编码等于整块字节；解码值等于样本值。
+///   / 1-byte encoding equals the full-block bytes; decoded value equals sample.
+#[test]
+fn json_enum_payload_1byte_() {
+    let config = JsonFormatConfig::compact_default();
+    let cases = [
+        PayloadMixed::Mix(
+            1u64,
+            vec![2u64, 3],
+            BTreeMap::from([("a".to_owned(), 4u64)]),
+            [5u64, 6],
+            Box::new(row_inner_(7u64, "m", &[8u64])),
+        ),
+        PayloadMixed::Many(vec![9u64], vec![row_inner_(10u64, "n", &[])]),
+        PayloadMixed::Row {
+            items: vec![row_inner_(11u64, "r", &[12u64])],
+            counts: BTreeMap::from([("a".to_owned(), 13u64)]),
+            maybe_items: Some(vec![14u64]),
+        },
+    ];
+    for value in &cases {
+        let whole_bytes = {
+            let mut encoder = JsonEncoder::new(value.denco_encoder(&config.message), config);
+            encode_all_::<_, PayloadMixed>(&mut encoder)
+        };
+        let bytes = {
+            let mut encoder = JsonEncoder::new(value.denco_encoder(&config.message), config);
+            encode_1byte_::<_, PayloadMixed>(&mut encoder)
+        };
+        assert_eq!(bytes, whole_bytes, "1 字节窗口 wire 应等于整块 wire");
+        let decoder = JsonDecoder::new(PayloadMixed::denco_decoder(&config.message), config);
+        let decoded =
+            decode_1byte_::<_, PayloadMixed>(decoder, &bytes).expect("1 字节 payload 解码不应失败");
+        assert_eq!(&decoded, value);
+    }
+}
+
+/// 验证 JSON 下 tuple / struct variant 容器 payload 的精确 wire（含 Option 字段）。
+/// Verify exact JSON wire of tuple/struct variant container payloads (including
+/// `Option` fields).
+///
+/// - 目标 / Goal：tuple variant 多元素组合与 struct variant 字段容器的 wire 与旧
+///   扁平实现一致；`Option<Vec<u64>>` 字段在 `Absent` 表示下缺省、在 `Null`
+///   表示下写 `null`。
+///   / Tuple multi-element and struct-field container wires equal the flat-impl
+///   wires; `Option<Vec<u64>>` is omitted under `Absent` and written as `null`
+///   under `Null`.
+/// - 手段 / Method：分别用默认 `Absent` 配置与 `Null` 配置 1 字节编码，比较
+///   字面量，再解码断言值。
+///   / Encode with the default `Absent` config and a `Null` config, compare
+///   literals, then decode and assert the value.
+/// - 判定 / Criteria：wire 与字面量一致；两种表示都能解回原值。
+///   / Wire equals the literal; both representations decode back.
+#[test]
+fn json_enum_payload_tuple_struct_wire_() {
+    let mix = PayloadMixed::Mix(
+        1u64,
+        vec![2u64, 3],
+        BTreeMap::from([("a".to_owned(), 4u64)]),
+        [5u64, 6],
+        Box::new(row_inner_(7u64, "m", &[8u64])),
+    );
+    let many = PayloadMixed::Many(vec![9u64], vec![row_inner_(10u64, "n", &[])]);
+    let row = PayloadMixed::Row {
+        items: vec![row_inner_(11u64, "r", &[12u64])],
+        counts: BTreeMap::from([("a".to_owned(), 13u64)]),
+        maybe_items: Some(vec![14u64]),
+    };
+    let absent_row = PayloadMixed::Row {
+        items: vec![],
+        counts: BTreeMap::new(),
+        maybe_items: None,
+    };
+    let config = JsonFormatConfig::compact_default();
+    let cases: [(&PayloadMixed, &str); 4usize] = [
+        (
+            &mix,
+            r#"["Mix",[1,[2,3],{"a":4},[5,6],{"id":7,"name":"m","tags":[8]}]]"#,
+        ),
+        (&many, r#"["Many",[[9],[{"id":10,"name":"n","tags":[]}]]]"#),
+        (
+            &row,
+            r#"["Row",{"items":[{"id":11,"name":"r","tags":[12]}],"counts":{"a":13},"maybe_items":[14]}]"#,
+        ),
+        (&absent_row, r#"["Row",{"items":[],"counts":{}}]"#),
+    ];
+    for (value, want) in &cases {
+        let mut encoder = JsonEncoder::new(value.denco_encoder(&config.message), config);
+        let bytes = encode_1byte_::<_, PayloadMixed>(&mut encoder);
+        assert_eq!(
+            bytes.as_slice(),
+            want.as_bytes(),
+            "tuple/struct payload JSON wire 不符合预期：{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        let decoder = JsonDecoder::new(PayloadMixed::denco_decoder(&config.message), config);
+        let decoded =
+            decode_1byte_::<_, PayloadMixed>(decoder, &bytes).expect("payload wire 解码不应失败");
+        assert_eq!(&decoded, *value);
+    }
+    // `Null` 表示：`Option<Vec<u64>>` 字段写显式 null。
+    let null_config = JsonFormatConfig::new(null_repr_config_());
+    let mut encoder = JsonEncoder::new(absent_row.denco_encoder(&null_config.message), null_config);
+    let bytes = encode_1byte_::<_, PayloadMixed>(&mut encoder);
+    assert_eq!(
+        bytes.as_slice(),
+        br#"["Row",{"items":[],"counts":{},"maybe_items":null}]"#,
+        "Option 字段在 Null 表示下应写 null"
+    );
+    let decoder = JsonDecoder::new(
+        PayloadMixed::denco_decoder(&null_config.message),
+        null_config,
+    );
+    let decoded = decode_1byte_::<_, PayloadMixed>(decoder, &bytes)
+        .expect("payload Option null 解码不应失败");
+    assert_eq!(decoded, absent_row);
+}
+
+/// 验证 MP 三种 enum 表示下 enum payload 容器的往返。
+/// Verify enum payload container round-trips under the three MP enum
+/// representations.
+///
+/// - 目标 / Goal：`MpEnumRepr::external_name()`（H）、`name_array()`（Array2）、
+///   默认 MapTag 三种表示下，newtype / tuple / struct variant 的容器 payload 都能
+///   1 字节窗口往返。
+///   / Under H, Array2 and the default MapTag, container payloads of newtype,
+///   tuple and struct variants round-trip through 1-byte windows.
+/// - 手段 / Method：每种表示对样本值 1 字节编码 + 1 字节解码。
+///   / Per representation, 1-byte encode and 1-byte decode the sample values.
+/// - 判定 / Criteria：往返值相等。
+///   / Round-trip values are equal.
+#[test]
+fn mp_enum_payload_reprs_() {
+    let newtype_cases = [
+        PayloadNewtype::Leaves(vec![1u64, 2]),
+        PayloadNewtype::Items(vec![row_inner_(3u64, "a", &[4u64])]),
+        PayloadNewtype::Counts(BTreeMap::from([("b".to_owned(), 5u64)])),
+    ];
+    let mixed_cases = [
+        PayloadMixed::Mix(
+            1u64,
+            vec![2u64],
+            BTreeMap::from([("a".to_owned(), 3u64)]),
+            [4u64, 5],
+            Box::new(row_inner_(6u64, "m", &[])),
+        ),
+        PayloadMixed::Row {
+            items: vec![row_inner_(7u64, "r", &[8u64])],
+            counts: BTreeMap::new(),
+            maybe_items: Some(vec![9u64]),
+        },
+    ];
+    for enum_repr in [
+        MpEnumRepr::external_name(),
+        MpEnumRepr::name_array(),
+        MpEnumRepr::tagged(),
+    ] {
+        let config = MpFormatConfig::map_tag_default().with_enum_repr(enum_repr);
+        for value in &newtype_cases {
+            let bytes = {
+                let mut encoder = MpEncoder::new(value.denco_encoder(&config.message), config);
+                encode_1byte_::<_, PayloadNewtype>(&mut encoder)
+            };
+            let decoder = MpDecoder::new(PayloadNewtype::denco_decoder(&config.message), config);
+            let decoded =
+                decode_1byte_::<_, PayloadNewtype>(decoder, &bytes).unwrap_or_else(|_| {
+                    panic!("MP 表示 {enum_repr:?} 的 newtype payload 解码不应失败")
+                });
+            assert_eq!(&decoded, value, "MP 表示 {enum_repr:?} 往返不一致");
+        }
+        for value in &mixed_cases {
+            let bytes = {
+                let mut encoder = MpEncoder::new(value.denco_encoder(&config.message), config);
+                encode_1byte_::<_, PayloadMixed>(&mut encoder)
+            };
+            let decoder = MpDecoder::new(PayloadMixed::denco_decoder(&config.message), config);
+            let decoded = decode_1byte_::<_, PayloadMixed>(decoder, &bytes)
+                .unwrap_or_else(|_| panic!("MP 表示 {enum_repr:?} 的 mixed payload 解码不应失败"));
+            assert_eq!(&decoded, value, "MP 表示 {enum_repr:?} 往返不一致");
+        }
+    }
+}
+
+/// 验证 enum payload 借用切片（`&'l [T]` / `&'l [Inner]`）的 arena 解码。
+/// Verify arena decoding of borrowed-slice enum payloads (`&'l [T]` /
+/// `&'l [Inner]`).
+///
+/// - 目标 / Goal：借用切片 payload 的容器子机把元素累积后 leak 进 arena；节点
+///   allocator 是 `A = &Bump`，解码后借用值可用且 arena 有分配，重编码字节一致。
+///   / The borrowed-slice payload submachine accumulates elements and leaks them
+///   into the arena (`A = &Bump`); decoded borrows are usable, the arena grows,
+///   and re-encoding reproduces the bytes.
+/// - 手段 / Method：`denco_decoder_in(&bump, ..)` 1 字节解码两个 variant；断言
+///   借用元素与 arena 分配；再 1 字节重编码对比字节。
+///   / 1-byte decode both variants via `denco_decoder_in(&bump, ..)`, assert
+///   borrowed elements and arena growth, then 1-byte re-encode and compare.
+/// - 判定 / Criteria：元素值正确；`allocated_bytes() > 0`；重编码字节一致。
+///   / Elements match; `allocated_bytes() > 0`; re-encoded bytes match.
+#[test]
+fn json_enum_payload_borrowed_arena_() {
+    let config = JsonFormatConfig::compact_default();
+    let bytes = br#"["Nums",[1,2,3]]"#;
+    let bump = Bump::new();
+    let parser = PayloadBorrowed::<&Bump>::denco_decoder_in(&bump, &config.message);
+    let decoder = JsonDecoder::new(parser, config);
+    let decoded = decode_1byte_::<_, PayloadBorrowed<&Bump>>(decoder, bytes)
+        .expect("借用切片 payload 解码不应失败");
+    let PayloadBorrowed::Nums(nums) = &decoded else {
+        panic!("variant 应为 Nums");
+    };
+    assert_eq!(*nums, [1u64, 2, 3]);
+    assert!(
+        bump.allocated_bytes() > 0usize,
+        "借用切片 payload 应分配进 arena"
+    );
+    let mut encoder = JsonEncoder::new(decoded.denco_encoder(&config.message), config);
+    let again = encode_1byte_::<_, PayloadBorrowed<&Bump>>(&mut encoder);
+    assert_eq!(again.as_slice(), bytes, "借用切片 payload 重编码字节应一致");
+
+    // `&'a [RowInner]`：借用用户元素切片 payload。
+    let bytes = br#"["Items",[{"id":4,"name":"x","tags":[5]}]]"#;
+    let bump = Bump::new();
+    let parser = PayloadBorrowed::<&Bump>::denco_decoder_in(&bump, &config.message);
+    let decoder = JsonDecoder::new(parser, config);
+    let decoded = decode_1byte_::<_, PayloadBorrowed<&Bump>>(decoder, bytes)
+        .expect("借用用户元素切片 payload 解码不应失败");
+    let PayloadBorrowed::Items(items) = &decoded else {
+        panic!("variant 应为 Items");
+    };
+    assert_eq!(items.len(), 1usize);
+    assert_eq!(items[0usize].id, 4u64);
+    assert_eq!(items[0usize].name, "x");
+    assert!(
+        bump.allocated_bytes() > 0usize,
+        "借用用户元素切片应分配进 arena"
+    );
+    let mut encoder = JsonEncoder::new(decoded.denco_encoder(&config.message), config);
+    let again = encode_1byte_::<_, PayloadBorrowed<&Bump>>(&mut encoder);
+    assert_eq!(again.as_slice(), bytes, "借用用户元素切片重编码字节应一致");
+}
+
+/// 验证真实异步驱动与同步结果一致（enum payload 容器）。
+/// Verify the async driver matches the sync result for enum container payloads.
+///
+/// - 目标 / Goal：payload 容器子机不依赖驱动方式；异步解码/编码与同步一致。
+///   / Payload container submachines are driver-agnostic; async decode/encode
+///   matches sync.
+/// - 手段 / Method：同一 JSON 输入分别走同步整块与真实异步驱动解码；再用异步
+///   编码器编码，与同步编码字节对比。
+///   / Decode the same JSON via the sync full-block driver and the real async
+///   driver; then async-encode and compare with sync bytes.
+/// - 判定 / Criteria：两种驱动的解码值相同；异步编码字节等于同步编码字节。
+///   / Both drivers yield the same value; async bytes equal sync bytes.
+#[test]
+fn json_enum_payload_async_matches_sync_() {
+    let sample = PayloadMixed::Row {
+        items: vec![row_inner_(1u64, "async", &[2u64])],
+        counts: BTreeMap::from([("a".to_owned(), 3u64)]),
+        maybe_items: Some(vec![4u64]),
+    };
+    let config = JsonFormatConfig::compact_default();
+    let sync_bytes = {
+        let mut encoder = JsonEncoder::new(sample.denco_encoder(&config.message), config);
+        encode_all_::<_, PayloadMixed>(&mut encoder)
+    };
+    let async_value = decode_async_json_(
+        PayloadMixed::denco_decoder(&config.message),
+        JsonFormatConfig::compact_default(),
+        &sync_bytes,
+    );
+    assert_eq!(async_value, sample);
+    let async_bytes = encode_async_json_::<PayloadMixed, _>(JsonEncoder::new(
+        async_value.denco_encoder(&config.message),
+        config,
+    ));
+    assert_eq!(async_bytes, sync_bytes, "异步编码字节应等于同步编码字节");
 }
