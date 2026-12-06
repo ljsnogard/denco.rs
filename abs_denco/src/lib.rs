@@ -1,10 +1,11 @@
 #![no_std]
-// `driver-buffex`、`driver-tokio`、`driver-compio` 都用 gen_mcf2 生成可取消
-// future，生成物用到该 nightly feature；默认构建与 `driver-std` 不需要。
+// `driver-buffex`、`driver-tokio`、`driver-smol`、`driver-compio` 都用 gen_mcf2
+// 生成可取消 future，生成物用到该 nightly feature；默认构建与 `driver-std` 不需要。
 #![cfg_attr(
     any(
         feature = "driver-buffex",
         feature = "driver-tokio",
+        feature = "driver-smol",
         feature = "driver-compio"
     ),
     feature(impl_trait_in_assoc_type)

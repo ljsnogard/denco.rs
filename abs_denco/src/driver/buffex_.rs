@@ -9,20 +9,33 @@
 //! `driver-buffex` **不隐含 `std`**：驱动本身是 `no_std`（`core` + `abs_buff`），
 //! 只有测试与 `driver-tokio`/`driver-compio` 的独立实现才需要 `std`。
 //!
+//! # 形状：设备侧扩展 trait + 命名 `*Async`
+//!
+//! 编解码两侧各有一个**设备侧扩展 trait**，方法直接构造 [`gen_mcf2`] 生成的命名
+//! 可取消类型：
+//!
+//! * [`XtBuffReadDecode::decode_async`] → [`BuffReadDecodeAsync`]；
+//! * [`XtBuffWriteEncode::encode_async`] → [`BuffWriteEncodeAsync`]。
+//!
+//! 方法签名里**没有取消令牌**：返回的 `*Async` 实现了
+//! [`TrMayCancel`](abs_cancel::TrMayCancel)，由调用方选择路径——
+//! `.await` 不可取消，`.may_cancel_with(token).await` 可取消（AGENTS #4）。
+//!
+//! ```ignore
+//! use abs_denco::driver::buffex::XtBuffReadDecode;
+//!
+//! let mut reader = SliceBuffRead::new(&wire);
+//! let got = reader.decode_async(decoder).may_cancel_with(token).await?;
+//! ```
+//!
+//! 本模块**不提供执行器**（没有 `block_on`）：设备的异步测试应在 tokio / smol /
+//! compio 下各跑一遍，而不是用一个「假装异步」的同步执行器。
+//!
 //! # 提供的能力
 //!
-//! * [`decode`]：从任意 `TrBuffRead` 设备读取并解码一条完整消息；
-//! * [`encode`]：把任意 `TrEncoder` 的输出写进任意 `TrBuffWrite` 设备；
-//! * [`block_on`]：noop-waker 执行器，用于驱动「每次 poll 都立即就绪」的内存设备
-//!   （如 `SliceBuffRead` / `SliceBuffWrite`），不需要 async runtime。
-//!
-//! # 取消（AGENTS #4）
-//!
-//! [`decode`]/[`encode`] 都接收任意 [`TrCancellationToken`] 作为**入参**，内部每个
-//! await 点用 `may_cancel_with(cancel.child_token())` 包裹，循环头再查
-//! `cancel.is_cancelled()` 快速失败；令牌触发时返回
-//! [`DriverError::Cancelled`](super::DriverError::Cancelled)，不 panic。被取消时
-//! decoder/encoder 随 future 一起释放，不能续读/续写（需要重试时重新构造）。
+//! * [`XtBuffReadDecode::decode_async`]：从任意 `TrBuffRead` 设备读取并解码一条完整消息；
+//! * [`XtBuffWriteEncode::encode_async`]：把任意 `TrEncoder` 的输出写进任意
+//!   `TrBuffWrite` 设备。
 //!
 //! # 实现约定
 //!
@@ -38,7 +51,7 @@
 //!    精确提交，不需要 `unsafe`；
 //! 3. **不 spawn、不要求 `Send`**：驱动只借用设备，future 与 runtime 无关；
 //! 4. **不自动 flush/close**：泛型驱动不知道设备收尾语义；需要收尾的设备用
-//!    `TrBuffFlush` 的 `flush_async`/`close_async`（tokio/compio 便捷层已内置）。
+//!    `TrBuffFlush` 的 `flush_async`/`close_async`（tokio/smol/compio 便捷层已内置）。
 //!
 //! # 取消安全与手动提交段
 //!
@@ -55,21 +68,12 @@
 //!   `written()` 报告的有效前缀）；取消时未提交的槽位仍是未初始化状态，设备不会
 //!   把它们当 `u8` 读取。
 //!
-//! # 取消安全 future 的生成
-//!
-//! 内部 async fn 用 [`gen_mcf2::gen_may_cancel_future`] 生成「可取消 future」，
-//! 生成类型保持**私有**；公开面只有 [`decode`]/[`encode`] 两个返回 `impl Future`
-//! 的普通函数，避免公开类型爆炸。
-//!
 //! # Examples
 //!
-//! 见 [`decode`] / [`encode`] / [`block_on`] 的 `# Examples`。
+//! 见 [`XtBuffReadDecode`] / [`XtBuffWriteEncode`] 的 `# Examples`；示例用 tokio
+//! 仅作为「任意执行器」的占位，驱动本身不依赖 tokio。
 
-use core::{
-    future::Future,
-    marker::PhantomData,
-    ops::DerefMut,
-};
+use core::ops::DerefMut;
 
 use abs_buff::{
     Demand, TrBuffRead, TrBuffTryRead, TrBuffTryWrite, TrBuffWrite,
@@ -79,61 +83,102 @@ use abs_buff::{
 use abs_cancel::{TrCancellationToken, TrMayCancel};
 use gen_mcf2::gen_may_cancel_future;
 
+use super::error_::DriverError;
 use crate::{
     de::{DecodeMachineStatus, TrDecodeError, TrDecodeMachine, TrDecoder},
     en::{TrEncodeError, TrEncodeMachine, TrEncoder},
 };
-use super::error_::DriverError;
 
 //== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 // 解码
 //== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
-/// 为所有 TrBuffRead<u8> 提供的解码扩展
+/// 为所有 `TrBuffRead<u8>` 设备提供的解码扩展。
+///
+/// 方法返回命名的 [`BuffReadDecodeAsync`]；调用方用 `.await` 走不可取消路径，
+/// 或用 `.may_cancel_with(token).await` 走可取消路径。
+///
+/// # Examples
+///
+/// ```
+/// use abs_denco::{
+///     de::{DecodeMachineStatus, TrDecodeMachine, TrDecoder},
+///     driver::buffex::{SliceBuffRead, XtBuffReadDecode},
+/// };
+///
+/// struct DoneDecoder;
+///
+/// impl TrDecoder<()> for DoneDecoder {
+///     type Error = core::convert::Infallible;
+///     type Machine<'a>
+///         = DoneMachine
+///     where
+///         Self: 'a;
+///     type Output = ();
+///
+///     fn machine(&mut self) -> Self::Machine<'_> {
+///         DoneMachine
+///     }
+///
+///     fn try_into_output(self) -> Result<(), Self> {
+///         Ok(())
+///     }
+/// }
+///
+/// struct DoneMachine;
+///
+/// impl TrDecodeMachine for DoneMachine {
+///     type Error = core::convert::Infallible;
+///
+///     fn feed(&mut self, _rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
+///         Ok(DecodeMachineStatus::Success { read: 0, sum: 0 })
+///     }
+/// }
+///
+/// #[tokio::main(flavor = "current_thread")]
+/// async fn main() {
+///     let bytes = [0u8; 0];
+///     let mut reader = SliceBuffRead::new(&bytes[..]);
+///     let () = reader
+///         .decode_async(DoneDecoder)
+///         .await
+///         .expect("零长消息无需输入");
+/// }
+/// ```
 pub trait XtBuffReadDecode
 where
-    Self: TrBuffRead<u8>,
+    Self: TrBuffRead<u8> + Sized,
 {
-    fn decode_async<'f, D, T>(
-        &'f mut self,
-        decoder: D,
-    ) -> BuffReadDecodeAsync<'f, 'f, Self, D, T>
+    /// 从本设备读取并解码一条完整消息，返回命名的可取消任务。
+    ///
+    /// # Errors
+    ///
+    /// 返回的 future 以 [`DriverError`](super::DriverError) 报告失败：
+    /// 状态机错误、设备错误、取消、EOF 与契约违规（详见
+    /// [`DriverError`](super::DriverError)）。
+    fn decode_async<'f, D, T>(&'f mut self, decoder: D) -> BuffReadDecodeAsync<'f, 'f, Self, D, T>
     where
-        D: TrDecoder<T>,
+        D: 'f + TrDecoder<T>,
         T: 'f + ?Sized,
     {
         BuffReadDecodeAsync::new(self, decoder)
     }
 }
 
-pub trait XtBuffWriteEncode
-where
-    Self: TrBuffWrite<u8>,
-{
-    fn encode_async<'f, E, T>(
-        &'f mut self,
-        encoder: &'f mut E,
-    ) -> BuffWriteEncodeAsync<'f, 'f, Self, E, T>
-    where
-        E: TrEncoder<T>,
-        T: 'f + ?Sized,
-    {
-        BuffWriteEncodeAsync::new(self, encoder)
-    }
-}
+impl<R> XtBuffReadDecode for R where R: TrBuffRead<u8> + Sized {}
 
-
-/// 读取并解码一条完整消息（取消安全实现，`gen_may_cancel_future` 生成类型）。
-#[gen_may_cancel_future(BuffReadDecode, pub(crate), new(pub(crate)))]
-async fn buff_read_decode_async_<'a, R, D, T, C>(
-    reader: &'a mut R,
+/// 读取并解码一条完整消息（`gen_may_cancel_future` 生成公开的
+/// [`BuffReadDecodeAsync`]）。
+#[gen_may_cancel_future(BuffReadDecode, pub, new(pub(crate)))]
+async fn buff_read_decode_async_<'f, R, D, T, C>(
+    reader: &'f mut R,
     mut decoder: D,
     cancel: C,
 ) -> Result<D::Output, DriverError<D::Error, <R as TrBuffTryRead<u8>>::Err>>
 where
-    R: TrBuffRead<u8>,
-    D: TrDecoder<T>,
-    T: ?Sized,
+    R: 'f + TrBuffRead<u8>,
+    D: 'f + TrDecoder<T>,
+    T: 'f + ?Sized,
     C: TrCancellationToken,
 {
     let mut machine = decoder.machine();
@@ -220,29 +265,107 @@ where
     }
 }
 
-
 //== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 // 编码
 //== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 为所有 `TrBuffWrite<u8>` 设备提供的编码扩展。
+///
+/// 方法返回命名的 [`BuffWriteEncodeAsync`]；调用方用 `.await` 走不可取消路径，
+/// 或用 `.may_cancel_with(token).await` 走可取消路径。**不自动 flush/close**：
+/// 泛型驱动不知道设备收尾语义，需要收尾的设备请自行对 `W: TrBuffFlush` 调用
+/// `flush_async`/`close_async`。
+///
+/// # Examples
+///
+/// ```
+/// use abs_denco::{
+///     driver::buffex::{SliceBuffWrite, XtBuffWriteEncode},
+///     en::{EncodeMachineStatus, TrEncodeMachine, TrEncoder},
+/// };
+///
+/// struct EmptyEncoder;
+///
+/// impl TrEncoder<[u8]> for EmptyEncoder {
+///     type Error = core::convert::Infallible;
+///     type Machine<'a>
+///         = EmptyMachine
+///     where
+///         Self: 'a;
+///
+///     fn machine(&mut self) -> Self::Machine<'_> {
+///         EmptyMachine
+///     }
+/// }
+///
+/// struct EmptyMachine;
+///
+/// impl TrEncodeMachine for EmptyMachine {
+///     type Error = core::convert::Infallible;
+///
+///     fn feed(&mut self, _tx: &mut [u8]) -> Result<EncodeMachineStatus, Self::Error> {
+///         Ok(EncodeMachineStatus::Success { written: 0, sum: 0 })
+///     }
+/// }
+///
+/// #[tokio::main(flavor = "current_thread")]
+/// async fn main() {
+///     let mut out = [0u8; 0];
+///     let mut writer = SliceBuffWrite::new(&mut out[..]);
+///     let n = writer
+///         .encode_async(&mut EmptyEncoder)
+///         .await
+///         .expect("编码");
+///     assert_eq!(n, 0usize);
+/// }
+/// ```
+pub trait XtBuffWriteEncode
+where
+    Self: TrBuffWrite<u8> + Sized,
+{
+    /// 把本编码器的输出写进设备，返回累计写入字节数。
+    ///
+    /// # Errors
+    ///
+    /// 返回的 future 以 [`DriverError`](super::DriverError) 报告失败：
+    /// 状态机错误（错误携带 `written()` 有效前缀）、设备错误、取消与契约违规。
+    ///
+    /// # Panics
+    ///
+    /// 不 panic；契约违规以 [`DriverError::Contract`](super::DriverError::Contract)
+    /// 报告。
+    fn encode_async<'f, E, T>(
+        &'f mut self,
+        encoder: &'f mut E,
+    ) -> BuffWriteEncodeAsync<'f, 'f, Self, E, T>
+    where
+        E: 'f + TrEncoder<T>,
+        T: 'f + ?Sized,
+    {
+        BuffWriteEncodeAsync::new(self, encoder)
+    }
+}
+
+impl<W> XtBuffWriteEncode for W where W: TrBuffWrite<u8> + Sized {}
 
 /// 编码一个值并写完所有字节（取消安全实现，`gen_may_cancel_future` 生成类型）。
 ///
 /// 返回累计写入字节数。**不自动 flush/close**：泛型驱动不知道设备收尾语义，
 /// 需要收尾的用户自行对 `W: TrBuffFlush` 调用 `flush_async`/`close_async`
-/// （`driver::tokio` / `driver::compio` 的便捷入口已内置收尾）。
+/// （`driver::tokio` / `driver::smol` / `driver::compio` 的便捷入口已内置收尾）。
 ///
 /// 写侧直接把设备借出的可写段交给状态机 `feed`，再按 `written` 手动提交，
 /// 正常路径只有「状态机写入设备段」这一次写，没有额外的 machine→窗口→段拷贝。
-#[gen_may_cancel_future(BuffWriteEncode, pub(crate), new(pub(crate)))]
-async fn buff_write_encode_async_<'a, W, E, T, C>(
-    writer: &'a mut W,
-    encoder: &'a mut E,
+#[gen_may_cancel_future(BuffWriteEncode, pub, new(pub(crate)))]
+async fn buff_write_encode_async_<'f, W, E, T, C>(
+    writer: &'f mut W,
+    encoder: &'f mut E,
     cancel: C,
 ) -> Result<usize, DriverError<E::Error, <W as TrBuffTryWrite<u8>>::Err>>
 where
-    W: TrBuffWrite<u8>,
-    E: TrEncoder<T>,
-    T: ?Sized,
+    W: 'f + TrBuffWrite<u8>,
+    E: 'f + TrEncoder<T>,
+    T: 'f + ?Sized,
     C: TrCancellationToken,
 {
     let mut machine = encoder.machine();

@@ -16,7 +16,7 @@ use core::fmt;
 ///   `abs_buff` 设备的 tag 错误）；
 /// * 取消、EOF、契约违规是**驱动层**才能判定的情形，因此各有独立变体。
 ///
-/// 四个后端（`sync` / `buffex` / `tokio` / `compio`）都只返回本类型；
+/// 五个后端（`sync` / `buffex` / `tokio` / `smol` / `compio`）都只返回本类型；
 /// 各后端都是独立实现，不再在函数内部构造缓冲适配器，因此没有「初始化失败」
 /// 这一类变体（D0 返工时移除了旧的 `Init` / `InitError`）。
 ///
@@ -53,8 +53,10 @@ pub enum DriverError<TyMachineErr, TyIoErr> {
     Io(TyIoErr),
     /// 取消令牌触发：消息未完成，驱动已放弃。
     ///
-    /// 被取消时 decoder/encoder 随 future 一起释放，**不能续读/续写**；重试需要
-    /// 重新构造 decoder/encoder（D0 面向「一连接一条消息」）。
+    /// 异步驱动的方法本身不接收令牌；调用方通过返回类型的
+    /// `abs_cancel::TrMayCancel::may_cancel_with` 选择取消路径。被取消时
+    /// decoder/encoder（及 compio 的调用方缓冲）随 future 一起释放，**不能
+    /// 续读/续写**；重试需要重新构造 decoder/encoder（D0 面向「一连接一条消息」）。
     Cancelled,
     /// 输入在消息完成前结束（对端关闭 / 文件截断）。
     ///
@@ -66,7 +68,8 @@ pub enum DriverError<TyMachineErr, TyIoErr> {
         sum: usize,
     },
     /// 驱动与状态机的契约被破坏（例如状态机报告的 `read` 超过段长、窗口已满却
-    /// 零进展）。正常情况不应出现，出现即说明状态机或驱动有 bug。
+    /// 零进展，或调用方给了空窗口/空缓冲但消息仍需输入）。正常情况不应出现，
+    /// 出现即说明状态机或驱动有 bug（空窗口属于调用方误用）。
     Contract,
 }
 

@@ -41,24 +41,30 @@ driver-buffex = ["dep:abs_buff", "dep:abs_cancel", "dep:gen_mcf2"]
 
 # S3：tokio 独立驱动（直接对 `tokio::io::AsyncRead/AsyncWrite` 写驱动循环，
 # **不经 abs_buff / 适配器**，因此本 feature 的依赖树不含 abs_buff）。
-driver-tokio = ["std", "dep:tokio", "dep:abs_cancel", "dep:gen_mcf2"]
+driver-tokio = ["std", "dep:tokio", "dep:abs_cancel", "abs_cancel/ok_or", "dep:gen_mcf2"]
 
 # S4：compio 独立驱动（直接对 `compio::io::AsyncRead/AsyncWrite` 写驱动循环，
 # **不经 abs_buff / 适配器**，因此本 feature 的依赖树不含 abs_buff）。
-driver-compio = ["std", "dep:compio", "dep:abs_cancel", "dep:gen_mcf2"]
+driver-compio = ["std", "dep:compio", "dep:abs_cancel", "abs_cancel/ok_or", "dep:gen_mcf2"]
 
-# S5：umbrella feature = 四种后端全开（demo/集成测试方便；**不加入 default**）。
-# 库用户建议按需启用细粒度 feature，避免把两个 runtime 都拉进依赖图。
-driver = ["driver-std", "driver-tokio", "driver-compio", "driver-buffex"]
+# S5：smol 独立驱动（直接对 `futures_lite::io::AsyncRead/AsyncWrite` 写驱动循环；
+# smol 不做 IO，设备 trait 的正身在 futures-lite，因此本 feature 不依赖 smol 本体）。
+driver-smol = ["std", "dep:futures-lite", "dep:abs_cancel", "abs_cancel/ok_or", "dep:gen_mcf2"]
+
+# S6：umbrella feature = 五种后端全开（demo/集成测试方便；**不加入 default**）。
+# 库用户建议按需启用细粒度 feature，避免把多个 runtime 都拉进依赖图。
+driver = ["driver-std", "driver-tokio", "driver-smol", "driver-compio", "driver-buffex"]
 
 [dependencies]
 abs_buff = { git = "https://gitee.com/lino_snsalias/buffex.rs.git", optional = true }
-abs_cancel = { git = "https://gitee.com/lino_snsalias/cancel_rs.git", optional = true }
+abs_cancel = { git = "https://gitee.com/lino_snsalias/cancel_rs.git", optional = true, default-features = false }
 gen_mcf2 = { git = "https://gitee.com/lino_snsalias/cancel_rs.git", optional = true }
 # 驱动自身只用到 tokio::io::{AsyncRead, AsyncWrite} trait；运行时/设备由用户 crate 提供。
 tokio = { version = "1", default-features = false, features = ["io-util"], optional = true }
 # 驱动自身只用到 compio::io::{AsyncRead, AsyncWrite} trait。
 compio = { version = "0.19.*", features = ["io"], optional = true }
+# smol 不做 IO：设备 trait 的正身在 `futures_lite::io`（smol::io 只是它的重导出）。
+futures-lite = { version = "2.6.*", optional = true }
 
 [dev-dependencies]
 # D0 驱动集成测试用（S3+）：tokio 测试运行时与 duplex、取消源。

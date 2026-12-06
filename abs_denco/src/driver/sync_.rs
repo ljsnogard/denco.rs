@@ -1,34 +1,33 @@
 //! 同步 `std::io` 驱动的实现；公开导出与模块文档见
 //! [`super::sync`]（`driver::sync`）。
 //!
-//! 默认窗口 [`DEFAULT_WINDOW`] 字节；`*_with_window` 变体可指定每次
-//! `read`/`feed` 的窗口大小，`1` 即最小 1 字节窗口（回归路径）。状态机可以跨窗口
-//! 推进，窗口大小只影响单次搬运量。
+//! # 形状：设备侧扩展 trait
+//!
+//! 同步路径**不可取消**（阻塞 `read` 无法被令牌打断，取消只能靠设备读超时或
+//! 操作系统信号），因此不返回 `*Async`，也不接收取消令牌：
+//!
+//! * [`XtReadDecode::decode`]：`std::io::Read` 设备的解码扩展；
+//! * [`XtWriteEncode::encode`]：`std::io::Write` 设备的编码扩展。
+//!
+//! 窗口缓冲由调用方提供（`&mut [u8]`），驱动内部不做堆分配。窗口只决定单次
+//! `read`/`feed` 的上限，不改变语义；空窗口在「需要进展」时返回
+//! [`DriverError::Contract`]，零长消息仍可完成。
 
 use std::io::{Read, Write};
 
+use super::error_::DriverError;
 use crate::{
     de::{TrDecodeMachine, TrDecoder},
     en::{EncodeMachineStatus, TrEncodeError, TrEncodeMachine, TrEncoder},
 };
 
-use super::error_::DriverError;
+//== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 解码
+//== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
-/// 默认窗口大小（字节）。
-pub const DEFAULT_WINDOW: usize = 8192usize;
-
-/// 阻塞读取并解码**一条完整消息**（默认 [`DEFAULT_WINDOW`] 窗口）。
+/// 为所有 `std::io::Read` 设备提供的解码扩展。
 ///
-/// 设备由调用方按值借出（`&mut R`）；成功返回 decoder 的输出（`D::Output`，
-/// 可能是 owned 值或借用 decoder 的 arena 句柄，由 decoder 类型决定）。
-///
-/// # Errors
-///
-/// * [`DriverError::Machine`]：格式/状态机错误，错误自身带 `read()` / `sum()`
-///   偏移；
-/// * [`DriverError::Io`]：设备读错误；
-/// * [`DriverError::UnexpectedEof`]：对端在消息完成前关闭（`sum` 为已消费字节数）；
-/// * [`DriverError::Contract`]：窗口已满但状态机零进展（状态机 bug）。
+/// 方法阻塞读取并解码**一条完整消息**；成功时不读取下一条消息。
 ///
 /// # Examples
 ///
@@ -38,7 +37,7 @@ pub const DEFAULT_WINDOW: usize = 8192usize;
 /// ```
 /// use abs_denco::{
 ///     de::{DecodeMachineStatus, TrDecodeMachine, TrDecoder},
-///     driver::sync,
+///     driver::sync::XtReadDecode,
 /// };
 ///
 /// struct DoneDecoder;
@@ -71,88 +70,58 @@ pub const DEFAULT_WINDOW: usize = 8192usize;
 /// }
 ///
 /// let mut empty: &[u8] = &[];
-/// let () = sync::decode(DoneDecoder, &mut empty).expect("零长消息无需输入");
+/// let mut window = [0u8; 8];
+/// let () = empty.decode(DoneDecoder, &mut window).expect("零长消息无需输入");
 /// ```
-pub fn decode<D, T, R>(
-    decoder: D,
-    reader: &mut R,
-) -> Result<D::Output, DriverError<D::Error, std::io::Error>>
-where
-    D: TrDecoder<T>,
-    T: ?Sized,
-    R: Read,
-{
-    decode_with_window(decoder, reader, DEFAULT_WINDOW)
+pub trait XtReadDecode: Read {
+    /// 阻塞读取并解码一条完整消息，返回 decoder 的输出。
+    ///
+    /// `window` 是调用方提供的窗口缓冲；窗口越大单次搬运越多，但不改变语义。
+    ///
+    /// # Errors
+    ///
+    /// * [`DriverError::Machine`]：格式/状态机错误，错误自身带 `read()` / `sum()`
+    ///   偏移；
+    /// * [`DriverError::Io`]：设备读错误；
+    /// * [`DriverError::UnexpectedEof`]：对端在消息完成前关闭（`sum` 为已消费字节数）；
+    /// * [`DriverError::Contract`]：窗口已满但状态机零进展，或调用方给了空窗口而
+    ///   消息仍需输入（状态机/驱动 bug 或调用方误用）。
+    fn decode<D, T>(
+        &mut self,
+        decoder: D,
+        window: &mut [u8],
+    ) -> Result<D::Output, DriverError<D::Error, std::io::Error>>
+    where
+        D: TrDecoder<T>,
+        T: ?Sized,
+    {
+        decode_impl_(decoder, self, window)
+    }
 }
 
-/// 阻塞读取并解码一条完整消息，用 `window` 指定单次 `read`/`feed` 的窗口字节数。
-///
-/// `window = 1` 即最小 1 字节窗口（回归路径）；`window = 0` 按 1 处理。窗口越大
-/// 单次搬运越多，但不改变语义。
-///
-/// # Errors
-///
-/// 同 [`decode`]。
-///
-/// # Examples
-///
-/// ```
-/// use abs_denco::{
-///     de::{DecodeMachineStatus, TrDecodeMachine, TrDecoder},
-///     driver::sync,
-/// };
-///
-/// struct DoneDecoder;
-///
-/// impl TrDecoder<()> for DoneDecoder {
-///     type Error = core::convert::Infallible;
-///     type Machine<'a>
-///         = DoneMachine
-///     where
-///         Self: 'a;
-///     type Output = ();
-///
-///     fn machine(&mut self) -> Self::Machine<'_> {
-///         DoneMachine
-///     }
-///
-///     fn try_into_output(self) -> Result<(), Self> {
-///         Ok(())
-///     }
-/// }
-///
-/// struct DoneMachine;
-///
-/// impl TrDecodeMachine for DoneMachine {
-///     type Error = core::convert::Infallible;
-///
-///     fn feed(&mut self, _rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
-///         Ok(DecodeMachineStatus::Success { read: 0, sum: 0 })
-///     }
-/// }
-///
-/// let mut empty: &[u8] = &[];
-/// let () = sync::decode_with_window(DoneDecoder, &mut empty, 1usize).expect("1 字节窗口");
-/// ```
-pub fn decode_with_window<D, T, R>(
+impl<R> XtReadDecode for R where R: Read + ?Sized {}
+
+fn decode_impl_<D, T, R>(
     mut decoder: D,
     reader: &mut R,
-    window: usize,
+    buf: &mut [u8],
 ) -> Result<D::Output, DriverError<D::Error, std::io::Error>>
 where
     D: TrDecoder<T>,
     T: ?Sized,
-    R: Read,
+    R: Read + ?Sized,
 {
-    let window = window.max(1usize);
-    let mut buf = alloc::vec![0u8; window];
     let mut filled = 0usize;
     let mut total = 0usize;
     let mut machine = decoder.machine();
-    // 先查一次状态：零长消息的机器无需读取输入即可完成，与异步驱动的语义一致。
+    // 先查一次状态：零长消息的机器无需读取输入即可完成（空窗口也允许）。
     let first = machine.status().map_err(DriverError::Machine)?;
     let outcome = if first.total_consumed().is_some() {
         Ok(())
+    } else if buf.is_empty() {
+        // 空窗口无法提供任何输入；`read` 一个空切片会返回 0，若继续会被误判成
+        // EOF，因此这里直接判契约破坏。
+        Err(DriverError::Contract)
     } else {
         loop {
             let n = reader.read(&mut buf[filled..]).map_err(DriverError::Io)?;
@@ -187,29 +156,20 @@ where
     }
 }
 
-/// 阻塞编码一个值并写出全部字节（默认 [`DEFAULT_WINDOW`] 窗口），成功时 `flush`。
+//== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 编码
+//== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 为所有 `std::io::Write` 设备提供的编码扩展。
 ///
-/// 返回值是累计写出的字节数。编码器是调用方按 `&mut` 传入的 `TrEncoder`；写出
-/// 完成后会 `flush`，但不 `shutdown` 设备（是否关闭写半部由调用方决定）。
-///
-/// # 泛型锚点
-///
-/// `T` 只出现在 `E: TrEncoder<T>` 约束里：对具体编码器（如 `StrEncoder`）`T` 由
-/// 编码器类型固定，可省略；对格式 wrapper（`JsonEncoder`/`MpEncoder`，其实现是
-/// `impl<G, T> TrEncoder<T>` 的 blanket）无法从 `E` 反推 `T`，调用点需写一次
-/// 自己的类型：`encode::<Record, _, _>(&mut encoder, &mut writer)`。
-///
-/// # Errors
-///
-/// * [`DriverError::Machine`]：格式/状态机错误（`err.written()` 之前的前缀已写出）；
-/// * [`DriverError::Io`]：设备写错误；
-/// * [`DriverError::Contract`]：状态机在有输出空间时零进展（状态机 bug）。
+/// 方法阻塞编码一个值、写出全部字节并 `flush`；不 `shutdown` 设备（是否关闭写
+/// 半部由调用方决定）。
 ///
 /// # Examples
 ///
 /// ```
 /// use abs_denco::{
-///     driver::sync,
+///     driver::sync::XtWriteEncode,
 ///     en::{EncodeMachineStatus, TrEncodeMachine, TrEncoder},
 /// };
 ///
@@ -238,83 +198,52 @@ where
 /// }
 ///
 /// let mut out: Vec<u8> = Vec::new();
-/// let n = sync::encode::<[u8], _, _>(&mut EmptyEncoder, &mut out).expect("编码");
+/// let mut window = [0u8; 8];
+/// let n = out
+///     .encode::<[u8], _>(&mut EmptyEncoder, &mut window)
+///     .expect("编码");
 /// assert_eq!(n, 0usize);
 /// assert!(out.is_empty());
 /// ```
-pub fn encode<T, E, W>(
-    encoder: &mut E,
-    writer: &mut W,
-) -> Result<usize, DriverError<E::Error, std::io::Error>>
-where
-    T: ?Sized,
-    E: TrEncoder<T>,
-    W: Write,
-{
-    encode_with_window(encoder, writer, DEFAULT_WINDOW)
+pub trait XtWriteEncode: Write {
+    /// 阻塞编码一个值并写出全部字节，成功时 `flush`，返回累计写出字节数。
+    ///
+    /// `window` 是调用方提供的输出窗口。
+    ///
+    /// # Errors
+    ///
+    /// * [`DriverError::Machine`]：格式/状态机错误（`err.written()` 之前的前缀已
+    ///   写出）；
+    /// * [`DriverError::Io`]：设备写 / flush 错误；
+    /// * [`DriverError::Contract`]：状态机在有输出空间时零进展（状态机 bug）。
+    fn encode<T, E>(
+        &mut self,
+        encoder: &mut E,
+        window: &mut [u8],
+    ) -> Result<usize, DriverError<E::Error, std::io::Error>>
+    where
+        T: ?Sized,
+        E: TrEncoder<T>,
+    {
+        encode_impl_(encoder, self, window)
+    }
 }
 
-/// 阻塞编码一个值并写出全部字节，用 `window` 指定单次 `feed` 的输出窗口字节数。
-///
-/// `window = 1` 即最小 1 字节窗口（回归路径）；`window = 0` 按 1 处理。
-///
-/// # Errors
-///
-/// 同 [`encode`]。
-///
-/// # Examples
-///
-/// ```
-/// use abs_denco::{
-///     driver::sync,
-///     en::{EncodeMachineStatus, TrEncodeMachine, TrEncoder},
-/// };
-///
-/// struct EmptyEncoder;
-///
-/// impl TrEncoder<[u8]> for EmptyEncoder {
-///     type Error = core::convert::Infallible;
-///     type Machine<'a>
-///         = EmptyMachine
-///     where
-///         Self: 'a;
-///
-///     fn machine(&mut self) -> Self::Machine<'_> {
-///         EmptyMachine
-///     }
-/// }
-///
-/// struct EmptyMachine;
-///
-/// impl TrEncodeMachine for EmptyMachine {
-///     type Error = core::convert::Infallible;
-///
-///     fn feed(&mut self, _tx: &mut [u8]) -> Result<EncodeMachineStatus, Self::Error> {
-///         Ok(EncodeMachineStatus::Success { written: 0, sum: 0 })
-///     }
-/// }
-///
-/// let mut out: Vec<u8> = Vec::new();
-/// let n =
-///     sync::encode_with_window::<[u8], _, _>(&mut EmptyEncoder, &mut out, 1usize)
-///         .expect("1 字节窗口");
-/// assert_eq!(n, 0usize);
-/// ```
-pub fn encode_with_window<T, E, W>(
+impl<W> XtWriteEncode for W where W: Write + ?Sized {}
+
+fn encode_impl_<T, E, W>(
     encoder: &mut E,
     writer: &mut W,
-    window: usize,
+    buf: &mut [u8],
 ) -> Result<usize, DriverError<E::Error, std::io::Error>>
 where
     T: ?Sized,
     E: TrEncoder<T>,
-    W: Write,
+    W: Write + ?Sized,
 {
-    let window = window.max(1usize);
-    let mut buf = alloc::vec![0u8; window];
     let mut machine = encoder.machine();
     loop {
-        match machine.feed(&mut buf) {
+        match machine.feed(buf) {
             Ok(EncodeMachineStatus::Progress { written, .. }) => {
                 if written == 0usize {
                     return Err(DriverError::Contract);
