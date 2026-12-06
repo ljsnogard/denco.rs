@@ -883,6 +883,12 @@ struct SeqMachineChildren<'a> {
     map_children_: &'a [StructMapChildDec],
     /// `Vec<map>` 内层用户类型 value 的既有子机槽。
     vec_map_children_: &'a [StructVecMapChildDec],
+    /// `[Inner; N]` 的既有用户子机槽（批次 6，`__AUC{n}` / `__AUF{n}`）。
+    array_user_children_: &'a [(usize, Ident, Type, usize)],
+    /// owned 切片用户类型元素的既有子机槽（批次 6，`__OUC{n}` / `__OUF{n}`）。
+    owned_user_children_: &'a [(usize, Ident, Type, AllocatorKind, Type, Type)],
+    /// 单值包装用户类型字段的既有子机槽（批次 6，`__C{n}` / `__child_{n}_`）。
+    struct_children_: &'a [StructChildDec],
 }
 
 /// 生成 `Vec<leaf>` / `Vec<User>` / 借用切片字段的解码容器子机。
@@ -927,6 +933,33 @@ fn collect_seq_machines_(
         ) && crate::wire_::GEN_FLAGS.map_;
         let is_vec_map =
             matches!(field.wire, WireShape::VecMap { .. }) && crate::wire_::GEN_FLAGS.map_;
+        // 批次 6：定长数组 / owned 切片 / 单值包装。
+        let is_array = matches!(
+            field.wire,
+            WireShape::ArrayLeaf { .. }
+                | WireShape::ArrayUser { .. }
+                | WireShape::ArrayBorrowedLeaf { .. }
+        ) && crate::wire_::GEN_FLAGS.array_wrapper_;
+        let is_owned = (matches!(field.wire, WireShape::OwnedSliceUser { .. })
+            || matches!(
+                field.wire,
+                WireShape::OwnedSlice { kind, .. } if kind != LeafKind::Bytes
+            ))
+            && crate::wire_::GEN_FLAGS.array_wrapper_;
+        // 字段位置 `Option<Box<T>>`（内部是 leaf 形态）的 null 由 token 层发
+        // `Value { kind, ValueRef::Null }`，`or_null()` 不覆盖 `NeedValue`，因此
+        // 该组合暂继续走旧扁平路径（值为 `Some` 时新旧 wire 一致）。
+        let is_wrapped = matches!(
+            field.wire,
+            WireShape::WrappedLeaf { .. }
+                | WireShape::WrappedUser { .. }
+                | WireShape::WrappedBorrowedLeaf { .. }
+        ) && crate::wire_::GEN_FLAGS.array_wrapper_
+            && !(field.presence == Presence::Optional
+                && matches!(
+                    field.wire,
+                    WireShape::WrappedLeaf { .. } | WireShape::WrappedBorrowedLeaf { .. }
+                ));
         if !is_leaf
             && !is_user
             && !is_borrowed_leaf
@@ -935,10 +968,15 @@ fn collect_seq_machines_(
             && !is_map_nested
             && !is_map
             && !is_vec_map
+            && !is_array
+            && !is_owned
+            && !is_wrapped
         {
             continue;
         }
         // 解析该字段复用的父 parser 用户子机泛型对与工厂槽（内层用户元素）。
+        // `wrapper_child_slot`：`WrappedUser` 的父 parser 用户子机槽。
+        let mut wrapper_child_slot: Option<Ident> = None;
         let (pair, factory_slot) = if is_user {
             let child = children
                 .vec_children_
@@ -1038,6 +1076,66 @@ fn collect_seq_machines_(
                 }
                 _ => (None, None),
             }
+        } else if is_array || is_owned || is_wrapped {
+            // 批次 6：数组 / owned 切片的用户类型元素复用父 parser 既有子机泛型对
+            // （数组 `__AUC{n}` / `__AUF{n}`、owned 切片 `__OUC{n}` / `__OUF{n}`）。
+            if is_array && matches!(field.wire, WireShape::ArrayUser { .. }) {
+                let position = children
+                    .array_user_children_
+                    .iter()
+                    .position(|(index, _, _, _)| *index == field.index)
+                    .ok_or_else(|| {
+                        Error::new_spanned(
+                            &field.ty,
+                            "内部错误：ArrayUser 字段缺少既有用户子机槽信息（batch 6 接线不一致）",
+                        )
+                    })?;
+                (
+                    Some((
+                        format_ident!("__AUC{}", position),
+                        format_ident!("__AUF{}", position),
+                    )),
+                    Some(format_ident!("__child_array_user_factory_{}_", position)),
+                )
+            } else if is_owned && matches!(field.wire, WireShape::OwnedSliceUser { .. }) {
+                let position = children
+                    .owned_user_children_
+                    .iter()
+                    .position(|(index, _, _, _, _, _)| *index == field.index)
+                    .ok_or_else(|| {
+                        Error::new_spanned(
+                            &field.ty,
+                            "内部错误：OwnedSliceUser 字段缺少既有用户子机槽信息（batch 6 接线不一致）",
+                        )
+                    })?;
+                (
+                    Some((
+                        format_ident!("__OUC{}", position),
+                        format_ident!("__OUF{}", position),
+                    )),
+                    Some(format_ident!("__child_owned_user_factory_{}_", position)),
+                )
+            } else if is_wrapped && matches!(field.wire, WireShape::WrappedUser { .. }) {
+                // `Box<Inner>`：复用父 parser 既有用户子机槽（`__C{n}` /
+                // `__child_{n}_`）；包装机转发其 `start()` / `on_event()`。
+                let child = children
+                    .struct_children_
+                    .iter()
+                    .find(|child| child.field_index == field.index)
+                    .ok_or_else(|| {
+                        Error::new_spanned(
+                            &field.ty,
+                            "内部错误：WrappedUser 字段缺少既有用户子机槽信息（batch 6 接线不一致）",
+                        )
+                    })?;
+                wrapper_child_slot = Some(child.slot_ident.clone());
+                (
+                    Some((child.generic_ident.clone(), child.generic_ident.clone())),
+                    None,
+                )
+            } else {
+                (None, None)
+            }
         } else if is_vec_map {
             // `Vec<map>` 的内层用户类型 value 子机复用父 parser 的 `__CVM{n}` /
             // `__CVMF{n}`（batch 5）；leaf value 没有用户子机。
@@ -1087,6 +1185,9 @@ fn collect_seq_machines_(
         }
         if let Some(factory_slot) = factory_slot {
             ctor_factory = quote! { self.#factory_slot };
+        }
+        if let Some(child_slot) = &wrapper_child_slot {
+            ctor_factory = quote! { self.#child_slot.take() };
         }
         let ctor = tokens.machine_ctor_expr_(&crate::dec_machine_::DecMachineCtorArgs {
             config_: quote! { self.config_ },
@@ -1272,37 +1373,6 @@ fn expand_struct_decode_(
     let map_nested_children = struct_map_nested_children_decode_(fields);
     let map_children = struct_map_children_decode_(fields);
     let vec_map_children = struct_vec_map_children_decode_(fields);
-    // 批次 1/2/3/4/5：`Vec<leaf>` / `Vec<User>` / 借用切片 / 内联嵌套序列 /
-    // map 内联序列 / 自由 map / `Vec<map>` 走可组合容器子机；旧扁平 arm
-    // 保留在对应 flag 关闭分支。
-    let machine_children = SeqMachineChildren {
-        vec_children_: &vec_children,
-        borrowed_user_slices_: &borrowed_user_slices,
-        nested_children_: &nested_children,
-        map_nested_children_: &map_nested_children,
-        map_children_: &map_children,
-        vec_map_children_: &vec_map_children,
-    };
-    let seq_machines = collect_seq_machines_(fields, schema, &alloc_ctx, &machine_children)?;
-    let seq_machine_definitions: Vec<TokenStream2> = seq_machines
-        .iter()
-        .flat_map(|machine| machine.definitions_.iter().cloned())
-        .collect();
-    let seq_machine_slot_decls: Vec<TokenStream2> = seq_machines
-        .iter()
-        .map(|machine| {
-            let slot = format_ident!("__machine_{}_", machine.field_index_);
-            let ty = &machine.machine_ty_;
-            quote! { #slot: ::core::option::Option<#ty>, }
-        })
-        .collect();
-    let seq_machine_slot_inits: Vec<TokenStream2> = seq_machines
-        .iter()
-        .map(|machine| {
-            let slot = format_ident!("__machine_{}_", machine.field_index_);
-            quote! { #slot: ::core::option::Option::None, }
-        })
-        .collect();
     for field in fields {
         // `&mut [T]` 没有 `Default` 值（`&[T]` / `&str` 有），因此
         // `#[denco(default)]` 对可变借用切片无法生成缺省值。
@@ -1404,6 +1474,40 @@ fn expand_struct_decode_(
                 ))
             }
             _ => None,
+        })
+        .collect();
+    // 批次 1–6：`Vec<leaf>` / `Vec<User>` / 借用切片 / 内联嵌套序列 /
+    // map 内联序列 / 自由 map / `Vec<map>` / 定长数组 / owned 切片 / 单值包装
+    // 走可组合容器子机；旧扁平 arm 保留在对应 flag 关闭分支。
+    let machine_children = SeqMachineChildren {
+        vec_children_: &vec_children,
+        borrowed_user_slices_: &borrowed_user_slices,
+        nested_children_: &nested_children,
+        map_nested_children_: &map_nested_children,
+        map_children_: &map_children,
+        vec_map_children_: &vec_map_children,
+        array_user_children_: &array_user_children,
+        owned_user_children_: &owned_user_children,
+        struct_children_: &children,
+    };
+    let seq_machines = collect_seq_machines_(fields, schema, &alloc_ctx, &machine_children)?;
+    let seq_machine_definitions: Vec<TokenStream2> = seq_machines
+        .iter()
+        .flat_map(|machine| machine.definitions_.iter().cloned())
+        .collect();
+    let seq_machine_slot_decls: Vec<TokenStream2> = seq_machines
+        .iter()
+        .map(|machine| {
+            let slot = format_ident!("__machine_{}_", machine.field_index_);
+            let ty = &machine.machine_ty_;
+            quote! { #slot: ::core::option::Option<#ty>, }
+        })
+        .collect();
+    let seq_machine_slot_inits: Vec<TokenStream2> = seq_machines
+        .iter()
+        .map(|machine| {
+            let slot = format_ident!("__machine_{}_", machine.field_index_);
+            quote! { #slot: ::core::option::Option::None, }
         })
         .collect();
     let generic_params: Vec<TokenStream2> = children

@@ -1411,7 +1411,7 @@ fn is_phantom_data_(ty: &Type) -> bool {
 }
 
 /// 解析定长数组长度（只接受整数字面量）。
-fn array_len_(len: &zyn::syn::Expr) -> Result<usize> {
+pub(crate) fn array_len_(len: &zyn::syn::Expr) -> Result<usize> {
     match len {
         zyn::syn::Expr::Lit(lit) => match &lit.lit {
             zyn::syn::Lit::Int(int) => Ok(int.base10_parse::<usize>()?),
@@ -1445,6 +1445,15 @@ pub(crate) fn borrowed_slice_elem_ty_(ty: &Type) -> Type {
         return ty.clone();
     };
     (*slice.elem).clone()
+}
+
+/// 定长数组字段（`[T; N]`，可带外层 `Option`）的元素声明类型。
+pub(crate) fn array_elem_decl_ty_(ty: &Type) -> Type {
+    let ty = strip_option_ty_(ty);
+    let Type::Array(array) = ty else {
+        return ty.clone();
+    };
+    (*array.elem).clone()
 }
 
 /// struct 字段里是否存在借用输出字段（`#[denco(skip)]` 字段不参与）。

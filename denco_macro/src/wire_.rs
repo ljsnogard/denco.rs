@@ -213,6 +213,15 @@ pub(crate) struct GenFlags {
 ///   裸 `Wire::User`（复用父 parser 的 `__CM{n}` / `__CMF{n}`（decode）、
 ///   `__GM{n}` / `__GMF{n}`（encode））与 `Vec<map>` 内层用户 value
 ///   （`__CVM{n}` / `__CVMF{n}`）。`Vec<map>` 由序列机 child = map 机组合。
+/// - 批次 6 `array_wrapper_`：**已翻转（S2d）**，`[T; N]`（`ArrayLeaf` /
+///   `ArrayUser` / `ArrayBorrowedLeaf`）、owned 切片（`OwnedSlice` /
+///   `OwnedSliceUser`，`Box<[u8]>` 等仍走 Bytes 单值特判）、单值包装
+///   （`WrappedLeaf` / `WrappedUser` / `WrappedBorrowedLeaf`）字段走容器子机；
+///   解码复用父 parser 的 `__AUC{n}` / `__AUF{n}`（数组用户元素）、
+///   `__OUC{n}` / `__OUF{n}`（owned 切片用户元素），包装用户类型复用父 parser
+///   既有 `__C{n}` 子机槽（包装机转发其动作）。字段位置 `Option<Box<T>>`
+///   （内部是 leaf 形态）暂继续走旧扁平路径（`or_null()` 不覆盖 `NeedValue`
+///   的 null 事件）。
 /// - 其余批次：仍为 `false`（S2 后续检查点逐个翻转）。
 ///
 /// 每个批次翻转后必须全量回归（`cargo test --workspace --offline`）并写
@@ -224,7 +233,7 @@ pub(crate) const GEN_FLAGS: GenFlags = GenFlags {
     borrowed_slice_: true,
     nested_: true,
     map_: true,
-    array_wrapper_: false,
+    array_wrapper_: true,
     enum_payload_: false,
 };
 

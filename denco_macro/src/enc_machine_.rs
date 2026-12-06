@@ -171,15 +171,13 @@ pub(crate) fn emit_enc_machines_(
     let decl_ty = strip_option_ty_(decl_ty).clone();
     match &node.wire_ {
         Wire::Leaf(kind) => emit_enc_leaf_machine_(*kind, node, &decl_ty, ordinal, ctx),
-        Wire::Bytes { mutable } => {
-            if *mutable {
-                return Err(Error::new_spanned(
-                    &decl_ty,
-                    "编码子机（S2 CP1）暂未覆盖 `&'a mut [u8]` 借用 Bytes",
-                ));
-            }
+        // owned `Vec<u8>` 叶子与借用 `&'l [u8]` / `&'l mut [u8]` 叶子的编码
+        // 载荷都直接借出字节（`AsRef<[u8]>`），复用同一个叶子 generator。
+        Wire::Bytes { mutable: _ } => {
             emit_enc_leaf_machine_(LeafKind::Bytes, node, &decl_ty, ordinal, ctx)
         }
+        // 借用 `&'l str`：编码载荷直接借出字符串（`AsRef<str>`）。
+        Wire::Str => emit_enc_leaf_machine_(LeafKind::String, node, &decl_ty, ordinal, ctx),
         Wire::Seq { container, elem } | Wire::Set { container, elem } => {
             emit_enc_seq_machine_(*container, node, elem, &decl_ty, ordinal, ctx)
         }
@@ -191,13 +189,17 @@ pub(crate) fn emit_enc_machines_(
             key,
             value,
         } => emit_enc_map_machine_(*container, node, key, value, &decl_ty, ordinal, ctx),
-        Wire::Str
-        | Wire::Array { .. }
-        | Wire::Wrapper { .. }
-        | Wire::OwnedSlice { .. }
-        | Wire::User => Err(Error::new_spanned(
+        // batch 6：定长数组 / owned 切片统一按 `&'v [E]` 数据源写出。
+        Wire::Array { elem, .. } | Wire::OwnedSlice { elem, .. } => {
+            emit_enc_slice_like_machine_(node, elem, &decl_ty, ordinal, ctx)
+        }
+        // batch 6：单值包装在 wire 上就是内部值本身。
+        Wire::Wrapper { inner, .. } => {
+            emit_enc_wrapper_machine_(node, inner, &decl_ty, ordinal, ctx)
+        }
+        Wire::User => Err(Error::new_spanned(
             &decl_ty,
-            "编码子机（S2 CP1）暂未覆盖该形态：借用切片 / 数组 / map / 包装 / owned 切片 / 裸用户类型节点由后续批次或父 parser 处理",
+            "编码子机（S2 CP1）暂未覆盖裸用户类型节点（由父 generator 的用户子机处理）",
         )),
     }
 }
@@ -804,6 +806,366 @@ fn emit_enc_slice_machine_(
 }
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 定长数组 / owned 切片 generator（batch 6 `array_wrapper`）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 生成定长数组 / owned 切片 generator。
+///
+/// 编码侧两种形态同构（P2 `SliceLike` 语义）：`data_: &'v [E]`，`count` 恒为
+/// `data.len()`（数组时即类型级 `N`），逐元素 `WriteValue`（leaf 元素）或转发
+/// 子 generator（用户类型元素），最后 `WriteSeqEnd`；不产生任何分配。数据源由
+/// 父 generator 用 `&field[..]`（数组）或 `&**field`（owned 切片）借出。
+fn emit_enc_slice_like_machine_(
+    node: &Node,
+    elem: &Node,
+    decl_ty: &Type,
+    ordinal: &mut usize,
+    ctx: &EncMachineCtx<'_>,
+) -> Result<EncMachineTokens> {
+    let elem_decl_ty = match &node.wire_ {
+        Wire::Array { .. } => schema_::array_elem_decl_ty_(decl_ty),
+        _ => schema_::owned_slice_parts_(decl_ty)
+            .map(|(elem_ty, _)| elem_ty)
+            .ok_or_else(|| {
+                Error::new_spanned(
+                    decl_ty,
+                    "owned 切片 generator 需要 `Box<[T], A>` / `Rc<[T], A>` / `Arc<[T], A>` 声明类型",
+                )
+            })?,
+    };
+    let mut definitions: Vec<TokenStream2> = Vec::new();
+    let mut generics: Vec<TokenStream2> = vec![quote! { 'v }];
+    for lifetime in extra_lifetimes_(decl_ty, &elem_decl_ty) {
+        generics.push(lifetime);
+    }
+    for decl in allocator_generic_decls_(&collect_allocator_params_(elem, &elem_decl_ty, ctx), ctx)
+    {
+        generics.push(decl);
+    }
+    struct ChildPlan {
+        ty_: TokenStream2,
+        factory_ty_: Option<TokenStream2>,
+        ctor_: TokenStream2,
+        user_: bool,
+    }
+    let child = if matches!(elem.wire_, Wire::User) {
+        let pair_ordinal = *ordinal;
+        *ordinal += 1usize;
+        let (child_ident, factory_ident) = match ctx.user_pair_names_ {
+            Some((child_ident, factory_ident)) => (child_ident.clone(), factory_ident.clone()),
+            None => (
+                format_ident!("__EC{}", pair_ordinal),
+                format_ident!("__EF{}", pair_ordinal),
+            ),
+        };
+        generics.push(quote! {
+            #child_ident: ::abs_denco::message::TrMessageEncoder<'v>
+        });
+        generics.push(quote! {
+            #factory_ident: ::core::ops::Fn(
+                &'v #elem_decl_ty,
+                &::abs_denco::message::MessageConfig,
+            ) -> #child_ident
+                + ::core::marker::Copy
+        });
+        ChildPlan {
+            ty_: quote! { #child_ident },
+            factory_ty_: Some(quote! { #factory_ident }),
+            ctor_: quote! {},
+            user_: true,
+        }
+    } else {
+        let child = emit_enc_machines_(elem, &elem_decl_ty, ordinal, ctx)?;
+        definitions.extend(child.definitions_.iter().cloned());
+        for decl in child.generics_.iter() {
+            generics.push(decl.clone());
+        }
+        let child_ty = child.machine_ty_tokens_();
+        let factory_expr = if child.needs_factory_() {
+            quote! { self.__factory_ }
+        } else {
+            quote! { () }
+        };
+        let ctor = child.ctor_call_(
+            &quote! { __elem_ref },
+            &quote! { self.config_.clone() },
+            &factory_expr,
+        );
+        ChildPlan {
+            ty_: child_ty,
+            factory_ty_: child.factory_ty_.clone(),
+            ctor_: ctor,
+            user_: false,
+        }
+    };
+    let child_ty_local = child.ty_.clone();
+    let child_factory_ty = child.factory_ty_.clone();
+    let child_is_user = child.user_;
+    let generics = dedupe_generics_(&generics);
+    let args = generic_args_(&generics);
+    let data_ty = quote! { &'v [#elem_decl_ty] };
+    let state_name = enc_state_name_(ctx, *ordinal);
+    let child_create = if child_is_user {
+        quote! { (self.__factory_)(__elem_ref, &self.config_) }
+    } else {
+        child.ctor_.clone()
+    };
+    let factory_field = child_factory_ty
+        .as_ref()
+        .map(|ty| quote! { __factory_: #ty, });
+    let factory_param = match &child_factory_ty {
+        Some(ty) => quote! { factory: #ty, },
+        None => quote! { _factory: (), },
+    };
+    let factory_init = child_factory_ty
+        .as_ref()
+        .map(|_| quote! { __factory_: factory, });
+    let tag_width = &ctx.tag_width_;
+    let ordinal_value = *ordinal;
+    *ordinal += 1usize;
+    let name = enc_machine_name_(ctx, ordinal_value, "_SliceLike");
+    let definition = quote! {
+        /// denco 内部：定长数组 / owned 切片编码 generator 的状态机状态。
+        #[allow(non_camel_case_types)]
+        enum #state_name<__DencoEncChild> {
+            /// 尚未发 `WriteSeqBegin`。
+            Start,
+            /// 该写下一个元素（偏移在 `offset_`）。
+            Next,
+            /// 当前元素子 generator 已激活。
+            Child(__DencoEncChild),
+            /// 已发 `WriteSeqEnd`，等待 ack 后收尾。
+            End,
+        }
+
+        /// denco 内部：定长数组 / owned 切片编码 generator（S2 可组合容器子机）。
+        #[allow(non_camel_case_types)]
+        struct #name<#(#generics),*>
+        where
+            #elem_decl_ty: 'v,
+        {
+            data_: #data_ty,
+            config_: ::abs_denco::message::MessageConfig,
+            #factory_field
+            state_: #state_name<#child_ty_local>,
+            offset_: usize,
+            done_: bool,
+        }
+
+        impl<#(#generics),*> #name<#(#args),*>
+        where
+            #elem_decl_ty: 'v,
+        {
+            /// 构造定长数组 / owned 切片 generator。
+            fn new_(
+                data: #data_ty,
+                config: ::abs_denco::message::MessageConfig,
+                #factory_param
+            ) -> Self {
+                Self {
+                    data_: data,
+                    config_: config,
+                    #factory_init
+                    state_: #state_name::Start,
+                    offset_: 0usize,
+                    done_: false,
+                }
+            }
+
+            /// 取当前激活元素子 generator 的可变引用。
+            fn __denco_child_mut_(
+                &mut self,
+            ) -> ::core::option::Option<&mut #child_ty_local> {
+                match &mut self.state_ {
+                    #state_name::Child(__child) => ::core::option::Option::Some(__child),
+                    _ => ::core::option::Option::None,
+                }
+            }
+        }
+
+        impl<#(#generics),*> ::abs_denco::message::TrMessageEncoder<'v> for #name<#(#args),*>
+        where
+            #elem_decl_ty: 'v,
+        {
+            const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
+
+            fn next(&mut self) -> ::abs_denco::message::EncodeAction<'v> {
+                loop {
+                    match &mut self.state_ {
+                        #state_name::Start => {
+                            self.state_ = #state_name::Next;
+                            let __data: #data_ty = self.data_;
+                            return ::abs_denco::message::EncodeAction::WriteSeqBegin {
+                                count: __data.len(),
+                            };
+                        }
+                        #state_name::Next => {
+                            let __offset = self.offset_;
+                            let __data: #data_ty = self.data_;
+                            if __offset >= __data.len() {
+                                self.state_ = #state_name::End;
+                                return ::abs_denco::message::EncodeAction::WriteSeqEnd;
+                            }
+                            let __elem_ref: &'v #elem_decl_ty = &__data[__offset];
+                            let __child = #child_create;
+                            self.state_ = #state_name::Child(__child);
+                        }
+                        #state_name::Child(_) => {
+                            let __action = match self.__denco_child_mut_() {
+                                ::core::option::Option::Some(__child) => {
+                                    ::abs_denco::message::TrMessageEncoder::next(__child)
+                                }
+                                ::core::option::Option::None => {
+                                    self.done_ = true;
+                                    return ::abs_denco::message::EncodeAction::Done;
+                                }
+                            };
+                            if !matches!(
+                                __action,
+                                ::abs_denco::message::EncodeAction::Done
+                            ) {
+                                return __action;
+                            }
+                            self.offset_ += 1usize;
+                            self.state_ = #state_name::Next;
+                        }
+                        #state_name::End => {
+                            self.done_ = true;
+                            return ::abs_denco::message::EncodeAction::Done;
+                        }
+                    }
+                }
+            }
+
+            fn ack(&mut self, ack: ::abs_denco::message::EncodeAck) {
+                match &mut self.state_ {
+                    #state_name::Child(__child) => {
+                        ::abs_denco::message::TrMessageEncoder::ack(__child, ack)
+                    }
+                    _ => {}
+                }
+            }
+        }
+    };
+    definitions.push(definition);
+    Ok(EncMachineTokens {
+        definitions_: definitions,
+        ident_: name,
+        args_: args,
+        generics_: generics,
+        data_ty_: data_ty,
+        factory_ty_: child_factory_ty,
+    })
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// 单值包装 generator（batch 6：`Box/Rc/Arc<T>`）
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 生成单值包装 generator（`Box<T, A>` / `Rc<T>` / `Arc<T>`）。
+///
+/// 包装容器在 wire 上就是内部值本身，因此：
+/// - 内部是 leaf / 借用 leaf：直接复用内部叶子 generator（数据引用由父机
+///   `&**field` 借出，`payload` 经 `AsRef` 取得）；
+/// - 内部是用户类型：生成一层**转发 generator**，持有父 generator 既有用户
+///   子 generator 槽（`__G{n}`，构造时由父机 `take()` 传入），`next()` / `ack()`
+///   原样转发。
+fn emit_enc_wrapper_machine_(
+    _node: &Node,
+    inner: &Node,
+    decl_ty: &Type,
+    ordinal: &mut usize,
+    ctx: &EncMachineCtx<'_>,
+) -> Result<EncMachineTokens> {
+    let inner_decl_ty = schema_::wrapper_inner_ty_(decl_ty);
+    if !matches!(inner.wire_, Wire::User) {
+        return emit_enc_machines_(inner, &inner_decl_ty, ordinal, ctx);
+    }
+    let pair_ordinal = *ordinal;
+    let child_ident = match ctx.user_pair_names_ {
+        Some((child_ident, _factory_ident)) => child_ident.clone(),
+        None => format_ident!("__EC{}", pair_ordinal),
+    };
+    let generics = dedupe_generics_(&[
+        quote! { 'v },
+        quote! {
+            #child_ident: ::abs_denco::message::TrMessageEncoder<'v>
+        },
+    ]);
+    let args = generic_args_(&generics);
+    let state_name = enc_state_name_(ctx, *ordinal);
+    *ordinal += 1usize;
+    let name = enc_machine_name_(ctx, *ordinal, "_Wrapper");
+    *ordinal += 1usize;
+    let tag_width = &ctx.tag_width_;
+    let factory_ty = quote! { ::core::option::Option<#child_ident> };
+    let definition = quote! {
+        /// denco 内部：单值包装编码 generator（转发父 generator 的用户子 generator）。
+        #[allow(non_camel_case_types)]
+        struct #name<#(#generics),*> {
+            child_: ::core::option::Option<#child_ident>,
+            done_: bool,
+            /// 占位：让 `'v` 出现在字段类型里（转发 generator 不直接持有数据）。
+            marker_: ::core::marker::PhantomData<&'v ()>,
+        }
+
+        impl<#(#generics),*> #name<#(#args),*> {
+            /// 构造转发 generator；`child` 是父 generator 已构造好的用户子 generator。
+            fn new_(
+                _data: (),
+                config: ::abs_denco::message::MessageConfig,
+                child: #factory_ty,
+            ) -> Self {
+                let _ = config;
+                Self {
+                    child_: child,
+                    done_: false,
+                    marker_: ::core::marker::PhantomData,
+                }
+            }
+        }
+
+        impl<#(#generics),*> ::abs_denco::message::TrMessageEncoder<'v> for #name<#(#args),*> {
+            const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
+
+            fn next(&mut self) -> ::abs_denco::message::EncodeAction<'v> {
+                if self.done_ {
+                    return ::abs_denco::message::EncodeAction::Done;
+                }
+                let __action = match self.child_.as_mut() {
+                    ::core::option::Option::Some(__child) => {
+                        ::abs_denco::message::TrMessageEncoder::next(__child)
+                    }
+                    ::core::option::Option::None => {
+                        self.done_ = true;
+                        return ::abs_denco::message::EncodeAction::Done;
+                    }
+                };
+                if matches!(__action, ::abs_denco::message::EncodeAction::Done) {
+                    self.done_ = true;
+                }
+                __action
+            }
+
+            fn ack(&mut self, ack: ::abs_denco::message::EncodeAck) {
+                if let ::core::option::Option::Some(__child) = self.child_.as_mut() {
+                    ::abs_denco::message::TrMessageEncoder::ack(__child, ack);
+                }
+            }
+        }
+    };
+    let _ = state_name;
+    Ok(EncMachineTokens {
+        definitions_: vec![definition],
+        ident_: name,
+        args_: args,
+        generics_: generics,
+        data_ty_: quote! { () },
+        factory_ty_: Some(factory_ty),
+    })
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 // 自由 map generator（batch 4 公共前置；value 可以是任意子容器）
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
@@ -1129,6 +1491,22 @@ fn collect_allocator_params_into_(
                 out.push(index);
             }
         }
+        // batch 6：数组 / owned 切片 / 单值包装递归收集（编码侧不需要容器自身
+        // 的 allocator：数据源始终是借用的 `&'v [E]` / `&'v T`）。
+        Wire::Array { elem, .. } => {
+            let elem_ty = schema_::array_elem_decl_ty_(decl_ty);
+            collect_allocator_params_into_(elem, &elem_ty, ctx, out);
+        }
+        Wire::OwnedSlice { elem, .. } => {
+            let elem_ty = schema_::owned_slice_parts_(decl_ty)
+                .map(|(elem_ty, _)| elem_ty)
+                .unwrap_or_else(|| decl_ty.clone());
+            collect_allocator_params_into_(elem, &elem_ty, ctx, out);
+        }
+        Wire::Wrapper { inner, .. } => {
+            let inner_ty = schema_::wrapper_inner_ty_(decl_ty);
+            collect_allocator_params_into_(inner, &inner_ty, ctx, out);
+        }
         _ => {}
     }
 }
@@ -1237,10 +1615,11 @@ fn generic_args_(generics: &[TokenStream2]) -> Vec<TokenStream2> {
 /// 泛型声明去重（按 ident / 生命周期；`'v` 与递归子机的 provider 泛型会重复）。
 fn dedupe_generics_(generics: &[TokenStream2]) -> Vec<TokenStream2> {
     let mut seen: Vec<String> = Vec::new();
-    let mut out = Vec::new();
+    let mut lifetimes: Vec<TokenStream2> = Vec::new();
+    let mut others: Vec<TokenStream2> = Vec::new();
     for generic in generics {
-        let head = generic
-            .to_string()
+        let text = generic.to_string();
+        let head = text
             .split(':')
             .next()
             .unwrap_or_default()
@@ -1249,10 +1628,17 @@ fn dedupe_generics_(generics: &[TokenStream2]) -> Vec<TokenStream2> {
         if seen.contains(&head) {
             continue;
         }
-        seen.push(head);
-        out.push(generic.clone());
+        seen.push(head.clone());
+        // 生命周期参数必须声明在类型 / const 参数之前，否则生成物的
+        // `struct ...<'a, A>` 会报「lifetime parameters must be declared prior」。
+        if head.starts_with('\'') {
+            lifetimes.push(generic.clone());
+        } else {
+            others.push(generic.clone());
+        }
     }
-    out
+    lifetimes.extend(others);
+    lifetimes
 }
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====

@@ -424,15 +424,30 @@ struct SeqMachineEnc {
     kind_tokens_: TokenStream2,
 }
 
-/// 生成 `Vec<leaf>` / `Vec<User>` / 借用切片字段的编码容器子机（CP2/CP3/S2b）。
+/// 各批次形态“父 generator 既有子机槽 / 用户 generator 对”的收集结果集合。
+///
+/// 与解码侧 `SeqMachineChildren` 对称：批次增加形态时扩字段而不是继续给
+/// 收集器加参数（避免 `clippy::too_many_arguments`）。
+struct SeqMachineEncChildren<'a> {
+    /// 用户类型字段（含单值包装用户类型）的既有 generator 槽。
+    children_: &'a [StructChild],
+    /// `Vec<User>` / 数组 / owned 切片 / 借用切片的既有 generator 槽。
+    vec_children_: &'a [StructVecChild],
+    /// 内联嵌套序列的内层用户 generator 槽。
+    nested_children_: &'a [StructNestedChild],
+    /// map 内联序列的内层用户 generator 槽。
+    map_nested_children_: &'a [StructMapNestedChild],
+    /// 自由 map 用户类型 value 的既有 generator 槽。
+    map_children_: &'a [StructMapChild],
+    /// `Vec<map>` 内层用户类型 value 的既有 generator 槽。
+    vec_map_children_: &'a [StructVecMapChild],
+}
+
+/// 生成容器字段的编码子 generator（批次 1–6）。
 fn collect_seq_enc_machines_(
     fields: &[FieldSchema],
     schema: &TypeSchema,
-    vec_children: &[StructVecChild],
-    nested_children: &[StructNestedChild],
-    map_nested_children: &[StructMapNestedChild],
-    map_children: &[StructMapChild],
-    vec_map_children: &[StructVecMapChild],
+    children: &SeqMachineEncChildren<'_>,
 ) -> Result<Vec<SeqMachineEnc>> {
     let alloc_ctx = crate::schema_::AllocContext::new_(schema);
     let mut ordinal = 0usize;
@@ -459,6 +474,33 @@ fn collect_seq_enc_machines_(
         ) && crate::wire_::GEN_FLAGS.map_;
         let is_vec_map =
             matches!(field.wire, WireShape::VecMap { .. }) && crate::wire_::GEN_FLAGS.map_;
+        // 批次 6：定长数组 / owned 切片 / 单值包装。
+        let is_array = matches!(
+            field.wire,
+            WireShape::ArrayLeaf { .. }
+                | WireShape::ArrayUser { .. }
+                | WireShape::ArrayBorrowedLeaf { .. }
+        ) && crate::wire_::GEN_FLAGS.array_wrapper_;
+        let is_owned = (matches!(field.wire, WireShape::OwnedSliceUser { .. })
+            || matches!(
+                field.wire,
+                WireShape::OwnedSlice { kind, .. } if kind != LeafKind::Bytes
+            ))
+            && crate::wire_::GEN_FLAGS.array_wrapper_;
+        // 字段位置 `Option<Box<T>>`（内部是 leaf 形态）暂继续走旧扁平路径：
+        // `or_null()` 不覆盖 `NeedValue`，null 由父机的 `Value{Null}` 分支处理。
+        let is_wrapped = matches!(
+            field.wire,
+            WireShape::WrappedLeaf { .. }
+                | WireShape::WrappedUser { .. }
+                | WireShape::WrappedBorrowedLeaf { .. }
+        ) && crate::wire_::GEN_FLAGS.array_wrapper_
+            && !(field.presence == Presence::Optional
+                && matches!(
+                    field.wire,
+                    WireShape::WrappedLeaf { .. } | WireShape::WrappedBorrowedLeaf { .. }
+                ));
+        let is_wrapped_user = is_wrapped && matches!(field.wire, WireShape::WrappedUser { .. });
         if !is_leaf
             && !is_user
             && !is_borrowed_leaf
@@ -467,22 +509,33 @@ fn collect_seq_enc_machines_(
             && !is_map_nested
             && !is_map
             && !is_vec_map
+            && !is_array
+            && !is_owned
+            && !is_wrapped
         {
             continue;
         }
         // 元素 kind：借用 leaf 切片与 `VecLeaf` 用元素 kind（旧扁平 `None`
-        // 分支写 `WriteValue{kind, Null}`），其余（用户 / 嵌套）用 Unit
-        // （与旧扁平 `VecSeq` / `NestedOuter` / map begin 的 None 分支一致）。
+        // 分支写 `WriteValue{kind, Null}`）；owned 切片 leaf 元素的旧扁平
+        // `None` 分支也写元素 kind；其余（用户 / 嵌套 / 数组 / 包装）用 Unit
+        // （与旧扁平对应 arm 的 None 分支一致）。
         let mut kind = crate::schema_::LeafKind::Unit;
         // 解析复用父 generator 的用户子机泛型对与工厂槽（用户元素 / 内层用户元素）。
-        let (pair, factory_slot) = if is_user || is_borrowed_user {
-            let child = vec_children
+        // `wrapper_child_slot`：`WrappedUser` 的父 generator 用户子 generator 槽。
+        let mut wrapper_child_slot: Option<Ident> = None;
+        let (pair, factory_slot) = if is_user
+            || is_borrowed_user
+            || (is_array && matches!(field.wire, WireShape::ArrayUser { .. }))
+            || (is_owned && matches!(field.wire, WireShape::OwnedSliceUser { .. }))
+        {
+            let child = children
+                .vec_children_
                 .iter()
                 .find(|child| child.field_index == field.index)
                 .ok_or_else(|| {
                     Error::new_spanned(
                         &field.ty,
-                        "内部错误：Vec<User> / 借用用户切片字段缺少既有用户 generator 槽信息（接线不一致）",
+                        "内部错误：容器用户元素字段缺少既有用户 generator 槽信息（接线不一致）",
                     )
                 })?;
             (
@@ -493,7 +546,7 @@ fn collect_seq_enc_machines_(
                 Some(child.factory_slot.clone()),
             )
         } else if is_nested {
-            let child = nested_children
+            let child = children.nested_children_
                 .iter()
                 .find(|child| child.field_index == field.index)
                 .ok_or_else(|| {
@@ -513,7 +566,7 @@ fn collect_seq_enc_machines_(
                 None => (None, None),
             }
         } else if is_map_nested {
-            let child = map_nested_children
+            let child = children.map_nested_children_
                 .iter()
                 .find(|child| child.field_index == field.index)
                 .ok_or_else(|| {
@@ -537,7 +590,8 @@ fn collect_seq_enc_machines_(
             // `__GMF{n}`（batch 5）；`MapLeaf` 没有用户子 generator。
             match field.wire {
                 WireShape::MapUser { .. } => {
-                    let child = map_children
+                    let child = children
+                        .map_children_
                         .iter()
                         .find(|child| child.field_index == field.index)
                         .ok_or_else(|| {
@@ -559,7 +613,7 @@ fn collect_seq_enc_machines_(
         } else if is_vec_map {
             // `Vec<map>` 的内层用户类型 value 子 generator 复用父 parser 的
             // `__CVM{n}` / `__CVMF{n}`（batch 5）。
-            let child = vec_map_children
+            let child = children.vec_map_children_
                 .iter()
                 .find(|child| child.field_index == field.index)
                 .ok_or_else(|| {
@@ -578,6 +632,24 @@ fn collect_seq_enc_machines_(
                 ),
                 None => (None, None),
             }
+        } else if is_wrapped_user {
+            // `Box<Inner>` 编码复用父 generator 的 `__G{n}` 用户子 generator；
+            // 转发 generator 构造时由父机 `take()` 该槽传入（无工厂泛型）。
+            let child = children
+                .children_
+                .iter()
+                .find(|child| child.field_index == field.index)
+                .ok_or_else(|| {
+                    Error::new_spanned(
+                        &field.ty,
+                        "内部错误：WrappedUser 字段缺少既有用户 generator 槽信息（batch 6 接线不一致）",
+                    )
+                })?;
+            wrapper_child_slot = Some(child.slot_ident.clone());
+            (
+                Some((child.generic_ident.clone(), child.generic_ident.clone())),
+                None,
+            )
         } else {
             (None, None)
         };
@@ -591,6 +663,13 @@ fn collect_seq_enc_machines_(
                 } => kind = field_kind,
                 _ => {}
             }
+        } else if is_owned
+            && !matches!(field.wire, WireShape::OwnedSliceUser { .. })
+            && let WireShape::OwnedSlice {
+                kind: field_kind, ..
+            } = field.wire
+        {
+            kind = field_kind;
         }
         let ctx = crate::enc_machine_::EncMachineCtx {
             owner_ident_: &schema.ident,
@@ -600,18 +679,38 @@ fn collect_seq_enc_machines_(
         };
         let tokens =
             crate::enc_machine_::emit_enc_machines_(&field.node, &field.ty, &mut ordinal, &ctx)?;
+        let field_ident = &field.ident;
+        // 数据引用表达式：数组借出 `&[E]`、owned 切片 / 单值包装解引用到内部
+        // 值；`WrappedUser` 的转发 generator 不需要数据（`()`）。
+        let mut data_expr = quote! { (&__value.#field_ident) };
+        let mut data_expr_optional = quote! { __vec };
+        if is_wrapped_user {
+            data_expr = quote! { () };
+            data_expr_optional = quote! { () };
+        } else if is_array {
+            data_expr = quote! { (&__value.#field_ident[..]) };
+            data_expr_optional = quote! { (&__vec[..]) };
+        } else if is_owned || is_wrapped {
+            // `Box<[T]>` / `Rc<[T]>` / `Arc<[T]>` / `Box<T>` / `Rc<T>` / `Arc<T>`：
+            // 一次解引用得到容器内部值，再借出（`&*field` 而非 `&**field`：后者
+            // 对 `Rc<[T]>` / `Arc<String>` 会继续解引用到 unsized / `str`）。
+            data_expr = quote! { (&*__value.#field_ident) };
+            data_expr_optional = quote! { (&**__vec) };
+        }
         let mut factory_expr = quote! { () };
         if let Some(factory_slot) = factory_slot {
             factory_expr = quote! { self.#factory_slot };
         }
-        let field_ident = &field.ident;
+        if let Some(child_slot) = &wrapper_child_slot {
+            factory_expr = quote! { self.#child_slot.take() };
+        }
         let ctor = tokens.machine_ctor_expr_(&crate::enc_machine_::EncMachineCtorArgs {
-            data_: quote! { (&__value.#field_ident) },
+            data_: data_expr,
             config_: quote! { self.config_.clone() },
             factory_: factory_expr.clone(),
         });
         let ctor_optional = tokens.machine_ctor_expr_(&crate::enc_machine_::EncMachineCtorArgs {
-            data_: quote! { __vec },
+            data_: data_expr_optional,
             config_: quote! { self.config_.clone() },
             factory_: factory_expr,
         });
@@ -757,15 +856,15 @@ fn expand_struct_encode_(
     let vec_map_children = struct_vec_map_children_(fields);
     // 批次 1/2/3/4/5：`Vec<leaf>` / `Vec<User>` / 借用切片 / 内联嵌套序列 /
     // map 内联序列 / 自由 map / `Vec<map>` 走编码容器子机。
-    let seq_machines = collect_seq_enc_machines_(
-        fields,
-        schema,
-        &vec_children,
-        &nested_children,
-        &map_nested_children,
-        &map_children,
-        &vec_map_children,
-    )?;
+    let machine_children = SeqMachineEncChildren {
+        children_: &children,
+        vec_children_: &vec_children,
+        nested_children_: &nested_children,
+        map_nested_children_: &map_nested_children,
+        map_children_: &map_children,
+        vec_map_children_: &vec_map_children,
+    };
+    let seq_machines = collect_seq_enc_machines_(fields, schema, &machine_children)?;
     let seq_machine_definitions: Vec<TokenStream2> = seq_machines
         .iter()
         .flat_map(|machine| machine.definitions_.iter().cloned())
@@ -2528,6 +2627,11 @@ fn build_encode_field_end_arm_(field: &FieldSchema, state_ident: Ident) -> Optio
             | WireShape::VecMap { .. }
             | WireShape::NestedSeq { .. }
             | WireShape::MapNestedSeq { .. }
+            // batch 6：单值包装字段（机器路径写 `WriteFieldBegin` + 机器动作，
+            // 机器 `Done` 后进入 `FieldEnd` 状态，需要补 `WriteFieldEnd`）。
+            | WireShape::WrappedLeaf { .. }
+            | WireShape::WrappedUser { .. }
+            | WireShape::WrappedBorrowedLeaf { .. }
     ) {
         return None;
     }

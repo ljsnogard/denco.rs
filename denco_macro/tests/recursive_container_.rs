@@ -21,6 +21,8 @@ use core::marker::PhantomData;
 use std::{
     alloc::Allocator,
     collections::{BTreeMap, BTreeSet, HashMap, LinkedList, VecDeque},
+    rc::Rc,
+    sync::Arc,
 };
 
 use abs_buff::{SliceBuffRead, SliceBuffWrite};
@@ -2204,4 +2206,683 @@ fn json_map_async_matches_sync_() {
         config,
     ));
     assert_eq!(async_bytes, sync_bytes, "异步编码字节应等于同步编码字节");
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// S2d（batch 6 `array_wrapper`）被测类型
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 定长数组形状集合（leaf 元素）：`[u64;3]` / `[String;2]` / `[bool;2]` / `[u64;0]`。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct ArrayRow {
+    /// 整数数组。
+    nums: [u64; 3],
+    /// 字符串数组。
+    texts: [std::string::String; 2],
+    /// 布尔数组。
+    flags: [bool; 2],
+    /// 空数组（`N = 0`）。
+    empty: [u64; 0],
+}
+
+/// 定长数组 + 用户类型元素（`[RowInner; 2]`）。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct ArrayUserRow {
+    /// 用户类型元素数组。
+    inners: [RowInner; 2],
+}
+
+/// 定长数组 + 借用 leaf 元素（`[&'a str; 2]` / `[&'a mut [u8]; 2]` / 字段 Option）。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct ArrayBorrowedRow<'a, A: Allocator> {
+    /// 借用字符串数组（元素即时拷贝进 arena）。
+    texts: [&'a str; 2],
+    /// 借用字节数组（可变引用，元素一份独立 arena 分配）。
+    mut_bytes: [&'a mut [u8]; 2],
+    /// 字段位置 `Option<[&'a str; 2]>`。
+    maybe_texts: Option<[&'a str; 2]>,
+    /// allocator 参数 witness。
+    #[denco(skip)]
+    _alloc: PhantomData<A>,
+}
+
+/// owned 切片形状集合（`Box<[T]>` / `Rc<[T]>` / `Arc<[T]>` / 用户元素 / 字段 Option）。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct OwnedSliceRow {
+    /// `Box<[u64]>`。
+    nums: Box<[u64]>,
+    /// `Rc<[String]>`（元素是 std String 叶子）。
+    names: Rc<[std::string::String]>,
+    /// `Arc<[u32]>`。
+    ids: Arc<[u32]>,
+    /// `Box<[RowInner]>`（用户类型元素）。
+    inners: Box<[RowInner]>,
+    /// 字段位置 `Option<Box<[u64]>>`。
+    maybe_nums: Option<Box<[u64]>>,
+    /// 空 owned 切片。
+    empty: Box<[u64]>,
+}
+
+/// owned 切片 + 调用方 arena allocator（`Box<[u64], A>`，`A = &Bump`）。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct OwnedSliceArenaRow<A: Allocator> {
+    /// arena 上分配的 owned 切片。
+    nums: Box<[u64], A>,
+    /// allocator 参数 witness。
+    #[denco(skip)]
+    _alloc: PhantomData<A>,
+}
+
+/// `Box<[u8]>` / `Option<Arc<[u8]>>`：仍映射 Bytes **单值**（不走列表子机）。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct OwnedBytesRow {
+    /// owned 字节序列。
+    bytes: Box<[u8]>,
+    /// 字段位置 Option 的 owned 字节序列。
+    maybe_bytes: Option<Arc<[u8]>>,
+}
+
+/// 单值包装形状集合（`Box<u64>` / `Rc<String>` / `Arc<RowInner>`）。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct WrapperRow {
+    /// `Box<u64>`（leaf 内部）。
+    num: Box<u64>,
+    /// `Rc<String>`（leaf 内部）。
+    text: Rc<std::string::String>,
+    /// `Arc<RowInner>`（用户类型内部）。
+    inner: Arc<RowInner>,
+}
+
+/// 单值包装 + arena：借用 leaf 内部 / 包装自身 allocator 与 arena allocator 独立。
+///
+/// `Box<&'a str>` / `Arc<&'a [u8]>` 虽会触发 `clippy::redundant_allocation`
+/// （引用本身已是指针），但该形状正是 batch 6 要验证的「包装内部借用 leaf」，
+/// 故显式放行并说明理由。
+#[allow(clippy::redundant_allocation)]
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct WrapperArenaRow<'a, A: Allocator> {
+    /// `Box<&'a str>`（Global 包装 + arena 内部拷贝）。
+    text: Box<&'a str>,
+    /// `Arc<&'a [u8]>`（Global 包装 + arena 内部拷贝）。
+    arc_bytes: Arc<&'a [u8]>,
+    /// `Box<u64, A>`（包装 allocator 是 arena）。
+    boxed_num: Box<u64, A>,
+    /// `Box<&'a str, A>`（包装 allocator 与内部拷贝都用同一 arena）。
+    boxed_text: Box<&'a str, A>,
+    /// `Option<Box<&'a str>>`（字段 Option 包装借用 leaf，继续走旧路径）。
+    maybe_text: Option<Box<&'a str>>,
+    /// allocator 参数 witness。
+    #[denco(skip)]
+    _alloc: PhantomData<A>,
+}
+
+/// 字段位置 `Option` 数组 / owned 切片 / 包装 + `#[denco(default)]` 缺省。
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct OptionDefaultRow {
+    /// `Option<[u64;2]>`。
+    maybe_array: Option<[u64; 2]>,
+    /// `Option<Box<[u64]>>`。
+    maybe_owned: Option<Box<[u64]>>,
+    /// `Option<Box<RowInner>>`（包装内部是用户类型，走包装机）。
+    maybe_wrapped: Option<Box<RowInner>>,
+    /// `#[denco(default)] [u64;2]`：字段缺失时取 `Default`。
+    #[denco(default)]
+    default_array: [u64; 2],
+    /// `#[denco(default)] Box<[u64]>`：字段缺失时取空切片。
+    #[denco(default)]
+    default_owned: Box<[u64]>,
+    /// `#[denco(default)] Box<u64>`：字段缺失时取 `0`。
+    #[denco(default)]
+    default_wrapper: Box<u64>,
+}
+
+/// 构造 array 样本。
+fn array_sample_() -> ArrayRow {
+    ArrayRow {
+        nums: [1u64, 2, 3],
+        texts: ["a".to_string(), "b".to_string()],
+        flags: [true, false],
+        empty: [],
+    }
+}
+
+/// 构造 array 用户类型样本。
+fn array_user_sample_() -> ArrayUserRow {
+    ArrayUserRow {
+        inners: [
+            RowInner {
+                id: 1u64,
+                name: "a".to_string(),
+                tags: vec![1u64, 2],
+            },
+            RowInner {
+                id: 2u64,
+                name: "b".to_string(),
+                tags: vec![],
+            },
+        ],
+    }
+}
+
+/// 构造 owned 切片样本。
+fn owned_slice_sample_() -> OwnedSliceRow {
+    OwnedSliceRow {
+        nums: vec![1u64, 2].into_boxed_slice(),
+        names: Rc::from(vec!["a".to_string(), "b".to_string()]),
+        ids: Arc::from(vec![7u32]),
+        inners: vec![RowInner {
+            id: 5u64,
+            name: "x".to_string(),
+            tags: vec![9u64],
+        }]
+        .into_boxed_slice(),
+        maybe_nums: Some(vec![3u64, 4].into_boxed_slice()),
+        empty: Vec::new().into_boxed_slice(),
+    }
+}
+
+/// 构造包装样本。
+fn wrapper_sample_() -> WrapperRow {
+    WrapperRow {
+        num: Box::new(7u64),
+        text: Rc::new("hi".to_string()),
+        inner: Arc::new(RowInner {
+            id: 5u64,
+            name: "x".to_string(),
+            tags: vec![9u64],
+        }),
+    }
+}
+
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+// S2d（batch 6 `array_wrapper`）测试
+// == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
+
+/// 验证 JSON 定长数组（leaf 元素）整块 / 1 字节窗口往返与精确 wire。
+/// Verify JSON fixed-size leaf arrays round-trip and exact wire in full-block and
+/// 1-byte windows.
+///
+/// - 目标 / Goal：`[u64;3]` / `[String;2]` / `[bool;2]` / `[u64;0]` 经数组子机
+///   编码后的 JSON 与旧扁平实现一致（`count` 定长、空数组只写 `[]`）。
+///   / The JSON wire of `[u64;3]` / `[String;2]` / `[bool;2]` / `[u64;0]`
+///   produced by the array submachine matches the legacy flat impl.
+/// - 手段 / Method：整块编码比对字面量；整块与 1 字节窗口分别解码；1 字节窗口
+///   重编码比对字节。
+///   / Encode in one block and compare the literal; decode in full-block and
+///   1-byte windows; re-encode with a 1-byte window and compare bytes.
+/// - 判定 / Criteria：wire 等于期望紧凑 JSON；两种窗口解出的值等于样本；重编码一致。
+///   / The wire equals the expected compact JSON; both windows decode to the
+///   sample; re-encoding matches.
+#[test]
+fn json_array_whole_block_() {
+    let sample = array_sample_();
+    let config = JsonFormatConfig::compact_default();
+    let expected = br#"{"nums":[1,2,3],"texts":["a","b"],"flags":[true,false],"empty":[]}"#;
+    let mut encoder = JsonEncoder::new(sample.denco_encoder(&config.message), config);
+    let bytes = encode_all_::<_, ArrayRow>(&mut encoder);
+    assert_eq!(bytes.as_slice(), expected);
+    let decoder = JsonDecoder::new(ArrayRow::denco_decoder(&config.message), config);
+    let decoded = decode_all_::<_, ArrayRow>(decoder, &bytes).expect("数组整块解码不应失败");
+    assert_eq!(decoded, sample);
+    let decoder = JsonDecoder::new(ArrayRow::denco_decoder(&config.message), config);
+    let decoded = decode_1byte_::<_, ArrayRow>(decoder, &bytes).expect("数组 1 字节解码不应失败");
+    assert_eq!(decoded, sample);
+    let mut encoder = JsonEncoder::new(decoded.denco_encoder(&config.message), config);
+    let again = encode_1byte_::<_, ArrayRow>(&mut encoder);
+    assert_eq!(again, bytes, "数组 1 字节重编码字节应一致");
+}
+
+/// 验证 JSON 用户类型元素数组（`[RowInner; 2]`）的往返与 wire。
+/// Verify JSON arrays of user-typed elements (`[RowInner; 2]`).
+///
+/// - 目标 / Goal：数组元素是派生用户类型时，`__AUC{n}` / `__AUF{n}` 子机对
+///   按固定 arity 逐元素解码；wire 与 `Vec<RowInner>` 同构。
+///   / With user-typed elements, the `__AUC{n}` / `__AUF{n}` submachine pair
+///   decodes one element per fixed slot; the wire matches `Vec<RowInner>`.
+/// - 手段 / Method：整块编码比对字面量；整块 / 1 字节解码；1 字节重编码。
+///   / Encode in one block and compare the literal; decode both windows;
+///   re-encode with a 1-byte window.
+/// - 判定 / Criteria：wire 等于期望 JSON；解码值等于样本；重编码一致。
+///   / The wire equals the expected JSON; decoding yields the sample;
+///   re-encoding matches.
+#[test]
+fn json_array_user_whole_block_() {
+    let sample = array_user_sample_();
+    let config = JsonFormatConfig::compact_default();
+    let expected =
+        br#"{"inners":[{"id":1,"name":"a","tags":[1,2]},{"id":2,"name":"b","tags":[]}]}"#;
+    let mut encoder = JsonEncoder::new(sample.denco_encoder(&config.message), config);
+    let bytes = encode_1byte_::<_, ArrayUserRow>(&mut encoder);
+    assert_eq!(bytes.as_slice(), expected);
+    let decoder = JsonDecoder::new(ArrayUserRow::denco_decoder(&config.message), config);
+    let decoded =
+        decode_1byte_::<_, ArrayUserRow>(decoder, &bytes).expect("用户元素数组解码不应失败");
+    assert_eq!(decoded, sample);
+    let mut encoder = JsonEncoder::new(decoded.denco_encoder(&config.message), config);
+    let again = encode_1byte_::<_, ArrayUserRow>(&mut encoder);
+    assert_eq!(again, bytes, "用户元素数组重编码字节应一致");
+}
+
+/// 验证借用 leaf 元素数组（`[&'a str; 2]` / `[&'a mut [u8]; 2]`）的 arena 解码。
+/// Verify arena decoding of arrays with borrowed leaf elements.
+///
+/// - 目标 / Goal：借用 leaf 元素即时拷贝进调用方 arena；数组定长槽逐个填充，
+///   字段位置 `Option<[&'a str; 2]>` 走 `or_null()`；重编码 wire 不变。
+///   / Borrowed leaf elements are copied into the caller arena; fixed slots are
+///   filled one by one; `Option<[&'a str; 2]>` uses `or_null()`; re-encoding
+///   preserves the wire.
+/// - 手段 / Method：`A = &Bump`，`denco_decoder_in(&bump, config)` 1 字节窗口解码
+///   预置 JSON；断言值与 arena 增长，再 1 字节窗口重编码。
+///   / With `A = &Bump`, decode preset JSON via `denco_decoder_in` and a 1-byte
+///   window; assert values and arena growth, then re-encode with a 1-byte window.
+/// - 判定 / Criteria：值与期望一致、arena 有分配、重编码字节等于输入。
+///   / Values match, the arena grew, and re-encoding equals the input.
+#[test]
+fn json_array_borrowed_leaf_arena_() {
+    let bump = Bump::new();
+    let config = JsonFormatConfig::compact_default();
+    let bytes =
+        r#"{"texts":["a","你好"],"mut_bytes":[[1,2],[3]],"maybe_texts":["o","x"]}"#.as_bytes();
+    let parser = ArrayBorrowedRow::<&Bump>::denco_decoder_in(&bump, &config.message);
+    let decoder = JsonDecoder::new(parser, config);
+    let decoded = decode_1byte_::<_, ArrayBorrowedRow<&Bump>>(decoder, bytes)
+        .expect("借用数组 arena 解码不应失败");
+    assert_eq!(decoded.texts, ["a", "你好"]);
+    assert_eq!(decoded.mut_bytes[0], &[1u8, 2]);
+    assert_eq!(decoded.mut_bytes[1], &[3u8]);
+    assert_eq!(decoded.maybe_texts, Some(["o", "x"]));
+    assert!(
+        bump.allocated_bytes() > 0usize,
+        "arena 应有分配（4 个借用 leaf 元素）"
+    );
+    let mut encoder = JsonEncoder::new(decoded.denco_encoder(&config.message), config);
+    let again = encode_1byte_::<_, ArrayBorrowedRow<&Bump>>(&mut encoder);
+    assert_eq!(again.as_slice(), bytes, "借用数组重编码字节应一致");
+}
+
+/// 验证 MP 三种 struct 布局下的数组往返。
+/// Verify array round-trips under the three MP struct layouts.
+///
+/// - 目标 / Goal：MP `MapTag` / `Array` 布局下数组子机的 `count` 与元素顺序正确，
+///   `Option` 数组字段在 `Array` 布局下用 nil 占位。
+///   / Under MP `MapTag` / `Array` layouts the array submachine emits correct
+///   counts and order; optional array fields use nil placeholders in `Array`.
+/// - 手段 / Method：`map_tag_default()` 与 `array_compat()` 各做整块 + 1 字节
+///   编码/解码往返。
+///   / Round-trip full-block + 1-byte encode/decode with `map_tag_default()`
+///   and `array_compat()`.
+/// - 判定 / Criteria：解码值等于样本；整块与 1 字节字节一致。
+///   / Decoding yields the sample; full-block and 1-byte bytes agree.
+#[test]
+fn mp_array_layouts_() {
+    let sample = array_sample_();
+    let tag = MpFormatConfig::map_tag_default();
+    let mut encoder = MpEncoder::new(sample.denco_encoder(&tag.message), tag);
+    let tag_bytes = encode_all_::<_, ArrayRow>(&mut encoder);
+    let mut encoder = MpEncoder::new(sample.denco_encoder(&tag.message), tag);
+    let tag_1byte = encode_1byte_::<_, ArrayRow>(&mut encoder);
+    assert_eq!(tag_bytes, tag_1byte, "MP MapTag 整块与 1 字节应一致");
+    let decoder = MpDecoder::new(ArrayRow::denco_decoder(&tag.message), tag);
+    let decoded = decode_all_::<_, ArrayRow>(decoder, &tag_bytes).expect("MP MapTag 解码不应失败");
+    assert_eq!(decoded, sample);
+
+    let array = MpFormatConfig::array_compat();
+    let mut encoder = MpEncoder::new(sample.denco_encoder(&array.message), array);
+    let array_bytes = encode_1byte_::<_, ArrayRow>(&mut encoder);
+    let decoder = MpDecoder::new(ArrayRow::denco_decoder(&array.message), array);
+    let decoded =
+        decode_1byte_::<_, ArrayRow>(decoder, &array_bytes).expect("MP Array 布局数组解码不应失败");
+    assert_eq!(decoded, sample);
+
+    let user = array_user_sample_();
+    let mut encoder = MpEncoder::new(user.denco_encoder(&tag.message), tag);
+    let bytes = encode_1byte_::<_, ArrayUserRow>(&mut encoder);
+    let decoder = MpDecoder::new(ArrayUserRow::denco_decoder(&tag.message), tag);
+    let decoded =
+        decode_1byte_::<_, ArrayUserRow>(decoder, &bytes).expect("MP 用户元素数组解码不应失败");
+    assert_eq!(decoded, user);
+}
+
+/// 验证 owned 切片（`Box<[u64]>` / `Rc<[String]>` / `Arc<[u32]>` / `Box<[RowInner]>`）。
+/// Verify owned slices (`Box<[u64]>` / `Rc<[String]>` / `Arc<[u32]>` /
+/// `Box<[RowInner]>`).
+///
+/// - 目标 / Goal：owned 切片子机累积 `Vec<E, A>` 后 `.into()` 得到声明的容器
+///   类型；空切片、字段 Option、用户类型元素与 leaf 元素 wire 均正确。
+///   / The owned-slice submachine accumulates `Vec<E, A>` then `.into()` the
+///   declared container; empty slices, field `Option` and user-typed / leaf
+///   elements all produce the right wire.
+/// - 手段 / Method：1 字节窗口编码比对 JSON 字面量；整块 / 1 字节解码；重编码。
+///   / Encode with a 1-byte window and compare the JSON literal; decode both
+///   windows; re-encode.
+/// - 判定 / Criteria：wire 等于期望 JSON；解码值等于样本；重编码一致。
+///   / The wire equals the expected JSON; decoding yields the sample;
+///   re-encoding matches.
+#[test]
+fn json_owned_slice_whole_block_() {
+    let sample = owned_slice_sample_();
+    let config = JsonFormatConfig::compact_default();
+    let expected = concat!(
+        r#"{"nums":[1,2],"names":["a","b"],"ids":[7],"#,
+        r#""inners":[{"id":5,"name":"x","tags":[9]}],"#,
+        r#""maybe_nums":[3,4],"empty":[]}"#,
+    );
+    let mut encoder = JsonEncoder::new(sample.denco_encoder(&config.message), config);
+    let bytes = encode_1byte_::<_, OwnedSliceRow>(&mut encoder);
+    assert_eq!(bytes.as_slice(), expected.as_bytes());
+    let decoder = JsonDecoder::new(OwnedSliceRow::denco_decoder(&config.message), config);
+    let decoded =
+        decode_1byte_::<_, OwnedSliceRow>(decoder, &bytes).expect("owned 切片解码不应失败");
+    assert_eq!(decoded, sample);
+    let mut encoder = JsonEncoder::new(decoded.denco_encoder(&config.message), config);
+    let again = encode_all_::<_, OwnedSliceRow>(&mut encoder);
+    assert_eq!(again, bytes, "owned 切片重编码字节应一致");
+}
+
+/// 验证 owned 切片使用调用方 arena allocator（`Box<[u64], A>`）。
+/// Verify owned slices with the caller arena allocator (`Box<[u64], A>`).
+///
+/// - 目标 / Goal：`Box<[u64], A>` 的累积缓冲在 arena 上分配，`.into()` 后仍是
+///   同一 arena 的 boxed slice；重编码 wire 不变。
+///   / The accumulation buffer of `Box<[u64], A>` lives in the arena, `.into()`
+///   keeps it in the same arena, and re-encoding preserves the wire.
+/// - 手段 / Method：`A = &Bump`，`denco_decoder_in(&bump, config)` 1 字节解码；
+///   断言值、arena 分配，再 1 字节重编码。
+///   / With `A = &Bump`, decode 1 byte at a time via `denco_decoder_in`;
+///   assert values and arena allocation, then re-encode.
+/// - 判定 / Criteria：值正确、arena 有分配、重编码字节等于输入。
+///   / Values are correct, the arena grew, and re-encoding equals the input.
+#[test]
+fn json_owned_slice_arena_allocator_() {
+    let bump = Bump::new();
+    let config = JsonFormatConfig::compact_default();
+    let bytes = br#"{"nums":[1,2,3]}"#;
+    let parser = OwnedSliceArenaRow::<&Bump>::denco_decoder_in(&bump, &config.message);
+    let decoder = JsonDecoder::new(parser, config);
+    let decoded = decode_1byte_::<_, OwnedSliceArenaRow<&Bump>>(decoder, bytes)
+        .expect("owned 切片 arena 解码不应失败");
+    assert_eq!(&*decoded.nums, &[1u64, 2, 3]);
+    assert!(bump.allocated_bytes() > 0usize, "arena 应有分配");
+    let mut encoder = JsonEncoder::new(decoded.denco_encoder(&config.message), config);
+    let again = encode_1byte_::<_, OwnedSliceArenaRow<&Bump>>(&mut encoder);
+    assert_eq!(again.as_slice(), bytes, "owned 切片 arena 重编码应一致");
+}
+
+/// 验证 `Box<[u8]>` / `Option<Arc<[u8]>>` 仍是 Bytes 单值特判。
+/// Verify `Box<[u8]>` / `Option<Arc<[u8]>>` remain the Bytes single-value special
+/// case.
+///
+/// - 目标 / Goal：u8 元素的 owned 切片在 wire 上是 Bytes 单值（数字数组），
+///   不进入列表子机；字段 Option 的 null 仍由 `Value{Null}` 表达。
+///   / u8-owned slices are the Bytes single value on the wire (numeric array),
+///   not list submachines; field `Option` null still uses `Value{Null}`.
+/// - 手段 / Method：1 字节窗口编码比对 JSON 字面量；解码 `null` 与数组两种输入。
+///   / Encode with a 1-byte window and compare the JSON literal; decode both a
+///   `null` and an array input.
+/// - 判定 / Criteria：wire 等于期望 JSON；解码值正确。
+///   / The wire equals the expected JSON and decoding yields the right values.
+#[test]
+fn json_owned_slice_bytes_stays_value_() {
+    let sample = OwnedBytesRow {
+        bytes: vec![1u8, 2, 3].into_boxed_slice(),
+        maybe_bytes: None,
+    };
+    let null_config = JsonFormatConfig::new(null_repr_config_());
+    let expected = br#"{"bytes":[1,2,3],"maybe_bytes":null}"#;
+    let mut encoder = JsonEncoder::new(sample.denco_encoder(&null_config.message), null_config);
+    let bytes = encode_1byte_::<_, OwnedBytesRow>(&mut encoder);
+    assert_eq!(bytes.as_slice(), expected);
+    let decoder = JsonDecoder::new(
+        OwnedBytesRow::denco_decoder(&null_config.message),
+        null_config,
+    );
+    let decoded =
+        decode_1byte_::<_, OwnedBytesRow>(decoder, &bytes).expect("owned bytes 解码不应失败");
+    assert_eq!(&*decoded.bytes, &[1u8, 2, 3]);
+    assert_eq!(decoded.maybe_bytes, None);
+
+    let some = OwnedBytesRow {
+        bytes: Box::new([]),
+        maybe_bytes: Some(Arc::from(vec![4u8, 5u8])),
+    };
+    let mut encoder = JsonEncoder::new(some.denco_encoder(&null_config.message), null_config);
+    let bytes = encode_1byte_::<_, OwnedBytesRow>(&mut encoder);
+    assert_eq!(bytes.as_slice(), br#"{"bytes":[],"maybe_bytes":[4,5]}"#);
+}
+
+/// 验证单值包装（`Box<u64>` / `Rc<String>` / `Arc<RowInner>`）的 wire 与往返。
+/// Verify single-value wrappers (`Box<u64>` / `Rc<String>` / `Arc<RowInner>`).
+///
+/// - 目标 / Goal：包装容器在 wire 上就是内部值（没有额外 begin/end）；内部是
+///   用户类型时转发父 generator 的用户子 generator，wire 与裸字段一致。
+///   / A wrapper is its inner value on the wire (no extra begin/end); a
+///   user-typed inner forwards the parent user sub-generator, so the wire equals
+///   a bare field.
+/// - 手段 / Method：1 字节窗口编码比对 JSON 字面量；整块 / 1 字节解码；重编码。
+///   / Encode with a 1-byte window and compare the JSON literal; decode both
+///   windows; re-encode.
+/// - 判定 / Criteria：wire 等于期望 JSON；解码值等于样本；重编码一致。
+///   / The wire equals the expected JSON; decoding yields the sample;
+///   re-encoding matches.
+#[test]
+fn json_wrapper_whole_block_() {
+    let sample = wrapper_sample_();
+    let config = JsonFormatConfig::compact_default();
+    let expected = br#"{"num":7,"text":"hi","inner":{"id":5,"name":"x","tags":[9]}}"#;
+    let mut encoder = JsonEncoder::new(sample.denco_encoder(&config.message), config);
+    let bytes = encode_1byte_::<_, WrapperRow>(&mut encoder);
+    assert_eq!(bytes.as_slice(), expected);
+    let decoder = JsonDecoder::new(WrapperRow::denco_decoder(&config.message), config);
+    let decoded = decode_all_::<_, WrapperRow>(decoder, &bytes).expect("包装解码不应失败");
+    assert_eq!(decoded, sample);
+    let mut encoder = JsonEncoder::new(decoded.denco_encoder(&config.message), config);
+    let again = encode_1byte_::<_, WrapperRow>(&mut encoder);
+    assert_eq!(again, bytes, "包装重编码字节应一致");
+}
+
+/// 验证包装内部借用 leaf 与包装自身 allocator 相互独立（`Box<&'a str, A>`）。
+/// Verify wrapper-inner borrowed leaf and wrapper allocator are independent
+/// (`Box<&'a str, A>`).
+///
+/// - 目标 / Goal：内部借用值先即时拷贝进 arena，再由包装容器自身的 allocator
+///   装箱；`Box<u64, A>` 直接用 arena 装箱；`Option<Box<&'a str>>` 走旧路径。
+///   / Inner borrowed values are copied into the arena, then boxed by the
+///   wrapper allocator; `Box<u64, A>` boxes with the arena directly;
+///   `Option<Box<&'a str>>` keeps the legacy path.
+/// - 手段 / Method：`A = &Bump`，`denco_decoder_in(&bump, config)` 1 字节解码
+///   预置 JSON；断言值、arena 增长，再 1 字节重编码。
+///   / With `A = &Bump`, decode preset JSON 1 byte at a time via
+///   `denco_decoder_in`; assert values and arena growth, then re-encode.
+/// - 判定 / Criteria：值正确、arena 有分配、重编码字节等于输入。
+///   / Values are correct, the arena grew, and re-encoding equals the input.
+#[test]
+fn json_wrapper_borrowed_arena_() {
+    let bump = Bump::new();
+    let config = JsonFormatConfig::compact_default();
+    let bytes =
+        br#"{"text":"a","arc_bytes":[1,2],"boxed_num":9,"boxed_text":"b","maybe_text":"c"}"#;
+    let parser = WrapperArenaRow::<&Bump>::denco_decoder_in(&bump, &config.message);
+    let decoder = JsonDecoder::new(parser, config);
+    let decoded = decode_1byte_::<_, WrapperArenaRow<&Bump>>(decoder, bytes)
+        .expect("包装借用 arena 解码不应失败");
+    assert_eq!(*decoded.text, "a");
+    assert_eq!(&*decoded.arc_bytes, &[1u8, 2]);
+    assert_eq!(*decoded.boxed_num, 9u64);
+    assert_eq!(*decoded.boxed_text, "b");
+    assert_eq!(decoded.maybe_text.as_deref().map(|text| &**text), Some("c"));
+    assert!(bump.allocated_bytes() > 0usize, "arena 应有分配");
+    let mut encoder = JsonEncoder::new(decoded.denco_encoder(&config.message), config);
+    let again = encode_1byte_::<_, WrapperArenaRow<&Bump>>(&mut encoder);
+    assert_eq!(again.as_slice(), bytes, "包装借用重编码字节应一致");
+}
+
+/// 验证字段位置 `Option` + `#[denco(default)]` 的数组 / owned 切片 / 包装。
+/// Verify field-position `Option` + `#[denco(default)]` for arrays, owned slices
+/// and wrappers.
+///
+/// - 目标 / Goal：`Option<[T;N]>` / `Option<Box<[T]>>` / `Option<Box<Inner>>` 的
+///   null 与值两种形态正确；`#[denco(default)]` 字段缺失时取 `Default`。
+///   / `Option<[T;N]>` / `Option<Box<[T]>>` / `Option<Box<Inner>>` handle both
+///   null and value; `#[denco(default)]` fields fall back to `Default` when
+///   missing.
+/// - 手段 / Method：紧凑配置整块编码比对字面量并解码；再解码 `{}` 断言缺省值；
+///   `OptionRepr::Null` 配置下编码全 `None` 比对字面量并解码。
+///   / Encode/decode with the compact config; decode `{}` for defaults; then
+///   encode all-`None` under `OptionRepr::Null` and decode it.
+/// - 判定 / Criteria：wire 与解码值均符合期望（含缺省与显式 null）。
+///   / Both the wire and decoded values match (defaults and explicit nulls).
+#[test]
+fn json_option_and_default_containers_() {
+    let config = JsonFormatConfig::compact_default();
+    let full = OptionDefaultRow {
+        maybe_array: Some([1u64, 2]),
+        maybe_owned: Some(vec![3u64, 4].into_boxed_slice()),
+        maybe_wrapped: Some(Box::new(RowInner {
+            id: 5u64,
+            name: "x".to_string(),
+            tags: vec![],
+        })),
+        default_array: [7u64, 8],
+        default_owned: vec![9u64].into_boxed_slice(),
+        default_wrapper: Box::new(10u64),
+    };
+    let expected = concat!(
+        r#"{"maybe_array":[1,2],"maybe_owned":[3,4],"#,
+        r#""maybe_wrapped":{"id":5,"name":"x","tags":[]},"#,
+        r#""default_array":[7,8],"default_owned":[9],"default_wrapper":10}"#,
+    );
+    let mut encoder = JsonEncoder::new(full.denco_encoder(&config.message), config);
+    let bytes = encode_1byte_::<_, OptionDefaultRow>(&mut encoder);
+    assert_eq!(bytes.as_slice(), expected.as_bytes());
+    let decoder = JsonDecoder::new(OptionDefaultRow::denco_decoder(&config.message), config);
+    let decoded =
+        decode_1byte_::<_, OptionDefaultRow>(decoder, &bytes).expect("Option 容器解码不应失败");
+    assert_eq!(decoded, full);
+
+    // 字段全部缺失：Option 为 None，default 字段取 `Default`。
+    let empty = OptionDefaultRow {
+        maybe_array: None,
+        maybe_owned: None,
+        maybe_wrapped: None,
+        default_array: [0u64, 0],
+        default_owned: Vec::new().into_boxed_slice(),
+        default_wrapper: Box::new(0u64),
+    };
+    let decoder = JsonDecoder::new(OptionDefaultRow::denco_decoder(&config.message), config);
+    let decoded =
+        decode_1byte_::<_, OptionDefaultRow>(decoder, b"{}").expect("缺省字段解码不应失败");
+    assert_eq!(decoded, empty);
+
+    // OptionRepr::Null：None 字段写显式 null。
+    let null_config = JsonFormatConfig::new(null_repr_config_());
+    let mut encoder = JsonEncoder::new(empty.denco_encoder(&null_config.message), null_config);
+    let bytes = encode_1byte_::<_, OptionDefaultRow>(&mut encoder);
+    assert_eq!(
+        bytes.as_slice(),
+        br#"{"maybe_array":null,"maybe_owned":null,"maybe_wrapped":null,"default_array":[0,0],"default_owned":[],"default_wrapper":0}"#,
+    );
+    let decoder = JsonDecoder::new(
+        OptionDefaultRow::denco_decoder(&null_config.message),
+        null_config,
+    );
+    let decoded =
+        decode_1byte_::<_, OptionDefaultRow>(decoder, &bytes).expect("显式 null 解码不应失败");
+    assert_eq!(decoded, empty);
+}
+
+/// 验证 MP 三种布局下的单值包装与 owned 切片往返。
+/// Verify wrappers and owned slices under the three MP layouts.
+///
+/// - 目标 / Goal：包装 / owned 切片在 MP `MapTag` / `MapName` / `Array` 布局下
+///   与旧扁平实现 wire 一致、可解回原值。
+///   / Wrappers / owned slices match the legacy wire and decode back under MP
+///   `MapTag` / `MapName` / `Array` layouts.
+/// - 手段 / Method：三种配置分别 1 字节窗口编码/解码 `WrapperRow` 与
+///   `OwnedSliceRow`。
+///   / 1-byte encode/decode `WrapperRow` and `OwnedSliceRow` under all three
+///   configs.
+/// - 判定 / Criteria：解码值等于样本；整块与 1 字节字节一致。
+///   / Decoding yields the sample; full-block and 1-byte bytes agree.
+#[test]
+fn mp_array_wrapper_() {
+    let wrapper = wrapper_sample_();
+    let tag = MpFormatConfig::map_tag_default();
+    let mut encoder = MpEncoder::new(wrapper.denco_encoder(&tag.message), tag);
+    let bytes = encode_all_::<_, WrapperRow>(&mut encoder);
+    let decoder = MpDecoder::new(WrapperRow::denco_decoder(&tag.message), tag);
+    let decoded = decode_all_::<_, WrapperRow>(decoder, &bytes).expect("MP 包装解码不应失败");
+    assert_eq!(decoded, wrapper);
+
+    let name = MpFormatConfig::map_name_compat();
+    let owned = owned_slice_sample_();
+    let mut encoder = MpEncoder::new(owned.denco_encoder(&name.message), name);
+    let bytes = encode_1byte_::<_, OwnedSliceRow>(&mut encoder);
+    let decoder = MpDecoder::new(OwnedSliceRow::denco_decoder(&name.message), name);
+    let decoded =
+        decode_1byte_::<_, OwnedSliceRow>(decoder, &bytes).expect("MP owned 切片解码不应失败");
+    assert_eq!(decoded, owned);
+
+    let array = MpFormatConfig::array_compat();
+    let mut encoder = MpEncoder::new(owned.denco_encoder(&array.message), array);
+    let bytes = encode_1byte_::<_, OwnedSliceRow>(&mut encoder);
+    let decoder = MpDecoder::new(OwnedSliceRow::denco_decoder(&array.message), array);
+    let decoded = decode_1byte_::<_, OwnedSliceRow>(decoder, &bytes)
+        .expect("MP Array 布局 owned 切片解码不应失败");
+    assert_eq!(decoded, owned);
+}
+
+/// 验证异步驱动与同步结果一致（数组 / 包装）。
+/// Verify the async driver matches the sync result for arrays and wrappers.
+///
+/// - 目标 / Goal：数组 / 包装子机不依赖驱动方式；异步解码/编码与同步一致。
+///   / The array / wrapper submachines are driver-agnostic; async decoding and
+///   encoding match the sync bytes.
+/// - 手段 / Method：同一 JSON 输入分别走同步整块与真实异步驱动解码；再异步
+///   编码，与同步编码字节对比。
+///   / Decode the same JSON input via the sync full-block driver and the real
+///   async driver; then encode asynchronously and compare with the sync bytes.
+/// - 判定 / Criteria：两种驱动的解码值相同；异步编码字节等于同步编码字节。
+///   / Both drivers yield the same value; async encoding equals the sync bytes.
+#[test]
+fn json_array_wrapper_async_matches_sync_() {
+    let config = JsonFormatConfig::compact_default();
+    let sample = array_sample_();
+    let sync_bytes = {
+        let mut encoder = JsonEncoder::new(sample.denco_encoder(&config.message), config);
+        encode_all_::<_, ArrayRow>(&mut encoder)
+    };
+    let async_value = decode_async_json_(
+        ArrayRow::denco_decoder(&config.message),
+        JsonFormatConfig::compact_default(),
+        &sync_bytes,
+    );
+    assert_eq!(async_value, sample);
+    let async_bytes = encode_async_json_::<ArrayRow, _>(JsonEncoder::new(
+        async_value.denco_encoder(&config.message),
+        config,
+    ));
+    assert_eq!(
+        async_bytes, sync_bytes,
+        "数组异步编码字节应等于同步编码字节"
+    );
+
+    let wrapper = wrapper_sample_();
+    let sync_bytes = {
+        let mut encoder = JsonEncoder::new(wrapper.denco_encoder(&config.message), config);
+        encode_all_::<_, WrapperRow>(&mut encoder)
+    };
+    let async_value = decode_async_json_(
+        WrapperRow::denco_decoder(&config.message),
+        JsonFormatConfig::compact_default(),
+        &sync_bytes,
+    );
+    assert_eq!(async_value, wrapper);
+    let async_bytes = encode_async_json_::<WrapperRow, _>(JsonEncoder::new(
+        async_value.denco_encoder(&config.message),
+        config,
+    ));
+    assert_eq!(
+        async_bytes, sync_bytes,
+        "包装异步编码字节应等于同步编码字节"
+    );
 }
