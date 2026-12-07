@@ -285,6 +285,52 @@ impl LeafKind {
         }
     }
 
+    /// 该 leaf 在 `TokenKindMask` 中的 bit（与 `TokenKind` 声明顺序一致）。
+    pub(crate) fn mask_bit_(self) -> u32 {
+        match self {
+            LeafKind::U8 => 1u32 << 0,
+            LeafKind::U16 => 1u32 << 1,
+            LeafKind::U32 => 1u32 << 2,
+            LeafKind::U64 => 1u32 << 3,
+            LeafKind::U128 => 1u32 << 4,
+            LeafKind::I8 => 1u32 << 5,
+            LeafKind::I16 => 1u32 << 6,
+            LeafKind::I32 => 1u32 << 7,
+            LeafKind::I64 => 1u32 << 8,
+            LeafKind::I128 => 1u32 << 9,
+            LeafKind::F32 => 1u32 << 10,
+            LeafKind::F64 => 1u32 << 11,
+            LeafKind::Bool => 1u32 << 12,
+            LeafKind::Char => 1u32 << 13,
+            LeafKind::Unit => 1u32 << 14,
+            LeafKind::String => 1u32 << 15,
+            LeafKind::Bytes => 1u32 << 16,
+        }
+    }
+
+    /// 生成 `TokenKindMask` 的具名常量表达式（`TokenKindMask::U16` 等）。
+    pub(crate) fn mask_token(self) -> TokenStream2 {
+        match self {
+            LeafKind::U8 => quote!(::abs_denco::message::TokenKindMask::U8),
+            LeafKind::U16 => quote!(::abs_denco::message::TokenKindMask::U16),
+            LeafKind::U32 => quote!(::abs_denco::message::TokenKindMask::U32),
+            LeafKind::U64 => quote!(::abs_denco::message::TokenKindMask::U64),
+            LeafKind::U128 => quote!(::abs_denco::message::TokenKindMask::U128),
+            LeafKind::I8 => quote!(::abs_denco::message::TokenKindMask::I8),
+            LeafKind::I16 => quote!(::abs_denco::message::TokenKindMask::I16),
+            LeafKind::I32 => quote!(::abs_denco::message::TokenKindMask::I32),
+            LeafKind::I64 => quote!(::abs_denco::message::TokenKindMask::I64),
+            LeafKind::I128 => quote!(::abs_denco::message::TokenKindMask::I128),
+            LeafKind::F32 => quote!(::abs_denco::message::TokenKindMask::F32),
+            LeafKind::F64 => quote!(::abs_denco::message::TokenKindMask::F64),
+            LeafKind::Bool => quote!(::abs_denco::message::TokenKindMask::BOOL),
+            LeafKind::Char => quote!(::abs_denco::message::TokenKindMask::CHAR),
+            LeafKind::Unit => quote!(::abs_denco::message::TokenKindMask::UNIT),
+            LeafKind::String => quote!(::abs_denco::message::TokenKindMask::STRING),
+            LeafKind::Bytes => quote!(::abs_denco::message::TokenKindMask::BYTES),
+        }
+    }
+
     /// 生成 `ValueRef` 对应载荷变体的值表达式前缀（需要载荷表达式作参数）。
     ///
     /// `Unit` 的载荷是 `Null`，调用方应直接使用 `ValueRef::Null`。
@@ -661,6 +707,44 @@ pub(crate) enum TypeShape {
     Enum(EnumSchema),
 }
 
+/// untagged enum 的 payload（newtype variant 的单个叶子值）。
+pub(crate) struct UntaggedPayload {
+    /// payload 的语义种类。
+    pub kind: LeafKind,
+    /// payload 的 Rust 类型（构造 / 解构用）。
+    pub ty: Type,
+    /// 容器 allocator 的类型来源（`String<A>` / `Vec<u8, A>`）。
+    pub allocator: AllocatorKind,
+}
+
+/// untagged enum 的 variant：unit 或 single newtype。
+pub(crate) struct UntaggedVariant {
+    /// variant 标识符。
+    pub ident: Ident,
+    /// newtype payload；unit variant 为 `None`。
+    pub payload: Option<UntaggedPayload>,
+}
+
+/// 自动判定的 untagged enum 表示。
+///
+/// 只有「variant 全部是 unit / 单个叶子 payload」且 kind 集合可被 token 层唯一
+/// 收敛时才构造；否则 enum 退回 tagged 表示（或 `#[denco(untagged)]` 时报错）。
+pub(crate) struct UntaggedSchema {
+    /// variant 列表（声明顺序）。
+    pub variants: Vec<UntaggedVariant>,
+}
+
+/// 类型级 untagged 模式（`#[denco(tagged)]` / `#[denco(untagged)]`）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UntaggedMode {
+    /// 默认：eligible 时自动 untagged，否则 tagged。
+    Auto,
+    /// 强制 tagged（`#[denco(tagged)]`）。
+    Tagged,
+    /// 强制 untagged；不可行时报编译错误。
+    Untagged,
+}
+
 /// 用户类型的一个泛型参数（按声明顺序保存）。
 ///
 /// P2 起只允许生命周期参数与 allocator 类类型参数（`A: Allocator`）；const
@@ -728,6 +812,8 @@ pub(crate) struct TypeSchema {
     pub encoder_name: Ident,
     /// 类型形态。
     pub shape: TypeShape,
+    /// 自动/显式选择的 untagged 表示；`None` 表示 tagged。
+    pub untagged: Option<UntaggedSchema>,
 }
 
 impl TypeSchema {
@@ -901,8 +987,10 @@ impl TypeSchema {
 /// 类型级 `#[denco(...)]` 属性。
 struct TypeAttrs {
     tag_width: SchemaTagWidth,
+    tag_width_explicit: bool,
     decoder_name: Option<Ident>,
     encoder_name: Option<Ident>,
+    untagged: UntaggedMode,
 }
 
 /// 字段/variant 级 `#[denco(...)]` 属性。
@@ -932,11 +1020,14 @@ fn for_each_denco_attr_(
 fn type_attrs_(attrs: &[Attribute]) -> Result<TypeAttrs> {
     let mut out = TypeAttrs {
         tag_width: SchemaTagWidth::U16,
+        tag_width_explicit: false,
         decoder_name: None,
         encoder_name: None,
+        untagged: UntaggedMode::Auto,
     };
     for_each_denco_attr_(attrs, |meta| {
         if meta.path.is_ident("tag_width") {
+            out.tag_width_explicit = true;
             let text: LitStr = meta.value()?.parse()?;
             out.tag_width = match text.value().as_str() {
                 "u16" => SchemaTagWidth::U16,
@@ -947,6 +1038,16 @@ fn type_attrs_(attrs: &[Attribute]) -> Result<TypeAttrs> {
                     )));
                 }
             };
+        } else if meta.path.is_ident("tagged") {
+            if out.untagged == UntaggedMode::Untagged {
+                return Err(meta.error("#[denco(tagged)] 与 #[denco(untagged)] 不能同时使用"));
+            }
+            out.untagged = UntaggedMode::Tagged;
+        } else if meta.path.is_ident("untagged") {
+            if out.untagged == UntaggedMode::Tagged {
+                return Err(meta.error("#[denco(tagged)] 与 #[denco(untagged)] 不能同时使用"));
+            }
+            out.untagged = UntaggedMode::Untagged;
         } else if meta.path.is_ident("decoder") {
             let text: LitStr = meta.value()?.parse()?;
             out.decoder_name = Some(Ident::new(&text.value(), text.span()));
@@ -2031,6 +2132,117 @@ fn has_allocator_bound_(param: &zyn::syn::TypeParam) -> bool {
 }
 
 /// 解析 `derive` 输入。
+/// 尝试把 enum 扫描成 untagged 表示。
+///
+/// `Ok` 表示 eligible；`Err(reason)` 表示不满足条件（由调用方决定退回 tagged
+/// 还是报编译错误）。这里只做静态判定，不生成代码。
+fn untagged_schema_(
+    variants: &zyn::syn::punctuated::Punctuated<zyn::syn::Variant, zyn::syn::Token![,]>,
+    type_params: &[Ident],
+) -> core::result::Result<UntaggedSchema, String> {
+    if variants.is_empty() {
+        return Err("空 enum 没有可解码的 variant".to_owned());
+    }
+    let mut out = Vec::with_capacity(variants.len());
+    let mut seen = 0u32;
+    for variant in variants {
+        let attrs = field_attrs_(&variant.attrs).map_err(|error| error.to_string())?;
+        if attrs.tag.is_some() {
+            return Err(format!(
+                "variant `{}` 显式声明了 tag；untagged 模式不接受 variant tag",
+                variant.ident
+            ));
+        }
+        let (payload, kind) = match &variant.fields {
+            Fields::Unit => (None, LeafKind::Unit),
+            Fields::Unnamed(fields) if fields.unnamed.len() == 1usize => {
+                let Some(field) = fields.unnamed.first() else {
+                    return Err(format!("variant `{}` 缺少 payload", variant.ident));
+                };
+                let analyzed =
+                    analyze_node_(&field.ty, type_params, ElemPosition::EnumNewtypePayload)
+                        .map_err(|error| error.to_string())?;
+                if analyzed.optional {
+                    return Err(format!(
+                        "variant `{}` 的 payload 是 Option；untagged 不支持三态",
+                        variant.ident
+                    ));
+                }
+                if analyzed.node.contains_borrow_() {
+                    return Err(format!(
+                        "variant `{}` 的 payload 是借用类型；untagged v1 只支持 owned 叶子",
+                        variant.ident
+                    ));
+                }
+                let kind = match &analyzed.node.wire_ {
+                    Wire::Leaf(kind) => *kind,
+                    Wire::Bytes { mutable: false } => LeafKind::Bytes,
+                    _ => {
+                        return Err(format!(
+                            "variant `{}` 的 payload 不是叶子值；untagged 只支持标量 / String / Vec<u8> / Unit",
+                            variant.ident
+                        ));
+                    }
+                };
+                let allocator = analyzed.node.site_.alloc_.clone();
+                (
+                    Some(UntaggedPayload {
+                        kind,
+                        ty: field.ty.clone(),
+                        allocator,
+                    }),
+                    kind,
+                )
+            }
+            Fields::Unnamed(_) => {
+                return Err(format!(
+                    "variant `{}` 是 tuple variant；untagged 只支持 unit / single newtype",
+                    variant.ident
+                ));
+            }
+            Fields::Named(_) => {
+                return Err(format!(
+                    "variant `{}` 是 struct variant；untagged 只支持 unit / single newtype",
+                    variant.ident
+                ));
+            }
+        };
+        let bit = kind.mask_bit_();
+        if seen & bit != 0u32 {
+            return Err(format!(
+                "多个 variant 映射到同一个 TokenKind（{kind:?}）；untagged 无法区分"
+            ));
+        }
+        seen |= bit;
+        out.push(UntaggedVariant {
+            ident: variant.ident.clone(),
+            payload,
+        });
+    }
+    // 非整数族必须 wire-disjoint；整数族允许重叠，由 token 层按值收敛。
+    for (group, name) in [
+        (
+            LeafKind::String.mask_bit_() | LeafKind::Char.mask_bit_(),
+            "String|Char",
+        ),
+        (
+            LeafKind::Bytes.mask_bit_() | LeafKind::U128.mask_bit_() | LeafKind::I128.mask_bit_(),
+            "Bytes|U128|I128",
+        ),
+        (
+            LeafKind::F32.mask_bit_() | LeafKind::F64.mask_bit_(),
+            "F32|F64",
+        ),
+    ] {
+        if (seen & group).count_ones() > 1u32 {
+            return Err(format!(
+                "{name} 在 wire 上无法区分；untagged 需要非整数族 wire-disjoint"
+            ));
+        }
+    }
+    Ok(UntaggedSchema { variants: out })
+}
+
 pub(crate) fn parse_schema_(input: &DeriveInput) -> Result<TypeSchema> {
     if input.generics.where_clause.is_some() {
         return Err(Error::new_spanned(
@@ -2064,6 +2276,13 @@ pub(crate) fn parse_schema_(input: &DeriveInput) -> Result<TypeSchema> {
         }
     }
     let attrs = type_attrs_(&input.attrs)?;
+    if !matches!(&input.data, Data::Enum(_)) && attrs.untagged != UntaggedMode::Auto {
+        return Err(Error::new_spanned(
+            &input.ident,
+            "#[denco(tagged)] / #[denco(untagged)] 只适用于 enum",
+        ));
+    }
+    let mut untagged = None;
     let shape = match &input.data {
         Data::Struct(data) => TypeShape::Struct(struct_schema_(
             &data.fields,
@@ -2072,12 +2291,45 @@ pub(crate) fn parse_schema_(input: &DeriveInput) -> Result<TypeSchema> {
             &type_params,
             ElemPosition::Field,
         )?),
-        Data::Enum(data) => TypeShape::Enum(enum_schema_(
-            &data.variants,
-            attrs.tag_width,
-            &input.ident,
-            &type_params,
-        )?),
+        Data::Enum(data) => {
+            let enum_schema =
+                enum_schema_(&data.variants, attrs.tag_width, &input.ident, &type_params)?;
+            // 显式 variant tag / rename / alias / 显式 tag_width 表达的是 tagged
+            // 意图；auto 下直接退回 tagged，显式 untagged 时则是冲突。
+            let variant_tagged_intent = data.variants.iter().any(|variant| {
+                field_attrs_(&variant.attrs)
+                    .map(|attrs| {
+                        attrs.tag.is_some() || attrs.rename.is_some() || !attrs.aliases.is_empty()
+                    })
+                    .unwrap_or(true)
+            });
+            let forced_tagged = attrs.untagged == UntaggedMode::Tagged
+                || (attrs.untagged == UntaggedMode::Auto
+                    && (attrs.tag_width_explicit || variant_tagged_intent));
+            if forced_tagged {
+                if attrs.untagged == UntaggedMode::Untagged {
+                    let reason = if attrs.tag_width_explicit {
+                        "显式 tag_width 与 untagged 模式冲突"
+                    } else {
+                        "variant 的 tag / rename / alias 与 untagged 模式冲突"
+                    };
+                    return Err(Error::new_spanned(&input.ident, reason));
+                }
+            } else {
+                match untagged_schema_(&data.variants, &type_params) {
+                    Ok(candidate) => untagged = Some(candidate),
+                    Err(reason) => {
+                        if attrs.untagged == UntaggedMode::Untagged {
+                            return Err(Error::new_spanned(
+                                &input.ident,
+                                format!("#[denco(untagged)] 不可用：{reason}"),
+                            ));
+                        }
+                    }
+                }
+            }
+            TypeShape::Enum(enum_schema)
+        }
         Data::Union(_) => {
             return Err(Error::new_spanned(
                 &input.ident,
@@ -2098,6 +2350,7 @@ pub(crate) fn parse_schema_(input: &DeriveInput) -> Result<TypeSchema> {
         decoder_name,
         encoder_name,
         shape,
+        untagged,
     })
 }
 

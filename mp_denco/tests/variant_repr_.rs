@@ -84,6 +84,7 @@ struct Envelope {
 /// truncated FNV-1a and is only meaningful to denco itself (cross-language
 /// consumers must use `#[denco(tag = N)]`).
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[denco(tagged)]
 enum NoExplicit {
     A,
     B(u64),

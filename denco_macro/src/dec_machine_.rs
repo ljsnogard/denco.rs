@@ -3443,6 +3443,9 @@ fn proj_elem_or_end_expr_(allow_null: bool) -> TokenStream2 {
             ::abs_denco::message::DecodeAction::NeedValue { kind } => {
                 ::abs_denco::message::ElemKind::Value(kind)
             }
+            ::abs_denco::message::DecodeAction::NeedValueOneOf { kinds } => {
+                ::abs_denco::message::ElemKind::ValueOneOf(kinds)
+            }
             __other => {
                 return ::core::result::Result::Ok(__other);
             }

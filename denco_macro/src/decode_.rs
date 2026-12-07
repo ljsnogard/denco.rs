@@ -23,7 +23,7 @@ use zyn::{
 
 use crate::schema_::{
     self, AllocContext, AllocatorKind, BorrowedLeaf, EnumSchema, FieldSchema, LeafKind, Presence,
-    StructSchema, TypeSchema, TypeShape, VariantShape,
+    StructSchema, TypeSchema, TypeShape, UntaggedSchema, VariantShape,
 };
 
 /// 生成解码侧代码（trait impl + inherent 入口）。
@@ -39,10 +39,235 @@ pub(crate) fn expand_decode_(schema: &TypeSchema) -> Result<TokenStream2> {
             "含借用输出字段（&'a str / &'a [u8] / &'a [T] / &'a mut [T]）的类型必须恰好声明 1 个 allocator 类型参数作为 arena（如 `Foo<'a, A: Allocator>`）；旧入口还要求 `A: Default`，arena 场景请用 `denco_decoder_in`",
         ));
     }
+    if let Some(untagged) = &schema.untagged {
+        return expand_untagged_decode_(schema, untagged);
+    }
     match &schema.shape {
         TypeShape::Struct(struct_schema) => expand_struct_decode_(schema, struct_schema),
         TypeShape::Enum(enum_schema) => expand_enum_decode_(schema, enum_schema),
     }
+}
+
+/// 生成 untagged enum 的 parser：`NeedValueOneOf { 各 variant kind 的并集 }`，
+/// 事件按具体 kind 构造 variant，完成即 `Done`。
+fn expand_untagged_decode_(schema: &TypeSchema, untagged: &UntaggedSchema) -> Result<TokenStream2> {
+    let ident = &schema.ident;
+    let decoder_ident = format_ident!("__DencoDecode{}", ident);
+    let tag_width = schema.tag_width.tokens();
+    let decoder_name = &schema.decoder_name;
+    let self_ty = schema.self_ty_tokens_();
+    let user_generic_args = schema.generic_args_();
+    let provider_allocators: Vec<&Ident> = schema.allocator_params_();
+    let provider_generic_idents: Vec<Ident> = schema.decode_provider_args_();
+    let provider_field_idents: Vec<Ident> = (0usize..provider_allocators.len())
+        .map(schema_::provider_field_ident_)
+        .collect();
+    let provider_param_idents: Vec<Ident> = (0usize..provider_allocators.len())
+        .map(schema_::provider_param_ident_)
+        .collect();
+
+    // kind 并集：`TokenKindMask::A.union(TokenKindMask::B)...`。
+    let kinds: Vec<LeafKind> = untagged
+        .variants
+        .iter()
+        .map(|variant| {
+            variant
+                .payload
+                .as_ref()
+                .map(|payload| payload.kind)
+                .unwrap_or(LeafKind::Unit)
+        })
+        .collect();
+    let Some(first_kind) = kinds.first().copied() else {
+        return Err(Error::new_spanned(
+            ident,
+            "untagged enum 至少需要一个 variant",
+        ));
+    };
+    let first_mask = first_kind.mask_token();
+    let rest_masks: Vec<TokenStream2> = kinds
+        .iter()
+        .skip(1)
+        .map(|kind| {
+            let mask = kind.mask_token();
+            quote! { .union(#mask) }
+        })
+        .collect();
+
+    let mut value_arms: Vec<TokenStream2> = Vec::new();
+    for variant in &untagged.variants {
+        let variant_ident = &variant.ident;
+        match &variant.payload {
+            None => {
+                value_arms.push(quote! {
+                    ::abs_denco::message::TokenEvent::Value {
+                        kind: ::abs_denco::message::TokenKind::Unit,
+                        value: ::abs_denco::message::ValueRef::Null,
+                    } => {
+                        self.output_ =
+                            ::core::option::Option::Some(#ident::#variant_ident);
+                        ::core::result::Result::Ok(
+                            ::abs_denco::message::DecodeAction::Done,
+                        )
+                    }
+                });
+            }
+            Some(payload) => {
+                let kind = payload.kind;
+                let kind_token = kind.token_kind();
+                let value_token = kind.value_variant();
+                let construct = match kind {
+                    LeafKind::Unit => quote! { #ident::#variant_ident(()) },
+                    LeafKind::String => {
+                        let alloc = payload.allocator.alloc_value_self_();
+                        quote! {
+                            #ident::#variant_ident(
+                                ::abs_str::str_alloc::String::from_str_in(
+                                    __payload,
+                                    #alloc,
+                                ),
+                            )
+                        }
+                    }
+                    LeafKind::Bytes => {
+                        let alloc = payload.allocator.alloc_value_self_();
+                        let ty = &payload.ty;
+                        quote! {
+                            {
+                                let mut __bytes: #ty =
+                                    ::abs_denco::allocator::Vec::with_capacity_in(
+                                        __payload.len(),
+                                        #alloc,
+                                    );
+                                __bytes.extend_from_slice(__payload);
+                                #ident::#variant_ident(__bytes)
+                            }
+                        }
+                    }
+                    _ => quote! { #ident::#variant_ident(__payload) },
+                };
+                value_arms.push(quote! {
+                    ::abs_denco::message::TokenEvent::Value {
+                        kind: #kind_token,
+                        value: #value_token(__payload),
+                    } => {
+                        self.output_ = ::core::option::Option::Some(#construct);
+                        ::core::result::Result::Ok(
+                            ::abs_denco::message::DecodeAction::Done,
+                        )
+                    }
+                });
+            }
+        }
+    }
+
+    let provider_field_decls: Vec<TokenStream2> = provider_field_idents
+        .iter()
+        .zip(&provider_generic_idents)
+        .map(|(field, generic)| {
+            quote! { #[allow(dead_code)] #field: #generic, }
+        })
+        .collect();
+    let provider_new_params: Vec<TokenStream2> = provider_param_idents
+        .iter()
+        .zip(&provider_generic_idents)
+        .map(|(param, generic)| quote! { #param: #generic, })
+        .collect();
+    let provider_field_inits: Vec<TokenStream2> = provider_field_idents
+        .iter()
+        .zip(&provider_param_idents)
+        .map(|(field, param)| quote! { #field: #param, })
+        .collect();
+    let entry_impl_params = schema.decode_entry_impl_params_();
+    let old_entry_doc = old_entry_doc_tokens_(schema);
+    let entry_tokens = build_decode_entry_tokens_(schema, &decoder_ident, &[], &[]);
+    let old_entry_where = &entry_tokens.old_where;
+    let old_entry_body = &entry_tokens.old_body;
+    let public_in_entry = &entry_tokens.public_in_entry;
+    let hidden_entry = &entry_tokens.hidden_entry;
+    let trait_impl_where = &entry_tokens.trait_impl_where;
+    let struct_generic_params = schema.decode_machine_params_();
+    let struct_generic_args = schema.decode_machine_args_();
+
+    Ok(quote! {
+        #[allow(non_camel_case_types)]
+        struct #decoder_ident<#(#struct_generic_params),*> {
+            output_: ::core::option::Option<#self_ty>,
+            #(#provider_field_decls)*
+        }
+
+        impl<#(#struct_generic_params),*> #decoder_ident<#(#struct_generic_args),*> {
+            #[allow(clippy::too_many_arguments)]
+            fn new_(
+                config: ::abs_denco::message::MessageConfig,
+                #(#provider_new_params)*
+            ) -> Self {
+                let _ = config;
+                #decoder_ident {
+                    output_: ::core::option::Option::None,
+                    #(#provider_field_inits)*
+                }
+            }
+        }
+
+        #[automatically_derived]
+        impl<#(#struct_generic_params),*> ::abs_denco::message::TrMessageDecoder
+            for #decoder_ident<#(#struct_generic_args),*>
+        #trait_impl_where
+        {
+            type Output = #self_ty;
+
+            const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
+
+            fn start(&self) -> ::abs_denco::message::DecodeAction {
+                ::abs_denco::message::DecodeAction::NeedValueOneOf {
+                    kinds: #first_mask #(#rest_masks)*,
+                }
+            }
+
+            fn on_event(
+                &mut self,
+                __event: ::abs_denco::message::TokenEvent<'_>,
+            ) -> ::core::result::Result<
+                ::abs_denco::message::DecodeAction,
+                ::abs_denco::message::TrMessageError,
+            > {
+                match __event {
+                    #(#value_arms,)*
+                    _ => ::core::result::Result::Err(
+                        ::abs_denco::message::TrMessageError::UnexpectedToken,
+                    ),
+                }
+            }
+
+            fn finish(mut self) -> ::core::result::Result<#self_ty, Self> {
+                match self.output_.take() {
+                    ::core::option::Option::Some(__output) => {
+                        ::core::result::Result::Ok(__output)
+                    }
+                    ::core::option::Option::None => {
+                        ::core::result::Result::Err(self)
+                    }
+                }
+            }
+        }
+
+        impl<#(#entry_impl_params),*> #self_ty {
+            #old_entry_doc
+            #[automatically_derived]
+            pub fn #decoder_name(
+                config: &::abs_denco::message::MessageConfig,
+            ) -> impl ::abs_denco::message::TrMessageDecoder<Output = Self>
+                + use<#(#user_generic_args),*>
+            #old_entry_where
+            {
+                #old_entry_body
+            }
+
+            #public_in_entry
+            #hidden_entry
+        }
+    })
 }
 
 /// 解码入口生成物：旧公开入口方法、隐藏 provider 入口方法与 trait impl 约束。
