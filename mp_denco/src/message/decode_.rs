@@ -58,6 +58,7 @@ use super::{
     config_::{MpEnumIdentity, MpEnumWrap, MpFormatConfig, MpStructLayout, MpUnitPayload},
     error_::{MpMessageDecodeError, MpMessageDecodeKind},
     leaf_::{LeafDecoder, LeafOutput},
+    one_of_::select_kind_,
 };
 
 /// 容器头解码结果。
@@ -863,6 +864,90 @@ fn emit_<P: TrMessageDecoder>(
     };
     state_.action_ = Some(action);
     Ok(())
+}
+
+/// 读（或合成）一个 `Unit` 值；`NeedValue { Unit }` 与 OneOf 选中 `Unit` 共用。
+///
+/// MP 的三条 unit 策略在这里统一：
+///
+/// * `EnumWrap::Bare`：unit payload 没有字节，直接合成 `Value { Unit, Null }`，
+///   不消费、不计数；
+/// * `EnumWrap::Array2` / `EnumWrap::Map1`：payload 位置接受 `nil` / 空 array /
+///   空 map（与 pin 的 unit 策略无关），消费 1 字节；
+/// * 非 enum 位置：只接受 `nil`。
+///
+/// 返回 `Ok(Some(needed))` 表示当前窗口没有首字节、需要更多输入（调用方把
+/// `read` 原样交给 `progress_`）；`Ok(None)` 表示已消费并发出事件。
+fn feed_unit_value_<P: TrMessageDecoder>(
+    parser_: &mut P,
+    state_: &mut MpDecodeState,
+    rx: &[u8],
+    read: &mut usize,
+) -> Result<Option<usize>, MpMessageDecodeError> {
+    if let Some(wrap) = enum_wrap_top_(state_) {
+        match wrap {
+            EnumWrap::Bare => {
+                emit_(
+                    parser_,
+                    state_,
+                    TokenEvent::Value {
+                        kind: TokenKind::Unit,
+                        value: ValueRef::Null,
+                    },
+                    *read,
+                )?;
+                return Ok(None);
+            }
+            EnumWrap::Array2 | EnumWrap::Map1 => {
+                let Some(&tag) = rx.get(*read) else {
+                    return Ok(Some(1usize));
+                };
+                let accepted = tag == 0xc0u8 || tag == 0x90u8 || tag == 0x80u8;
+                if !accepted {
+                    return Err(synthetic_token_error_(
+                        state_,
+                        MpDecodeKind::InvalidTag,
+                        *read,
+                    ));
+                }
+                *read += 1usize;
+                consume_element_(state_);
+                emit_(
+                    parser_,
+                    state_,
+                    TokenEvent::Value {
+                        kind: TokenKind::Unit,
+                        value: ValueRef::Null,
+                    },
+                    *read,
+                )?;
+                return Ok(None);
+            }
+        }
+    }
+
+    let Some(&tag) = rx.get(*read) else {
+        return Ok(Some(1usize));
+    };
+    if tag != 0xc0u8 {
+        return Err(synthetic_token_error_(
+            state_,
+            MpDecodeKind::InvalidTag,
+            *read,
+        ));
+    }
+    *read += 1usize;
+    consume_element_(state_);
+    emit_(
+        parser_,
+        state_,
+        TokenEvent::Value {
+            kind: TokenKind::Unit,
+            value: ValueRef::Null,
+        },
+        *read,
+    )?;
+    Ok(None)
 }
 
 fn feed_impl_<P: TrMessageDecoder>(
@@ -1674,6 +1759,17 @@ fn feed_impl_<P: TrMessageDecoder>(
                             },
                             read,
                         )?,
+                        // OneOf 没有唯一内层 kind：nil 用 concrete `Unit`，
+                        // 不做候选间的隐式选择。
+                        ElemKind::ValueOneOf(_) => emit_(
+                            parser_,
+                            state_,
+                            TokenEvent::Value {
+                                kind: TokenKind::Unit,
+                                value: ValueRef::Null,
+                            },
+                            read,
+                        )?,
                         ElemKind::Struct { .. }
                         | ElemKind::Seq
                         | ElemKind::Map
@@ -1713,6 +1809,30 @@ fn feed_impl_<P: TrMessageDecoder>(
                         )?;
                     }
                     ElemKind::Value(kind) => start_leaf_(state_, kind, read)?,
+                    ElemKind::ValueOneOf(kinds) => {
+                        let Some(kind) = select_kind_(kinds, tag) else {
+                            return Err(message_error_(
+                                state_,
+                                TrMessageError::UnexpectedToken,
+                                read,
+                            ));
+                        };
+                        if kind == TokenKind::Unit {
+                            read += 1usize;
+                            consume_element_(state_);
+                            emit_(
+                                parser_,
+                                state_,
+                                TokenEvent::Value {
+                                    kind: TokenKind::Unit,
+                                    value: ValueRef::Null,
+                                },
+                                read,
+                            )?;
+                        } else {
+                            start_leaf_(state_, kind, read)?;
+                        }
+                    }
                     ElemKind::Struct { key_width } => {
                         let container_kind = match config_.layout {
                             MpStructLayout::MapTag | MpStructLayout::MapName => ContainerKind::Map,
@@ -1842,75 +1962,13 @@ fn feed_impl_<P: TrMessageDecoder>(
             }
             DecodeAction::NeedValue { kind } => {
                 if kind == TokenKind::Unit {
-                    // enum unit variant 的 payload：按第三条维度处理——裸标识
-                    // 形状没有 payload 字节，token 层在此**合成** `Value{Unit,Null}`；
-                    // 包裹内形状读 nil / `[]` / `{}`。
-                    if let Some(wrap) = enum_wrap_top_(state_) {
-                        match wrap {
-                            EnumWrap::Bare => {
-                                // 无 payload 字节：不消费、不计数（裸形状无长度校验）。
-                                emit_(
-                                    parser_,
-                                    state_,
-                                    TokenEvent::Value {
-                                        kind: TokenKind::Unit,
-                                        value: ValueRef::Null,
-                                    },
-                                    read,
-                                )?;
-                                continue;
-                            }
-                            EnumWrap::Array2 | EnumWrap::Map1 => {
-                                let Some(&tag) = rx.get(read) else {
-                                    return Ok(progress_(state_, read, 1usize));
-                                };
-                                let is_nil = tag == 0xc0u8;
-                                let is_empty_array = tag == 0x90u8;
-                                let is_empty_map = tag == 0x80u8;
-                                if !(is_nil || is_empty_array || is_empty_map) {
-                                    return Err(synthetic_token_error_(
-                                        state_,
-                                        MpDecodeKind::InvalidTag,
-                                        read,
-                                    ));
-                                }
-                                read += 1usize;
-                                consume_element_(state_);
-                                emit_(
-                                    parser_,
-                                    state_,
-                                    TokenEvent::Value {
-                                        kind: TokenKind::Unit,
-                                        value: ValueRef::Null,
-                                    },
-                                    read,
-                                )?;
-                                continue;
-                            }
-                        }
+                    // enum unit payload 的合成 / 校验见 `feed_unit_value_`。
+                    if let Some(needed) = feed_unit_value_(parser_, state_, rx, &mut read)? {
+                        return Ok(progress_(state_, read, needed));
                     }
-                    let Some(&tag) = rx.get(read) else {
-                        return Ok(progress_(state_, read, 1usize));
-                    };
-                    if tag != 0xc0u8 {
-                        return Err(synthetic_token_error_(
-                            state_,
-                            MpDecodeKind::InvalidTag,
-                            read,
-                        ));
-                    }
-                    read += 1usize;
-                    consume_element_(state_);
-                    emit_(
-                        parser_,
-                        state_,
-                        TokenEvent::Value {
-                            kind: TokenKind::Unit,
-                            value: ValueRef::Null,
-                        },
-                        read,
-                    )?;
-                } else if config_.message.option_repr == OptionRepr::Null {
+                    continue;
+                }
+                if config_.message.option_repr == OptionRepr::Null {
                     // `Option<T>` 的 nil 表示：0xc0 直接发 Null，否则按 kind 解叶子。
                     let Some(&tag) = rx.get(read) else {
                         return Ok(progress_(state_, read, 1usize));
@@ -1933,6 +1991,36 @@ fn feed_impl_<P: TrMessageDecoder>(
                 } else {
                     start_leaf_(state_, kind, read)?;
                 }
+            }
+            DecodeAction::NeedValueOneOf { kinds } => {
+                // `Bare` enum 的 unit payload 没有 payload 字节：mask 含 `Unit`
+                // 时与 `NeedValue { Unit }` 一样直接合成，不能 peek 父容器的
+                // 下一个字节。
+                if enum_wrap_top_(state_) == Some(EnumWrap::Bare)
+                    && kinds.contains(TokenKind::Unit)
+                {
+                    if let Some(needed) = feed_unit_value_(parser_, state_, rx, &mut read)? {
+                        return Ok(progress_(state_, read, needed));
+                    }
+                    continue;
+                }
+                // 只 peek 首 tag，不消费；真正解码仍由既有 leaf codec 从 tag
+                // 字节开始读，1 字节窗口不需要预喂。
+                let Some(&tag) = rx.get(read) else {
+                    return Ok(progress_(state_, read, 1usize));
+                };
+                let Some(kind) = select_kind_(kinds, tag) else {
+                    // 首 tag 不是叶子 / 不在 mask 内 / mask 命中多个 wire 重叠
+                    // 候选：v1 统一报 `UnexpectedToken`，不做隐式选择。
+                    return Err(message_error_(state_, TrMessageError::UnexpectedToken, read));
+                };
+                if kind == TokenKind::Unit {
+                    if let Some(needed) = feed_unit_value_(parser_, state_, rx, &mut read)? {
+                        return Ok(progress_(state_, read, needed));
+                    }
+                    continue;
+                }
+                start_leaf_(state_, kind, read)?;
             }
             DecodeAction::NeedStructEnd => {
                 let Some(frame) = state_.stack_.pop() else {

@@ -64,6 +64,7 @@ mod decode_;
 mod encode_;
 mod error_;
 mod leaf_;
+mod one_of_;
 // SPIKE（临时）：首 tag 分类与 1 字节窗口验证；`NeedValueOneOf` 落地后删除。
 #[cfg(test)]
 mod spike_;

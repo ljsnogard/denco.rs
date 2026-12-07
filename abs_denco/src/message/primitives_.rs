@@ -107,6 +107,150 @@ pub enum TokenKind {
     Bytes,
 }
 
+/// 叶子值 kind 的显式集合（bitmask）。
+///
+/// 只覆盖 [`TokenKind`] 的 17 个变体：bit 0..=16 依次对应 `U8`..=`Bytes` 的声明
+/// 顺序，bit 17..=31 保留。字段私有，只能通过具名常量、
+/// [`TokenKindMask::from_kind`] 与 [`TokenKindMask::union`] 组合。
+///
+/// # 稳定性
+///
+/// bit 值是公开契约的隐式部分：**新增 `TokenKind` 只追加 bit，不改变旧 bit**
+/// （`from_kind` 用穷尽 `match`，新增变体时编译器强制补位）。
+///
+/// # wire-disjoint 约束（v1）
+///
+/// token 层按首字节 / 首字符把候选集收敛到唯一 `TokenKind`。因此 v1 只承诺
+/// **wire-disjoint** 的候选集（如 `U16 | String`）；把 wire 上不可区分的 kind 放进
+/// 同一 mask（`U16 | U32`、`String | Char`）不会做隐式 canonical 选择，token 层
+/// 按格式错误处理（见 issue #10）。
+///
+/// # Examples
+///
+/// ```
+/// use abs_denco::message::{TokenKind, TokenKindMask};
+///
+/// let kinds = TokenKindMask::U16.union(TokenKindMask::STRING);
+/// assert!(kinds.contains(TokenKind::U16));
+/// assert!(kinds.contains(TokenKind::String));
+/// assert!(!kinds.contains(TokenKind::U32));
+/// assert_eq!(TokenKindMask::from_kind(TokenKind::Bool), TokenKindMask::BOOL);
+/// ```
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TokenKindMask(u32);
+
+impl TokenKindMask {
+    /// 无符号 8 位整数（bit 0）。
+    pub const U8: Self = TokenKindMask(1u32 << 0);
+    /// 无符号 16 位整数（bit 1）。
+    pub const U16: Self = TokenKindMask(1u32 << 1);
+    /// 无符号 32 位整数（bit 2）。
+    pub const U32: Self = TokenKindMask(1u32 << 2);
+    /// 无符号 64 位整数（bit 3）。
+    pub const U64: Self = TokenKindMask(1u32 << 3);
+    /// 无符号 128 位整数（bit 4）。
+    pub const U128: Self = TokenKindMask(1u32 << 4);
+    /// 有符号 8 位整数（bit 5）。
+    pub const I8: Self = TokenKindMask(1u32 << 5);
+    /// 有符号 16 位整数（bit 6）。
+    pub const I16: Self = TokenKindMask(1u32 << 6);
+    /// 有符号 32 位整数（bit 7）。
+    pub const I32: Self = TokenKindMask(1u32 << 7);
+    /// 有符号 64 位整数（bit 8）。
+    pub const I64: Self = TokenKindMask(1u32 << 8);
+    /// 有符号 128 位整数（bit 9）。
+    pub const I128: Self = TokenKindMask(1u32 << 9);
+    /// 32 位浮点数（bit 10）。
+    pub const F32: Self = TokenKindMask(1u32 << 10);
+    /// 64 位浮点数（bit 11）。
+    pub const F64: Self = TokenKindMask(1u32 << 11);
+    /// 布尔值（bit 12）。
+    pub const BOOL: Self = TokenKindMask(1u32 << 12);
+    /// 单个 Unicode 标量（bit 13）。
+    pub const CHAR: Self = TokenKindMask(1u32 << 13);
+    /// 空值 / 显式 null（bit 14）。
+    pub const UNIT: Self = TokenKindMask(1u32 << 14);
+    /// UTF-8 字符串（bit 15）。
+    pub const STRING: Self = TokenKindMask(1u32 << 15);
+    /// 字节串（bit 16）。
+    pub const BYTES: Self = TokenKindMask(1u32 << 16);
+
+    /// 全部 17 个叶子 kind（bit 0..=16）。
+    pub const ALL: Self = TokenKindMask(0x0001_ffffu32);
+
+    /// 并集。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use abs_denco::message::{TokenKind, TokenKindMask};
+    ///
+    /// let kinds = TokenKindMask::U16.union(TokenKindMask::STRING);
+    /// assert!(kinds.contains(TokenKind::String));
+    /// assert_eq!(
+    ///     kinds,
+    ///     TokenKindMask::STRING.union(TokenKindMask::U16),
+    /// );
+    /// ```
+    pub const fn union(self, other: Self) -> Self {
+        TokenKindMask(self.0 | other.0)
+    }
+
+    /// 集合是否包含某个 kind。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use abs_denco::message::{TokenKind, TokenKindMask};
+    ///
+    /// let kinds = TokenKindMask::U16.union(TokenKindMask::STRING);
+    /// assert!(kinds.contains(TokenKind::U16));
+    /// assert!(!kinds.contains(TokenKind::I32));
+    /// assert!(TokenKindMask::ALL.contains(TokenKind::Bytes));
+    /// ```
+    pub const fn contains(self, kind: TokenKind) -> bool {
+        self.0 & TokenKindMask::from_kind(kind).0 != 0u32
+    }
+
+    /// 单个 kind 对应的集合。
+    ///
+    /// 用穷尽 `match` 而不是 enum discriminant：新增 `TokenKind` 时编译器强制
+    /// 在这里补 bit，避免重排风险。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use abs_denco::message::{TokenKind, TokenKindMask};
+    ///
+    /// assert_eq!(
+    ///     TokenKindMask::from_kind(TokenKind::F64),
+    ///     TokenKindMask::F64,
+    /// );
+    /// assert_eq!(TokenKindMask::ALL.contains(TokenKind::Unit), true);
+    /// ```
+    pub const fn from_kind(kind: TokenKind) -> Self {
+        match kind {
+            TokenKind::U8 => TokenKindMask::U8,
+            TokenKind::U16 => TokenKindMask::U16,
+            TokenKind::U32 => TokenKindMask::U32,
+            TokenKind::U64 => TokenKindMask::U64,
+            TokenKind::U128 => TokenKindMask::U128,
+            TokenKind::I8 => TokenKindMask::I8,
+            TokenKind::I16 => TokenKindMask::I16,
+            TokenKind::I32 => TokenKindMask::I32,
+            TokenKind::I64 => TokenKindMask::I64,
+            TokenKind::I128 => TokenKindMask::I128,
+            TokenKind::F32 => TokenKindMask::F32,
+            TokenKind::F64 => TokenKindMask::F64,
+            TokenKind::Bool => TokenKindMask::BOOL,
+            TokenKind::Char => TokenKindMask::CHAR,
+            TokenKind::Unit => TokenKindMask::UNIT,
+            TokenKind::String => TokenKindMask::STRING,
+            TokenKind::Bytes => TokenKindMask::BYTES,
+        }
+    }
+}
+
 /// 解码侧的容器 / 字段 key。
 ///
 /// 数字 tag（MP MapTag）与字符串名字（JSON 对象 key）是同一字段/variant 的两种
@@ -303,6 +447,14 @@ pub enum TokenEvent<'k> {
 pub enum ElemKind {
     /// leaf 元素：token 层直接解码该标量。
     Value(TokenKind),
+    /// leaf 元素，接受 mask 内任一 kind（无 tag 联合）。
+    ///
+    /// token 层 peek 元素首字节（MP tag）/ 首字符（JSON），在 mask 内收敛到
+    /// 唯一 `TokenKind` 后复用 leaf codec；wire 重叠的候选集在 v1 报错。
+    /// 与 [`DecodeAction::NeedElemOrEnd`] 的 `allow_null` 组合时，显式 null 记为
+    /// `Value { kind: Unit, value: Null }`（nil 的 concrete kind，不做候选间的
+    /// 隐式选择）。
+    ValueOneOf(TokenKindMask),
     /// 嵌套 struct：token 层按 layout 读 map/array 头，push Struct 帧并发出
     /// [`TokenEvent::StructBegin`]。
     Struct {
@@ -399,6 +551,8 @@ pub enum DecodeAction {
     /// `Vec<Option<Inner>>` / `Vec<Option<Map<K, V>>>`）：
     /// - `ElemKind::Value(kind)`：发 `Value { kind, value: ValueRef::Null }`
     ///   （与字段位置 leaf `Option<T>` 一致）；
+    /// - `ElemKind::ValueOneOf(mask)`：发 `Value { kind: Unit, value: Null }`
+    ///   （nil 的 concrete kind；不做候选间的隐式选择）；
     /// - `ElemKind::Struct` / `ElemKind::Seq` / `ElemKind::Map`：发
     ///   [`TokenEvent::Null`]（与字段位置容器型 Option 一致，无 kind）。
     NeedElemOrEnd {
@@ -408,9 +562,35 @@ pub enum DecodeAction {
         allow_null: bool,
     },
     /// 读一个已知种类的叶子值。
+    ///
+    /// 只接受单个 kind；需要「u16 或 str」这类无 tag 联合时返回
+    /// [`DecodeAction::NeedValueOneOf`]。
     NeedValue {
         /// 叶子值的语义种类。
         kind: TokenKind,
+    },
+    /// 读一个叶子值，接受 mask 内任一 kind（无 tag 联合）。
+    ///
+    /// token 层 peek 当前位置的首字节（MP tag）/ 首字符（JSON），把它映射到一组
+    /// wire 兼容的 `TokenKind`，再与 `kinds` 求交：
+    ///
+    /// * 恰好一个候选：按该 kind 走既有 leaf codec，发
+    ///   [`TokenEvent::Value`]（`kind` 是收敛后的 concrete kind）；
+    /// * 零个或多个候选：报 [`TrMessageError::UnexpectedToken`]（v1 只承诺
+    ///   wire-disjoint 候选集，不做隐式 canonical 选择）。
+    ///
+    /// 分类只 peek、不消费，1 字节窗口下不需要预喂首字节，也不需要整值缓冲。
+    /// `Unit` 候选表示显式 null（MP nil / JSON `null`），事件为
+    /// `Value { kind: Unit, value: Null }`，处理与
+    /// [`DecodeAction::NeedValue`] 的 `Unit` 一致（含 MP enum 包裹形状的 unit
+    /// payload 合成）。本动作**不**读取 [`OptionRepr`]；字段位置需要接受 null 时
+    /// 把 [`TokenKindMask::UNIT`] 放进 mask，元素位置则用
+    /// [`DecodeAction::NeedElemOrEnd`] 的 `allow_null`。
+    ///
+    /// [`OptionRepr`]: crate::message::OptionRepr
+    NeedValueOneOf {
+        /// 允许的叶子 kind 集合（wire-disjoint）。
+        kinds: TokenKindMask,
     },
     /// 读一个自由 map 头：MP fixmap/map16/map32 头、JSON `{`。
     ///
@@ -465,7 +645,7 @@ impl DecodeAction {
     /// # Examples
     ///
     /// ```
-    /// use abs_denco::message::{DecodeAction, ElemKind, TagWidth};
+    /// use abs_denco::message::{DecodeAction, ElemKind, TagWidth, TokenKind, TokenKindMask};
     ///
     /// assert_eq!(
     ///     DecodeAction::NeedEnumHead.elem_kind(),
@@ -484,10 +664,20 @@ impl DecodeAction {
     ///         key_width: TagWidth::U16,
     ///     })
     /// );
-    /// assert_eq!(DecodeAction::NeedValue {
-    ///     kind: abs_denco::message::TokenKind::U8,
-    /// }
-    /// .elem_kind(), None);
+    /// assert_eq!(
+    ///     DecodeAction::NeedValue {
+    ///         kind: TokenKind::U8,
+    ///     }
+    ///     .elem_kind(),
+    ///     None
+    /// );
+    /// assert_eq!(
+    ///     DecodeAction::NeedValueOneOf {
+    ///         kinds: TokenKindMask::U16.union(TokenKindMask::STRING),
+    ///     }
+    ///     .elem_kind(),
+    ///     None
+    /// );
     /// ```
     pub const fn elem_kind(self) -> Option<ElemKind> {
         match self {
@@ -508,7 +698,7 @@ impl DecodeAction {
     /// # Examples
     ///
     /// ```
-    /// use abs_denco::message::{DecodeAction, TagWidth};
+    /// use abs_denco::message::{DecodeAction, TagWidth, TokenKindMask};
     ///
     /// assert_eq!(
     ///     DecodeAction::NeedEnumHead.or_null(),
@@ -532,6 +722,15 @@ impl DecodeAction {
     ///     }
     /// );
     /// assert_eq!(DecodeAction::Done.or_null(), DecodeAction::Done);
+    /// assert_eq!(
+    ///     DecodeAction::NeedValueOneOf {
+    ///         kinds: TokenKindMask::U16.union(TokenKindMask::STRING),
+    ///     }
+    ///     .or_null(),
+    ///     DecodeAction::NeedValueOneOf {
+    ///         kinds: TokenKindMask::U16.union(TokenKindMask::STRING),
+    ///     }
+    /// );
     /// ```
     pub const fn or_null(self) -> DecodeAction {
         match self {
@@ -716,7 +915,7 @@ pub enum EncodeAck {
 mod tests_ {
     use super::{
         DecodeAction, ElemKind, EncodeAck, EncodeAction, EnumWrap, TagWidth, TokenEvent, TokenKind,
-        ValueRef,
+        TokenKindMask, ValueRef,
     };
 
     /// 验证 `TagWidth` 的 wire 字节数与掩码。
@@ -797,6 +996,9 @@ mod tests_ {
             DecodeAction::NeedValue {
                 kind: TokenKind::U8,
             },
+            DecodeAction::NeedValueOneOf {
+                kinds: TokenKindMask::U16.union(TokenKindMask::STRING),
+            },
             DecodeAction::NeedVariantTag {
                 tag_width: TagWidth::U16,
             },
@@ -865,6 +1067,9 @@ mod tests_ {
             DecodeAction::NeedValue {
                 kind: TokenKind::Bool,
             },
+            DecodeAction::NeedValueOneOf {
+                kinds: TokenKindMask::U16.union(TokenKindMask::STRING),
+            },
             DecodeAction::NeedVariantTag {
                 tag_width: TagWidth::U32,
             },
@@ -927,5 +1132,143 @@ mod tests_ {
         };
         let value_copy = value;
         assert_eq!(value_copy, value);
+    }
+
+    /// 验证 `TokenKindMask` 的 17 个具名常量与 bit 布局。
+    /// Verify the 17 named constants and bit layout of `TokenKindMask`.
+    ///
+    /// - 目标 / Goal：17 个 kind 各占一个唯一 bit（0..=16），`ALL` 恰好是它们的
+    ///   并集，bit 17..=31 保留为 0。
+    ///   / Each of the 17 kinds owns a unique bit (0..=16), `ALL` is exactly their
+    ///   union, and bits 17..=31 are reserved as zero.
+    /// - 手段 / Method：列出 (常量, 期望 bit) 表，检查原值、互不等、并集等于
+    ///   `ALL`、`ALL` 的高位为 0。
+    ///   / List a (constant, expected bit) table, check raw values, pairwise
+    ///   distinctness, union equality with `ALL`, and that `ALL` has no high bits.
+    /// - 判定 / Criteria：每项原值等于 `1 << bit`，`ALL` 的原始值等于
+    ///   `0x1_ffff`，且 17 个常量的并集与之逐位相等。
+    ///   / Each raw value equals `1 << bit`, `ALL`'s raw value is `0x1_ffff`,
+    ///   and the 17-constant union is bit-for-bit equal.
+    #[test]
+    fn token_kind_mask_bits_() {
+        let table = [
+            (TokenKind::U8, TokenKindMask::U8, 0u32),
+            (TokenKind::U16, TokenKindMask::U16, 1u32),
+            (TokenKind::U32, TokenKindMask::U32, 2u32),
+            (TokenKind::U64, TokenKindMask::U64, 3u32),
+            (TokenKind::U128, TokenKindMask::U128, 4u32),
+            (TokenKind::I8, TokenKindMask::I8, 5u32),
+            (TokenKind::I16, TokenKindMask::I16, 6u32),
+            (TokenKind::I32, TokenKindMask::I32, 7u32),
+            (TokenKind::I64, TokenKindMask::I64, 8u32),
+            (TokenKind::I128, TokenKindMask::I128, 9u32),
+            (TokenKind::F32, TokenKindMask::F32, 10u32),
+            (TokenKind::F64, TokenKindMask::F64, 11u32),
+            (TokenKind::Bool, TokenKindMask::BOOL, 12u32),
+            (TokenKind::Char, TokenKindMask::CHAR, 13u32),
+            (TokenKind::Unit, TokenKindMask::UNIT, 14u32),
+            (TokenKind::String, TokenKindMask::STRING, 15u32),
+            (TokenKind::Bytes, TokenKindMask::BYTES, 16u32),
+        ];
+        let mut seen = 0u32;
+        let mut union = TokenKindMask(0u32);
+        for (kind, mask, bit) in table {
+            assert_eq!(mask, TokenKindMask(1u32 << bit), "{kind:?} 的 bit 不符");
+            union = union.union(mask);
+            assert_eq!(seen & mask.0, 0u32, "{kind:?} 的 bit 与其他 kind 重复");
+            seen |= mask.0;
+        }
+        assert_eq!(union, TokenKindMask::ALL);
+        assert_eq!(TokenKindMask::ALL, TokenKindMask(0x0001_ffffu32));
+        assert_eq!(TokenKindMask::ALL.0 >> 17u32, 0u32, "bit 17..=31 必须保留");
+    }
+
+    /// 验证 `from_kind` 对全部 17 个变体都是穷尽且一致的。
+    /// Verify `from_kind` is exhaustive and consistent for all 17 variants.
+    ///
+    /// - 目标 / Goal：`TokenKindMask::from_kind(kind)` 等于该 kind 的具名常量，
+    ///   且结果恰好是单 bit。
+    ///   / `TokenKindMask::from_kind(kind)` equals the named constant and yields
+    ///   exactly one bit.
+    /// - 手段 / Method：遍历 17 个 kind，比较 `from_kind` 与具名常量，并检查
+    ///   `0 < raw < ALL` 且 raw 是 2 的幂。
+    ///   / Iterate all 17 kinds, compare `from_kind` with the named constant and
+    ///   check that raw is a power of two with `0 < raw < ALL`.
+    /// - 判定 / Criteria：全部相等，raw 的 popcount 为 1。
+    ///   / All comparisons hold and every raw value has a popcount of one.
+    #[test]
+    fn token_kind_mask_from_kind_is_exhaustive_() {
+        let kinds = [
+            (TokenKind::U8, TokenKindMask::U8),
+            (TokenKind::U16, TokenKindMask::U16),
+            (TokenKind::U32, TokenKindMask::U32),
+            (TokenKind::U64, TokenKindMask::U64),
+            (TokenKind::U128, TokenKindMask::U128),
+            (TokenKind::I8, TokenKindMask::I8),
+            (TokenKind::I16, TokenKindMask::I16),
+            (TokenKind::I32, TokenKindMask::I32),
+            (TokenKind::I64, TokenKindMask::I64),
+            (TokenKind::I128, TokenKindMask::I128),
+            (TokenKind::F32, TokenKindMask::F32),
+            (TokenKind::F64, TokenKindMask::F64),
+            (TokenKind::Bool, TokenKindMask::BOOL),
+            (TokenKind::Char, TokenKindMask::CHAR),
+            (TokenKind::Unit, TokenKindMask::UNIT),
+            (TokenKind::String, TokenKindMask::STRING),
+            (TokenKind::Bytes, TokenKindMask::BYTES),
+        ];
+        for (kind, mask) in kinds {
+            let single = TokenKindMask::from_kind(kind);
+            assert_eq!(single, mask, "{kind:?} 的映射不符");
+            assert_eq!(single.0.count_ones(), 1u32, "{kind:?} 必须恰好占 1 bit");
+        }
+    }
+
+    /// 验证 `contains` 与 `union` 的集合语义。
+    /// Verify the set semantics of `contains` and `union`.
+    ///
+    /// - 目标 / Goal：`union` 是并集、`contains` 按 bit 判断；`ALL` 含全部 kind，
+    ///   保持私有字段的同时可以逐项查询。
+    ///   / `union` is the set union and `contains` is per-bit; `ALL` contains
+    ///   every kind while the field stays private.
+    /// - 手段 / Method：构造 `U16 | STRING`，检查成员与非成员；再与自身 union、
+    ///   与 `ALL` union，并遍历 17 个 kind 检查 `ALL` 的包含关系。
+    ///   / Build `U16 | STRING`, check members/non-members, union with itself and
+    ///   with `ALL`, then iterate all 17 kinds against `ALL`.
+    /// - 判定 / Criteria：并集结果符合集合语义，`ALL` 对所有 kind 返回 `true`。
+    ///   / Union results follow set semantics and `ALL` returns `true` for every
+    ///   kind.
+    #[test]
+    fn token_kind_mask_contains_and_union_() {
+        let kinds = TokenKindMask::U16.union(TokenKindMask::STRING);
+        assert!(kinds.contains(TokenKind::U16));
+        assert!(kinds.contains(TokenKind::String));
+        assert!(!kinds.contains(TokenKind::U32));
+        assert!(!kinds.contains(TokenKind::Char));
+        assert_eq!(kinds.union(kinds), kinds);
+        assert_eq!(kinds.union(TokenKindMask::ALL), TokenKindMask::ALL);
+
+        let all = [
+            TokenKind::U8,
+            TokenKind::U16,
+            TokenKind::U32,
+            TokenKind::U64,
+            TokenKind::U128,
+            TokenKind::I8,
+            TokenKind::I16,
+            TokenKind::I32,
+            TokenKind::I64,
+            TokenKind::I128,
+            TokenKind::F32,
+            TokenKind::F64,
+            TokenKind::Bool,
+            TokenKind::Char,
+            TokenKind::Unit,
+            TokenKind::String,
+            TokenKind::Bytes,
+        ];
+        for kind in all {
+            assert!(TokenKindMask::ALL.contains(kind), "ALL 应包含 {kind:?}");
+        }
     }
 }

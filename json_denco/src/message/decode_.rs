@@ -41,6 +41,7 @@ use super::{
     config_::JsonFormatConfig,
     error_::{JsonMessageDecodeError, JsonMessageDecodeKind},
     leaf_::{BoolDecoder, NumberDecoder, ScalarOutput, char_from_text_},
+    one_of_::select_kind_,
 };
 
 /// 容器内「逗号状态」。
@@ -904,6 +905,9 @@ fn start_seq_elem_<P: TrMessageDecoder>(
     if allow_null && rx[*read] == b'n' {
         match elem {
             ElemKind::Value(kind) => start_null_(state_, kind),
+            // OneOf 没有唯一内层 kind：nil 用 concrete `Unit`，不做候选间的
+            // 隐式选择。
+            ElemKind::ValueOneOf(_) => start_null_(state_, TokenKind::Unit),
             ElemKind::Struct { .. } | ElemKind::Seq | ElemKind::Map | ElemKind::Enum => {
                 start_container_null_(state_);
             }
@@ -912,6 +916,21 @@ fn start_seq_elem_<P: TrMessageDecoder>(
     }
     match elem {
         ElemKind::Value(kind) => start_leaf_(state_, kind, *read),
+        ElemKind::ValueOneOf(kinds) => {
+            let Some(kind) = select_kind_(kinds, rx[*read]) else {
+                return Err(message_error_(
+                    state_,
+                    TrMessageError::UnexpectedToken,
+                    *read,
+                ));
+            };
+            if kind == TokenKind::Unit {
+                start_null_(state_, TokenKind::Unit);
+            } else {
+                start_leaf_(state_, kind, *read)?;
+            }
+            Ok(())
+        }
         ElemKind::Struct { .. } => {
             if rx[*read] != b'{' {
                 return Err(syntax_error_(state_, *read));
@@ -1589,6 +1608,24 @@ fn feed_impl_<P: TrMessageDecoder>(
                     start_leaf_(state_, kind, read)?;
                 }
             }
+            DecodeAction::NeedValueOneOf { kinds } => {
+                if take_seq_comma_(state_, rx, &mut read)? {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                if skip_ws_(rx, &mut read) {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                let Some(kind) = select_kind_(kinds, rx[read]) else {
+                    // 首字符不是叶子 / 不在 mask 内 / mask 命中多个 wire 重叠
+                    // 候选：v1 统一报 `UnexpectedToken`。
+                    return Err(message_error_(state_, TrMessageError::UnexpectedToken, read));
+                };
+                if kind == TokenKind::Unit {
+                    start_null_(state_, TokenKind::Unit);
+                } else {
+                    start_leaf_(state_, kind, read)?;
+                }
+            }
             DecodeAction::NeedElemOrEnd { elem, allow_null } => {
                 if skip_ws_(rx, &mut read) {
                     return Ok(progress_(state_, read, 1usize));
@@ -1816,7 +1853,7 @@ mod spike_tests_ {
             }
         }
         assert_eq!(select_(U16_OR_STRING_, b'"'), Some(TokenKind::String));
-        for digit in [b'0', b'5', b'9'] {
+        for digit in b"059".iter().copied() {
             assert_eq!(select_(U16_OR_STRING_, digit), Some(TokenKind::U16));
         }
         assert_eq!(
