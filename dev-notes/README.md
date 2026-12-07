@@ -38,8 +38,8 @@
     [`2026-12-06-abs-denco-driver-layer.md`](2026-12-06-abs-denco-driver-layer.md)
   - [#10](https://github.com/ljsnogard/denco.rs/issues/10) 叶子级无 tag 联合原语：
     `TokenKindMask` + `NeedValueOneOf`（不引入 `DecodeAny`）；只支持叶子
-    `TokenKind` 与 wire-disjoint 候选集，复合变体（struct/vec/map）的无 tag
-    enum 明确不支持。
+    `TokenKind`：整数族允许重叠并按值收敛（`U16|U32` 等），非整数族仍要求
+    wire-disjoint；复合变体（struct/vec/map）的无 tag enum 明确不支持。
     **状态：已提 PR [#11](https://github.com/ljsnogard/denco.rs/pull/11)
     （2026-12-08，目标 `dev/v0.2.0`，待合并）**；技术摘要见
     [`2026-12-08-token-kind-mask.md`](2026-12-08-token-kind-mask.md)，交接提示词已
