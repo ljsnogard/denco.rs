@@ -181,6 +181,76 @@ fn equivalence_classes_() {
     }
 }
 
+/// 测试 BTree 容器在无 `std` feature 下也可用（alloc-only）。
+/// Test that BTree containers work without the `std` feature (alloc-only).
+///
+/// - 手段：比较 `BTreeMap<u16, u32>` / `BTreeMap<u32, u16>` 与
+///   `BTreeSet<u16>` / `BTreeSet<u32>`。
+/// - 判定：各 ID 非零；键/值顺序或元素类型不同则 ID 不同；map 与 set 不同。
+/// - Means: compare BTreeMap/BTreeSet with differing key/value or element types.
+/// - Verdict: IDs are nonzero; different key/value or element types differ; map differs from set.
+#[test]
+fn btree_containers_are_canonical_() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    assert_ne!(id_128_::<BTreeMap<u16, u32>>(), 0);
+    assert_ne!(id_128_::<BTreeSet<u16>>(), 0);
+    assert_ne!(
+        id_128_::<BTreeMap<u16, u32>>(),
+        id_128_::<BTreeMap<u32, u16>>()
+    );
+    assert_ne!(id_128_::<BTreeSet<u16>>(), id_128_::<BTreeSet<u32>>());
+    assert_ne!(id_128_::<BTreeMap<u16, u32>>(), id_128_::<BTreeSet<u16>>());
+}
+
+/// 测试切片 / owned 切片与 `Rc`/`Arc` 的线上归一。
+/// Test the wire normalization of slices, owned slices and `Rc`/`Arc`.
+///
+/// - 手段：比较 `Box<[u16]>` / `&[u16]` / `Rc<[u16]>` / `Arc<[u16]>` 与 `Vec<u16>`；
+///   比较 `&mut [u8]` / `&mut [u16]` 与 bytes / seq。
+/// - 判定：非 u8 的切片都等于 `seq<u16>`；`&mut [u8]` 等于 Bytes；指针包装转发。
+/// - Means: compare owned/borrowed slices and pointer wrappers with Vec<u16>, plus
+///   mutable byte/word slices with bytes/seq.
+/// - Verdict: non-u8 slices equal seq<u16>; `&mut [u8]` equals Bytes; wrappers forward.
+#[test]
+fn slice_and_pointer_wrappers_() {
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    let sequence = id_128_::<Vec<u16>>();
+    assert_eq!(id_128_::<Box<[u16]>>(), sequence);
+    assert_eq!(id_128_::<&'static [u16]>(), sequence);
+    assert_eq!(id_128_::<Rc<[u16]>>(), sequence);
+    assert_eq!(id_128_::<Arc<[u16]>>(), sequence);
+    assert_eq!(id_128_::<Rc<u16>>(), id_128_::<u16>());
+    assert_eq!(id_128_::<Arc<u16>>(), id_128_::<u16>());
+
+    assert_eq!(id_128_::<&'static mut [u8]>(), id_128_::<Vec<u8>>());
+    assert_eq!(id_128_::<&'static mut [u16]>(), sequence);
+}
+
+/// 测试嵌套容器按结构递归归一。
+/// Test that nested containers normalize recursively by structure.
+///
+/// - 手段：比较 `Vec<Vec<u8>>` / `VecDeque<Vec<u8>>`、
+///   `Option<Vec<Vec<u16>>>` / `Option<VecDeque<VecDeque<u16>>>`、
+///   `[Vec<u16>; 2]` / `[VecDeque<u16>; 2]`。
+/// - 判定：结构等价的三组 ID 相等；元素类型不同则不同。
+/// - Means: compare structurally equivalent nested container combinations.
+/// - Verdict: the three pairs match; differing element types differ.
+#[test]
+fn nested_containers_compose_() {
+    use std::collections::VecDeque;
+
+    assert_eq!(id_128_::<Vec<Vec<u8>>>(), id_128_::<VecDeque<Vec<u8>>>());
+    assert_eq!(
+        id_128_::<Option<Vec<Vec<u16>>>>(),
+        id_128_::<Option<VecDeque<VecDeque<u16>>>>()
+    );
+    assert_eq!(id_128_::<[Vec<u16>; 2]>(), id_128_::<[VecDeque<u16>; 2]>());
+    assert_ne!(id_128_::<Vec<Vec<u8>>>(), id_128_::<Vec<Vec<u16>>>());
+}
+
 /// 测试 `abs_str::String<A>` 与 `str` 同一个 ID。
 /// Test that `abs_str::String<A>` shares the ID of `str`.
 ///

@@ -32,3 +32,6 @@ serde = { version = "1", features = ["derive"] }
 # 独立于主 target（`<target_dir>/tests/trybuild`）。`Cargo.lock` 被 gitignore，
 # 新增 dev-dep 不产生被跟踪文件的改动。
 trybuild = "=1.0.126"
+
+[package.metadata.docs.rs]
+all-features = true

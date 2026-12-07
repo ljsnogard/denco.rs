@@ -9,7 +9,7 @@
 #![allow(dead_code)]
 
 use core::{alloc::Allocator, marker::PhantomData};
-use std::alloc::Global;
+use std::{alloc::Global, collections::BTreeMap};
 
 use abs_denco::type_id::{HASH_ALGORITHM, TrHasTypeId, path_id_32, path_id_64, path_id_128};
 
@@ -95,6 +95,37 @@ impl TrHasTypeId for Node {
     const TYPE_NAME: &'static str = concat!(module_path!(), "::Node");
 }
 
+/// 测试类型：与 codec derive 共存（`denco` 辅助属性不冲突）。
+#[derive(denco_macro::Encode, denco_macro::Decode, denco_macro::TrHasTypeId)]
+struct Combined {
+    id: u64,
+    tags: Vec<u16>,
+}
+
+/// 测试类型：带显式 tag / tag_width 的枚举（tag 不应参与指纹）。
+#[derive(denco_macro::TrHasTypeId)]
+#[denco(tag_width = "u32")]
+enum TaggedEnum {
+    #[denco(tag = 5)]
+    A,
+    #[denco(tag = 9)]
+    B(u8),
+}
+
+/// 测试类型：嵌套容器 + 自由 map + 定长数组 + owned/借用切片。
+#[derive(denco_macro::TrHasTypeId)]
+struct Deep {
+    matrix: Vec<Vec<u16>>,
+    map: BTreeMap<String, Vec<u16>>,
+    array: [Vec<u16>; 2],
+    owned: Box<[u16]>,
+    borrowed: &'static [u16],
+}
+
+/// 测试类型：空具名 struct。
+#[derive(denco_macro::TrHasTypeId)]
+struct Empty {}
+
 /// 测试类型：引用手写路径 ID 的递归类型。
 #[derive(denco_macro::TrHasTypeId)]
 struct Holder {
@@ -133,6 +164,10 @@ fn derived_ids_are_nonzero_and_distinct_() {
         Generic::<Global>::TYPE_ID_128,
         Holder::TYPE_ID_128,
         Node::TYPE_ID_128,
+        Combined::TYPE_ID_128,
+        Empty::TYPE_ID_128,
+        Deep::TYPE_ID_128,
+        TaggedEnum::TYPE_ID_128,
     ];
     for id in ids {
         assert_ne!(id, 0);
@@ -257,6 +292,42 @@ fn derived_golden_() {
             0x45ec_8563,
         ),
     );
+    assert_golden_::<Empty>(
+        (
+            0x3f55_bb07_b680_2362_e4e1_ecfe_f8cf_627a,
+            0xa8b8_2e97_7860_076d,
+            0x4b89_e048,
+        ),
+        (
+            0xbac7_2f9c_de98_41ee_e867_410b_4f0a_7a21,
+            0xe4d8_4d37_b250_bb41,
+            0x353a_1f9a,
+        ),
+    );
+    assert_golden_::<Deep>(
+        (
+            0x2c21_011c_1e13_b75f_e37e_d2e1_cab8_1617,
+            0x559e_0c63_1ab9_ca1c,
+            0x659a_77dc,
+        ),
+        (
+            0x9a0a_696e_b6e7_9317_15d2_bd46_7755_3df2,
+            0x5660_7d00_7b5b_a92e,
+            0x060a_4f9a,
+        ),
+    );
+    assert_golden_::<TaggedEnum>(
+        (
+            0xe3ae_7e59_d6ea_f65d_bfa8_4171_0f15_f26d,
+            0x91e7_7de2_dfe8_2d88,
+            0x1122_2225,
+        ),
+        (
+            0x36bd_d2f1_6db9_1c5c_3294_dbe9_27d4_a26d,
+            0x90ba_6f16_18e1_ae67,
+            0x4532_30d9,
+        ),
+    );
     assert_golden_::<Holder>(
         (
             0xd59e_1c53_c3e0_fd9c_f385_de4b_3cb2_b732,
@@ -299,6 +370,21 @@ fn allocator_and_lifetime_do_not_participate_() {
         Borrowed::<'static, Global>::TYPE_ID_128,
         Borrowed::<'static, &'static bumpalo::Bump>::TYPE_ID_128
     );
+}
+
+/// 测试 `Encode` / `Decode` / `TrHasTypeId` 可以同时派生。
+/// Test that `Encode` / `Decode` / `TrHasTypeId` can be derived together.
+///
+/// - 手段：对 `Combined` 同时派生三个宏，并读取类型 ID。
+/// - 判定：`TYPE_ID_128` 非零且 `TYPE_NAME` 带类型名。
+/// - Means: derive all three macros on `Combined` and read the type ID.
+/// - Verdict: `TYPE_ID_128` is nonzero and `TYPE_NAME` carries the type name.
+#[test]
+fn derive_coexists_with_codec_derives_() {
+    assert_ne!(Combined::TYPE_ID_128, 0);
+    assert_ne!(Combined::TYPE_ID_64, 0);
+    assert_ne!(Combined::TYPE_ID_32, 0);
+    assert!(Combined::TYPE_NAME.ends_with("::Combined"));
 }
 
 /// 测试手写路径 ID、固定 ID 与引用路径 ID 的语义。
