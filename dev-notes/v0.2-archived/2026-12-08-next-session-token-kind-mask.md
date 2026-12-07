@@ -1,3 +1,7 @@
+> **2026-12-08 完成**：spike（MP/JSON 首 tag/首字符分类 + 1 字节窗口）与
+> `TokenKindMask` / `NeedValueOneOf` / `ElemKind::ValueOneOf` 实现、测试均已完成；
+> 结论摘要见 [`2026-12-08-token-kind-mask.md`](../2026-12-08-token-kind-mask.md)，本提示词仅作历史。
+
 # 下一个会话的提示词：叶子级无 tag 联合（`TokenKindMask`）
 
 ## 0. 任务与分支

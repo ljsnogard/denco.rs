@@ -22,6 +22,13 @@
 //! raw 机器 [`JsonMessageDecoder`] / [`JsonMessageEncoder`] 保留给驱动、测试与
 //! 高级用法。
 
+//! 叶子值联合：parser 返回
+//! [`abs_denco::message::DecodeAction::NeedValueOneOf`] /
+//! [`abs_denco::message::ElemKind::ValueOneOf`] 时，产品机只 peek 首个非空白
+//! 字符，用 `one_of_` 的分类表在[`abs_denco::message::TokenKindMask`] 内收敛到
+//! 唯一 concrete kind，再复用既有 leaf codec。wire 重叠候选与非法首字符报
+//! `UnexpectedToken`；1 字节窗口无需预喂首字节。
+
 mod config_;
 mod decode_;
 mod encode_;

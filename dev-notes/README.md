@@ -40,8 +40,11 @@
     `TokenKindMask` + `NeedValueOneOf`（不引入 `DecodeAny`）；只支持叶子
     `TokenKind` 与 wire-disjoint 候选集，复合变体（struct/vec/map）的无 tag
     enum 明确不支持。
-    **状态：设计定稿，待 spike / 实现（2026-12-08）**；交接提示词见
-    [`2026-12-08-next-session-token-kind-mask.md`](2026-12-08-next-session-token-kind-mask.md)
+    **状态：实现完成（2026-12-08，分支 `feat/leaf-tagless-union`，待 PR）**；
+    技术摘要见
+    [`2026-12-08-token-kind-mask.md`](2026-12-08-token-kind-mask.md)，交接提示词已
+    归档到
+    [`v0.2-archived/2026-12-08-next-session-token-kind-mask.md`](v0.2-archived/2026-12-08-next-session-token-kind-mask.md)
   - [#8](https://github.com/ljsnogard/denco.rs/issues/8) 恢复 v0.1 的 type-id
     （结构化类型指纹）到 v0.2：公开 API 名称沿用 v0.1，规范输入升级到 v2
     （新增 `BYTES`），`tag`/`tag_width` 不入指纹，`abs_str::String<A>` 由

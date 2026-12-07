@@ -576,8 +576,9 @@ pub enum DecodeAction {
     ///
     /// * 恰好一个候选：按该 kind 走既有 leaf codec，发
     ///   [`TokenEvent::Value`]（`kind` 是收敛后的 concrete kind）；
-    /// * 零个或多个候选：报 [`TrMessageError::UnexpectedToken`]（v1 只承诺
-    ///   wire-disjoint 候选集，不做隐式 canonical 选择）。
+    /// * 零个或多个候选：报
+    ///   [`TrMessageError::UnexpectedToken`](crate::message::TrMessageError::UnexpectedToken)
+    ///   （v1 只承诺 wire-disjoint 候选集，不做隐式 canonical 选择）。
     ///
     /// 分类只 peek、不消费，1 字节窗口下不需要预喂首字节，也不需要整值缓冲。
     /// `Unit` 候选表示显式 null（MP nil / JSON `null`），事件为
