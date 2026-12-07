@@ -16,6 +16,11 @@
 //! 生成物不 `pub`：它只通过 RPIT 出现在入口方法的返回位置，因此用户不需要、
 //! 也无法命名生成物；跨 crate 时同样只暴露 trait。
 //!
+//! 开启 `denco_macro/type-id`（并同时开启 `abs_denco/type-id`）后，额外提供
+//! 显式的 [`macro@TrHasTypeId`] derive，生成结构化类型指纹；它不随
+//! [`macro@Encode`] / [`macro@Decode`] 附带，递归/手写/固定 ID 类型应手写
+//! `impl abs_denco::type_id::TrHasTypeId`。
+//!
 //! # 类型支持
 //!
 //! - 具名 struct / enum（unit / newtype / tuple / struct variant）；
@@ -179,6 +184,8 @@ mod decode_;
 mod enc_machine_;
 mod encode_;
 mod schema_;
+#[cfg(feature = "type-id")]
+mod type_id_;
 mod wire_;
 
 /// 解析 derive 输入为格式无关 schema。
@@ -204,6 +211,27 @@ pub fn derive_decode_(input: TokenStream) -> TokenStream {
 #[proc_macro_derive(Encode, attributes(denco))]
 pub fn derive_encode_(input: TokenStream) -> TokenStream {
     match parse_schema_input_(input).and_then(|schema| encode_::expand_encode_(&schema)) {
+        Ok(tokens) => tokens.into(),
+        Err(error) => error.to_compile_error().into(),
+    }
+}
+
+/// 为具名 struct 或 enum 派生 `abs_denco::type_id::TrHasTypeId`。
+///
+/// 本 derive 只在 `denco_macro/type-id` 开启时存在，并且必须与
+/// `abs_denco/type-id` 同时开启。它生成 `TYPE_ID_128` / `TYPE_ID_64` /
+/// `TYPE_ID_32` 与 `TYPE_NAME`；三个宽度分别用原生 32/64/128 位哈希计算。
+///
+/// 显式派生由调用方选择：递归类型、手写 codec 类型或需要固定线上 ID 的类型
+/// 不要派生本宏，直接手写 `impl abs_denco::type_id::TrHasTypeId`。
+///
+/// `#[denco(tag)]` / `#[denco(tag_width)]` 不参与指纹；`#[denco(skip)]` 字段
+/// 不参与；`#[denco(default)]` / `#[denco(alias)]` 不影响；`#[denco(rename)]`
+/// 参与。规范输入与稳定性契约见 `abs_denco::type_id` 模块文档。
+#[cfg(feature = "type-id")]
+#[proc_macro_derive(TrHasTypeId, attributes(denco))]
+pub fn derive_tr_has_type_id_(input: TokenStream) -> TokenStream {
+    match parse_schema_input_(input).map(|schema| type_id_::expand_(&schema)) {
         Ok(tokens) => tokens.into(),
         Err(error) => error.to_compile_error().into(),
     }
