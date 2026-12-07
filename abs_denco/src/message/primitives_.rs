@@ -118,12 +118,22 @@ pub enum TokenKind {
 /// bit 值是公开契约的隐式部分：**新增 `TokenKind` 只追加 bit，不改变旧 bit**
 /// （`from_kind` 用穷尽 `match`，新增变体时编译器强制补位）。
 ///
-/// # wire-disjoint 约束（v1）
+/// # 候选重叠与收敛
 ///
-/// token 层按首字节 / 首字符把候选集收敛到唯一 `TokenKind`。因此 v1 只承诺
-/// **wire-disjoint** 的候选集（如 `U16 | String`）；把 wire 上不可区分的 kind 放进
-/// 同一 mask（`U16 | U32`、`String | Char`）不会做隐式 canonical 选择，token 层
-/// 按格式错误处理（见 issue #10）。
+/// token 层按 wire 族把候选集收敛到唯一 `TokenKind`：
+///
+/// * **整数族**：同一数值可能被多个整数 kind 表示（`u16` 的 300 与 `u32` 的 300
+///   是同一段 MP wire；JSON 数字也没有宽度标记）。MP tag 编码了宽度与符号，
+///   JSON 的整数值是精确的，因此 token 层先按族内最宽 codec 解码一次，再按
+///   [`TokenKind`] 声明顺序取首个能表示该值的候选。`U16 | U32` 由此可用：
+///   300 → `U16`、70000 → `U32`；这与 serde untagged 的「按声明顺序
+///   first-fit」等价，但不需要 `Content` 式的整值缓冲与回溯。
+/// * **非整数族**：`String | Char`、`Bytes | U128 | I128`、多个浮点 kind 在
+///   wire 上仍有歧义且没有可逆的宽度信息，v1 仍要求 wire-disjoint，否则 token
+///   层按格式错误处理（见 issue #10）。
+///
+/// 收敛只依赖「一次宽解码 + 值域检查」，不消费额外字节、不缓冲、不回溯，1 字节
+/// 窗口下同样成立。
 ///
 /// # Examples
 ///
@@ -450,7 +460,8 @@ pub enum ElemKind {
     /// leaf 元素，接受 mask 内任一 kind（无 tag 联合）。
     ///
     /// token 层 peek 元素首字节（MP tag）/ 首字符（JSON），在 mask 内收敛到
-    /// 唯一 `TokenKind` 后复用 leaf codec；wire 重叠的候选集在 v1 报错。
+    /// 唯一 `TokenKind` 后复用 leaf codec；整数族多候选按值收敛，非整数族仍要求
+    /// wire-disjoint（见 [`TokenKindMask`] 的「候选重叠与收敛」）。
     /// 与 [`DecodeAction::NeedElemOrEnd`] 的 `allow_null` 组合时，显式 null 记为
     /// `Value { kind: Unit, value: Null }`（nil 的 concrete kind，不做候选间的
     /// 隐式选择）。
@@ -574,11 +585,13 @@ pub enum DecodeAction {
     /// token 层 peek 当前位置的首字节（MP tag）/ 首字符（JSON），把它映射到一组
     /// wire 兼容的 `TokenKind`，再与 `kinds` 求交：
     ///
-    /// * 恰好一个候选：按该 kind 走既有 leaf codec，发
-    ///   [`TokenEvent::Value`]（`kind` 是收敛后的 concrete kind）；
-    /// * 零个或多个候选：报
+    /// * 恰好一个 wire 兼容候选：按该 kind 走既有 leaf codec；
+    /// * 整数族有多个候选：先解码一次，再按值收敛（见 [`TokenKindMask`] 的
+    ///   「候选重叠与收敛」），发 [`TokenEvent::Value`] 时 `kind` 是收敛后的
+    ///   concrete kind；
+    /// * 零个候选，或非整数族有多个 wire 歧义候选：报
     ///   [`TrMessageError::UnexpectedToken`](crate::message::TrMessageError::UnexpectedToken)
-    ///   （v1 只承诺 wire-disjoint 候选集，不做隐式 canonical 选择）。
+    ///   （不做隐式 canonical 选择）。
     ///
     /// 分类只 peek、不消费，1 字节窗口下不需要预喂首字节，也不需要整值缓冲。
     /// `Unit` 候选表示显式 null（MP nil / JSON `null`），事件为
@@ -590,7 +603,7 @@ pub enum DecodeAction {
     ///
     /// [`OptionRepr`]: crate::message::OptionRepr
     NeedValueOneOf {
-        /// 允许的叶子 kind 集合（wire-disjoint）。
+        /// 允许的叶子 kind 集合（整数族允许重叠，其他族要求 wire-disjoint）。
         kinds: TokenKindMask,
     },
     /// 读一个自由 map 头：MP fixmap/map16/map32 头、JSON `{`。

@@ -47,7 +47,7 @@ use abs_denco::{
     de::{DecodeMachineStatus, TrDecodeError, TrDecodeMachine, TrDecoder},
     message::{
         DecodeAction, ElemKind, EnumWrap, FieldKey, OptionRepr, TagWidth, TokenEvent, TokenKind,
-        TrMessageDecoder, TrMessageError, ValueRef,
+        TokenKindMask, TrMessageDecoder, TrMessageError, ValueRef,
     },
 };
 use abs_str::String;
@@ -58,7 +58,7 @@ use super::{
     config_::{MpEnumIdentity, MpEnumWrap, MpFormatConfig, MpStructLayout, MpUnitPayload},
     error_::{MpMessageDecodeError, MpMessageDecodeKind},
     leaf_::{LeafDecoder, LeafOutput},
-    one_of_::select_kind_,
+    one_of_::{IntFamily, IntProbe, OneOfPlan, plan_, resolve_int_},
 };
 
 /// 容器头解码结果。
@@ -618,6 +618,8 @@ pub struct MpDecodeState {
     tag_is_field_: bool,
     /// 活跃叶子解码器。
     active_value_: Option<LeafDecoder>,
+    /// 活跃叶子是 OneOf 整数族的宽探测：完成时按该 mask 做值收敛。
+    active_one_of_: Option<TokenKindMask>,
     /// 活跃叶子是否是自由 map 的 key（完成时记 pending，而不是计入父序列）。
     active_value_is_key_: bool,
     /// 活跃叶子是否是 `IndexMin` variant 索引（完成时发 `VariantTag`，而不是
@@ -649,6 +651,7 @@ impl MpDecodeState {
             active_tag_: None,
             tag_is_field_: false,
             active_value_: None,
+            active_one_of_: None,
             active_value_is_key_: false,
             active_value_is_variant_: false,
             active_key_: None,
@@ -831,6 +834,25 @@ fn start_leaf_(
         ));
     };
     state_.active_value_ = Some(decoder);
+    Ok(())
+}
+
+/// 启动 OneOf 整数族的宽探测：无符号 tag 用 `u64`、有符号 tag 用 `i64`。
+///
+/// 探测完成后由 `resolve_int_` 按 mask 收敛到具体 kind；`active_one_of_` 只在
+/// 解码成功后设置，避免错误路径留下残留状态。
+fn start_int_probe_(
+    state_: &mut MpDecodeState,
+    mask: TokenKindMask,
+    family: IntFamily,
+    read: usize,
+) -> Result<(), MpMessageDecodeError> {
+    let kind = match family {
+        IntFamily::UnsignedTag => TokenKind::U64,
+        IntFamily::SignedTag => TokenKind::I64,
+    };
+    start_leaf_(state_, kind, read)?;
+    state_.active_one_of_ = Some(mask);
     Ok(())
 }
 
@@ -1017,6 +1039,7 @@ fn feed_impl_<P: TrMessageDecoder>(
                         Ok(output) => output,
                         Err(kind) => return Err(synthetic_token_error_(state_, kind, read)),
                     };
+                    let one_of_mask = state_.active_one_of_.take();
                     let is_variant = state_.active_value_is_variant_;
                     state_.active_value_is_variant_ = false;
                     consume_value_(state_);
@@ -1034,75 +1057,99 @@ fn feed_impl_<P: TrMessageDecoder>(
                         emit_(parser_, state_, TokenEvent::VariantTag(tag), read)?;
                         continue;
                     }
-                    let event = match output {
-                        LeafOutput::U8(value) => TokenEvent::Value {
-                            kind: TokenKind::U8,
-                            value: ValueRef::U8(value),
-                        },
-                        LeafOutput::U16(value) => TokenEvent::Value {
-                            kind: TokenKind::U16,
-                            value: ValueRef::U16(value),
-                        },
-                        LeafOutput::U32(value) => TokenEvent::Value {
-                            kind: TokenKind::U32,
-                            value: ValueRef::U32(value),
-                        },
-                        LeafOutput::U64(value) => TokenEvent::Value {
-                            kind: TokenKind::U64,
-                            value: ValueRef::U64(value),
-                        },
-                        LeafOutput::U128(value) => TokenEvent::Value {
-                            kind: TokenKind::U128,
-                            value: ValueRef::U128(value),
-                        },
-                        LeafOutput::I8(value) => TokenEvent::Value {
-                            kind: TokenKind::I8,
-                            value: ValueRef::I8(value),
-                        },
-                        LeafOutput::I16(value) => TokenEvent::Value {
-                            kind: TokenKind::I16,
-                            value: ValueRef::I16(value),
-                        },
-                        LeafOutput::I32(value) => TokenEvent::Value {
-                            kind: TokenKind::I32,
-                            value: ValueRef::I32(value),
-                        },
-                        LeafOutput::I64(value) => TokenEvent::Value {
-                            kind: TokenKind::I64,
-                            value: ValueRef::I64(value),
-                        },
-                        LeafOutput::I128(value) => TokenEvent::Value {
-                            kind: TokenKind::I128,
-                            value: ValueRef::I128(value),
-                        },
-                        LeafOutput::F32(value) => TokenEvent::Value {
-                            kind: TokenKind::F32,
-                            value: ValueRef::F32(value),
-                        },
-                        LeafOutput::F64(value) => TokenEvent::Value {
-                            kind: TokenKind::F64,
-                            value: ValueRef::F64(value),
-                        },
-                        LeafOutput::Bool(value) => TokenEvent::Value {
-                            kind: TokenKind::Bool,
-                            value: ValueRef::Bool(value),
-                        },
-                        LeafOutput::Char(value) => TokenEvent::Value {
-                            kind: TokenKind::Char,
-                            value: ValueRef::Char(value),
-                        },
-                        LeafOutput::Str(value) => {
-                            state_.scratch_ = ScratchValue::Str(value);
-                            TokenEvent::Value {
-                                kind: TokenKind::String,
-                                value: scratch_ref_(state_),
+                    let event = if let Some(mask) = one_of_mask {
+                        let probe = match output {
+                            LeafOutput::U64(value) => IntProbe::Unsigned(value),
+                            LeafOutput::I64(value) => IntProbe::Signed(value),
+                            _ => {
+                                return Err(synthetic_token_error_(
+                                    state_,
+                                    MpDecodeKind::InvalidTag,
+                                    read,
+                                ));
+                            }
+                        };
+                        match resolve_int_(mask, probe) {
+                            Some((kind, value)) => TokenEvent::Value { kind, value },
+                            None => {
+                                return Err(message_error_(
+                                    state_,
+                                    TrMessageError::UnexpectedToken,
+                                    read,
+                                ));
                             }
                         }
-                        LeafOutput::Bytes(value) => {
-                            state_.scratch_ = ScratchValue::Bytes(value);
-                            TokenEvent::Value {
-                                kind: TokenKind::Bytes,
-                                value: scratch_ref_(state_),
+                    } else {
+                        match output {
+                            LeafOutput::U8(value) => TokenEvent::Value {
+                                kind: TokenKind::U8,
+                                value: ValueRef::U8(value),
+                            },
+                            LeafOutput::U16(value) => TokenEvent::Value {
+                                kind: TokenKind::U16,
+                                value: ValueRef::U16(value),
+                            },
+                            LeafOutput::U32(value) => TokenEvent::Value {
+                                kind: TokenKind::U32,
+                                value: ValueRef::U32(value),
+                            },
+                            LeafOutput::U64(value) => TokenEvent::Value {
+                                kind: TokenKind::U64,
+                                value: ValueRef::U64(value),
+                            },
+                            LeafOutput::U128(value) => TokenEvent::Value {
+                                kind: TokenKind::U128,
+                                value: ValueRef::U128(value),
+                            },
+                            LeafOutput::I8(value) => TokenEvent::Value {
+                                kind: TokenKind::I8,
+                                value: ValueRef::I8(value),
+                            },
+                            LeafOutput::I16(value) => TokenEvent::Value {
+                                kind: TokenKind::I16,
+                                value: ValueRef::I16(value),
+                            },
+                            LeafOutput::I32(value) => TokenEvent::Value {
+                                kind: TokenKind::I32,
+                                value: ValueRef::I32(value),
+                            },
+                            LeafOutput::I64(value) => TokenEvent::Value {
+                                kind: TokenKind::I64,
+                                value: ValueRef::I64(value),
+                            },
+                            LeafOutput::I128(value) => TokenEvent::Value {
+                                kind: TokenKind::I128,
+                                value: ValueRef::I128(value),
+                            },
+                            LeafOutput::F32(value) => TokenEvent::Value {
+                                kind: TokenKind::F32,
+                                value: ValueRef::F32(value),
+                            },
+                            LeafOutput::F64(value) => TokenEvent::Value {
+                                kind: TokenKind::F64,
+                                value: ValueRef::F64(value),
+                            },
+                            LeafOutput::Bool(value) => TokenEvent::Value {
+                                kind: TokenKind::Bool,
+                                value: ValueRef::Bool(value),
+                            },
+                            LeafOutput::Char(value) => TokenEvent::Value {
+                                kind: TokenKind::Char,
+                                value: ValueRef::Char(value),
+                            },
+                            LeafOutput::Str(value) => {
+                                state_.scratch_ = ScratchValue::Str(value);
+                                TokenEvent::Value {
+                                    kind: TokenKind::String,
+                                    value: scratch_ref_(state_),
+                                }
+                            }
+                            LeafOutput::Bytes(value) => {
+                                state_.scratch_ = ScratchValue::Bytes(value);
+                                TokenEvent::Value {
+                                    kind: TokenKind::Bytes,
+                                    value: scratch_ref_(state_),
+                                }
                             }
                         }
                     };
@@ -1809,15 +1856,15 @@ fn feed_impl_<P: TrMessageDecoder>(
                         )?;
                     }
                     ElemKind::Value(kind) => start_leaf_(state_, kind, read)?,
-                    ElemKind::ValueOneOf(kinds) => {
-                        let Some(kind) = select_kind_(kinds, tag) else {
+                    ElemKind::ValueOneOf(kinds) => match plan_(kinds, tag) {
+                        None => {
                             return Err(message_error_(
                                 state_,
                                 TrMessageError::UnexpectedToken,
                                 read,
                             ));
-                        };
-                        if kind == TokenKind::Unit {
+                        }
+                        Some(OneOfPlan::Kind(TokenKind::Unit)) => {
                             read += 1usize;
                             consume_element_(state_);
                             emit_(
@@ -1829,10 +1876,12 @@ fn feed_impl_<P: TrMessageDecoder>(
                                 },
                                 read,
                             )?;
-                        } else {
-                            start_leaf_(state_, kind, read)?;
                         }
-                    }
+                        Some(OneOfPlan::Kind(kind)) => start_leaf_(state_, kind, read)?,
+                        Some(OneOfPlan::Integer { mask, family }) => {
+                            start_int_probe_(state_, mask, family, read)?;
+                        }
+                    },
                     ElemKind::Struct { key_width } => {
                         let container_kind = match config_.layout {
                             MpStructLayout::MapTag | MpStructLayout::MapName => ContainerKind::Map,
@@ -1996,8 +2045,7 @@ fn feed_impl_<P: TrMessageDecoder>(
                 // `Bare` enum 的 unit payload 没有 payload 字节：mask 含 `Unit`
                 // 时与 `NeedValue { Unit }` 一样直接合成，不能 peek 父容器的
                 // 下一个字节。
-                if enum_wrap_top_(state_) == Some(EnumWrap::Bare)
-                    && kinds.contains(TokenKind::Unit)
+                if enum_wrap_top_(state_) == Some(EnumWrap::Bare) && kinds.contains(TokenKind::Unit)
                 {
                     if let Some(needed) = feed_unit_value_(parser_, state_, rx, &mut read)? {
                         return Ok(progress_(state_, read, needed));
@@ -2009,18 +2057,27 @@ fn feed_impl_<P: TrMessageDecoder>(
                 let Some(&tag) = rx.get(read) else {
                     return Ok(progress_(state_, read, 1usize));
                 };
-                let Some(kind) = select_kind_(kinds, tag) else {
-                    // 首 tag 不是叶子 / 不在 mask 内 / mask 命中多个 wire 重叠
-                    // 候选：v1 统一报 `UnexpectedToken`，不做隐式选择。
-                    return Err(message_error_(state_, TrMessageError::UnexpectedToken, read));
-                };
-                if kind == TokenKind::Unit {
-                    if let Some(needed) = feed_unit_value_(parser_, state_, rx, &mut read)? {
-                        return Ok(progress_(state_, read, needed));
+                match plan_(kinds, tag) {
+                    // 首 tag 不是叶子 / 不在 mask 内 / 非整数族有多个 wire 重叠
+                    // 候选：统一报 `UnexpectedToken`。
+                    None => {
+                        return Err(message_error_(
+                            state_,
+                            TrMessageError::UnexpectedToken,
+                            read,
+                        ));
                     }
-                    continue;
+                    Some(OneOfPlan::Kind(TokenKind::Unit)) => {
+                        if let Some(needed) = feed_unit_value_(parser_, state_, rx, &mut read)? {
+                            return Ok(progress_(state_, read, needed));
+                        }
+                        continue;
+                    }
+                    Some(OneOfPlan::Kind(kind)) => start_leaf_(state_, kind, read)?,
+                    Some(OneOfPlan::Integer { mask, family }) => {
+                        start_int_probe_(state_, mask, family, read)?;
+                    }
                 }
-                start_leaf_(state_, kind, read)?;
             }
             DecodeAction::NeedStructEnd => {
                 let Some(frame) = state_.stack_.pop() else {

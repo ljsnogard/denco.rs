@@ -26,8 +26,10 @@
 //! [`abs_denco::message::DecodeAction::NeedValueOneOf`] /
 //! [`abs_denco::message::ElemKind::ValueOneOf`] 时，产品机只 peek 首个非空白
 //! 字符，用 `one_of_` 的分类表在[`abs_denco::message::TokenKindMask`] 内收敛到
-//! 唯一 concrete kind，再复用既有 leaf codec。wire 重叠候选与非法首字符报
-//! `UnexpectedToken`；1 字节窗口无需预喂首字节。
+//! concrete kind，再复用既有 leaf codec。整数族有多个候选时先按 `u128` / `i128`
+//! 宽 codec 解码一次，再按 `TokenKind` 声明顺序做值域 first-fit（`U16|U32`：
+//! 300 → `U16`、70000 → `U32`）；整数与浮点混合、非整数族的 wire 歧义与非法
+//! 首字符报 `UnexpectedToken`。1 字节窗口无需预喂首字节。
 
 mod config_;
 mod decode_;
