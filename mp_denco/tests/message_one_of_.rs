@@ -4,8 +4,8 @@
 //!
 //! * `U16OrStr` 形状不写变体 tag，整数与字符串都只靠首 tag 区分；
 //! * 1 字节输入窗口下只 peek、不预喂、不缓冲；
-//! * 非候选 kind（bool / nil / f32）与 wire 重叠候选（`U16|U32`）报
-//!   `UnexpectedToken`；
+//! * 非候选 kind（bool / nil / f32）报 `UnexpectedToken`；整数族重叠候选
+//!   （`U16|U32`、`I16|I32`）按值收敛（300 → `U16`、70000 → `U32`）；
 //! * 序列元素 `Vec<U16OrStr>` 走同一分类器；`allow_null` 发
 //!   `Value { kind: Unit, value: Null }`；
 //! * `Unit` 只在 mask 显式包含它时接受 nil。
@@ -141,6 +141,115 @@ impl TrMessageDecoder for KeysParser {
     }
 
     fn finish(self) -> Result<Vec<Key>, Self> {
+        Ok(self.items_)
+    }
+}
+
+/// 接受任意整数 kind 的 OneOf parser：用于验证整数族按值收敛。
+///
+/// 值位置只接受一个整数后 `Done`；元素位置逐元素累积，`SeqEnd` 时结束。记录
+/// `(kind, value)` 供断言「收敛到哪个 concrete kind」。
+struct OverlapParser {
+    mask_: TokenKindMask,
+    vec_: bool,
+    items_: Vec<(TokenKind, i128)>,
+}
+
+impl OverlapParser {
+    fn value_(mask: TokenKindMask) -> Self {
+        OverlapParser {
+            mask_: mask,
+            vec_: false,
+            items_: Vec::new(),
+        }
+    }
+
+    fn vec_(mask: TokenKindMask) -> Self {
+        OverlapParser {
+            mask_: mask,
+            vec_: true,
+            items_: Vec::new(),
+        }
+    }
+
+    fn elem_action_(&self) -> DecodeAction {
+        DecodeAction::NeedElemOrEnd {
+            elem: ElemKind::ValueOneOf(self.mask_),
+            allow_null: false,
+        }
+    }
+
+    fn push_(event: TokenEvent<'_>) -> Option<(TokenKind, i128)> {
+        match event {
+            TokenEvent::Value {
+                kind: TokenKind::U8,
+                value: ValueRef::U8(value),
+            } => Some((TokenKind::U8, i128::from(value))),
+            TokenEvent::Value {
+                kind: TokenKind::U16,
+                value: ValueRef::U16(value),
+            } => Some((TokenKind::U16, i128::from(value))),
+            TokenEvent::Value {
+                kind: TokenKind::U32,
+                value: ValueRef::U32(value),
+            } => Some((TokenKind::U32, i128::from(value))),
+            TokenEvent::Value {
+                kind: TokenKind::U64,
+                value: ValueRef::U64(value),
+            } => Some((TokenKind::U64, i128::from(value))),
+            TokenEvent::Value {
+                kind: TokenKind::I8,
+                value: ValueRef::I8(value),
+            } => Some((TokenKind::I8, i128::from(value))),
+            TokenEvent::Value {
+                kind: TokenKind::I16,
+                value: ValueRef::I16(value),
+            } => Some((TokenKind::I16, i128::from(value))),
+            TokenEvent::Value {
+                kind: TokenKind::I32,
+                value: ValueRef::I32(value),
+            } => Some((TokenKind::I32, i128::from(value))),
+            TokenEvent::Value {
+                kind: TokenKind::I64,
+                value: ValueRef::I64(value),
+            } => Some((TokenKind::I64, i128::from(value))),
+            _ => None,
+        }
+    }
+}
+
+impl TrMessageDecoder for OverlapParser {
+    type Output = Vec<(TokenKind, i128)>;
+
+    const TAG_WIDTH: TagWidth = TagWidth::U16;
+
+    fn start(&self) -> DecodeAction {
+        if self.vec_ {
+            DecodeAction::NeedSeqBegin
+        } else {
+            DecodeAction::NeedValueOneOf { kinds: self.mask_ }
+        }
+    }
+
+    fn on_event(&mut self, event: TokenEvent<'_>) -> Result<DecodeAction, TrMessageError> {
+        match event {
+            TokenEvent::SeqBegin { .. } => Ok(self.elem_action_()),
+            TokenEvent::SeqEnd => Ok(DecodeAction::Done),
+            other => {
+                let Some(item) = Self::push_(other) else {
+                    return Err(TrMessageError::UnexpectedToken);
+                };
+                self.items_.push(item);
+                if self.vec_ {
+                    Ok(self.elem_action_())
+                } else {
+                    Ok(DecodeAction::Done)
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> Result<Self::Output, Self> {
         Ok(self.items_)
     }
 }
@@ -350,7 +459,11 @@ fn u16_or_str_decodes_without_tag_() {
 #[test]
 fn vec_u16_or_str_decodes_() {
     let wire = [0x93u8, 0x07, 0xa1, b'x', 0xcd, 0x01, 0x2c];
-    let expected = vec![Key::Num(7u16), Key::Text(String::from("x")), Key::Num(300u16)];
+    let expected = vec![
+        Key::Num(7u16),
+        Key::Text(String::from("x")),
+        Key::Num(300u16),
+    ];
     for window in [1usize, wire.len()] {
         assert_eq!(
             decode_windowed_(KeysParser::new_(), &wire, window),
@@ -360,32 +473,108 @@ fn vec_u16_or_str_decodes_() {
     }
 }
 
-/// 验证非候选 kind 与 wire 重叠候选集都报 `UnexpectedToken`。
-/// Verify non-candidate kinds and wire-overlapping masks report
-/// `UnexpectedToken`.
+/// 验证整数族重叠候选按值收敛到具体 kind。
+/// Verify overlapping integer candidates resolve by value.
 ///
-/// - 目标 / Goal：bool / nil / f32 不在 `U16|String` 内；`U16|U32` 在整数 tag 上
-///   命中多个候选，v1 不做隐式 canonical 选择。
-///   / bool/nil/f32 are outside `U16|String`; `U16|U32` hits multiple candidates
-///   on integer tags and v1 makes no implicit canonical choice.
-/// - 手段 / Method：对 `[0xc3]` / `[0xc0]` / `[0xca,0,0,0,0]` 用 `U16|String`，
-///   对 `[0xcd,0,1]` 用 `U16|U32` 驱动 `KeyParser`/`MaskParser`。
-///   / Use `U16|String` on `[0xc3]`/`[0xc0]`/`[0xca,0,0,0,0]` and `U16|U32` on
-///   `[0xcd,0,1]`.
+/// - 目标 / Goal：`U16|U32` 中 300 收敛为 `U16`、70000 收敛为 `U32`；非规范
+///   写法（uint32 tag 携带 300）仍按值选 `U16`；`I16|I32`、`U16|I32` 按 tag
+///   符号族与声明顺序收敛；没有候选装得下时报 `UnexpectedToken`。
+///   / In `U16|U32`, 300 resolves to `U16` and 70000 to `U32`; a non-canonical
+///   uint32 tag carrying 300 still resolves by value to `U16`; `I16|I32` and
+///   `U16|I32` resolve by tag family and declaration order; when nothing fits
+///   the error is `UnexpectedToken`.
+/// - 手段 / Method：用 `OverlapParser` 在 1 字节窗口下解码代表性 wire。
+///   / Decode representative wires with `OverlapParser` under one-byte windows.
+/// - 判定 / Criteria：记录到的 `(kind, value)` 序列与预期一致；无解时
+///   `UnexpectedToken`。
+///   / The recorded `(kind, value)` sequence matches; no-fit yields
+///   `UnexpectedToken`.
+#[test]
+fn overlapping_integer_masks_resolve_by_value_() {
+    let unsigned = TokenKindMask::U16.union(TokenKindMask::U32);
+    let cases: [(&[u8], (TokenKind, i128)); 5] = [
+        (&[0x05], (TokenKind::U16, 5)),
+        (&[0xcd, 0x01, 0x2c], (TokenKind::U16, 300)),
+        (&[0xce, 0x00, 0x01, 0x11, 0x70], (TokenKind::U32, 70_000)),
+        // 非规范写法：uint32 tag 携带 300，仍按值收敛到 U16。
+        (&[0xce, 0x00, 0x00, 0x01, 0x2c], (TokenKind::U16, 300)),
+        (&[0xcc, 0x80], (TokenKind::U16, 128)),
+    ];
+    for (wire, expected) in cases {
+        assert_eq!(
+            decode_windowed_(OverlapParser::value_(unsigned), wire, 1usize),
+            Ok(vec![expected]),
+            "wire={wire:02x?}"
+        );
+    }
+
+    let signed = TokenKindMask::I16.union(TokenKindMask::I32);
+    assert_eq!(
+        decode_windowed_(OverlapParser::value_(signed), &[0xd1, 0xfe, 0xd4], 1usize),
+        Ok(vec![(TokenKind::I16, -300)]),
+        "-300 应收敛到 I16"
+    );
+    assert_eq!(
+        decode_windowed_(OverlapParser::value_(signed), &[0xcd, 0x01, 0x2c], 1usize),
+        Ok(vec![(TokenKind::I16, 300)]),
+        "无符号 tag 的 300 在有符号候选中收敛到 I16"
+    );
+
+    let mixed = TokenKindMask::U16.union(TokenKindMask::I32);
+    assert_eq!(
+        decode_windowed_(OverlapParser::value_(mixed), &[0xcd, 0x01, 0x2c], 1usize),
+        Ok(vec![(TokenKind::U16, 300)]),
+        "无符号 tag 优先收敛到无符号 kind"
+    );
+    assert_eq!(
+        decode_windowed_(OverlapParser::value_(mixed), &[0xd1, 0x01, 0x2c], 1usize),
+        Ok(vec![(TokenKind::I32, 300)]),
+        "有符号 tag 只收敛到有符号 kind"
+    );
+
+    let too_narrow = TokenKindMask::U8.union(TokenKindMask::U16);
+    assert_unexpected_token_(decode_windowed_(
+        OverlapParser::value_(too_narrow),
+        &[0xce, 0x00, 0x01, 0x11, 0x70],
+        1usize,
+    ));
+}
+
+/// 验证序列元素的整数族重叠候选同样按值收敛。
+/// Verify sequence-element integer overlaps resolve by value too.
+///
+/// - 目标 / Goal：`Vec<U16OrU32>` 的 1 字节窗口路径与单值路径一致。
+///   / The one-byte-window path for `Vec<U16OrU32>` matches the single-value
+///   path.
+/// - 手段 / Method：wire 为 `fixarray(2)` + uint16(300) + uint32(70000)。
+///   / Wire is `fixarray(2)` + uint16(300) + uint32(70000).
+/// - 判定 / Criteria：元素依次收敛为 `U16(300)`、`U32(70000)`。
+///   / Elements resolve to `U16(300)` and `U32(70000)` in order.
+#[test]
+fn vec_overlapping_integer_masks_resolve_() {
+    let mask = TokenKindMask::U16.union(TokenKindMask::U32);
+    let wire = [0x92u8, 0xcd, 0x01, 0x2c, 0xce, 0x00, 0x01, 0x11, 0x70];
+    assert_eq!(
+        decode_windowed_(OverlapParser::vec_(mask), &wire, 1usize),
+        Ok(vec![(TokenKind::U16, 300), (TokenKind::U32, 70_000),])
+    );
+}
+
+/// 验证非候选 kind 在 `U16|String` 下报 `UnexpectedToken`。
+/// Verify non-candidate kinds report `UnexpectedToken` under `U16|String`.
+///
+/// - 目标 / Goal：bool / nil / f32 不属于 `U16|String` 的候选族。
+///   / bool/nil/f32 do not belong to the `U16|String` candidate families.
+/// - 手段 / Method：分别用 1 字节与整段窗口驱动 `KeyParser`。
+///   / Drive `KeyParser` with one-byte and whole-buffer windows.
 /// - 判定 / Criteria：全部为消息层 `UnexpectedToken`。
 ///   / All are message-layer `UnexpectedToken`.
 #[test]
-fn rejects_non_candidate_and_overlapping_masks_() {
+fn rejects_non_candidate_kinds_() {
     for wire in [&[0xc3u8][..], &[0xc0u8][..], &[0xcau8, 0, 0, 0, 0][..]] {
         assert_unexpected_token_(decode_windowed_(KeyParser::new_(), wire, 1usize));
         assert_unexpected_token_(decode_windowed_(KeyParser::new_(), wire, wire.len()));
     }
-    let overlapping = TokenKindMask::U16.union(TokenKindMask::U32);
-    assert_unexpected_token_(decode_windowed_(
-        MaskParser::value_(overlapping),
-        &[0xcd, 0x00, 0x01],
-        1usize,
-    ));
 }
 
 /// 验证 `Unit` 只由 mask 显式声明时接受 nil。
@@ -427,9 +616,12 @@ fn unit_is_explicit_in_mask_() {
 ///   / Decoding succeeds (the parser receives Unit/Null).
 #[test]
 fn value_one_of_allow_null_uses_unit_() {
-    let decoded =
-        decode_windowed_(MaskParser::element_(u16_or_string_()), &[0x92, 0x01, 0xc0], 1usize)
-            .expect("allow_null 应接受元素 nil");
+    let decoded = decode_windowed_(
+        MaskParser::element_(u16_or_string_()),
+        &[0x92, 0x01, 0xc0],
+        1usize,
+    )
+    .expect("allow_null 应接受元素 nil");
     assert_eq!(
         decoded,
         vec![

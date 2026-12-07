@@ -4,8 +4,8 @@
 //!
 //! * `U16OrStr` 形状不写变体 tag，字符串与数字只靠首字符区分；
 //! * 1 字节输入窗口下只 peek、不预喂、不缓冲；
-//! * 非候选首字符（`t` / `[` / `n` / 浮点）与 wire 重叠候选（`U16|U32`）报
-//!   `UnexpectedToken`；
+//! * 非候选首字符（`t` / `[` / `n` / 浮点）报 `UnexpectedToken`；整数族重叠
+//!   候选（`U16|U32`、`I16|I32`）按值收敛（300 → `U16`、70000 → `U32`）；
 //! * 序列元素 `Vec<U16OrStr>` 走同一分类器；`allow_null` 发
 //!   `Value { kind: Unit, value: Null }`；
 //! * `Unit` 只在 mask 显式包含它时接受 `null`。
@@ -21,9 +21,7 @@ use abs_denco::{
 };
 use json_denco::{
     JsonDecodeKind,
-    message::{
-        JsonDecoder, JsonFormatConfig, JsonMessageDecodeError, JsonMessageDecodeKind,
-    },
+    message::{JsonDecoder, JsonFormatConfig, JsonMessageDecodeError, JsonMessageDecodeKind},
 };
 
 /// 一个无 tag 联合头键的最小样本：`U16OrStr` 的两种形态。
@@ -140,6 +138,125 @@ impl TrMessageDecoder for KeysParser {
     }
 
     fn finish(self) -> Result<Vec<Key>, Self> {
+        Ok(self.items_)
+    }
+}
+
+/// 接受任意整数 kind 的 OneOf parser：用于验证整数族按值收敛。
+///
+/// 值位置只接受一个整数后 `Done`；元素位置逐元素累积，`SeqEnd` 时结束。记录
+/// `(kind, value)` 供断言「收敛到哪个 concrete kind」。
+struct OverlapParser {
+    mask_: TokenKindMask,
+    vec_: bool,
+    items_: Vec<(TokenKind, i128)>,
+}
+
+impl OverlapParser {
+    fn value_(mask: TokenKindMask) -> Self {
+        OverlapParser {
+            mask_: mask,
+            vec_: false,
+            items_: Vec::new(),
+        }
+    }
+
+    fn vec_(mask: TokenKindMask) -> Self {
+        OverlapParser {
+            mask_: mask,
+            vec_: true,
+            items_: Vec::new(),
+        }
+    }
+
+    fn elem_action_(&self) -> DecodeAction {
+        DecodeAction::NeedElemOrEnd {
+            elem: ElemKind::ValueOneOf(self.mask_),
+            allow_null: false,
+        }
+    }
+
+    fn push_(event: TokenEvent<'_>) -> Option<(TokenKind, i128)> {
+        match event {
+            TokenEvent::Value {
+                kind: TokenKind::U8,
+                value: ValueRef::U8(value),
+            } => Some((TokenKind::U8, i128::from(value))),
+            TokenEvent::Value {
+                kind: TokenKind::U16,
+                value: ValueRef::U16(value),
+            } => Some((TokenKind::U16, i128::from(value))),
+            TokenEvent::Value {
+                kind: TokenKind::U32,
+                value: ValueRef::U32(value),
+            } => Some((TokenKind::U32, i128::from(value))),
+            TokenEvent::Value {
+                kind: TokenKind::U64,
+                value: ValueRef::U64(value),
+            } => Some((TokenKind::U64, i128::from(value))),
+            TokenEvent::Value {
+                kind: TokenKind::U128,
+                value: ValueRef::U128(value),
+            } => i128::try_from(value)
+                .ok()
+                .map(|value| (TokenKind::U128, value)),
+            TokenEvent::Value {
+                kind: TokenKind::I8,
+                value: ValueRef::I8(value),
+            } => Some((TokenKind::I8, i128::from(value))),
+            TokenEvent::Value {
+                kind: TokenKind::I16,
+                value: ValueRef::I16(value),
+            } => Some((TokenKind::I16, i128::from(value))),
+            TokenEvent::Value {
+                kind: TokenKind::I32,
+                value: ValueRef::I32(value),
+            } => Some((TokenKind::I32, i128::from(value))),
+            TokenEvent::Value {
+                kind: TokenKind::I64,
+                value: ValueRef::I64(value),
+            } => Some((TokenKind::I64, i128::from(value))),
+            TokenEvent::Value {
+                kind: TokenKind::I128,
+                value: ValueRef::I128(value),
+            } => Some((TokenKind::I128, value)),
+            _ => None,
+        }
+    }
+}
+
+impl TrMessageDecoder for OverlapParser {
+    type Output = Vec<(TokenKind, i128)>;
+
+    const TAG_WIDTH: TagWidth = TagWidth::U16;
+
+    fn start(&self) -> DecodeAction {
+        if self.vec_ {
+            DecodeAction::NeedSeqBegin
+        } else {
+            DecodeAction::NeedValueOneOf { kinds: self.mask_ }
+        }
+    }
+
+    fn on_event(&mut self, event: TokenEvent<'_>) -> Result<DecodeAction, TrMessageError> {
+        match event {
+            TokenEvent::SeqBegin { .. } => Ok(self.elem_action_()),
+            TokenEvent::SeqEnd => Ok(DecodeAction::Done),
+            other => {
+                let Some(item) = Self::push_(other) else {
+                    return Err(TrMessageError::UnexpectedToken);
+                };
+                self.items_.push(item);
+                if self.vec_ {
+                    Ok(self.elem_action_())
+                } else {
+                    Ok(DecodeAction::Done)
+                }
+            }
+        }
+    }
+
+    fn finish(self) -> Result<Self::Output, Self> {
         Ok(self.items_)
     }
 }
@@ -345,7 +462,11 @@ fn u16_or_str_decodes_without_tag_() {
 #[test]
 fn vec_u16_or_str_decodes_() {
     let wire = br#"["x",1,300]"#;
-    let expected = vec![Key::Text(String::from("x")), Key::Num(1u16), Key::Num(300u16)];
+    let expected = vec![
+        Key::Text(String::from("x")),
+        Key::Num(1u16),
+        Key::Num(300u16),
+    ];
     for window in [1usize, wire.len()] {
         assert_eq!(
             decode_windowed_(KeysParser::new_(), wire, window),
@@ -355,36 +476,112 @@ fn vec_u16_or_str_decodes_() {
     }
 }
 
-/// 验证非候选首字符与 wire 重叠候选集都报 `UnexpectedToken`。
-/// Verify non-candidate first characters and wire-overlapping masks report
-/// `UnexpectedToken`.
+/// 验证 JSON 整数族重叠候选按值收敛到具体 kind。
+/// Verify JSON integer overlaps resolve by value.
+///
+/// - 目标 / Goal：`U16|U32` 中 300 收敛为 `U16`、70000 收敛为 `U32`；
+///   `I16|I32` 按值的正负与宽度收敛；`U16|I32` 中 `-0` 按非负值选 `U16`；
+///   没有候选装得下时报 `UnexpectedToken`。
+///   / In `U16|U32`, 300 resolves to `U16` and 70000 to `U32`; `I16|I32`
+///   resolves by sign and width; in `U16|I32`, `-0` is non-negative and picks
+///   `U16`; no-fit yields `UnexpectedToken`.
+/// - 手段 / Method：用 `OverlapParser` 在 1 字节窗口下解码（数字带尾部空格作为
+///   token 边界）。
+///   / Decode with `OverlapParser` under one-byte windows (numbers carry a
+///   trailing space as the token boundary).
+/// - 判定 / Criteria：记录到的 `(kind, value)` 与预期一致；无解时
+///   `UnexpectedToken`。
+///   / The recorded `(kind, value)` matches; no-fit yields `UnexpectedToken`.
+#[test]
+fn overlapping_integer_masks_resolve_by_value_() {
+    let unsigned = TokenKindMask::U16.union(TokenKindMask::U32);
+    let cases: [(&[u8], (TokenKind, i128)); 4] = [
+        (b"5 ", (TokenKind::U16, 5)),
+        (b"300 ", (TokenKind::U16, 300)),
+        (b"70000 ", (TokenKind::U32, 70_000)),
+        (b"65535 ", (TokenKind::U16, 65_535)),
+    ];
+    for (wire, expected) in cases {
+        assert_eq!(
+            decode_windowed_(OverlapParser::value_(unsigned), wire, 1usize),
+            Ok(vec![expected]),
+            "wire={:?}",
+            String::from_utf8_lossy(wire)
+        );
+    }
+
+    let signed = TokenKindMask::I16.union(TokenKindMask::I32);
+    assert_eq!(
+        decode_windowed_(OverlapParser::value_(signed), b"-300 ", 1usize),
+        Ok(vec![(TokenKind::I16, -300)])
+    );
+    assert_eq!(
+        decode_windowed_(OverlapParser::value_(signed), b"70000 ", 1usize),
+        Ok(vec![(TokenKind::I32, 70_000)])
+    );
+
+    let mixed = TokenKindMask::U16.union(TokenKindMask::I32);
+    assert_eq!(
+        decode_windowed_(OverlapParser::value_(mixed), b"-300 ", 1usize),
+        Ok(vec![(TokenKind::I32, -300)])
+    );
+    assert_eq!(
+        decode_windowed_(OverlapParser::value_(mixed), b"-0 ", 1usize),
+        Ok(vec![(TokenKind::U16, 0)]),
+        "`-0` 按非负值选无符号 kind"
+    );
+
+    let too_narrow = TokenKindMask::U8.union(TokenKindMask::U16);
+    assert_unexpected_token_(decode_windowed_(
+        OverlapParser::value_(too_narrow),
+        b"70000 ",
+        1usize,
+    ));
+}
+
+/// 验证序列元素的整数族重叠候选同样按值收敛。
+/// Verify sequence-element integer overlaps resolve by value too.
+///
+/// - 目标 / Goal：`Vec<U16OrU32>` 的 1 字节窗口路径与单值路径一致。
+///   / The one-byte-window path for `Vec<U16OrU32>` matches the single-value
+///   path.
+/// - 手段 / Method：wire `[300,70000]` 驱动 `OverlapParser::vec_`。
+///   / Drive `OverlapParser::vec_` on `[300,70000]`.
+/// - 判定 / Criteria：元素依次收敛为 `U16(300)`、`U32(70000)`。
+///   / Elements resolve to `U16(300)` and `U32(70000)` in order.
+#[test]
+fn vec_overlapping_integer_masks_resolve_() {
+    let mask = TokenKindMask::U16.union(TokenKindMask::U32);
+    assert_eq!(
+        decode_windowed_(OverlapParser::vec_(mask), b"[300,70000]", 1usize),
+        Ok(vec![(TokenKind::U16, 300), (TokenKind::U32, 70_000),])
+    );
+}
+
+/// 验证非候选首字符类与仍有歧义的数字候选都报 `UnexpectedToken`。
+/// Verify non-candidate character classes and still-ambiguous numeric
+/// candidates report `UnexpectedToken`.
 ///
 /// - 目标 / Goal：`true`（Bool）、`[]`（Bytes）、`null`（Unit）都不在
-///   `U16|String` 内；`U16|U32` 在数字上命中多个候选，v1 不做隐式 canonical
-///   选择；`1.5` 首字符按数字类选中 `U16`，随后由数字 codec 报 `InvalidSyntax`
-///   （数字语法重叠，分类器不越权改判）。
+///   `U16|String` 内；`1.5` 首字符按数字类选中 `U16`，随后由数字 codec 报
+///   `InvalidSyntax`（数字语法重叠，分类器不越权改判）；整数与浮点混合
+///   （`U16|F32`）以及多个浮点（`F32|F64`）仍是歧义，报 `UnexpectedToken`。
 ///   / `true` (Bool), `[]` (Bytes) and `null` (Unit) are outside `U16|String`;
-///   `U16|U32` hits multiple numeric candidates and v1 makes no implicit
-///   canonical choice; `1.5` selects `U16` by first character and then the
-///   number codec reports `InvalidSyntax` (numeric grammar overlap is not
-///   re-classified).
-/// - 手段 / Method：对每个 wire 用 `KeyParser` 驱动，对 `U16|U32` 用
-///   `MaskParser::value_`。
-///   / Drive `KeyParser` per wire and `MaskParser::value_` for `U16|U32`.
-/// - 判定 / Criteria：全部为消息层 `UnexpectedToken`。
-///   / All are message-layer `UnexpectedToken`.
+///   `1.5` selects `U16` by first character and the number codec reports
+///   `InvalidSyntax`; integer/float mixes (`U16|F32`) and multiple floats
+///   (`F32|F64`) remain ambiguous and report `UnexpectedToken`.
+/// - 手段 / Method：对每个 wire 用 `KeyParser` / `OverlapParser` 驱动。
+///   / Drive `KeyParser` / `OverlapParser` per wire.
+/// - 判定 / Criteria：前三类与歧义候选为 `UnexpectedToken`，`1.5` 为
+///   `InvalidSyntax`。
+///   / The first classes and ambiguous candidates are `UnexpectedToken`; `1.5`
+///   is `InvalidSyntax`.
 #[test]
-fn rejects_non_candidate_and_overlapping_masks_() {
+fn rejects_non_candidate_character_classes_() {
     for wire in [&b"true"[..], &b"[]"[..], &b"null"[..]] {
         assert_unexpected_token_(decode_windowed_(KeyParser::new_(), wire, 1usize));
         assert_unexpected_token_(decode_windowed_(KeyParser::new_(), wire, wire.len()));
     }
-    let overlapping = TokenKindMask::U16.union(TokenKindMask::U32);
-    assert_unexpected_token_(decode_windowed_(
-        MaskParser::value_(overlapping),
-        b"1 ",
-        1usize,
-    ));
 
     // `1.5` 的首字符属于数字类，mask 命中唯一 `U16`；小数语法由数字 codec 拒绝。
     match decode_windowed_(KeyParser::new_(), b"1.5 ", 1usize) {
@@ -395,6 +592,20 @@ fn rejects_non_candidate_and_overlapping_masks_() {
         ),
         Ok(key) => panic!("U16 目标不应接受小数，实际 {key:?}"),
     }
+
+    // 整数与浮点混合仍是歧义：同一文本可属于多个 kind，v1 不做隐式选择。
+    let mixed = TokenKindMask::U16.union(TokenKindMask::F32);
+    assert_unexpected_token_(decode_windowed_(
+        OverlapParser::value_(mixed),
+        b"1 ",
+        1usize,
+    ));
+    let floats = TokenKindMask::F32.union(TokenKindMask::F64);
+    assert_unexpected_token_(decode_windowed_(
+        OverlapParser::value_(floats),
+        b"1.5 ",
+        1usize,
+    ));
 }
 
 /// 验证 `Unit` 只由 mask 显式声明时接受 `null`。
@@ -436,12 +647,8 @@ fn unit_is_explicit_in_mask_() {
 ///   / The event sequence is U16(1) + Unit/Null.
 #[test]
 fn value_one_of_allow_null_uses_unit_() {
-    let decoded = decode_windowed_(
-        MaskParser::element_(u16_or_string_()),
-        b"[1,null]",
-        1usize,
-    )
-    .expect("allow_null 应接受元素 null");
+    let decoded = decode_windowed_(MaskParser::element_(u16_or_string_()), b"[1,null]", 1usize)
+        .expect("allow_null 应接受元素 null");
     assert_eq!(
         decoded,
         vec![
