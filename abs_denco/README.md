@@ -348,3 +348,33 @@ Some(空 array)        -> MP 0x90 / JSON []
 - 容器与 Map 协议：`dev-notes/2026-12-05-p2-containers-and-allocator.md`
 - token 层实现：`mp_denco/src/message/`、`json_denco/src/message/`
 - 生成器：`denco_macro/`
+
+---
+
+## 可选 feature：`type-id`
+
+`type-id`（默认关闭）提供**结构化类型指纹**，用于给线上 DTO 生成跨 crate、跨编译
+顺序稳定的 ID；`type-id-murmur3` 把默认的 FNV-1a 32/64/128 切换为 Murmur3
+x86_32 / MurmurHash64A / x64_128（同一 workspace 只能选一种哈希）。
+
+```toml
+[dependencies]
+abs_denco = { path = "../abs_denco", features = ["type-id"] }
+denco_macro = { path = "../denco_macro", features = ["type-id"] }
+```
+
+两个 crate 的 `type-id` feature 必须同时开启。开启后：
+
+- `abs_denco::type_id` 提供 `TrHasTypeId`（`TYPE_ID_128` / `TYPE_ID_64` /
+  `TYPE_ID_32` / `TYPE_NAME`）、`TrTypeId`、`path_id_32/64/128`、
+  `TypeIdEntry` / `TypeIdConflict` / `check_unique` / `denco_type_ids!`、
+  `TYPE_ID_VERSION` 与 `HASH_ALGORITHM`；
+- `#[derive(denco_macro::TrHasTypeId)]` 为具名 struct / enum 生成三宽度 impl；
+- 三个宽度各自用原生宽度哈希，互不为截断；规范输入为 **v2**：
+  `Vec<u8>` / `&[u8]` / `Box<[u8]>` 归一到 `bytes`，`#[denco(tag)]` /
+  `#[denco(tag_width)]` 不参与；
+- `type-id` 条件下 `abs_str` 是可选依赖，`abs_str::String<A>` 与 `str` 同 ID。
+
+完整语法、稳定性契约与验收标准见 GitHub issue
+[#8](https://github.com/ljsnogard/denco.rs/issues/8) 与
+`dev-notes/2026-12-08-type-id-restore.md`。
