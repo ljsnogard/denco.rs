@@ -36,6 +36,15 @@
     **状态：已关闭（2026-12-06，最终形状提交 `02108c7`，测试 / demo 迁移完成）**；
     技术摘要见
     [`2026-12-06-abs-denco-driver-layer.md`](2026-12-06-abs-denco-driver-layer.md)
+  - [#8](https://github.com/ljsnogard/denco.rs/issues/8) 恢复 v0.1 的 type-id
+    （结构化类型指纹）到 v0.2：公开 API 名称沿用 v0.1，规范输入升级到 v2
+    （新增 `BYTES`），`tag`/`tag_width` 不入指纹，`abs_str::String<A>` 由
+    `type-id` 下的可选依赖支持。
+    **状态：已合并（2026-12-08，PR [#9](https://github.com/ljsnogard/denco.rs/pull/9)）**；
+    技术摘要见
+    [`2026-12-08-type-id-restore.md`](2026-12-08-type-id-restore.md)；v0.1 历史
+    需求归档在
+    [`v0.1-archived/2026-11-14-type-id-feature.md`](v0.1-archived/2026-11-14-type-id-feature.md)
 
 ## 命名规则
 

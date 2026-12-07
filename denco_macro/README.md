@@ -1,13 +1,16 @@
 # denco_macro
 
-`denco_macro` 提供两个格式无关的派生宏：
+`denco_macro` 提供两个格式无关的派生宏（以及 `type-id` 下可选的
+`TrHasTypeId`）：
 
 - `#[derive(Encode)]`：生成私有 `__DencoEncode{Type}`（实现
   `abs_denco::message::TrMessageEncoder`）与 inherent 入口
   `denco_encoder(&MessageConfig) -> impl TrMessageEncoder<'_>`；
 - `#[derive(Decode)]`：生成私有 `__DencoDecode{Type}`（实现
   `abs_denco::message::TrMessageDecoder`）与 inherent 入口
-  `denco_decoder(&MessageConfig) -> impl TrMessageDecoder<Output = Self>`。
+  `denco_decoder(&MessageConfig) -> impl TrMessageDecoder<Output = Self>`；
+- 开启 `denco_macro/type-id` 后额外提供
+  `#[derive(TrHasTypeId)]`（显式选择，不随前两个 derive 附带）。
 
 生成物只依赖 `abs_denco::message` 的语义动作/事件，不出现 JSON / MessagePack
 类型；具体格式由 format crate 的 wrapper（`MpDecoder`/`MpEncoder`/`JsonDecoder`/
@@ -89,3 +92,40 @@ let parser = Sample::denco_decoder(&config);
   需要 std；
 - 字段类型识别基于路径末段（类型别名、`std::string::String` 不支持，字符串
   必须用 `abs_str::String<A>`）。
+
+
+## 类型 ID（`type-id` feature）
+
+`denco_macro/type-id` 与 `abs_denco/type-id` 必须同时开启。开启后可以用
+**显式** derive 给具名 struct / enum 生成结构化类型指纹：
+
+```rust
+use abs_denco::type_id::TrHasTypeId;
+use denco_macro::{Decode, Encode, TrHasTypeId as TrHasTypeIdDerive};
+
+#[derive(Encode, Decode, TrHasTypeIdDerive)]
+struct User {
+    id: u64,
+    name: String,
+}
+
+let wire_id = User::TYPE_ID_64;
+let full = User::TYPE_ID_128;
+```
+
+- 三个宽度（`TYPE_ID_128` / `TYPE_ID_64` / `TYPE_ID_32`）各自用原生宽度哈希，
+  不是 128 位值的截断；`TYPE_NAME` 为 `module_path!()::Type`。
+- 默认 FNV-1a 32/64/128；把 `abs_denco` 的 feature 换成 `type-id-murmur3`
+  可切换为 Murmur3 x86_32 / MurmurHash64A / x64_128。哈希算法是线上兼容性契约
+  的一部分，同一 workspace 只能选一种。
+- 指纹只描述类型 schema：`#[denco(rename)]` 参与；`#[denco(skip)]`、`PhantomData`
+  witness 不参与；`#[denco(default)]` / `#[denco(alias)]` 不影响；
+  `#[denco(tag)]` / `#[denco(tag_width)]` **不参与**（它们只在 format 级布局下生效）。
+- `Vec<u8>` / `&[u8]` / `Box<[u8]>` 是 `bytes`；`VecDeque<u8>` 等仍是 `seq<u8>`；
+  `abs_str::String<A>` 与 `str` 同 ID。
+- 递归类型、手写 codec 类型或需要固定线上 ID 的类型**不要派生**，直接手写
+  `impl abs_denco::type_id::TrHasTypeId`；递归可用
+  `path_id_32` / `path_id_64` / `path_id_128` 打断。
+- 完整规范与稳定性契约见 `abs_denco` 的
+  [#8](https://github.com/ljsnogard/denco.rs/issues/8) 与
+  `dev-notes/2026-12-08-type-id-restore.md`。

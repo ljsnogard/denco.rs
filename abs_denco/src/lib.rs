@@ -22,6 +22,10 @@ pub mod driver;
 pub mod en;
 pub mod message;
 
+/// 可选的类型指纹（结构化 TypeId）；由 `type-id` feature 控制。
+#[cfg(feature = "type-id")]
+pub mod type_id;
+
 /// 容器 allocator 相关的稳定路径（`no_std` + `alloc` 环境）。
 ///
 /// derive 生成物需要引用 `Vec`/`Box`/`Rc`/`Arc` 以及 `VecDeque`/`LinkedList`/

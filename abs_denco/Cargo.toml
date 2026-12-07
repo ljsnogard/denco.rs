@@ -29,6 +29,17 @@ std = ["alloc-collections"]
 # 依赖这些 feature（`abs_denco` 只依赖 core + alloc），因此它们都是空集。
 str_alloc = []
 
+# 可选的结构化类型指纹（type-id）。默认关闭；开启时必须同时开启
+# `denco_macro/type-id`，否则派生类型不会生成 `TrHasTypeId`。
+#
+# 依赖 `abs_str` 是为了给 `abs_str::String<A>` 提供 `TrHasTypeId` 实现
+# （`mp_denco`/`json_denco` 已直接依赖同一个 crate）；默认构建不拉该依赖。
+type-id = ["dep:abs_str"]
+
+# 把默认的 FNV-1a 32/64/128 切换为 Murmur3 x86_32 / MurmurHash64A / x64_128；
+# 隐含 `type-id`。哈希算法是线上兼容性契约的一部分，同一 workspace 只能选一种。
+type-id-murmur3 = ["type-id"]
+
 # == D0 驱动层（默认全关；默认构建仍是 no_std core，不拉 tokio/compio/buffex） ==
 # S1：同步 `std::io::{Read,Write}` 驱动（stdio / 阻塞 UDS / 内存设备）。
 # 隐含既有 `std` feature（`driver-std` 需要 `std::io`）。
@@ -57,6 +68,8 @@ driver = ["driver-std", "driver-tokio", "driver-smol", "driver-compio", "driver-
 
 [dependencies]
 abs_buff = { git = "https://gitee.com/lino_snsalias/buffex.rs.git", optional = true }
+# 仅 `type-id` feature 使用：为 `abs_str::String<A>` 提供 `TrHasTypeId`。
+abs_str = { git = "https://gitee.com/lino_snsalias/abs_str-rs.git", default-features = false, features = ["str_alloc"], optional = true }
 abs_cancel = { git = "https://gitee.com/lino_snsalias/cancel_rs.git", optional = true, default-features = false }
 gen_mcf2 = { git = "https://gitee.com/lino_snsalias/cancel_rs.git", optional = true }
 # 驱动自身只用到 tokio::io::{AsyncRead, AsyncWrite} trait；运行时/设备由用户 crate 提供。
