@@ -26,8 +26,8 @@ use alloc::{alloc::Global, vec::Vec};
 use abs_denco::{
     de::{DecodeMachineStatus, TrDecodeError, TrDecodeMachine, TrDecoder},
     message::{
-        DecodeAction, ElemKind, FieldKey, OptionRepr, TokenEvent, TokenKind, TrMessageDecoder,
-        TrMessageError, ValueRef,
+        DecodeAction, ElemKind, FieldKey, OptionRepr, TokenEvent, TokenKind, TokenKindMask,
+        TrMessageDecoder, TrMessageError, ValueRef,
     },
 };
 use abs_str::String;
@@ -41,6 +41,7 @@ use super::{
     config_::JsonFormatConfig,
     error_::{JsonMessageDecodeError, JsonMessageDecodeKind},
     leaf_::{BoolDecoder, NumberDecoder, ScalarOutput, char_from_text_},
+    one_of_::{IntProbe, IntProbeKind, OneOfPlan, plan_, resolve_int_},
 };
 
 /// 容器内「逗号状态」。
@@ -458,6 +459,8 @@ pub struct JsonDecodeState {
     stack_: Vec<ContainerFrame>,
     /// 活跃叶子解码器（标量 / 字符串 / 字节数组）。
     active_value_: Option<LeafDecoder>,
+    /// 活跃叶子是 OneOf 整数族的宽探测：完成时按该 mask 做值收敛。
+    active_one_of_: Option<TokenKindMask>,
     /// 活跃字段名/variant 名解码器（JSON 字符串）。
     active_key_: Option<StrDecoder<Global>>,
     /// 活跃字符串 token 的派发目标。
@@ -482,6 +485,7 @@ impl JsonDecodeState {
         JsonDecodeState {
             stack_: Vec::new(),
             active_value_: None,
+            active_one_of_: None,
             active_key_: None,
             key_target_: KeyTarget::FieldName,
             scratch_: ScratchValue::Empty,
@@ -724,6 +728,25 @@ fn start_leaf_(
     }
 }
 
+/// 启动 OneOf 整数族的宽探测：非负数字用 `u128`、负号开头用 `i128`。
+///
+/// 探测完成后由 `resolve_int_` 按 mask 收敛到具体 kind；`active_one_of_` 只在
+/// 解码成功后设置，避免错误路径留下残留状态。
+fn start_int_probe_(
+    state_: &mut JsonDecodeState,
+    mask: TokenKindMask,
+    probe: IntProbeKind,
+    read: usize,
+) -> Result<(), JsonMessageDecodeError> {
+    let kind = match probe {
+        IntProbeKind::Unsigned => TokenKind::U128,
+        IntProbeKind::Signed => TokenKind::I128,
+    };
+    start_leaf_(state_, kind, read)?;
+    state_.active_one_of_ = Some(mask);
+    Ok(())
+}
+
 /// 自由 map 的 key kind 是否受 JSON 对象模型支持：只有 `String` 与整数 kind。
 ///
 /// bool / char / float / unit / `Bytes` 作为 key 由 token 层报
@@ -904,6 +927,9 @@ fn start_seq_elem_<P: TrMessageDecoder>(
     if allow_null && rx[*read] == b'n' {
         match elem {
             ElemKind::Value(kind) => start_null_(state_, kind),
+            // OneOf 没有唯一内层 kind：nil 用 concrete `Unit`，不做候选间的
+            // 隐式选择。
+            ElemKind::ValueOneOf(_) => start_null_(state_, TokenKind::Unit),
             ElemKind::Struct { .. } | ElemKind::Seq | ElemKind::Map | ElemKind::Enum => {
                 start_container_null_(state_);
             }
@@ -912,6 +938,21 @@ fn start_seq_elem_<P: TrMessageDecoder>(
     }
     match elem {
         ElemKind::Value(kind) => start_leaf_(state_, kind, *read),
+        ElemKind::ValueOneOf(kinds) => match plan_(kinds, rx[*read]) {
+            None => Err(message_error_(
+                state_,
+                TrMessageError::UnexpectedToken,
+                *read,
+            )),
+            Some(OneOfPlan::Kind(TokenKind::Unit)) => {
+                start_null_(state_, TokenKind::Unit);
+                Ok(())
+            }
+            Some(OneOfPlan::Kind(kind)) => start_leaf_(state_, kind, *read),
+            Some(OneOfPlan::Integer { mask, probe }) => {
+                start_int_probe_(state_, mask, probe, *read)
+            }
+        },
         ElemKind::Struct { .. } => {
             if rx[*read] != b'{' {
                 return Err(syntax_error_(state_, *read));
@@ -1099,22 +1140,55 @@ fn feed_impl_<P: TrMessageDecoder>(
                         // 范围/标量数量等错误的位置在 token 结束处，即当前 `read`。
                         Err(error) => return Err(token_error_(state_, error, read)),
                     };
+                    let one_of_mask = state_.active_one_of_.take();
                     consume_element_(state_);
                     let total_before = state_.total_;
-                    let event = match output {
-                        LeafOutput::Scalar(value) => value.event_(),
-                        LeafOutput::Str(value) => {
-                            state_.scratch_ = ScratchValue::Str(value);
-                            TokenEvent::Value {
-                                kind: TokenKind::String,
-                                value: scratch_ref_(state_),
+                    let event = if let Some(mask) = one_of_mask {
+                        let probe = match output {
+                            LeafOutput::Scalar(ScalarOutput::U128(value)) => {
+                                IntProbe::Unsigned(value)
+                            }
+                            LeafOutput::Scalar(ScalarOutput::I128(value)) => {
+                                IntProbe::Signed(value)
+                            }
+                            _ => {
+                                return Err(token_error_(
+                                    state_,
+                                    JsonDecodeError::new_(
+                                        JsonDecodeKind::InvalidSyntax,
+                                        0usize,
+                                        0usize,
+                                    ),
+                                    read,
+                                ));
+                            }
+                        };
+                        match resolve_int_(mask, probe) {
+                            Some((kind, value)) => TokenEvent::Value { kind, value },
+                            None => {
+                                return Err(message_error_(
+                                    state_,
+                                    TrMessageError::UnexpectedToken,
+                                    read,
+                                ));
                             }
                         }
-                        LeafOutput::Bytes(value) => {
-                            state_.scratch_ = ScratchValue::Bytes(value);
-                            TokenEvent::Value {
-                                kind: TokenKind::Bytes,
-                                value: scratch_ref_(state_),
+                    } else {
+                        match output {
+                            LeafOutput::Scalar(value) => value.event_(),
+                            LeafOutput::Str(value) => {
+                                state_.scratch_ = ScratchValue::Str(value);
+                                TokenEvent::Value {
+                                    kind: TokenKind::String,
+                                    value: scratch_ref_(state_),
+                                }
+                            }
+                            LeafOutput::Bytes(value) => {
+                                state_.scratch_ = ScratchValue::Bytes(value);
+                                TokenEvent::Value {
+                                    kind: TokenKind::Bytes,
+                                    value: scratch_ref_(state_),
+                                }
                             }
                         }
                     };
@@ -1587,6 +1661,32 @@ fn feed_impl_<P: TrMessageDecoder>(
                     start_null_(state_, kind);
                 } else {
                     start_leaf_(state_, kind, read)?;
+                }
+            }
+            DecodeAction::NeedValueOneOf { kinds } => {
+                if take_seq_comma_(state_, rx, &mut read)? {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                if skip_ws_(rx, &mut read) {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                match plan_(kinds, rx[read]) {
+                    // 首字符不是叶子 / 不在 mask 内 / 仍有歧义的候选：统一报
+                    // `UnexpectedToken`。
+                    None => {
+                        return Err(message_error_(
+                            state_,
+                            TrMessageError::UnexpectedToken,
+                            read,
+                        ));
+                    }
+                    Some(OneOfPlan::Kind(TokenKind::Unit)) => {
+                        start_null_(state_, TokenKind::Unit);
+                    }
+                    Some(OneOfPlan::Kind(kind)) => start_leaf_(state_, kind, read)?,
+                    Some(OneOfPlan::Integer { mask, probe }) => {
+                        start_int_probe_(state_, mask, probe, read)?;
+                    }
                 }
             }
             DecodeAction::NeedElemOrEnd { elem, allow_null } => {

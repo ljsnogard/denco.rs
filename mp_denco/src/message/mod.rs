@@ -58,12 +58,21 @@
 //! parser/generator、产品机状态与格式配置打包成 `TrDecoder`/`TrEncoder`；
 //! raw 机器 [`MpMessageDecoder`] / [`MpMessageEncoder`] 保留给驱动、测试与
 //! 高级用法。
+//! 叶子值联合：parser 返回
+//! [`abs_denco::message::DecodeAction::NeedValueOneOf`] /
+//! [`abs_denco::message::ElemKind::ValueOneOf`] 时，产品机只 peek 首 tag，用
+//! `one_of_` 的分类表在[`abs_denco::message::TokenKindMask`] 内收敛到 concrete
+//! kind，再复用既有 leaf codec。整数族有多个候选时先按族内最宽 codec 解码一次
+//! （无符号 tag → `u64`、有符号 tag → `i64`），再按 `TokenKind` 声明顺序做值域
+//! first-fit（`U16|U32`：300 → `U16`、70000 → `U32`）；非整数族的 wire 歧义与
+//! 非法 tag 报 `UnexpectedToken`。1 字节窗口无需预喂首字节。
 
 mod config_;
 mod decode_;
 mod encode_;
 mod error_;
 mod leaf_;
+mod one_of_;
 mod wrapper_;
 
 pub use config_::{

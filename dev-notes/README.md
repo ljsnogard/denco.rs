@@ -36,6 +36,15 @@
     **状态：已关闭（2026-12-06，最终形状提交 `02108c7`，测试 / demo 迁移完成）**；
     技术摘要见
     [`2026-12-06-abs-denco-driver-layer.md`](2026-12-06-abs-denco-driver-layer.md)
+  - [#10](https://github.com/ljsnogard/denco.rs/issues/10) 叶子级无 tag 联合原语：
+    `TokenKindMask` + `NeedValueOneOf`（不引入 `DecodeAny`）；只支持叶子
+    `TokenKind`：整数族允许重叠并按值收敛（`U16|U32` 等），非整数族仍要求
+    wire-disjoint；复合变体（struct/vec/map）的无 tag enum 明确不支持。
+    **状态：已提 PR [#11](https://github.com/ljsnogard/denco.rs/pull/11)
+    （2026-12-08，目标 `dev/v0.2.0`，待合并）**；技术摘要见
+    [`2026-12-08-token-kind-mask.md`](2026-12-08-token-kind-mask.md)，交接提示词已
+    归档到
+    [`v0.2-archived/2026-12-08-next-session-token-kind-mask.md`](v0.2-archived/2026-12-08-next-session-token-kind-mask.md)
   - [#8](https://github.com/ljsnogard/denco.rs/issues/8) 恢复 v0.1 的 type-id
     （结构化类型指纹）到 v0.2：公开 API 名称沿用 v0.1，规范输入升级到 v2
     （新增 `BYTES`），`tag`/`tag_width` 不入指纹，`abs_str::String<A>` 由

@@ -25,6 +25,22 @@
 //!   [`DecodeAction::NeedElemOrEnd`] 的 `allow_null` + [`ElemKind`] 决定，也发
 //!   [`TokenEvent::Null`]（与字段位置容器 Option 一致）。
 //!
+//! # 叶子级无 tag 联合
+//!
+//! [`DecodeAction::NeedValueOneOf`] 用 [`TokenKindMask`] 显式声明「这些叶子 kind
+//! 都接受」，token 层按格式首字节 / 首字符把候选收敛到唯一 concrete kind 后走既有
+//! leaf codec；它不引入 `DecodeAny`、不回溯、不缓冲整值，也不支持 struct/vec/map
+//! 的无 tag enum。整数族的重叠候选（`U16 | U32`）由「一次宽解码 + 按
+//! [`TokenKind`] 声明顺序的值域 first-fit」收敛，等价于 serde untagged 的
+//! 逐 variant 重试，但不需要整值缓冲或回溯；非整数族（`String | Char`、bin 与
+//! `U128`/`I128`、多个浮点 kind）仍要求 wire-disjoint，wire 歧义时不做隐式
+//! canonical 选择。序列元素位置用 [`ElemKind::ValueOneOf`] 表达同一语义。
+//!
+//! 显式 null：`NeedValueOneOf` 的 [`TokenKindMask::UNIT`] 位表示接受
+//! `Value { kind: Unit, value: Null }`；元素位置的 `allow_null` 也发
+//! `Value { kind: Unit, value: Null }`。`OptionRepr` 的字段级 nil 析取不适用于
+//! OneOf 动作。
+//!
 //! # 封闭枚举
 //!
 //! 本模块的公共枚举都不加 `#[non_exhaustive]`：新增变体视为 breaking（0.x
@@ -51,7 +67,7 @@ pub use encoder_::TrMessageEncoder;
 pub use error_::TrMessageError;
 pub use primitives_::{
     DecodeAction, ElemKind, EncodeAck, EncodeAction, EnumWrap, FieldKey, FieldRef, TagWidth,
-    TokenEvent, TokenKind, ValueRef,
+    TokenEvent, TokenKind, TokenKindMask, ValueRef,
 };
 
 #[doc(hidden)]
