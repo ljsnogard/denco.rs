@@ -40,8 +40,8 @@
     `TokenKindMask` + `NeedValueOneOf`（不引入 `DecodeAny`）；只支持叶子
     `TokenKind` 与 wire-disjoint 候选集，复合变体（struct/vec/map）的无 tag
     enum 明确不支持。
-    **状态：实现完成（2026-12-08，分支 `feat/leaf-tagless-union`，待 PR）**；
-    技术摘要见
+    **状态：已提 PR [#11](https://github.com/ljsnogard/denco.rs/pull/11)
+    （2026-12-08，目标 `dev/v0.2.0`，待合并）**；技术摘要见
     [`2026-12-08-token-kind-mask.md`](2026-12-08-token-kind-mask.md)，交接提示词已
     归档到
     [`v0.2-archived/2026-12-08-next-session-token-kind-mask.md`](v0.2-archived/2026-12-08-next-session-token-kind-mask.md)
