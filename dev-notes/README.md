@@ -80,7 +80,8 @@
     必填直接字段 / enum payload 的普通类型参数由父机委托给
     `TrEncode` / `TrDecode` 子机；0 / 1 allocator 共享父 ctx / provider，≥2 个
     allocator 与 `Option<B>` / `Vec<B>` / `Inner<B>` 等非直接位置仍明确报错。**
-    定稿与实现见 issue #17 评论与 PR。
+    定稿与实现见 issue #17 评论、方案 A [PR #18](https://github.com/ljsnogard/denco.rs/pull/18)
+    与方案 B [PR #19](https://github.com/ljsnogard/denco.rs/pull/19)。
 
 ## 命名规则
 
