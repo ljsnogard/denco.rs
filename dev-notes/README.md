@@ -89,8 +89,9 @@
     allocator 约束识别只匹配 `Allocator`、不匹配当前 nightly BTree 容器要求的
     `AllocatorClone`（`mptp_wire::Headers` 为触发来源，Headers 的其它派生阻塞
     不在本 issue 范围）。**状态：open（2026-12-09 提出）；
-    `BTreeMap`/`BTreeSet`/`HashMap`/`HashSet` 的 allocator 与 hasher 已实现
-    （PR [#21](https://github.com/ljsnogard/denco.rs/pull/21)），待验证/合并**。
+    `BTreeMap`/`BTreeSet`/`HashMap`/`HashSet` 的 allocator 与 hasher 已实现并
+    合并到 `dev/v0.2.0`（PR [#21](https://github.com/ljsnogard/denco.rs/pull/21)，
+    merge commit `f966264`）；**待实际项目验证后再决定是否关闭**。
 
 ## 命名规则
 
