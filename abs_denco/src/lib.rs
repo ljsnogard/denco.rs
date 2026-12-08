@@ -26,6 +26,8 @@ pub mod message;
 #[cfg(feature = "type-id")]
 pub mod type_id;
 
+pub use message::{TrDecode, TrDecodeCtx, TrEncode, TrEncodeCtx};
+
 /// 容器 allocator 相关的稳定路径（`no_std` + `alloc` 环境）。
 ///
 /// derive 生成物需要引用 `Vec`/`Box`/`Rc`/`Arc` 以及 `VecDeque`/`LinkedList`/
