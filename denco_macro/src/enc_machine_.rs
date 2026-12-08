@@ -1180,7 +1180,7 @@ fn emit_enc_wrapper_machine_(
 /// `WriteMapEnd`。value 允许任意子容器（`map value 内联序列` 由子 generator
 /// 组合）。
 fn emit_enc_map_machine_(
-    _container: MapContainerKind,
+    container: MapContainerKind,
     node: &Node,
     key: &Node,
     value: &Node,
@@ -1290,6 +1290,22 @@ fn emit_enc_map_machine_(
     let factory_init = child_factory_ty
         .as_ref()
         .map(|_| quote! { __factory_: factory, });
+    // BTreeMap 的 allocator 实参会出现在 `decl_ty` 里（`&'v BTreeMap<K,V,A>`），
+    // 其 WF 要求 `A: AllocatorClone`；encode 侧不构造 map，因此 concrete
+    // allocator 不要求 `Default`。
+    let allocator_where = if container == MapContainerKind::BTreeMap {
+        match &node.site_.alloc_ {
+            AllocatorKind::Param { ident, .. } => {
+                quote! { , #ident: ::core::alloc::AllocatorClone }
+            }
+            AllocatorKind::Concrete(ty) => {
+                quote! { , #ty: ::core::alloc::AllocatorClone }
+            }
+            AllocatorKind::None => quote! {},
+        }
+    } else {
+        quote! {}
+    };
     let tag_width = &ctx.tag_width_;
     let ordinal_value = *ordinal;
     *ordinal += 1usize;
@@ -1314,7 +1330,8 @@ fn emit_enc_map_machine_(
         #[allow(non_camel_case_types)]
         struct #name<#(#generics),*>
         where
-            #decl_ty: 'v,
+            #decl_ty: 'v
+            #allocator_where,
         {
             data_: #data_ty,
             config_: ::abs_denco::message::MessageConfig,
@@ -1326,7 +1343,8 @@ fn emit_enc_map_machine_(
 
         impl<#(#generics),*> #name<#(#args),*>
         where
-            #decl_ty: 'v,
+            #decl_ty: 'v
+            #allocator_where,
         {
             /// 构造自由 map generator。
             fn new_(
@@ -1357,7 +1375,8 @@ fn emit_enc_map_machine_(
 
         impl<#(#generics),*> ::abs_denco::message::TrMessageEncoder<'v> for #name<#(#args),*>
         where
-            #decl_ty: 'v,
+            #decl_ty: 'v
+            #allocator_where,
         {
             const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
 

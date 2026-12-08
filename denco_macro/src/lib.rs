@@ -68,8 +68,8 @@
 //! - 定长数组 `[T; N]`：元素可以是 leaf、借用 leaf（`&'a str` / `&'a [u8]`）、
 //!   借用切片（`&'a [U]`）、用户类型或**任意受支持的嵌套容器**——
 //!   `[[U; M]; N]`、`[Vec<T>; N]`、`[BTreeMap<K, V>; N]`、`[&'a [U]; N]` 等；
-//! - 自由 map：`BTreeMap<K, V>` / `HashMap<K, V>`（K = String 或整数标量；
-//!   V = leaf、用户类型或**任意受支持的嵌套容器**，如
+//! - 自由 map：`BTreeMap<K, V>` / `BTreeMap<K, V, A>` / `HashMap<K, V>`
+//!   （K = String 或整数标量；V = leaf、用户类型或**任意受支持的嵌套容器**，如
 //!   `BTreeMap<K, Vec<Vec<T>>>` / `BTreeMap<K, [T; N]>`）；
 //! - 包装：`Box<T>`/`Box<T, A>`/`Rc<T>`/`Arc<T>`（内部为 leaf / 用户类型 /
 //!   借用 leaf / **借用切片** `Box<&'a [T]>` / `Box<&'a [Inner]>`）；
@@ -138,8 +138,13 @@
 //!   - **嵌套内层容器可显式 allocator**（P3-5d）：`Vec<Vec<T, A>, A>`（内层
 //!     `A` 与 arena 同源）、`Vec<Vec<T, Global>, A>`（内层具体 allocator 用
 //!     `Default` 构造）、`BTreeMap<K, Vec<T, A>>` 与 `Option<Vec<Vec<T, A>>>`
-//!     均已支持；`Vec<map>`（map 作序列元素）的 map allocator 与集合容器
-//!     （`BTreeSet`/`HashSet`）的 allocator 参数仍不支持；
+//!     均已支持；
+//!   - **BTreeMap 的 allocator 参数**（#20）：`BTreeMap<K, V, A>` 解码用
+//!     `BTreeMap::new_in(alloc)`，`A` 是 allocator 类型参数时走 provider，具体
+//!     allocator 走 `Default`；`A: AllocatorClone` 会被识别为 allocator 约束。
+//!     使用显式 allocator 的 BTreeMap 需要 nightly `allocator_ext` /
+//!     `btreemap_alloc`；
+//!   - `HashMap` / `BTreeSet` / `HashSet` 的 allocator 参数仍不支持；
 //! - `#[denco(default)]` / `#[denco(skip)]`（struct 字段）。
 //!
 //! # untagged 叶子 enum（默认 auto）
@@ -194,10 +199,8 @@
 //!   数组元素 / 集合元素 / map value（容器型 Option 只支持字段 / 元素位置）；
 //! - `Box<[u8]>` / `Rc<[u8], A>` / `Arc<[u8], A>`（wire 上的 Bytes 单值）作为
 //!   容器元素 / 数组元素 / map value（Bytes 单值不参与嵌套容器）；
-//! - `Vec<map>`（map 作序列元素）的 map allocator 参数、集合容器
-//!   （`BTreeSet`/`HashSet`）的 allocator 参数（内层容器显式 allocator 已支持，
-//!   见 `dev-notes/2026-12-01-v0.2-sans-io-and-allocator.md` §8.7 A3 与
-//!   `2026-12-05-p2-containers-and-allocator.md` §4.5）；
+//! - `HashMap` / `BTreeSet` / `HashSet` 的 allocator 参数（BTreeMap 的显式
+//!   allocator 已支持，见上；内层容器显式 allocator 也已支持）；
 //! - `HashMap`/`HashSet` 的 no_std 等价物（`BTreeMap`/`BTreeSet` 是 no_std
 //!   替代；注意 `HashMap` 迭代顺序随机、wire 不稳定）；
 //! - `Output = &'a mut T` 原地构造（placement + 部分初始化 drop guard +

@@ -1408,8 +1408,14 @@ fn emit_dec_map_machine_(
     let generics = dedupe_generics_(&generics);
     let args = generic_args_(&generics);
     let path = container.path_tokens_();
-    let map_ty = quote! { #path<#key_ty, #child_output_ty> };
-    let map_new = container.new_expr_();
+    let map_ty = match &node.site_.alloc_ {
+        AllocatorKind::None => quote! { #path<#key_ty, #child_output_ty> },
+        kind => {
+            let alloc_ty = kind.type_tokens_();
+            quote! { #path<#key_ty, #child_output_ty, #alloc_ty> }
+        }
+    };
+    let map_new = container.new_expr_(&node.site_.alloc_);
     let insert = container.insert_stmt_(quote! { __map }, quote! { __key }, quote! { __value });
     let key_slot = format_ident!("key_");
     let key_store = build_leaf_store_(
@@ -1425,6 +1431,20 @@ fn emit_dec_map_machine_(
     match container {
         MapContainerKind::BTreeMap => {
             predicates.push(quote! { #key_ty: ::core::cmp::Ord });
+            // allocator-aware `new_in` 要求 `A: AllocatorClone`；该约束只在
+            // map 真正带显式 allocator 时出现，用户 crate 也必须为此启用
+            // nightly `allocator_ext`（否则 BTreeMap 本身无法使用显式 allocator）。
+            match &node.site_.alloc_ {
+                AllocatorKind::Param { ident, .. } => {
+                    predicates.push(quote! { #ident: ::core::alloc::AllocatorClone });
+                }
+                AllocatorKind::Concrete(ty) => {
+                    predicates.push(quote! {
+                        #ty: ::core::alloc::AllocatorClone + ::core::default::Default
+                    });
+                }
+                AllocatorKind::None => {}
+            }
         }
         MapContainerKind::HashMap => {
             predicates.push(quote! { #key_ty: ::core::cmp::Eq + ::core::hash::Hash });
@@ -1473,7 +1493,7 @@ fn emit_dec_map_machine_(
     let definition = quote! {
         /// denco 内部：自由 map 解码子机（S2 可组合容器子机）。
         #[allow(non_camel_case_types)]
-        struct #name<#(#generics),*> {
+        struct #name<#(#generics),*> #where_tokens {
             config_: ::abs_denco::message::MessageConfig,
             #factory_field
             #child_provider_field

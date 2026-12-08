@@ -516,8 +516,8 @@ impl WrapperKind {
 /// 自由 map 容器种类（运行时任意 key 的 map）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MapContainerKind {
-    /// `BTreeMap<K, V>`（默认 allocator；`BTreeMap<K, V, A>` 的自定义
-    /// allocator 仍是 nightly `btreemap_alloc`，留 P3）。
+    /// `BTreeMap<K, V>` / `BTreeMap<K, V, A>`（显式 allocator 走
+    /// `new_in`；nightly `allocator_ext` / `btreemap_alloc`）。
     BTreeMap,
     /// `HashMap<K, V, S>` / `HashMap<K, V>`（需要 std；`S` 用 `Default` 构造）。
     HashMap,
@@ -533,11 +533,25 @@ impl MapContainerKind {
     }
 
     /// 解码侧「构造空 map」表达式。
-    pub(crate) fn new_expr_(self) -> TokenStream2 {
+    ///
+    /// `allocator` 为 [`AllocatorKind::None`] 时用默认 allocator 的 `new()`；
+    /// `Param` / `Concrete` 时用 `new_in`（allocator 值由生成物按 provider /
+    /// `<Ty as Default>::default()` 构造）。BTreeMap 的 allocator-aware
+    /// `new_in` 要求 `A: AllocatorClone`，由生成物补约束。
+    pub(crate) fn new_expr_(self, allocator: &AllocatorKind) -> TokenStream2 {
         let path = self.path_tokens_();
         match self {
-            MapContainerKind::BTreeMap => quote! { #path::new() },
-            MapContainerKind::HashMap => quote! { #path::default() },
+            MapContainerKind::BTreeMap => match allocator {
+                AllocatorKind::None => quote! { #path::new() },
+                kind => {
+                    let alloc = kind.alloc_value_self_();
+                    quote! { #path::new_in(#alloc) }
+                }
+            },
+            MapContainerKind::HashMap => {
+                let _ = allocator;
+                quote! { #path::default() }
+            }
         }
     }
 
@@ -1876,25 +1890,33 @@ fn analyze_node_(
             ),
         });
     }
-    // 自由 map 容器 `BTreeMap<K, V>` / `HashMap<K, V, S>`（P2 只支持默认
-    // allocator；value 支持 leaf 与已派生用户类型）。
+    // 自由 map 容器 `BTreeMap<K, V>` / `BTreeMap<K, V, A>` /
+    // `HashMap<K, V, S>`（BTreeMap 支持显式 allocator；HashMap 的 allocator
+    // 仍不支持；value 支持 leaf 与已派生用户类型）。
     let map_container = match ident.to_string().as_str() {
         "BTreeMap" => Some(MapContainerKind::BTreeMap),
         "HashMap" => Some(MapContainerKind::HashMap),
         _ => None,
     };
     if let Some(container) = map_container {
-        let max_args = if container == MapContainerKind::HashMap {
-            3usize
-        } else {
-            2usize
-        };
+        // BTreeMap<K, V> 的第 3 个实参是 allocator（`BTreeMap<K, V, A>`）；
+        // HashMap 的第 3 个实参仍是 hasher，allocator 尚未支持。
+        let max_args = 3usize;
         if args.len() < 2usize || args.len() > max_args {
-            return Err(Error::new_spanned(
-                ty,
-                "denco derive 的 map 需要 K, V（HashMap 可选 hasher）；allocator 参数属 P3",
-            ));
+            let message = if container == MapContainerKind::BTreeMap {
+                "denco derive 的 map 需要 K, V（BTreeMap 可选 allocator A）；最多三个类型实参"
+            } else {
+                "denco derive 的 map 需要 K, V（HashMap 可选 hasher）；allocator 参数尚不支持"
+            };
+            return Err(Error::new_spanned(ty, message));
         }
+        let allocator = if container == MapContainerKind::BTreeMap {
+            args.get(2usize)
+                .map(|allocator| classify_allocator_(allocator, scope.allocator_params_))
+                .unwrap_or(AllocatorKind::None)
+        } else {
+            AllocatorKind::None
+        };
         let key_ty = args[0usize];
         let value_ty = args[1usize];
         let Some(key) = leaf_kind_(key_ty) else {
@@ -1937,7 +1959,7 @@ fn analyze_node_(
                 },
                 position,
                 false,
-                AllocatorKind::None,
+                allocator,
                 BorrowPlan::Owned,
             ),
         });
@@ -2360,15 +2382,22 @@ fn enum_schema_(
     Ok(EnumSchema { variants })
 }
 
-/// 判断一个 trait bound 是否为 `Allocator`（按路径最后一段识别，因此
-/// `Allocator` / `core::alloc::Allocator` 都算）。
+/// 判断一个 trait bound 是否为 allocator 类约束（按路径最后一段识别）。
+///
+/// 识别 `Allocator` 与 `AllocatorClone`：
+///
+/// - `Allocator` / `core::alloc::Allocator` 是既有 allocator 约束；
+/// - `AllocatorClone`（`AllocatorClone: Allocator + Clone`）是 nightly
+///   `BTreeMap<K, V, A>` / `BTreeSet<T, A>` 等 allocator-aware 容器的约束；
+///   不识别它会把类型参数误判成具体 allocator（生成 `<A as Default>::default()`
+///   并报 `A: Default`）。
 fn is_allocator_bound_(bound: &zyn::syn::TypeParamBound) -> bool {
     let zyn::syn::TypeParamBound::Trait(bound) = bound else {
         return false;
     };
     matches!(
         bound.path.segments.last(),
-        Some(segment) if segment.ident == "Allocator"
+        Some(segment) if segment.ident == "Allocator" || segment.ident == "AllocatorClone"
     )
 }
 
