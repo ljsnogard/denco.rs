@@ -83,6 +83,13 @@
     定稿与实现见 issue #17 评论、方案 A [PR #18](https://github.com/ljsnogard/denco.rs/pull/18)
     与方案 B [PR #19](https://github.com/ljsnogard/denco.rs/pull/19)。
 
+  - [#20](https://github.com/ljsnogard/denco.rs/issues/20) `denco_macro`：
+    `BTreeMap<K, V, A>` 的 allocator 支持与 `AllocatorClone` 识别缺口。
+    `BTreeMap` 只接受两个泛型实参（allocator 属 P3），且 allocator 约束识别只匹配
+    `Allocator`、不匹配当前 nightly map 要求的 `AllocatorClone`；影响
+    allocator-aware map derive（`mptp_wire::Headers` 为触发来源，Headers 的其它
+    派生阻塞不在本 issue 范围）。**状态：open（2026-12-09 提出），待定稿**。
+
 ## 命名规则
 
 - 文件名采用 `YYYY-MM-DD-<topic>.md`，例如 `2026-10-18-gat-and-messagepack.md`。
