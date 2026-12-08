@@ -107,7 +107,10 @@
     用户类型手写 codec 不能出现在字段 / payload（用户子机只走隐藏 inherent
     入口），且泛型实参只接受裸 allocator 参数
     （`HeaderVal::Obj(ObjEnvelope<Box<[u8], A>>)` 为触发来源）。
-    **状态：open（2026-12-09 提出，从 #22 拆出）。**
+    **状态：open（2026-12-09 提出，从 #22 拆出）。** `PhantomData<T>` 字段
+    自动跳过已合并（PR [#25](https://github.com/ljsnogard/denco.rs/pull/25)，
+    merge commit `94e9061`，`#[denco(skip)]` 语义不变）；`Headers.alloc_: A`
+    的 provider 注入设计**暂时搁置**。
 
 ## 命名规则
 
