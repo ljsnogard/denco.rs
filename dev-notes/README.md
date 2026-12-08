@@ -75,10 +75,13 @@
     功能缺口：`where` 子句、非 allocator 类型参数与 const 泛型（serde 可迁移性）。
     缺口位于 `denco_macro/src/schema_.rs` 的 `parse_schema_`、`GenericEntry` 与
     生成物 where 拼接；泛型字段还受「派生期展开静态 `Wire` 树」限制。
-    **状态：open（2026-12-09 提出）。方案 A 已定稿并实现（2026-12-09）：`where`
-    子句与任意泛型参数保存/透传，allocator 约束可从声明或 `where` 识别；泛型
-    参与 wire 仍明确报错。方案 B（状态机层泛型）暂缓。** 定稿与实现见 issue #17
-    评论与 [PR #18](https://github.com/ljsnogard/denco.rs/pull/18)。
+    **状态：open（2026-12-09 提出）。方案 A 已实现（PR #18）：`where` 子句与任意
+    泛型参数保存/透传，allocator 约束可从声明或 `where` 识别。方案 B 已实现：
+    必填直接字段 / enum payload 的普通类型参数由父机委托给
+    `TrEncode` / `TrDecode` 子机；0 / 1 allocator 共享父 ctx / provider，≥2 个
+    allocator 与 `Option<B>` / `Vec<B>` / `Inner<B>` 等非直接位置仍明确报错。**
+    定稿与实现见 issue #17 评论、方案 A [PR #18](https://github.com/ljsnogard/denco.rs/pull/18)
+    与方案 B [PR #19](https://github.com/ljsnogard/denco.rs/pull/19)。
 
 ## 命名规则
 

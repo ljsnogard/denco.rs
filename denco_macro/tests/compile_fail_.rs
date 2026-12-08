@@ -14,9 +14,9 @@
 //! - 已知用户类型元素位置的接线边界：`Vec<Vec<Vec<Inner>>>` 这类「三层以上
 //!   容器里的用户类型元素」尚未接线（机器递归本身具备，属后续阶段）；
 //! - 借用输出字段对 allocator 类型参数个数的约束（0 个 / ≥2 个无法表达 arena）；
-//! - 泛型参数参与 wire（#17 方案 A 保留的边界：普通类型参数与 const 参数可以
-//!   出现在声明 / `where` / skip witness 中，但字段 / 元素 / payload 的 wire
-//!   结构在派生期不可知）。
+//! - 泛型委托的**非直接位置**（#17 方案 B）：`Option<B>` / `Vec<B>` 等需要
+//!   null / 元素形态信息的位置仍拒绝；必填直接字段 / payload 已支持委托；
+//! - 泛型委托的 allocator 边界：≥2 个 allocator 参数时无法确定子机 allocator。
 //!
 //! S4 放开「任意深度 / 位置组合」（三层及以上嵌套容器、数组元素容器、
 //! `Vec<&'a [T]>` / `Box<&'a [T]>` 等）后，删除了旧的 `three_level_nesting_`
@@ -25,8 +25,9 @@
 //! Covers the shapes that are intentionally unsupported after S4: enum-payload
 //! `Option<container>` / nested sequences / borrowed containers, borrowed map
 //! values, nested containers inside wrappers, unwired deep user-typed elements,
-//! the allocator type parameter arity required by borrowed output fields, and
-//! generic parameters participating in the wire (#17 plan A boundary).
+//! the allocator type parameter arity required by borrowed output fields,
+//! non-direct generic delegate positions, and the allocator bound of generic
+//! delegation (#17 plan B boundaries).
 
 /// 验证 derive 在不支持的类型形状上给出稳定、可读的编译错误。
 /// Verify that derive reports stable, readable compile errors for unsupported

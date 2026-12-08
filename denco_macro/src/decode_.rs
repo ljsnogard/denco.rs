@@ -182,7 +182,13 @@ fn expand_untagged_decode_(schema: &TypeSchema, untagged: &UntaggedSchema) -> Re
     let machine_where = schema_::where_tokens_(&schema.machine_where_predicates_());
     let entry_where = schema_::where_tokens_(&schema.user_where_predicates_());
     let old_entry_doc = old_entry_doc_tokens_(schema);
-    let entry_tokens = build_decode_entry_tokens_(schema, &decoder_ident, &[], &[]);
+    let no_child_ctor_args = ChildCtorArgs {
+        global_: Vec::new(),
+        provider_: Vec::new(),
+        ctx_: Vec::new(),
+    };
+    let entry_tokens =
+        build_decode_entry_tokens_(schema, &decoder_ident, &no_child_ctor_args, &[], None);
     let old_entry_where = &entry_tokens.old_where;
     let old_entry_body = &entry_tokens.old_body;
     let public_in_entry = &entry_tokens.public_in_entry;
@@ -310,26 +316,61 @@ struct DecodeEntryTokens {
 fn build_decode_entry_tokens_(
     schema: &TypeSchema,
     decoder_ident: &Ident,
-    all_child_ctor_args: &[TokenStream2],
+    all_child_ctor_args: &ChildCtorArgs,
     extra_bounds: &[TokenStream2],
+    delegate: Option<&DelegateDecode>,
 ) -> DecodeEntryTokens {
+    let child_ctor_args_global = &all_child_ctor_args.global_;
+    let child_ctor_args_provider = &all_child_ctor_args.provider_;
     let provider_allocators: Vec<&Ident> = schema.allocator_params_();
     let provider_generic_idents: Vec<Ident> = schema.decode_provider_args_();
     let provider_param_idents: Vec<Ident> = (0usize..provider_allocators.len())
         .map(schema_::provider_param_ident_)
         .collect();
     // 用户 `where` 谓词（`Self` 重写为用户类型）+ 保守的 allocator 生命周期
-    // 约束 + 调用方追加的额外约束（如 P3-5a 借用切片元素的 `T: 'l`）。三者都
-    // 进入 trait impl 与三个入口的 where 子句。
+    // 约束 + 调用方追加的额外约束（如 P3-5a 借用切片元素的 `T: 'l`）+ 泛型
+    // 委托的 `TrDecode` / allocator 约束。四者都进入 trait impl 与入口 where。
     let mut common_bounds = schema.machine_where_predicates_();
     common_bounds.extend(schema.allocator_outlives_bounds_());
     common_bounds.extend(extra_bounds.iter().cloned());
+    if let Some(delegate) = delegate {
+        common_bounds.extend(delegate.base_bounds_.iter().cloned());
+    }
     let trait_impl_where = schema_::where_tokens_(&common_bounds);
     if provider_allocators.is_empty() {
+        if let Some(delegate) = delegate {
+            // 0 allocator 父类型：旧入口只能用 Global 构造委托子机；
+            // `TrDecode` 走隐藏 ctx 入口，允许子机使用任意 `B::Alloc`。
+            let mut old_bounds = common_bounds.clone();
+            old_bounds.extend(delegate.global_bounds_.iter().cloned());
+            let old_where = schema_::where_tokens_(&old_bounds);
+            let old_body = quote! {
+                Self::__denco_decoder_ctx_(
+                    ::abs_denco::message::DecodeCtx::value(
+                        *config,
+                        ::abs_denco::allocator::Global,
+                    ),
+                )
+            };
+            let hidden_entry = delegate_ctx_entry_(
+                schema,
+                decoder_ident,
+                all_child_ctor_args,
+                delegate,
+                &common_bounds,
+            );
+            return DecodeEntryTokens {
+                old_where,
+                old_body,
+                public_in_entry: quote! {},
+                hidden_entry,
+                trait_impl_where,
+            };
+        }
         return DecodeEntryTokens {
             old_where: trait_impl_where.clone(),
             old_body: quote! {
-                #decoder_ident::new_(*config, #(#all_child_ctor_args),*)
+                #decoder_ident::new_(*config, #(#child_ctor_args_global,)*)
             },
             public_in_entry: quote! {},
             hidden_entry: quote! {},
@@ -374,7 +415,7 @@ fn build_decode_entry_tokens_(
             // provider 值移动进 `new_` 的形参」求值（形参顺序见 `new_` 定义）。
             #decoder_ident::new_(
                 *config,
-                #(#all_child_ctor_args,)*
+                #(#child_ctor_args_provider,)*
                 #(#provider_param_idents,)*
             )
         }
@@ -441,6 +482,45 @@ fn build_decode_entry_tokens_(
     }
 }
 
+/// 生成 0 allocator 父类型的隐藏 ctx 入口（供 `TrDecode` 注入任意 `B::Alloc`）。
+fn delegate_ctx_entry_(
+    schema: &TypeSchema,
+    decoder_ident: &Ident,
+    all_child_ctor_args: &ChildCtorArgs,
+    delegate: &DelegateDecode,
+    common_bounds: &[TokenStream2],
+) -> TokenStream2 {
+    let alloc_ty = delegate
+        .alloc_ty_
+        .as_ref()
+        .expect("0 allocator 的委托必须有 Alloc 类型");
+    let child_ctor_args_ctx = &all_child_ctor_args.ctx_;
+    let user_generic_args = schema.generic_args_();
+    quote! {
+        /// 构造格式无关的解码 parser（显式 ctx；derive 生成物内部使用）。
+        #[doc(hidden)]
+        #[automatically_derived]
+        pub fn __denco_decoder_ctx_<__C>(
+            ctx: __C,
+        ) -> impl ::abs_denco::message::TrMessageDecoder<Output = Self>
+            + use<#(#user_generic_args,)* __C>
+        where
+            __C: ::abs_denco::message::TrDecodeCtx<Alloc = #alloc_ty>,
+            #(#common_bounds,)*
+        {
+            let __config =
+                ::abs_denco::message::TrDecodeCtx::message_config(&ctx);
+            let __provider =
+                ::abs_denco::message::TrDecodeCtx::provider(&ctx);
+            let config = &__config;
+            #decoder_ident::new_(
+                __config,
+                #(#child_ctor_args_ctx,)*
+            )
+        }
+    }
+}
+
 /// 生成旧入口 `denco_decoder` 的方法文档。
 ///
 /// 含借用输出字段的类型额外提示：旧入口要求 `A: Default`，借用内存经
@@ -478,7 +558,7 @@ fn old_entry_doc_tokens_(schema: &TypeSchema) -> TokenStream2 {
 /// 独立 arena），`TrEncode` 不受影响。
 ///
 /// 生成物只追加 trait impl，不触碰 parser 状态机。
-fn build_tr_decode_impl_(schema: &TypeSchema) -> TokenStream2 {
+fn build_tr_decode_impl_(schema: &TypeSchema, delegate: Option<&DelegateDecode>) -> TokenStream2 {
     let self_ty = schema.self_ty_tokens_();
     let impl_params = schema.decode_entry_impl_params_();
     let generics = if impl_params.is_empty() {
@@ -489,30 +569,64 @@ fn build_tr_decode_impl_(schema: &TypeSchema) -> TokenStream2 {
     let decoder_name = &schema.decoder_name;
     let allocators = schema.allocator_params_();
     let user_where = schema.user_where_predicates_();
-    let zero_alloc_where = schema_::where_tokens_(&user_where);
     match allocators.as_slice() {
-        [] => quote! {
-            #[automatically_derived]
-            impl #generics ::abs_denco::message::TrDecode for #self_ty
-            #zero_alloc_where
-            {
-                type Alloc = ::abs_denco::allocator::Global;
+        [] => {
+            if let Some(delegate) = delegate {
+                // 0 allocator 父类型 + 委托：`type Alloc` 由子机决定，经隐藏
+                // ctx 入口把父 ctx 原样转交给子机（共享父 ctx）。
+                let alloc_ty = delegate
+                    .alloc_ty_
+                    .as_ref()
+                    .expect("0 allocator 的委托必须有 Alloc 类型");
+                let mut impl_bounds = user_where;
+                impl_bounds.extend(delegate.base_bounds_.iter().cloned());
+                let where_clause = schema_::where_tokens_(&impl_bounds);
+                quote! {
+                    #[automatically_derived]
+                    impl #generics ::abs_denco::message::TrDecode for #self_ty
+                    #where_clause
+                    {
+                        type Alloc = #alloc_ty;
 
-                fn decoder_with_ctx<__C>(
-                    ctx: __C,
-                ) -> impl ::abs_denco::message::TrMessageDecoder<Output = Self>
-                where
-                    __C: ::abs_denco::message::TrDecodeCtx<Alloc = Self::Alloc>,
-                {
-                    let __config =
-                        ::abs_denco::message::TrDecodeCtx::message_config(&ctx);
-                    Self::#decoder_name(&__config)
+                        fn decoder_with_ctx<__C>(
+                            ctx: __C,
+                        ) -> impl ::abs_denco::message::TrMessageDecoder<Output = Self>
+                        where
+                            __C: ::abs_denco::message::TrDecodeCtx<Alloc = Self::Alloc>,
+                        {
+                            Self::__denco_decoder_ctx_(ctx)
+                        }
+                    }
+                }
+            } else {
+                let zero_alloc_where = schema_::where_tokens_(&user_where);
+                quote! {
+                    #[automatically_derived]
+                    impl #generics ::abs_denco::message::TrDecode for #self_ty
+                    #zero_alloc_where
+                    {
+                        type Alloc = ::abs_denco::allocator::Global;
+
+                        fn decoder_with_ctx<__C>(
+                            ctx: __C,
+                        ) -> impl ::abs_denco::message::TrMessageDecoder<Output = Self>
+                        where
+                            __C: ::abs_denco::message::TrDecodeCtx<Alloc = Self::Alloc>,
+                        {
+                            let __config =
+                                ::abs_denco::message::TrDecodeCtx::message_config(&ctx);
+                            Self::#decoder_name(&__config)
+                        }
+                    }
                 }
             }
-        },
+        }
         [allocator] => {
             let mut impl_bounds = user_where;
             impl_bounds.extend(schema.allocator_outlives_bounds_());
+            if let Some(delegate) = delegate {
+                impl_bounds.extend(delegate.base_bounds_.iter().cloned());
+            }
             let where_clause = schema_::where_tokens_(&impl_bounds);
             quote! {
                 #[automatically_derived]
@@ -647,6 +761,142 @@ fn child_factory_expr_(user_ty: &Type, alloc_ctx: &AllocContext) -> TokenStream2
     }
 }
 
+/// 泛型委托（`Wire::Delegate`）的解码入口信息。
+///
+/// 子机在入口构造：0 allocator 父类型用 `B::Alloc`（由 `TrDecodeCtx` 提供），
+/// 1 allocator 父类型要求 `B::Alloc = A` 并使用父 provider。
+struct DelegateDecode {
+    /// 0 allocator 父类型的 `TrDecode::Alloc`（`<B1 as TrDecode>::Alloc`）；
+    /// 1 allocator 父类型为 `None`（用父的 `A`）。
+    alloc_ty_: Option<TokenStream2>,
+    /// 基础约束（所有入口 / trait impl 共用）。
+    base_bounds_: Vec<TokenStream2>,
+    /// 0 allocator 父类型旧入口 `denco_decoder` 的额外 `Alloc = Global` 约束。
+    global_bounds_: Vec<TokenStream2>,
+    /// 与 delegate 出现顺序对齐的构造表达式（不同入口）。
+    global_ctors_: Vec<TokenStream2>,
+    provider_ctors_: Vec<TokenStream2>,
+    ctx_ctors_: Vec<TokenStream2>,
+}
+
+/// 三个入口路径下的子机构造实参（顺序与 parser `new_` 的 child 参数一致）。
+struct ChildCtorArgs {
+    /// 0 allocator 父类型的 `denco_decoder`：`DecodeCtx::value(config, Global)`。
+    global_: Vec<TokenStream2>,
+    /// 1 allocator 父类型的隐藏 provider 入口。
+    provider_: Vec<TokenStream2>,
+    /// 0 allocator 父类型的隐藏 ctx 入口。
+    ctx_: Vec<TokenStream2>,
+}
+
+/// 解析泛型委托的 allocator 策略并生成约束 / 构造表达式。
+fn delegate_decode_(schema: &TypeSchema) -> Result<Option<DelegateDecode>> {
+    let types = schema.delegate_types_();
+    if types.is_empty() {
+        return Ok(None);
+    }
+    let allocators = schema.allocator_params_();
+    let first = &types[0];
+    // 按声明类型去重后再生成约束：同一个 `B` 出现在多个 payload 位置时，
+    // 重复的 `B: TrDecode<Alloc = <B as TrDecode>::Alloc>` 会造成 trait 求解
+    // 循环（E0275）。
+    let mut unique_types: Vec<&Type> = Vec::new();
+    for ty in &types {
+        let ty_tokens = quote! { #ty }.to_string();
+        if !unique_types
+            .iter()
+            .any(|existing| quote! { #existing }.to_string() == ty_tokens)
+        {
+            unique_types.push(ty);
+        }
+    }
+    let mut alloc_ty_ = None;
+    let mut base_bounds_ = Vec::new();
+    let mut global_bounds_ = Vec::new();
+    let mut global_ctors_ = Vec::new();
+    let mut provider_ctors_ = Vec::new();
+    let mut ctx_ctors_ = Vec::new();
+    match allocators.as_slice() {
+        [] => {
+            alloc_ty_ = Some(quote! {
+                <#first as ::abs_denco::message::TrDecode>::Alloc
+            });
+            for (index, ty) in unique_types.iter().enumerate() {
+                base_bounds_.push(quote! {
+                    #ty: ::abs_denco::message::TrDecode
+                });
+                if index > 0usize {
+                    base_bounds_.push(quote! {
+                        #ty: ::abs_denco::message::TrDecode<
+                            Alloc = <#first as ::abs_denco::message::TrDecode>::Alloc,
+                        >
+                    });
+                }
+                global_bounds_.push(quote! {
+                    #ty: ::abs_denco::message::TrDecode<
+                        Alloc = ::abs_denco::allocator::Global,
+                    >
+                });
+            }
+            for ty in &types {
+                global_ctors_.push(quote! {
+                    <#ty as ::abs_denco::message::TrDecode>::decoder_with_ctx(
+                        ::abs_denco::message::DecodeCtx::value(
+                            *config,
+                            ::abs_denco::allocator::Global,
+                        ),
+                    )
+                });
+                ctx_ctors_.push(quote! {
+                    <#ty as ::abs_denco::message::TrDecode>::decoder_with_ctx(
+                        ::abs_denco::message::DecodeCtx::new(
+                            *config,
+                            __provider.clone(),
+                        ),
+                    )
+                });
+            }
+            // 0 allocator 父类型不使用 provider 路径；保持三个列表等长。
+            provider_ctors_ = global_ctors_.clone();
+        }
+        [allocator] => {
+            let provider = schema_::provider_param_ident_(0);
+            for ty in &unique_types {
+                base_bounds_.push(quote! {
+                    #ty: ::abs_denco::message::TrDecode<Alloc = #allocator>
+                });
+            }
+            for ty in &types {
+                provider_ctors_.push(quote! {
+                    <#ty as ::abs_denco::message::TrDecode>::decoder_with_ctx(
+                        ::abs_denco::message::DecodeCtx::new(
+                            *config,
+                            #provider.clone(),
+                        ),
+                    )
+                });
+            }
+            // 1 allocator 父类型不使用 global / ctx 路径；保持三个列表等长。
+            global_ctors_ = provider_ctors_.clone();
+            ctx_ctors_ = provider_ctors_.clone();
+        }
+        _ => {
+            return Err(Error::new_spanned(
+                &schema.ident,
+                "denco derive 的泛型委托字段要求类型有 0 或 1 个 allocator 类型参数；≥2 个 allocator 无法确定子机 allocator 来源",
+            ));
+        }
+    }
+    Ok(Some(DelegateDecode {
+        alloc_ty_,
+        base_bounds_,
+        global_bounds_,
+        global_ctors_,
+        provider_ctors_,
+        ctx_ctors_,
+    }))
+}
+
 /// struct 的嵌套子 parser 槽信息。
 struct StructChildDec {
     field_index: usize,
@@ -659,6 +909,8 @@ struct StructChildDec {
     wrapper: Option<crate::schema_::WrapperKind>,
     /// 包装容器的 allocator（`Box<T, A>` 的 `A`）。
     allocator: AllocatorKind,
+    /// 是否为泛型委托（`Wire::Delegate`）；此时 `user_ty` 是类型参数 `B`。
+    delegate: bool,
 }
 
 /// 收集 struct 的嵌套用户类型字段（Required / Default / `Option<用户类型>`）。
@@ -668,7 +920,10 @@ fn struct_children_decode_(fields: &[FieldSchema]) -> Result<Vec<StructChildDec>
         if field.presence == Presence::Skipped {
             continue;
         }
-        let (wrapper, user_ty) = if field.node.is_user_() {
+        let delegate = field.node.is_delegate_();
+        let (wrapper, user_ty) = if delegate {
+            (None, field.ty.clone())
+        } else if field.node.is_user_() {
             (None, schema_::inner_user_ty_(&field.ty))
         } else if let Some(container) = field.node.wrapper_user_parts_() {
             (
@@ -687,9 +942,37 @@ fn struct_children_decode_(fields: &[FieldSchema]) -> Result<Vec<StructChildDec>
             optional: field.presence == Presence::Optional,
             wrapper,
             allocator: field.allocator.clone(),
+            delegate,
         });
     }
     Ok(children)
+}
+
+/// 生成 `children` 组在三条入口路径下的构造实参（顺序与 parser `new_` 一致）。
+fn delegate_child_ctor_args_(
+    children: &[StructChildDec],
+    alloc_ctx: &AllocContext,
+    delegate: Option<&DelegateDecode>,
+) -> (Vec<TokenStream2>, Vec<TokenStream2>, Vec<TokenStream2>) {
+    let mut global = Vec::with_capacity(children.len());
+    let mut provider = Vec::with_capacity(children.len());
+    let mut ctx = Vec::with_capacity(children.len());
+    let mut ordinal = 0usize;
+    for child in children {
+        if child.delegate {
+            let delegate = delegate.expect("delegate 节点必须有 DelegateDecode");
+            global.push(delegate.global_ctors_[ordinal].clone());
+            provider.push(delegate.provider_ctors_[ordinal].clone());
+            ctx.push(delegate.ctx_ctors_[ordinal].clone());
+            ordinal += 1usize;
+        } else {
+            let expr = child_ctor_expr_(&child.user_ty, alloc_ctx);
+            global.push(expr.clone());
+            provider.push(expr.clone());
+            ctx.push(expr);
+        }
+    }
+    (global, provider, ctx)
 }
 
 /// struct 的 `Vec<用户类型>` 字段子 parser 槽信息。
@@ -1656,13 +1939,9 @@ fn expand_struct_decode_(
             quote! { #slot: ::core::option::Option::Some(#slot), }
         })
         .collect();
-    let child_ctor_args: Vec<TokenStream2> = children
-        .iter()
-        .map(|child| {
-            let user_ty = &child.user_ty;
-            child_ctor_expr_(user_ty, &alloc_ctx)
-        })
-        .collect();
+    let delegate = delegate_decode_(schema)?;
+    let (child_ctor_args_global, child_ctor_args_provider, child_ctor_args_ctx) =
+        delegate_child_ctor_args_(&children, &alloc_ctx, delegate.as_ref());
     let vec_generic_params: Vec<TokenStream2> = vec_children
         .iter()
         .map(|child| {
@@ -2318,18 +2597,24 @@ fn expand_struct_decode_(
         .chain(borrowed_user_slice_child_inits.iter())
         .cloned()
         .collect();
-    let all_child_ctor_args: Vec<TokenStream2> = child_ctor_args
-        .iter()
-        .chain(vec_child_ctor_args.iter())
-        .chain(array_user_child_ctor_args.iter())
-        .chain(owned_user_child_ctor_args.iter())
-        .chain(map_child_ctor_args.iter())
-        .chain(nested_user_child_ctor_args.iter())
-        .chain(map_nested_user_child_ctor_args.iter())
-        .chain(vec_map_child_ctor_args.iter())
-        .chain(borrowed_user_slice_ctor_args.iter())
-        .cloned()
-        .collect();
+    let chain_ctor_args = |head: &[TokenStream2]| -> Vec<TokenStream2> {
+        head.iter()
+            .chain(vec_child_ctor_args.iter())
+            .chain(array_user_child_ctor_args.iter())
+            .chain(owned_user_child_ctor_args.iter())
+            .chain(map_child_ctor_args.iter())
+            .chain(nested_user_child_ctor_args.iter())
+            .chain(map_nested_user_child_ctor_args.iter())
+            .chain(vec_map_child_ctor_args.iter())
+            .chain(borrowed_user_slice_ctor_args.iter())
+            .cloned()
+            .collect()
+    };
+    let all_child_ctor_args = ChildCtorArgs {
+        global_: chain_ctor_args(&child_ctor_args_global),
+        provider_: chain_ctor_args(&child_ctor_args_provider),
+        ctx_: chain_ctor_args(&child_ctor_args_ctx),
+    };
     let child_field_slots: Vec<(usize, Ident, bool)> = children
         .iter()
         .map(|child| (child.field_index, child.slot_ident.clone(), child.optional))
@@ -2375,8 +2660,9 @@ fn expand_struct_decode_(
         &decoder_ident,
         &all_child_ctor_args,
         &borrowed_elem_bounds,
+        delegate.as_ref(),
     );
-    let tr_decode_impl = build_tr_decode_impl_(schema);
+    let tr_decode_impl = build_tr_decode_impl_(schema, delegate.as_ref());
     let old_entry_where = &entry_tokens.old_where;
     let old_entry_body = &entry_tokens.old_body;
     let public_in_entry = &entry_tokens.public_in_entry;
@@ -2973,7 +3259,7 @@ fn build_field_dispatch_arms_(
                     })
                 }
             }
-        } else if node.is_user_() || node.wrapper_user_parts_().is_some() {
+        } else if node.is_user_() || node.is_delegate_() || node.wrapper_user_parts_().is_some() {
             match child_field_slots
                 .iter()
                 .find(|(field_index_of_child, _, _)| *field_index_of_child == field_index)
@@ -3669,6 +3955,8 @@ struct EnumChildDec {
     slot_ident: Ident,
     generic_ident: Ident,
     user_ty: Type,
+    /// 是否为泛型委托（`Wire::Delegate`）；此时 `user_ty` 是类型参数 `B`。
+    delegate: bool,
 }
 
 /// enum 嵌套子机的所属位置。
@@ -4084,6 +4372,17 @@ fn build_enum_payload_machine_null_arm_(
 fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> {
     let mut children: Vec<EnumChildDec> = Vec::new();
     for site in enum_payload_sites_(enum_schema) {
+        if site.node.is_delegate_() {
+            let ordinal = children.len();
+            children.push(EnumChildDec {
+                context: site.context,
+                slot_ident: format_ident!("__child_{}_", ordinal),
+                generic_ident: format_ident!("__C{}", ordinal),
+                user_ty: site.ty.clone(),
+                delegate: true,
+            });
+            continue;
+        }
         let user_ty = if site.node.is_user_() {
             schema_::inner_user_ty_(site.ty)
         } else if site.node.wrapper_user_parts_().is_some() {
@@ -4113,9 +4412,37 @@ fn enum_children_decode_(enum_schema: &EnumSchema) -> Result<Vec<EnumChildDec>> 
             slot_ident: format_ident!("__child_{}_", ordinal),
             generic_ident: format_ident!("__C{}", ordinal),
             user_ty,
+            delegate: false,
         });
     }
     Ok(children)
+}
+
+/// 生成 enum `children` 组在三条入口路径下的构造实参。
+fn enum_child_ctor_args_(
+    children: &[EnumChildDec],
+    alloc_ctx: &AllocContext,
+    delegate: Option<&DelegateDecode>,
+) -> (Vec<TokenStream2>, Vec<TokenStream2>, Vec<TokenStream2>) {
+    let mut global = Vec::with_capacity(children.len());
+    let mut provider = Vec::with_capacity(children.len());
+    let mut ctx = Vec::with_capacity(children.len());
+    let mut ordinal = 0usize;
+    for child in children {
+        if child.delegate {
+            let delegate = delegate.expect("delegate 节点必须有 DelegateDecode");
+            global.push(delegate.global_ctors_[ordinal].clone());
+            provider.push(delegate.provider_ctors_[ordinal].clone());
+            ctx.push(delegate.ctx_ctors_[ordinal].clone());
+            ordinal += 1usize;
+        } else {
+            let expr = child_ctor_expr_(&child.user_ty, alloc_ctx);
+            global.push(expr.clone());
+            provider.push(expr.clone());
+            ctx.push(expr);
+        }
+    }
+    (global, provider, ctx)
 }
 
 /// 生成 enum 的 parser 状态机与 `denco_decoder` 入口。
@@ -4233,13 +4560,9 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
             quote! { #slot: ::core::option::Option::Some(#slot), }
         })
         .collect();
-    let child_ctor_args: Vec<TokenStream2> = children
-        .iter()
-        .map(|child| {
-            let user_ty = &child.user_ty;
-            child_ctor_expr_(user_ty, &alloc_ctx)
-        })
-        .collect();
+    let delegate = delegate_decode_(schema)?;
+    let (child_ctor_args_global, child_ctor_args_provider, child_ctor_args_ctx) =
+        enum_child_ctor_args_(&children, &alloc_ctx, delegate.as_ref());
     let child_slot_for = |context: EnumChildContext| -> Ident {
         children
             .iter()
@@ -4277,8 +4600,17 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         .chain(payload_machine_slot_inits.iter().cloned())
         .chain(payload_machine_factory_inits.iter().cloned())
         .collect();
-    let mut all_child_ctor_args: Vec<TokenStream2> = child_ctor_args.clone();
-    all_child_ctor_args.extend(payload_machine_factory_ctor_args.iter().cloned());
+    let chain_ctor_args = |head: &[TokenStream2]| -> Vec<TokenStream2> {
+        head.iter()
+            .chain(payload_machine_factory_ctor_args.iter())
+            .cloned()
+            .collect()
+    };
+    let all_child_ctor_args = ChildCtorArgs {
+        global_: chain_ctor_args(&child_ctor_args_global),
+        provider_: chain_ctor_args(&child_ctor_args_provider),
+        ctx_: chain_ctor_args(&child_ctor_args_ctx),
+    };
     let mut slot_decls: Vec<TokenStream2> = Vec::new();
     let mut slot_inits: Vec<TokenStream2> = Vec::new();
     let mut variant_name_checks: Vec<TokenStream2> = Vec::new();
@@ -4564,7 +4896,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                         element_ty,
                         "denco derive 暂不支持 enum payload 为固定数组（用户类型元素）/owned 切片（用户类型元素）/借用容器/嵌套序列/map 序列（当前 payload 支持 Vec/序列容器、自由 map、Box/Rc/Arc 包装、借用 leaf/借用切片与 leaf 元素数组/owned 切片）",
                     ));
-                } else if payload_node.is_user_() {
+                } else if payload_node.is_user_() || payload_node.is_delegate_() {
                     let context = EnumChildContext::Newtype(variant_index);
                     let child_slot = child_slot_for(context);
                     payload_begin_arms.push(quote! {
@@ -4663,7 +4995,10 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 kind: #kind_tokens,
                             });
                         }
-                    } else if node.is_user_() || node.wrapper_user_parts_().is_some() {
+                    } else if node.is_user_()
+                        || node.is_delegate_()
+                        || node.wrapper_user_parts_().is_some()
+                    {
                         let child_slot = child_slot_for(context);
                         quote! {
                             self.state_ = #state_ident::ChildTuple(#variant_index, #element_index);
@@ -4824,7 +5159,10 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                                 #advance
                             }
                         });
-                    } else if node.is_user_() || node.wrapper_user_parts_().is_some() {
+                    } else if node.is_user_()
+                        || node.is_delegate_()
+                        || node.wrapper_user_parts_().is_some()
+                    {
                         let context = EnumChildContext::Tuple(variant_index, element_index);
                         let child_slot = child_slot_for(context);
                         let slot =
@@ -5089,7 +5427,10 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                             &field.ty,
                             "denco derive 暂不支持 struct variant 字段为固定数组/owned 切片/借用容器/嵌套序列/map 序列（当前 payload 支持 Vec/序列容器、自由 map、Box/Rc/Arc 包装与借用 leaf/借用切片）",
                         ));
-                    } else if node.is_user_() || node.wrapper_user_parts_().is_some() {
+                    } else if node.is_user_()
+                        || node.is_delegate_()
+                        || node.wrapper_user_parts_().is_some()
+                    {
                         let context = EnumChildContext::StructField(variant_index, field_index);
                         let child_slot = child_slot_for(context);
                         if field.presence == Presence::Optional {
@@ -5375,8 +5716,9 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         &decoder_ident,
         &all_child_ctor_args,
         &payload_borrowed_bounds,
+        delegate.as_ref(),
     );
-    let tr_decode_impl = build_tr_decode_impl_(schema);
+    let tr_decode_impl = build_tr_decode_impl_(schema, delegate.as_ref());
     let old_entry_where = &entry_tokens.old_where;
     let old_entry_body = &entry_tokens.old_body;
     let public_in_entry = &entry_tokens.public_in_entry;

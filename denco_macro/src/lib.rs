@@ -41,12 +41,24 @@
 //!   泛型参数与 `where` 子句都会保存并转发到生成物（parser / generator /
 //!   入口 / `TrDecode` / `TrEncode` / `TrHasTypeId` impl）；allocator 约束可以
 //!   写在参数声明上，也可以写在 `where` 子句里
-//!   （`struct Foo<A> where A: Allocator`）。非 allocator 类型参数与 const
-//!   参数可以出现在 `where` 子句与 `#[denco(skip)] PhantomData<...>` witness
-//!   中，但**不能参与 wire**（字段 / 元素 / payload 的类型）——derive 展开期
-//!   无法得知其 wire 结构，会给出明确编译错误；类型状态机层的泛型支持
-//!   （#17 方案 B）暂缓，后续再定。`where Self: ...` 自指谓词在内部生成物上
-//!   会被重写为用户类型（`Foo<...>`）；
+//!   （`struct Foo<A> where A: Allocator`）。`where Self: ...` 自指谓词在内部
+//!   生成物上会被重写为用户类型（`Foo<...>`）；
+//! - **泛型委托字段**（issue #17 方案 B）：**必填直接位置**（具名 struct 字段、
+//!   enum newtype payload、tuple 元素、struct variant 字段）的声明类型是普通
+//!   类型参数 `B` 时，父机不展开 `B` 的 wire，而是在入口用
+//!   `B::decoder_with_ctx(ctx)` / `B::encoder_with_ctx(config)` 构造子机，随后
+//!   转发子机的 `start()` / 事件 / 生成器动作，并在 `Done` 后收尾：
+//!   - 0 allocator 父类型：`type Alloc = <B as TrDecode>::Alloc`，`TrDecode`
+//!     入口把 ctx 的 allocator 共享给子机；旧入口 `denco_decoder` 额外要求
+//!     `B: TrDecode<Alloc = Global>`（0 allocator 无法凭空构造任意 `B::Alloc`
+//!     的 provider）；
+//!   - 1 allocator 父类型：要求 `B: TrDecode<Alloc = A>`，父 provider 原样传给
+//!     子机（旧入口 / `denco_decoder_in` 均可）；
+//!   - ≥2 allocator 父类型：decode 侧在宏展开期报错（无法确定子机 allocator）；
+//!   - `#[denco(skip)]` 的泛型字段不构造子机；`#[denco(default)]` 的委托字段
+//!     缺省时不读取子机；
+//!   - `Option<B>`、`Vec<B>`、`Box<B>`、map value、`Inner<B>` 泛型实参等仍
+//!     不支持（需要 null / 元素形态或具体 wire 结构，属后续阶段）；
 //! - 标量：`u8`..`u128`、`i8`..`i128`、`f32`/`f64`、`bool`、`char`、`()`、
 //!   `abs_str::String<A>`；
 //! - `Option<leaf>` / `Option<用户类型>`（容器型 Option 用 `...OrNull` 析取）；
@@ -162,9 +174,10 @@
 //! # 暂不支持
 //!
 //! - tuple struct、union；
-//! - **泛型参数参与 wire**（`struct Wrapper<B> { data: B }`、`Vec<B>`、
-//!   `Inner<B>` 等）：wire 结构在派生期不可知，derive 会报错（#17 方案 B 暂缓）；
-//!   const 泛型也不能作为数组长度（只接受整数字面量）；
+//! - **委托字段的非直接位置**：`Option<B>`、`Vec<B>`、`Box<B>`、map value，
+//!   以及 `Inner<B>` 这类把普通泛型参数作为用户类型实参的形态（需要 null /
+//!   元素形态或具体 wire 结构，属后续阶段）；const 泛型也不能作为数组长度
+//!   （只接受整数字面量）；
 //! - **map value 位置的借用输出**（任意深度：`BTreeMap<K, &'a str>`、value 内
 //!   含借用切片的容器等）；借用 `BTreeSet` 等集合；`&mut [T]` 的
 //!   `#[denco(default)]`；

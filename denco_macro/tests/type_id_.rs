@@ -80,6 +80,17 @@ struct Generic<A: Allocator> {
     items: Vec<u8, A>,
 }
 
+/// 测试类型：泛型委托字段（字段类型是类型参数，issue #17 方案 B）。
+/// Test type: a delegated generic field (field type is a type parameter, #17 plan B).
+#[derive(denco_macro::TrHasTypeId)]
+struct Delegated<B>
+where
+    B: abs_denco::type_id::TrHasTypeId,
+{
+    id: u64,
+    data: B,
+}
+
 /// 测试类型：allocator 约束只写在 `where` 子句里（issue #17 方案 A）。
 /// Test type: the allocator bound lives only in a `where` clause (#17 plan A).
 #[derive(denco_macro::TrHasTypeId)]
@@ -175,6 +186,7 @@ fn derived_ids_are_nonzero_and_distinct_() {
         Borrowed::<Global>::TYPE_ID_128,
         Generic::<Global>::TYPE_ID_128,
         WhereGeneric::<Global>::TYPE_ID_128,
+        Delegated::<Plain>::TYPE_ID_128,
         Holder::TYPE_ID_128,
         Node::TYPE_ID_128,
         Combined::TYPE_ID_128,

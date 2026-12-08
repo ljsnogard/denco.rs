@@ -755,9 +755,9 @@ pub(crate) enum UntaggedMode {
 /// 用户类型的一个泛型参数（按声明顺序保存）。
 ///
 /// A（#17）起解析层接受全部泛型参数形态：生命周期、类型（allocator 或普通
-/// 类型参数）与 const 参数。普通类型参数与 const 参数可以出现在声明约束 /
-/// `where` 子句中，但不能参与 wire（字段 / 元素 / payload 的类型），因为
-/// derive 在展开期无法得知其 wire 结构；实际使用位置由 [`analyze_node_`] 报错。
+/// 类型参数）与 const 参数。普通类型参数作为**必填直接字段 / payload** 时由
+/// [`Wire::Delegate`] 表示（方案 B：委托子机）；其它位置（`Option` / 容器 /
+/// 泛型实参）仍由 [`analyze_node_`] 报错。const 参数不能参与 wire。
 ///
 /// 该枚举只在宏展开期短暂存在，变体大小差异没有运行时意义，因此允许
 /// `large_enum_variant`。
@@ -1016,6 +1016,52 @@ impl TypeSchema {
             .iter()
             .map(|entry| entry.arg_tokens_())
             .collect()
+    }
+
+    /// 泛型委托字段 / payload 的声明类型（按出现顺序，允许重复）。
+    ///
+    /// 这些类型是用户声明的非 allocator 类型参数（`data: B`）；wire 结构在
+    /// 派生期不可知，父机通过 `TrEncode` / `TrDecode` 构造子机。
+    /// `#[denco(skip)]` 字段不参与（不需要子机）。
+    pub(crate) fn delegate_types_(&self) -> Vec<Type> {
+        let mut out = Vec::new();
+        match &self.shape {
+            TypeShape::Struct(struct_schema) => {
+                for field in &struct_schema.fields {
+                    if field.presence != Presence::Skipped && field.node.is_delegate_() {
+                        out.push(field.ty.clone());
+                    }
+                }
+            }
+            TypeShape::Enum(enum_schema) => {
+                for variant in &enum_schema.variants {
+                    match &variant.shape {
+                        VariantShape::Unit => {}
+                        VariantShape::Newtype(element) => {
+                            if element.node.is_delegate_() {
+                                out.push(element.ty.clone());
+                            }
+                        }
+                        VariantShape::Tuple(elements) => {
+                            for element in elements {
+                                if element.node.is_delegate_() {
+                                    out.push(element.ty.clone());
+                                }
+                            }
+                        }
+                        VariantShape::Struct(struct_schema) => {
+                            for field in &struct_schema.fields {
+                                if field.presence != Presence::Skipped && field.node.is_delegate_()
+                                {
+                                    out.push(field.ty.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// 用户 `where` 子句谓词的 tokens。
@@ -1537,22 +1583,57 @@ fn analyze_node_(
     scope: &GenericScope<'_>,
     position: ElemPosition,
 ) -> Result<AnalyzedNode> {
-    // A（#17）：普通类型参数 / const 参数可以出现在声明与 `where` 子句里，但
-    // 不能参与 wire——derive 在展开期无法得知具体实例的 wire 结构。这里在
-    // **使用位置**报错（而不是在解析泛型声明时一刀切），所以只做
-    // `#[denco(skip)] PhantomData<...>` witness 的泛型参数仍然可用。
+    // A（#17）：普通类型参数 / const 参数可以出现在声明与 `where` 子句里。
+    //
+    // B（#17 方案 B）：**非 allocator 类型参数**作为「直接字段 / payload」时
+    // 记成 [`Wire::Delegate`]——父机不展开其 wire，而是在入口用
+    // `TrEncode` / `TrDecode` 构造子机、转发动作 / 事件。其它位置（`Option<B>`、
+    // `Vec<B>`、`Box<B>`、map value 等）仍无法确定 null / 元素形态，保留报错。
     if let Type::Path(path) = ty
         && path.qself.is_none()
         && let Some(first) = path.path.segments.first()
         && (scope.type_params_.contains(&first.ident) || scope.const_params_.contains(&first.ident))
     {
         let ident = &first.ident;
-        return Err(Error::new_spanned(
-            ty,
-            format!(
-                "denco derive 暂不支持泛型参数 `{ident}` 参与 wire：其 wire 结构在派生期不可知（类型状态机层泛型支持待定，见 issue #17 方案 B）；请改用具体类型，或把该字段标为 `#[denco(skip)]`"
+        if scope.const_params_.contains(ident) {
+            return Err(Error::new_spanned(
+                ty,
+                format!("denco derive 暂不支持 const 泛型参数 `{ident}` 作为 wire 类型"),
+            ));
+        }
+        if scope.allocator_params_.contains(ident) {
+            return Err(Error::new_spanned(
+                ty,
+                format!(
+                    "denco derive 的 allocator 类型参数 `{ident}` 不能作为字段 / payload 类型；请改用具体容器（如 `Vec<u8, {ident}>`）"
+                ),
+            ));
+        }
+        let direct = matches!(
+            position,
+            ElemPosition::Field
+                | ElemPosition::EnumNewtypePayload
+                | ElemPosition::EnumTupleElem
+                | ElemPosition::EnumStructField
+        );
+        if !direct {
+            return Err(Error::new_spanned(
+                ty,
+                format!(
+                    "denco derive 的泛型委托目前只支持直接字段 / enum payload 类型（`{ident}`）；`Option<{ident}>`、`Vec<{ident}>`、`Box<{ident}>`、map value 等位置留后续阶段"
+                ),
+            ));
+        }
+        return Ok(AnalyzedNode {
+            optional: false,
+            node: tree_node_(
+                Wire::Delegate,
+                position,
+                false,
+                AllocatorKind::None,
+                BorrowPlan::Owned,
             ),
-        ));
+        });
     }
     // `PhantomData<...>`：只允许作为 `#[denco(skip)]` 字段（allocator witness），
     // 由 `struct_schema_` 特判为无 wire 的跳过字段；其余位置没有 wire 语义。
@@ -1697,6 +1778,12 @@ fn analyze_node_(
             return Err(Error::new_spanned(
                 ty,
                 "denco derive 暂不支持 Option<Option<T>>（三态表示仍待定）",
+            ));
+        }
+        if inner_analyzed.node.is_delegate_() {
+            return Err(Error::new_spanned(
+                ty,
+                "denco derive 暂不支持 Option<泛型参数> 的委托（null 与值形态需要在派生期可知）；请把字段改成必填的 `B`，或使用具体类型",
             ));
         }
         return Ok(optional_node_(inner_analyzed));
@@ -2385,6 +2472,12 @@ fn untagged_schema_(
                 let kind = match &analyzed.node.wire_ {
                     Wire::Leaf(kind) => *kind,
                     Wire::Bytes { mutable: false } => LeafKind::Bytes,
+                    Wire::Delegate => {
+                        return Err(format!(
+                            "variant `{}` 的 payload 是泛型委托；untagged 不支持",
+                            variant.ident
+                        ));
+                    }
                     _ => {
                         return Err(format!(
                             "variant `{}` 的 payload 不是叶子值；untagged 只支持标量 / String / Vec<u8> / Unit",
