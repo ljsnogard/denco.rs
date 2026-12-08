@@ -141,13 +141,20 @@ pub(crate) struct AllocContext {
 
 impl AllocContext {
     /// 从 derive 解析结果构造上下文。
+    ///
+    /// 只有带 `Allocator` 约束的类型参数才是 allocator 参数；普通类型参数与 const
+    /// 参数不参与 allocator 归类（它们不能出现在 wire 位置，见
+    /// [`analyze_node_`] 的泛型检查）。
     pub(crate) fn new_(schema: &TypeSchema) -> Self {
         let type_params = schema
             .generics
             .iter()
             .filter_map(|entry| match entry {
-                GenericEntry::Type(param) => Some(param.ident.clone()),
-                GenericEntry::Lifetime(_) => None,
+                GenericEntry::Type {
+                    param,
+                    allocator: true,
+                } => Some(param.ident.clone()),
+                _ => None,
             })
             .collect();
         AllocContext { type_params }
@@ -747,8 +754,10 @@ pub(crate) enum UntaggedMode {
 
 /// 用户类型的一个泛型参数（按声明顺序保存）。
 ///
-/// P2 起只允许生命周期参数与 allocator 类类型参数（`A: Allocator`）；const
-/// 参数与其它类型参数在 [`parse_schema_`] 中拒绝。
+/// A（#17）起解析层接受全部泛型参数形态：生命周期、类型（allocator 或普通
+/// 类型参数）与 const 参数。普通类型参数与 const 参数可以出现在声明约束 /
+/// `where` 子句中，但不能参与 wire（字段 / 元素 / payload 的类型），因为
+/// derive 在展开期无法得知其 wire 结构；实际使用位置由 [`analyze_node_`] 报错。
 ///
 /// 该枚举只在宏展开期短暂存在，变体大小差异没有运行时意义，因此允许
 /// `large_enum_variant`。
@@ -757,40 +766,65 @@ pub(crate) enum UntaggedMode {
 pub(crate) enum GenericEntry {
     /// 生命周期参数（借用/切片编码使用）。
     Lifetime(zyn::syn::LifetimeParam),
-    /// 类型参数；P2 只接受 `A: Allocator` 形式的 allocator 参数。
-    Type(zyn::syn::TypeParam),
+    /// 类型参数；`allocator` 表示它是否是 allocator 类参数（带 `Allocator`
+    /// 约束，约束可以写声明位置或 `where` 子句）。
+    Type {
+        /// 原始类型参数（保留声明约束与默认值）。
+        param: zyn::syn::TypeParam,
+        /// 是否为 allocator 类类型参数。
+        allocator: bool,
+    },
+    /// const 泛型参数（`const N: usize`）。
+    Const(zyn::syn::ConstParam),
 }
 
 impl GenericEntry {
     /// 该参数在 `impl<...>` 声明位置的 tokens。
     ///
-    /// 类型参数只补框架需要的 `Allocator` 约束（P3 起 `Default` 不再出现在
-    /// parser/入口的 impl 泛型上，而是下放到旧入口方法的 `where`，见
-    /// [`TypeSchema::allocator_default_bounds_`]）。
+    /// allocator 类型参数补框架需要的 `Allocator` 约束（P3 起 `Default` 不再
+    /// 出现在 parser/入口的 impl 泛型上，而是下放到旧入口方法的 `where`，见
+    /// [`TypeSchema::allocator_default_bounds_`]）；普通类型参数只转发用户声明
+    /// 的约束；const 参数去掉默认值（默认值不能出现在 impl 泛型上）。
     pub(crate) fn impl_param_tokens_(&self) -> TokenStream2 {
         match self {
             GenericEntry::Lifetime(lifetime) => quote! { #lifetime },
-            GenericEntry::Type(param) => {
+            GenericEntry::Type { param, allocator } => {
                 let ident = &param.ident;
                 // 用户类型声明上的约束必须原样转发（否则 `Foo<A>` 不满足自身
-                // 声明）；再补框架需要的 `Allocator`。
+                // 声明）；allocator 参数再补框架需要的 `Allocator`。
                 let declared: Vec<TokenStream2> =
                     param.bounds.iter().map(|bound| quote! { #bound }).collect();
-                quote! {
-                    #ident: #(#declared +)* ::core::alloc::Allocator
+                if *allocator {
+                    quote! {
+                        #ident: #(#declared +)* ::core::alloc::Allocator
+                    }
+                } else if declared.is_empty() {
+                    quote! { #ident }
+                } else {
+                    quote! { #ident: #(#declared)+* }
                 }
+            }
+            GenericEntry::Const(param) => {
+                let ident = &param.ident;
+                let ty = &param.ty;
+                // const 参数的默认值不能出现在 impl 泛型声明上。
+                quote! { const #ident: #ty }
             }
         }
     }
 
-    /// 该参数作为泛型实参（`'a` / `A`）的 tokens。
+    /// 该参数作为泛型实参（`'a` / `A` / `N`）的 tokens。
     pub(crate) fn arg_tokens_(&self) -> TokenStream2 {
         match self {
             GenericEntry::Lifetime(lifetime) => {
                 let lifetime = &lifetime.lifetime;
                 quote! { #lifetime }
             }
-            GenericEntry::Type(param) => {
+            GenericEntry::Type { param, .. } => {
+                let ident = &param.ident;
+                quote! { #ident }
+            }
+            GenericEntry::Const(param) => {
                 let ident = &param.ident;
                 quote! { #ident }
             }
@@ -802,8 +836,10 @@ impl GenericEntry {
 pub(crate) struct TypeSchema {
     /// 用户类型名。
     pub ident: Ident,
-    /// 用户类型的泛型参数（P2 起允许生命周期与 allocator 类类型参数）。
+    /// 用户类型的泛型参数（生命周期 / 类型 / const；A 起接受任意形态）。
     pub generics: Vec<GenericEntry>,
+    /// 用户类型声明上的 `where` 子句（原样保存，转发到生成物）。
+    pub where_clause: Option<zyn::syn::WhereClause>,
     /// 类型级 tag 宽度。
     pub tag_width: SchemaTagWidth,
     /// 解码入口方法名。
@@ -858,14 +894,17 @@ impl TypeSchema {
 
     /// 本类型声明的 allocator 类型参数的 idents（按声明顺序）。
     ///
-    /// `parse_schema_` 只接受带 `Allocator` 约束的类型泛型参数，因此每个 `Type`
-    /// 条目都是 allocator 参数。
+    /// A（#17）起类型参数可以是普通参数；只有带 `Allocator` 约束（声明位置或
+    /// `where` 子句）的才是 allocator 参数。
     pub(crate) fn allocator_params_(&self) -> Vec<&Ident> {
         self.generics
             .iter()
             .filter_map(|entry| match entry {
-                GenericEntry::Type(param) => Some(&param.ident),
-                GenericEntry::Lifetime(_) => None,
+                GenericEntry::Type {
+                    param,
+                    allocator: true,
+                } => Some(&param.ident),
+                _ => None,
             })
             .collect()
     }
@@ -950,7 +989,7 @@ impl TypeSchema {
             .iter()
             .filter_map(|entry| match entry {
                 GenericEntry::Lifetime(param) => Some(&param.lifetime),
-                GenericEntry::Type(_) => None,
+                _ => None,
             })
             .collect();
         let allocators = self.allocator_params_();
@@ -971,13 +1010,76 @@ impl TypeSchema {
             .collect()
     }
 
-    /// 泛型实参（`'a` / `A`）的 tokens，用于生成物类型与 RPIT `use<...>`。
+    /// 泛型实参（`'a` / `A` / `N`）的 tokens，用于生成物类型与 RPIT `use<...>`。
     pub(crate) fn generic_args_(&self) -> Vec<TokenStream2> {
         self.generics
             .iter()
             .map(|entry| entry.arg_tokens_())
             .collect()
     }
+
+    /// 用户 `where` 子句谓词的 tokens。
+    ///
+    /// `Self` 保持原义：只在「`Self` 就是用户类型」的生成物上使用（inherent
+    /// 入口 impl、`TrDecode` / `TrEncode` / `TrHasTypeId` impl）。
+    pub(crate) fn user_where_predicates_(&self) -> Vec<TokenStream2> {
+        self.where_clause
+            .as_ref()
+            .map(|where_clause| {
+                where_clause
+                    .predicates
+                    .iter()
+                    .map(|predicate| quote! { #predicate })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// parser / generator 等**内部生成物**使用的 `where` 谓词：把 `Self`
+    /// 重写为用户类型（`Foo<...>`）。
+    ///
+    /// 内部生成物的 `Self` 是生成物本身（如 `__DencoDecodeFoo`），因此不能原样
+    /// 转发用户谓词；例如 `struct Foo where Self: Marker` 在 parser 上必须写成
+    /// `where Foo: Marker`，否则会要求 parser 实现 `Marker`。
+    pub(crate) fn machine_where_predicates_(&self) -> Vec<TokenStream2> {
+        let self_ty = self.self_ty_tokens_();
+        self.user_where_predicates_()
+            .into_iter()
+            .map(|predicate| replace_self_tokens_(predicate, &self_ty))
+            .collect()
+    }
+}
+
+/// 把谓词拼成 `where ...`；空列表返回空 tokens。
+pub(crate) fn where_tokens_(predicates: &[TokenStream2]) -> TokenStream2 {
+    if predicates.is_empty() {
+        quote! {}
+    } else {
+        quote! { where #(#predicates),* }
+    }
+}
+
+/// 把 token 流中的 `Self` 标识符替换为 `self_ty`（递归进入分组）。
+///
+/// 用于把用户 `where` 子句转发到「`Self` 不是用户类型」的内部生成物。
+/// `<Self as Trait>::Assoc` 这类形式替换后仍是合法的限定路径。
+fn replace_self_tokens_(tokens: TokenStream2, self_ty: &TokenStream2) -> TokenStream2 {
+    use zyn::proc_macro2::{Group, TokenTree};
+    tokens
+        .into_iter()
+        .flat_map(|tree| match tree {
+            TokenTree::Ident(ident) if ident == "Self" => {
+                self_ty.clone().into_iter().collect::<Vec<TokenTree>>()
+            }
+            TokenTree::Group(group) => {
+                let stream = replace_self_tokens_(group.stream(), self_ty);
+                let mut replaced = Group::new(group.delimiter(), stream);
+                replaced.set_span(group.span());
+                vec![TokenTree::Group(replaced)]
+            }
+            other => vec![other],
+        })
+        .collect()
 }
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
@@ -1405,6 +1507,24 @@ fn optional_node_(mut analyzed: AnalyzedNode) -> AnalyzedNode {
     analyzed
 }
 
+/// 解析期泛型参数视图。
+///
+/// wire 分析只需要区分两类信息：
+///
+/// - 哪些类型参数是 allocator（容器 / `String<A>` / owned 切片的 allocator
+///   归类）；
+/// - 哪些名字是泛型参数——它们不能直接出现在 wire 上，因为 derive 展开期
+///   无法得知其 wire 结构（状态机层泛型支持待定，见 issue #17 方案 B）。
+#[derive(Clone, Copy)]
+pub(crate) struct GenericScope<'a> {
+    /// 全部类型参数 ident（含 allocator 与普通类型参数）。
+    pub(crate) type_params_: &'a [Ident],
+    /// const 参数 ident。
+    pub(crate) const_params_: &'a [Ident],
+    /// allocator 类类型参数 ident。
+    pub(crate) allocator_params_: &'a [Ident],
+}
+
 /// 分析字段 / 元素类型并构造递归 wire 树节点（S3 起是唯一 schema 表示）。
 ///
 /// `position` 是该节点在父结构里的语义位置；递归子节点的位置由容器位置语义
@@ -1412,7 +1532,28 @@ fn optional_node_(mut analyzed: AnalyzedNode) -> AnalyzedNode {
 /// [`ElemPosition::ArrayElem`]，map key/value → `MapKey` / `MapValue`，包装内部
 /// → `WrapperInner`）。门禁 / 错误消息 / span 与 S1 扁平分析保持一致（S3 不
 /// 放开新形态）。
-fn analyze_node_(ty: &Type, type_params: &[Ident], position: ElemPosition) -> Result<AnalyzedNode> {
+fn analyze_node_(
+    ty: &Type,
+    scope: &GenericScope<'_>,
+    position: ElemPosition,
+) -> Result<AnalyzedNode> {
+    // A（#17）：普通类型参数 / const 参数可以出现在声明与 `where` 子句里，但
+    // 不能参与 wire——derive 在展开期无法得知具体实例的 wire 结构。这里在
+    // **使用位置**报错（而不是在解析泛型声明时一刀切），所以只做
+    // `#[denco(skip)] PhantomData<...>` witness 的泛型参数仍然可用。
+    if let Type::Path(path) = ty
+        && path.qself.is_none()
+        && let Some(first) = path.path.segments.first()
+        && (scope.type_params_.contains(&first.ident) || scope.const_params_.contains(&first.ident))
+    {
+        let ident = &first.ident;
+        return Err(Error::new_spanned(
+            ty,
+            format!(
+                "denco derive 暂不支持泛型参数 `{ident}` 参与 wire：其 wire 结构在派生期不可知（类型状态机层泛型支持待定，见 issue #17 方案 B）；请改用具体类型，或把该字段标为 `#[denco(skip)]`"
+            ),
+        ));
+    }
     // `PhantomData<...>`：只允许作为 `#[denco(skip)]` 字段（allocator witness），
     // 由 `struct_schema_` 特判为无 wire 的跳过字段；其余位置没有 wire 语义。
     if is_phantom_data_(ty) {
@@ -1439,7 +1580,7 @@ fn analyze_node_(ty: &Type, type_params: &[Ident], position: ElemPosition) -> Re
     // 定长数组 `[T; N]`：元素可以是 leaf / 借用 leaf / 借用切片 / 用户类型 /
     // 任意受支持的嵌套容器（S4 起任意位置组合；数组本身是定长槽）。
     if let Type::Array(array) = ty {
-        let element = analyze_node_(&array.elem, type_params, ElemPosition::ArrayElem)?;
+        let element = analyze_node_(&array.elem, scope, ElemPosition::ArrayElem)?;
         if element.optional {
             return Err(Error::new_spanned(
                 ty,
@@ -1488,7 +1629,7 @@ fn analyze_node_(ty: &Type, type_params: &[Ident], position: ElemPosition) -> Re
                     ),
                 });
             }
-            let element = analyze_node_(&slice.elem, type_params, ElemPosition::SeqElem)?;
+            let element = analyze_node_(&slice.elem, scope, ElemPosition::SeqElem)?;
             if element.optional {
                 return Err(Error::new_spanned(
                     ty,
@@ -1551,7 +1692,7 @@ fn analyze_node_(ty: &Type, type_params: &[Ident], position: ElemPosition) -> Re
         let [inner] = args.as_slice() else {
             return Err(Error::new_spanned(ty, "Option 必须恰好有一个类型实参"));
         };
-        let inner_analyzed = analyze_node_(inner, type_params, position)?;
+        let inner_analyzed = analyze_node_(inner, scope, position)?;
         if inner_analyzed.optional {
             return Err(Error::new_spanned(
                 ty,
@@ -1584,7 +1725,7 @@ fn analyze_node_(ty: &Type, type_params: &[Ident], position: ElemPosition) -> Re
         // 集合的第二个实参是 hasher（`HashSet<T, S>`），没有 allocator 投影。
         let allocator = args
             .get(1usize)
-            .map(|allocator| classify_allocator_(allocator, type_params))
+            .map(|allocator| classify_allocator_(allocator, scope.allocator_params_))
             .unwrap_or(AllocatorKind::None);
         if container.is_set_() && container != SeqContainerKind::HashSet && !allocator.is_none_() {
             return Err(Error::new_spanned(
@@ -1605,7 +1746,7 @@ fn analyze_node_(ty: &Type, type_params: &[Ident], position: ElemPosition) -> Re
                 ),
             });
         }
-        let element = analyze_node_(first, type_params, ElemPosition::SeqElem)?;
+        let element = analyze_node_(first, scope, ElemPosition::SeqElem)?;
         if container.is_set_() && element.optional {
             return Err(Error::new_spanned(
                 ty,
@@ -1681,7 +1822,7 @@ fn analyze_node_(ty: &Type, type_params: &[Ident], position: ElemPosition) -> Re
                 "denco derive 的 map key 只支持 String 与整数标量",
             ));
         }
-        let value = analyze_node_(value_ty, type_params, ElemPosition::MapValue)?;
+        let value = analyze_node_(value_ty, scope, ElemPosition::MapValue)?;
         if value.optional {
             return Err(Error::new_spanned(
                 value_ty,
@@ -1726,7 +1867,7 @@ fn analyze_node_(ty: &Type, type_params: &[Ident], position: ElemPosition) -> Re
         };
         let allocator = args
             .get(1usize)
-            .map(|allocator| classify_allocator_(allocator, type_params))
+            .map(|allocator| classify_allocator_(allocator, scope.allocator_params_))
             .unwrap_or(AllocatorKind::None);
         let wrapper = match container {
             OwnedSliceContainer::Box => WrapperKind::Box,
@@ -1740,7 +1881,7 @@ fn analyze_node_(ty: &Type, type_params: &[Ident], position: ElemPosition) -> Re
                     "denco derive 暂不支持 allocator 泛型的 Rc<T> / Arc<T>（nightly allocator_ext，P3）",
                 ));
             }
-            let inner = analyze_node_(first, type_params, ElemPosition::WrapperInner)?;
+            let inner = analyze_node_(first, scope, ElemPosition::WrapperInner)?;
             if inner.optional {
                 return Err(Error::new_spanned(
                     ty,
@@ -1838,7 +1979,7 @@ fn analyze_node_(ty: &Type, type_params: &[Ident], position: ElemPosition) -> Re
         let allocator = if kind == LeafKind::String {
             match args.as_slice() {
                 [] => AllocatorKind::None,
-                [allocator] => classify_allocator_(allocator, type_params),
+                [allocator] => classify_allocator_(allocator, scope.allocator_params_),
                 _ => {
                     return Err(Error::new_spanned(
                         ty,
@@ -1861,18 +2002,35 @@ fn analyze_node_(ty: &Type, type_params: &[Ident], position: ElemPosition) -> Re
         });
     }
     // 其余视为已派生用户类型。P2 起允许带泛型实参（allocator 泛型用户类型，
-    // 如 `Foo<A>`），实参必须是本类型声明的 allocator 类型参数。
+    // 如 `Foo<A>`），实参必须是本类型声明的 allocator 类型参数；A（#17）起
+    // 普通泛型参数会被解析并转发，但作为用户类型实参仍无法确定 wire，需要
+    // 专门的错误信息（否则会落到「必须是 allocator」的笼统错误）。
     for arg in &args {
-        let supported = matches!(
-            path_last_ident_(arg),
-            Some(arg_ident) if type_params.iter().any(|param| param == arg_ident)
-        );
-        if !supported {
+        let Some(arg_ident) = path_last_ident_(arg) else {
             return Err(Error::new_spanned(
                 ty,
                 "denco derive 的泛型用户类型实参必须是本类型声明的 allocator 类型参数",
             ));
+        };
+        if scope
+            .allocator_params_
+            .iter()
+            .any(|param| param == arg_ident)
+        {
+            continue;
         }
+        if scope.type_params_.contains(arg_ident) || scope.const_params_.contains(arg_ident) {
+            return Err(Error::new_spanned(
+                ty,
+                format!(
+                    "denco derive 暂不支持把泛型参数 `{arg_ident}` 作为用户类型的泛型实参：其 wire 结构在派生期不可知（类型状态机层泛型支持待定，见 issue #17 方案 B）"
+                ),
+            ));
+        }
+        return Err(Error::new_spanned(
+            ty,
+            "denco derive 的泛型用户类型实参必须是本类型声明的 allocator 类型参数",
+        ));
     }
     Ok(AnalyzedNode {
         optional: false,
@@ -1909,7 +2067,7 @@ fn struct_schema_(
     fields: &Fields,
     width: SchemaTagWidth,
     owner: &Ident,
-    type_params: &[Ident],
+    scope: &GenericScope<'_>,
     position: ElemPosition,
 ) -> Result<StructSchema> {
     let Fields::Named(named) = fields else {
@@ -1936,7 +2094,7 @@ fn struct_schema_(
                 ),
             }
         } else {
-            analyze_node_(&field.ty, type_params, position)?
+            analyze_node_(&field.ty, scope, position)?
         };
         parsed.push((field.clone(), attrs, analyzed));
     }
@@ -2004,7 +2162,7 @@ fn enum_schema_(
     variants: &zyn::syn::punctuated::Punctuated<zyn::syn::Variant, zyn::syn::Token![,]>,
     width: SchemaTagWidth,
     owner: &Ident,
-    type_params: &[Ident],
+    scope: &GenericScope<'_>,
 ) -> Result<EnumSchema> {
     let mut parsed = Vec::new();
     for variant in variants {
@@ -2019,7 +2177,7 @@ fn enum_schema_(
                     } else {
                         ElemPosition::EnumTupleElem
                     };
-                    let analyzed = analyze_node_(&field.ty, type_params, position)?;
+                    let analyzed = analyze_node_(&field.ty, scope, position)?;
                     if analyzed.optional {
                         return Err(Error::new_spanned(
                             &field.ty,
@@ -2065,7 +2223,7 @@ fn enum_schema_(
                     &Fields::Named(named.clone()),
                     width,
                     owner,
-                    type_params,
+                    scope,
                     ElemPosition::EnumStructField,
                 )?;
                 // P3-5c/c2：struct variant 字段放开「借用 leaf」与「借用切片
@@ -2115,30 +2273,81 @@ fn enum_schema_(
     Ok(EnumSchema { variants })
 }
 
-/// 判断一个泛型类型参数的约束里是否出现 `Allocator`。
-///
-/// P2 只接受 allocator 类类型参数（`A: Allocator`）；约束可以写成
-/// `Allocator` 或 `core::alloc::Allocator`（按路径最后一段识别）。
-fn has_allocator_bound_(param: &zyn::syn::TypeParam) -> bool {
-    param.bounds.iter().any(|bound| {
-        let zyn::syn::TypeParamBound::Trait(bound) = bound else {
-            return false;
-        };
-        matches!(
-            bound.path.segments.last(),
-            Some(segment) if segment.ident == "Allocator"
-        )
-    })
+/// 判断一个 trait bound 是否为 `Allocator`（按路径最后一段识别，因此
+/// `Allocator` / `core::alloc::Allocator` 都算）。
+fn is_allocator_bound_(bound: &zyn::syn::TypeParamBound) -> bool {
+    let zyn::syn::TypeParamBound::Trait(bound) = bound else {
+        return false;
+    };
+    matches!(
+        bound.path.segments.last(),
+        Some(segment) if segment.ident == "Allocator"
+    )
 }
 
-/// 解析 `derive` 输入。
+/// 判断一个泛型类型参数的声明约束里是否出现 `Allocator`。
+fn has_allocator_bound_(param: &zyn::syn::TypeParam) -> bool {
+    param.bounds.iter().any(is_allocator_bound_)
+}
+
+/// 取裸类型路径的 ident（`A` / `N`）；带限定、多段路径或有泛型实参时返回
+/// `None`。
+fn bare_type_ident_(ty: &Type) -> Option<&Ident> {
+    let Type::Path(path) = ty else {
+        return None;
+    };
+    if path.qself.is_some() || path.path.segments.len() != 1usize {
+        return None;
+    }
+    Some(&path.path.segments[0].ident)
+}
+
+/// 解析 allocator 类类型参数：声明约束或 `where` 子句里带 `Allocator` 的
+/// 类型参数（按声明顺序去重）。
+///
+/// A（#17）起 allocator 约束可以写在 `where` 子句里（`struct Foo<A> where
+/// A: Allocator`），因此不能只看参数声明上的 bounds。
+fn allocator_param_idents_(generics: &zyn::syn::Generics) -> Vec<Ident> {
+    let mut out: Vec<Ident> = Vec::new();
+    for param in &generics.params {
+        if let zyn::syn::GenericParam::Type(type_param) = param
+            && has_allocator_bound_(type_param)
+        {
+            out.push(type_param.ident.clone());
+        }
+    }
+    if let Some(where_clause) = &generics.where_clause {
+        for predicate in &where_clause.predicates {
+            let zyn::syn::WherePredicate::Type(predicate) = predicate else {
+                continue;
+            };
+            let Some(ident) = bare_type_ident_(&predicate.bounded_ty) else {
+                continue;
+            };
+            let declared = generics.params.iter().any(|param| {
+                matches!(
+                    param,
+                    zyn::syn::GenericParam::Type(type_param) if type_param.ident == *ident
+                )
+            });
+            if declared
+                && predicate.bounds.iter().any(is_allocator_bound_)
+                && !out.iter().any(|existing| existing == ident)
+            {
+                out.push(ident.clone());
+            }
+        }
+    }
+    out
+}
+
 /// 尝试把 enum 扫描成 untagged 表示。
 ///
 /// `Ok` 表示 eligible；`Err(reason)` 表示不满足条件（由调用方决定退回 tagged
 /// 还是报编译错误）。这里只做静态判定，不生成代码。
 fn untagged_schema_(
     variants: &zyn::syn::punctuated::Punctuated<zyn::syn::Variant, zyn::syn::Token![,]>,
-    type_params: &[Ident],
+    scope: &GenericScope<'_>,
 ) -> core::result::Result<UntaggedSchema, String> {
     if variants.is_empty() {
         return Err("空 enum 没有可解码的 variant".to_owned());
@@ -2159,9 +2368,8 @@ fn untagged_schema_(
                 let Some(field) = fields.unnamed.first() else {
                     return Err(format!("variant `{}` 缺少 payload", variant.ident));
                 };
-                let analyzed =
-                    analyze_node_(&field.ty, type_params, ElemPosition::EnumNewtypePayload)
-                        .map_err(|error| error.to_string())?;
+                let analyzed = analyze_node_(&field.ty, scope, ElemPosition::EnumNewtypePayload)
+                    .map_err(|error| error.to_string())?;
                 if analyzed.optional {
                     return Err(format!(
                         "variant `{}` 的 payload 是 Option；untagged 不支持三态",
@@ -2243,38 +2451,43 @@ fn untagged_schema_(
     Ok(UntaggedSchema { variants: out })
 }
 
+/// 解析 `derive` 输入。
+///
+/// A（#17）起接受任意泛型参数与 `where` 子句：泛型参数全部保存并转发到
+/// 生成物；allocator 约束可以写在参数声明或 `where` 子句里。普通类型参数与
+/// const 参数不能参与 wire，使用位置由 [`analyze_node_`] 报错。
 pub(crate) fn parse_schema_(input: &DeriveInput) -> Result<TypeSchema> {
-    if input.generics.where_clause.is_some() {
-        return Err(Error::new_spanned(
-            &input.ident,
-            "denco derive 暂不支持 where 子句；请把 allocator 约束直接写在泛型参数上（如 `Foo<A: Allocator>`）",
-        ));
-    }
+    let where_clause = input.generics.where_clause.clone();
+    let allocator_params = allocator_param_idents_(&input.generics);
     let mut generics: Vec<GenericEntry> = Vec::new();
     let mut type_params: Vec<Ident> = Vec::new();
+    let mut const_params: Vec<Ident> = Vec::new();
     for param in &input.generics.params {
         match param {
             zyn::syn::GenericParam::Lifetime(lifetime) => {
                 generics.push(GenericEntry::Lifetime(lifetime.clone()));
             }
             zyn::syn::GenericParam::Type(type_param) => {
-                if !has_allocator_bound_(type_param) {
-                    return Err(Error::new_spanned(
-                        type_param,
-                        "denco derive 的类型泛型参数目前只支持 allocator（需带 `Allocator` 约束）",
-                    ));
-                }
+                let allocator = allocator_params
+                    .iter()
+                    .any(|ident| ident == &type_param.ident);
                 type_params.push(type_param.ident.clone());
-                generics.push(GenericEntry::Type(type_param.clone()));
+                generics.push(GenericEntry::Type {
+                    param: type_param.clone(),
+                    allocator,
+                });
             }
             zyn::syn::GenericParam::Const(const_param) => {
-                return Err(Error::new_spanned(
-                    const_param,
-                    "denco derive 暂不支持 const 泛型参数",
-                ));
+                const_params.push(const_param.ident.clone());
+                generics.push(GenericEntry::Const(const_param.clone()));
             }
         }
     }
+    let scope = GenericScope {
+        type_params_: &type_params,
+        const_params_: &const_params,
+        allocator_params_: &allocator_params,
+    };
     let attrs = type_attrs_(&input.attrs)?;
     if !matches!(&input.data, Data::Enum(_)) && attrs.untagged != UntaggedMode::Auto {
         return Err(Error::new_spanned(
@@ -2288,12 +2501,11 @@ pub(crate) fn parse_schema_(input: &DeriveInput) -> Result<TypeSchema> {
             &data.fields,
             attrs.tag_width,
             &input.ident,
-            &type_params,
+            &scope,
             ElemPosition::Field,
         )?),
         Data::Enum(data) => {
-            let enum_schema =
-                enum_schema_(&data.variants, attrs.tag_width, &input.ident, &type_params)?;
+            let enum_schema = enum_schema_(&data.variants, attrs.tag_width, &input.ident, &scope)?;
             // 显式 variant tag / rename / alias / 显式 tag_width 表达的是 tagged
             // 意图；auto 下直接退回 tagged，显式 untagged 时则是冲突。
             let variant_tagged_intent = data.variants.iter().any(|variant| {
@@ -2316,7 +2528,7 @@ pub(crate) fn parse_schema_(input: &DeriveInput) -> Result<TypeSchema> {
                     return Err(Error::new_spanned(&input.ident, reason));
                 }
             } else {
-                match untagged_schema_(&data.variants, &type_params) {
+                match untagged_schema_(&data.variants, &scope) {
                     Ok(candidate) => untagged = Some(candidate),
                     Err(reason) => {
                         if attrs.untagged == UntaggedMode::Untagged {
@@ -2346,6 +2558,7 @@ pub(crate) fn parse_schema_(input: &DeriveInput) -> Result<TypeSchema> {
     Ok(TypeSchema {
         ident: input.ident.clone(),
         generics,
+        where_clause,
         tag_width: attrs.tag_width,
         decoder_name,
         encoder_name,

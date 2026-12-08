@@ -179,6 +179,8 @@ fn expand_untagged_decode_(schema: &TypeSchema, untagged: &UntaggedSchema) -> Re
         .map(|(field, param)| quote! { #field: #param, })
         .collect();
     let entry_impl_params = schema.decode_entry_impl_params_();
+    let machine_where = schema_::where_tokens_(&schema.machine_where_predicates_());
+    let entry_where = schema_::where_tokens_(&schema.user_where_predicates_());
     let old_entry_doc = old_entry_doc_tokens_(schema);
     let entry_tokens = build_decode_entry_tokens_(schema, &decoder_ident, &[], &[]);
     let old_entry_where = &entry_tokens.old_where;
@@ -191,12 +193,14 @@ fn expand_untagged_decode_(schema: &TypeSchema, untagged: &UntaggedSchema) -> Re
 
     Ok(quote! {
         #[allow(non_camel_case_types)]
-        struct #decoder_ident<#(#struct_generic_params),*> {
+        struct #decoder_ident<#(#struct_generic_params),*> #machine_where {
             output_: ::core::option::Option<#self_ty>,
             #(#provider_field_decls)*
         }
 
-        impl<#(#struct_generic_params),*> #decoder_ident<#(#struct_generic_args),*> {
+        impl<#(#struct_generic_params),*> #decoder_ident<#(#struct_generic_args),*>
+        #machine_where
+        {
             #[allow(clippy::too_many_arguments)]
             fn new_(
                 config: ::abs_denco::message::MessageConfig,
@@ -252,7 +256,9 @@ fn expand_untagged_decode_(schema: &TypeSchema, untagged: &UntaggedSchema) -> Re
             }
         }
 
-        impl<#(#entry_impl_params),*> #self_ty {
+        impl<#(#entry_impl_params),*> #self_ty
+        #entry_where
+        {
             #old_entry_doc
             #[automatically_derived]
             pub fn #decoder_name(
@@ -312,15 +318,13 @@ fn build_decode_entry_tokens_(
     let provider_param_idents: Vec<Ident> = (0usize..provider_allocators.len())
         .map(schema_::provider_param_ident_)
         .collect();
-    // 保守的 allocator 生命周期约束 + 调用方追加的额外约束（如 P3-5a 借用切片
-    // 元素的 `T: 'l`）。二者都进入 trait impl 与三个入口的 where 子句。
-    let mut outlives_bounds = schema.allocator_outlives_bounds_();
-    outlives_bounds.extend(extra_bounds.iter().cloned());
-    let trait_impl_where = if outlives_bounds.is_empty() {
-        quote! {}
-    } else {
-        quote! { where #(#outlives_bounds),* }
-    };
+    // 用户 `where` 谓词（`Self` 重写为用户类型）+ 保守的 allocator 生命周期
+    // 约束 + 调用方追加的额外约束（如 P3-5a 借用切片元素的 `T: 'l`）。三者都
+    // 进入 trait impl 与三个入口的 where 子句。
+    let mut common_bounds = schema.machine_where_predicates_();
+    common_bounds.extend(schema.allocator_outlives_bounds_());
+    common_bounds.extend(extra_bounds.iter().cloned());
+    let trait_impl_where = schema_::where_tokens_(&common_bounds);
     if provider_allocators.is_empty() {
         return DecodeEntryTokens {
             old_where: trait_impl_where.clone(),
@@ -333,13 +337,9 @@ fn build_decode_entry_tokens_(
         };
     }
     let mut old_bounds = schema.allocator_default_bounds_();
-    old_bounds.extend(outlives_bounds.iter().cloned());
-    let old_where = quote! { where #(#old_bounds),* };
-    let hidden_where = if outlives_bounds.is_empty() {
-        quote! {}
-    } else {
-        quote! { where #(#outlives_bounds),* }
-    };
+    old_bounds.extend(common_bounds.iter().cloned());
+    let old_where = schema_::where_tokens_(&old_bounds);
+    let hidden_where = trait_impl_where.clone();
     let default_providers: Vec<TokenStream2> = provider_allocators
         .iter()
         .map(|_| quote! { ::abs_denco::message::__alloc::DefaultProvider })
@@ -387,8 +387,8 @@ fn build_decode_entry_tokens_(
         let decoder_in_name = format_ident!("{}_in", schema.decoder_name);
         let public_in_use_args = schema.generic_args_();
         let mut in_bounds: Vec<TokenStream2> = vec![quote! { #allocator: ::core::clone::Clone }];
-        in_bounds.extend(outlives_bounds.iter().cloned());
-        let in_where = quote! { where #(#in_bounds),* };
+        in_bounds.extend(common_bounds.iter().cloned());
+        let in_where = schema_::where_tokens_(&in_bounds);
         quote! {
             /// 构造格式无关的解码 parser，所有容器分配进入调用方给出的 allocator。
             ///
@@ -488,10 +488,14 @@ fn build_tr_decode_impl_(schema: &TypeSchema) -> TokenStream2 {
     };
     let decoder_name = &schema.decoder_name;
     let allocators = schema.allocator_params_();
+    let user_where = schema.user_where_predicates_();
+    let zero_alloc_where = schema_::where_tokens_(&user_where);
     match allocators.as_slice() {
         [] => quote! {
             #[automatically_derived]
-            impl #generics ::abs_denco::message::TrDecode for #self_ty {
+            impl #generics ::abs_denco::message::TrDecode for #self_ty
+            #zero_alloc_where
+            {
                 type Alloc = ::abs_denco::allocator::Global;
 
                 fn decoder_with_ctx<__C>(
@@ -507,12 +511,9 @@ fn build_tr_decode_impl_(schema: &TypeSchema) -> TokenStream2 {
             }
         },
         [allocator] => {
-            let outlives_bounds = schema.allocator_outlives_bounds_();
-            let where_clause = if outlives_bounds.is_empty() {
-                quote! {}
-            } else {
-                quote! { where #(#outlives_bounds),* }
-            };
+            let mut impl_bounds = user_where;
+            impl_bounds.extend(schema.allocator_outlives_bounds_());
+            let where_clause = schema_::where_tokens_(&impl_bounds);
             quote! {
                 #[automatically_derived]
                 impl #generics ::abs_denco::message::TrDecode for #self_ty
@@ -2353,6 +2354,8 @@ fn expand_struct_decode_(
         .map(|(field, param)| quote! { #field: #param, })
         .collect();
     let entry_impl_params = schema.decode_entry_impl_params_();
+    let machine_where = schema_::where_tokens_(&schema.machine_where_predicates_());
+    let entry_where = schema_::where_tokens_(&schema.user_where_predicates_());
     let old_entry_doc = old_entry_doc_tokens_(schema);
     // P3-5a：借用切片的元素类型必须比字段声明生命周期活得久。`Box::leak` 要求
     // `Box<[T], A>: 'l`，即 `T: 'l` 且 `A: 'l`；后者由
@@ -2614,7 +2617,7 @@ fn expand_struct_decode_(
         }
 
         #[allow(non_camel_case_types)]
-        struct #decoder_ident<#(#struct_generic_params),*> {
+        struct #decoder_ident<#(#struct_generic_params),*> #machine_where {
             config_: ::abs_denco::message::MessageConfig,
             state_: #state_ident,
             seen_: u64,
@@ -2626,7 +2629,9 @@ fn expand_struct_decode_(
             #(#all_child_decls)*
         }
 
-        impl<#(#struct_generic_params),*> #decoder_ident<#(#struct_generic_args),*> {
+        impl<#(#struct_generic_params),*> #decoder_ident<#(#struct_generic_args),*>
+        #machine_where
+        {
             #[allow(clippy::too_many_arguments)]
             fn new_(
                 config: ::abs_denco::message::MessageConfig,
@@ -2797,7 +2802,9 @@ fn expand_struct_decode_(
             }
         }
 
-        impl<#(#entry_impl_params),*> #self_ty {
+        impl<#(#entry_impl_params),*> #self_ty
+        #entry_where
+        {
             #old_entry_doc
             #[automatically_derived]
             pub fn #decoder_name(
@@ -5349,6 +5356,8 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         .map(|(field, param)| quote! { #field: #param, })
         .collect();
     let entry_impl_params = schema.decode_entry_impl_params_();
+    let machine_where = schema_::where_tokens_(&schema.machine_where_predicates_());
+    let entry_where = schema_::where_tokens_(&schema.user_where_predicates_());
     let old_entry_doc = old_entry_doc_tokens_(schema);
     // batch 7：payload 借用切片（用户类型元素 `&'l [Inner]`）的容器子机 impl 带
     // `元素类型: 'l` 谓词（`Box::leak` 要求）；父机 trait impl 需同步该约束。
@@ -5417,7 +5426,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         }
 
         #[allow(non_camel_case_types)]
-        struct #decoder_ident<#(#enum_generic_params),*> {
+        struct #decoder_ident<#(#enum_generic_params),*> #machine_where {
             config_: ::abs_denco::message::MessageConfig,
             state_: #state_ident,
             seen_: u64,
@@ -5428,7 +5437,9 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
             #(#all_child_decls)*
         }
 
-        impl<#(#enum_generic_params),*> #decoder_ident<#(#enum_generic_args),*> {
+        impl<#(#enum_generic_params),*> #decoder_ident<#(#enum_generic_args),*>
+        #machine_where
+        {
             #[allow(clippy::too_many_arguments)]
             fn new_(
                 config: ::abs_denco::message::MessageConfig,
@@ -5622,7 +5633,9 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
             }
         }
 
-        impl<#(#entry_impl_params),*> #self_ty {
+        impl<#(#entry_impl_params),*> #self_ty
+        #entry_where
+        {
             #old_entry_doc
             #[automatically_derived]
             pub fn #decoder_name(

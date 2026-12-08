@@ -80,6 +80,18 @@ struct Generic<A: Allocator> {
     items: Vec<u8, A>,
 }
 
+/// 测试类型：allocator 约束只写在 `where` 子句里（issue #17 方案 A）。
+/// Test type: the allocator bound lives only in a `where` clause (#17 plan A).
+#[derive(denco_macro::TrHasTypeId)]
+struct WhereGeneric<A>
+where
+    A: Allocator,
+{
+    id: u64,
+    #[denco(skip)]
+    _alloc: PhantomData<A>,
+}
+
 /// 手写路径 ID 的递归类型：不派生 `TrHasTypeId`。
 ///
 /// 递归类型直接派生会在 const 求值时无限展开（E0391），因此按 v0.1 的约定
@@ -162,6 +174,7 @@ fn derived_ids_are_nonzero_and_distinct_() {
         Nested::TYPE_ID_128,
         Borrowed::<Global>::TYPE_ID_128,
         Generic::<Global>::TYPE_ID_128,
+        WhereGeneric::<Global>::TYPE_ID_128,
         Holder::TYPE_ID_128,
         Node::TYPE_ID_128,
         Combined::TYPE_ID_128,
@@ -364,6 +377,10 @@ fn allocator_and_lifetime_do_not_participate_() {
     assert_eq!(
         Generic::<Global>::TYPE_ID_32,
         Generic::<&bumpalo::Bump>::TYPE_ID_32
+    );
+    assert_eq!(
+        WhereGeneric::<Global>::TYPE_ID_128,
+        WhereGeneric::<&bumpalo::Bump>::TYPE_ID_128
     );
 
     assert_eq!(

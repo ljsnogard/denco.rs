@@ -37,6 +37,16 @@
 //! # 类型支持
 //!
 //! - 具名 struct / enum（unit / newtype / tuple / struct variant）；
+//! - **`where` 子句与泛型参数**（issue #17 方案 A）：生命周期、类型、const
+//!   泛型参数与 `where` 子句都会保存并转发到生成物（parser / generator /
+//!   入口 / `TrDecode` / `TrEncode` / `TrHasTypeId` impl）；allocator 约束可以
+//!   写在参数声明上，也可以写在 `where` 子句里
+//!   （`struct Foo<A> where A: Allocator`）。非 allocator 类型参数与 const
+//!   参数可以出现在 `where` 子句与 `#[denco(skip)] PhantomData<...>` witness
+//!   中，但**不能参与 wire**（字段 / 元素 / payload 的类型）——derive 展开期
+//!   无法得知其 wire 结构，会给出明确编译错误；类型状态机层的泛型支持
+//!   （#17 方案 B）暂缓，后续再定。`where Self: ...` 自指谓词在内部生成物上
+//!   会被重写为用户类型（`Foo<...>`）；
 //! - 标量：`u8`..`u128`、`i8`..`i128`、`f32`/`f64`、`bool`、`char`、`()`、
 //!   `abs_str::String<A>`；
 //! - `Option<leaf>` / `Option<用户类型>`（容器型 Option 用 `...OrNull` 析取）；
@@ -151,8 +161,10 @@
 //!
 //! # 暂不支持
 //!
-
-//! - tuple struct、union、`where` 子句、非 allocator 的泛型参数；
+//! - tuple struct、union；
+//! - **泛型参数参与 wire**（`struct Wrapper<B> { data: B }`、`Vec<B>`、
+//!   `Inner<B>` 等）：wire 结构在派生期不可知，derive 会报错（#17 方案 B 暂缓）；
+//!   const 泛型也不能作为数组长度（只接受整数字面量）；
 //! - **map value 位置的借用输出**（任意深度：`BTreeMap<K, &'a str>`、value 内
 //!   含借用切片的容器等）；借用 `BTreeSet` 等集合；`&mut [T]` 的
 //!   `#[denco(default)]`；

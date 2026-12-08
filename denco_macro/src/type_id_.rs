@@ -17,7 +17,7 @@ use zyn::{
     syn::{Ident, Type},
 };
 
-use crate::schema_::{FieldSchema, Presence, TypeSchema, TypeShape, VariantShape};
+use crate::schema_::{self, FieldSchema, Presence, TypeSchema, TypeShape, VariantShape};
 
 /// 生成 `impl abs_denco::type_id::TrHasTypeId`。
 pub(crate) fn expand_(schema: &TypeSchema) -> TokenStream2 {
@@ -30,14 +30,15 @@ pub(crate) fn expand_(schema: &TypeSchema) -> TokenStream2 {
         quote! { #ident<#(#args),*> }
     };
     let bounds = collect_bounds_(schema);
-    let where_clause = if bounds.is_empty() {
-        quote! {}
-    } else {
-        let predicates = bounds
+    // 用户 `where` 谓词（`Self` 就是用户类型，原样转发）在前，框架追加的
+    // `TrHasTypeId` 字段约束在后。
+    let mut predicates = schema.user_where_predicates_();
+    predicates.extend(
+        bounds
             .iter()
-            .map(|ty| quote! { #ty: ::abs_denco::type_id::TrHasTypeId });
-        quote! { where #(#predicates),* }
-    };
+            .map(|ty| quote! { #ty: ::abs_denco::type_id::TrHasTypeId }),
+    );
+    let where_clause = schema_::where_tokens_(&predicates);
     let segments = segments_(schema);
     let body_128 = hash_body_(&segments, Width::U128);
     let body_64 = hash_body_(&segments, Width::U64);
