@@ -71,6 +71,14 @@
     [`2026-12-08-type-id-restore.md`](2026-12-08-type-id-restore.md)；v0.1 历史
     需求归档在
     [`v0.1-archived/2026-11-14-type-id-feature.md`](v0.1-archived/2026-11-14-type-id-feature.md)
+  - [#17](https://github.com/ljsnogard/denco.rs/issues/17) `denco_macro` derive 的
+    功能缺口：`where` 子句、非 allocator 类型参数与 const 泛型（serde 可迁移性）。
+    缺口位于 `denco_macro/src/schema_.rs` 的 `parse_schema_`、`GenericEntry` 与
+    生成物 where 拼接；泛型字段还受「派生期展开静态 `Wire` 树」限制。
+    **状态：open（2026-12-09 提出）。方案 A 已定稿并实现（2026-12-09）：`where`
+    子句与任意泛型参数保存/透传，allocator 约束可从声明或 `where` 识别；泛型
+    参与 wire 仍明确报错。方案 B（状态机层泛型）暂缓。** 定稿与实现见 issue #17
+    评论与 [PR #18](https://github.com/ljsnogard/denco.rs/pull/18)。
 
 ## 命名规则
 

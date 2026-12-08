@@ -19,7 +19,7 @@ use zyn::{
 };
 
 use crate::schema_::{
-    EnumSchema, FieldSchema, LeafKind, Presence, StructSchema, TypeSchema, TypeShape,
+    self, EnumSchema, FieldSchema, LeafKind, Presence, StructSchema, TypeSchema, TypeShape,
     UntaggedSchema, VariantSchema, VariantShape,
 };
 
@@ -49,6 +49,8 @@ fn expand_untagged_encode_(schema: &TypeSchema, untagged: &UntaggedSchema) -> Re
     } else {
         quote! { 'v, #(#user_generic_args),* }
     };
+    let machine_where = schema_::where_tokens_(&schema.machine_where_predicates_());
+    let entry_where = schema_::where_tokens_(&schema.user_where_predicates_());
 
     let mut next_arms: Vec<TokenStream2> = Vec::new();
     for variant in &untagged.variants {
@@ -98,12 +100,14 @@ fn expand_untagged_encode_(schema: &TypeSchema, untagged: &UntaggedSchema) -> Re
 
     Ok(quote! {
         #[allow(non_camel_case_types)]
-        struct #encoder_ident<'v, #(#user_encode_params),*> {
+        struct #encoder_ident<'v, #(#user_encode_params),*> #machine_where {
             value_: &'v #self_ty,
             done_: bool,
         }
 
-        impl<'v, #(#user_encode_params),*> #encoder_ident<'v, #(#user_generic_args),*> {
+        impl<'v, #(#user_encode_params),*> #encoder_ident<'v, #(#user_generic_args),*>
+        #machine_where
+        {
             #[allow(clippy::too_many_arguments)]
             fn new_(
                 __value: &'v #self_ty,
@@ -120,6 +124,7 @@ fn expand_untagged_encode_(schema: &TypeSchema, untagged: &UntaggedSchema) -> Re
         #[automatically_derived]
         impl<'v, #(#user_encode_params),*> ::abs_denco::message::TrMessageEncoder<'v>
             for #encoder_ident<'v, #(#user_generic_args),*>
+        #machine_where
         {
             const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
 
@@ -139,7 +144,9 @@ fn expand_untagged_encode_(schema: &TypeSchema, untagged: &UntaggedSchema) -> Re
             }
         }
 
-        impl<#(#user_encode_params),*> #self_ty {
+        impl<#(#user_encode_params),*> #self_ty
+        #entry_where
+        {
             /// 构造借用 `self` 的格式无关编码 generator。
             ///
             /// untagged enum 的 wire 就是 payload 本身，不写 enum 包裹或
@@ -920,6 +927,8 @@ fn expand_struct_encode_(
     } else {
         quote! { 'v, #(#user_generic_args),* }
     };
+    let machine_where = schema_::where_tokens_(&schema.machine_where_predicates_());
+    let entry_where = schema_::where_tokens_(&schema.user_where_predicates_());
     let tr_encode_impl = build_tr_encode_impl_(schema);
     let fields = &struct_schema.fields;
     let field_count = fields.len();
@@ -1625,7 +1634,7 @@ fn expand_struct_encode_(
         }
 
         #[allow(non_camel_case_types)]
-        struct #encoder_ident<'v, #(#encode_generic_params),*> {
+        struct #encoder_ident<'v, #(#encode_generic_params),*> #machine_where {
             value_: &'v #value_ty,
             config_: ::abs_denco::message::MessageConfig,
             state_: #state_ident,
@@ -1634,7 +1643,9 @@ fn expand_struct_encode_(
             #(#seq_machine_slot_decls)*
         }
 
-        impl<'v, #(#encode_generic_params),*> #encoder_ident<'v, #(#encode_generic_args),*> {
+        impl<'v, #(#encode_generic_params),*> #encoder_ident<'v, #(#encode_generic_args),*>
+        #machine_where
+        {
             fn new_(
                 __value: &'v #value_ty,
                 config: ::abs_denco::message::MessageConfig,
@@ -1656,6 +1667,7 @@ fn expand_struct_encode_(
         #[automatically_derived]
         impl<'v, #(#encode_generic_params),*> ::abs_denco::message::TrMessageEncoder<'v>
             for #encoder_ident<'v, #(#encode_generic_args),*>
+        #machine_where
         {
             const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
 
@@ -1759,7 +1771,9 @@ fn expand_struct_encode_(
             }
         }
 
-        impl<#(#user_encode_params),*> #value_ty {
+        impl<#(#user_encode_params),*> #value_ty
+        #entry_where
+        {
             /// 构造借用 `self` 的格式无关编码 generator。
             ///
             /// `config` 为复合层消息策略（`Option` 表示决定 `None` 字段是否
@@ -1792,9 +1806,12 @@ fn build_tr_encode_impl_(schema: &TypeSchema) -> TokenStream2 {
         quote! { <#(#impl_params),*> }
     };
     let encoder_name = &schema.encoder_name;
+    let entry_where = schema_::where_tokens_(&schema.user_where_predicates_());
     quote! {
         #[automatically_derived]
-        impl #generics ::abs_denco::message::TrEncode for #self_ty {
+        impl #generics ::abs_denco::message::TrEncode for #self_ty
+        #entry_where
+        {
             fn encoder_with_ctx<'__v, __C>(
                 &'__v self,
                 ctx: __C,
@@ -2793,6 +2810,8 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
     } else {
         quote! { 'v, #(#user_generic_args),* }
     };
+    let machine_where = schema_::where_tokens_(&schema.machine_where_predicates_());
+    let entry_where = schema_::where_tokens_(&schema.user_where_predicates_());
     let tr_encode_impl = build_tr_encode_impl_(schema);
     let variants = &enum_schema.variants;
     let children = enum_children_(enum_schema)?;
@@ -3603,7 +3622,7 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         }
 
         #[allow(non_camel_case_types)]
-        struct #encoder_ident<'v, #(#encode_generic_params),*> {
+        struct #encoder_ident<'v, #(#encode_generic_params),*> #machine_where {
             value_: &'v #self_ty,
             config_: ::abs_denco::message::MessageConfig,
             state_: #state_ident,
@@ -3611,7 +3630,9 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
             #(#all_child_slot_decls)*
         }
 
-        impl<'v, #(#encode_generic_params),*> #encoder_ident<'v, #(#encode_generic_args),*> {
+        impl<'v, #(#encode_generic_params),*> #encoder_ident<'v, #(#encode_generic_args),*>
+        #machine_where
+        {
             #[allow(clippy::too_many_arguments)]
             fn new_(
                 __value: &'v #self_ty,
@@ -3634,6 +3655,7 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         #[automatically_derived]
         impl<'v, #(#encode_generic_params),*> ::abs_denco::message::TrMessageEncoder<'v>
             for #encoder_ident<'v, #(#encode_generic_args),*>
+        #machine_where
         {
             const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
 
@@ -3748,7 +3770,9 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
             }
         }
 
-        impl<#(#user_encode_params),*> #self_ty {
+        impl<#(#user_encode_params),*> #self_ty
+        #entry_where
+        {
             /// 构造借用 `self` 的格式无关编码 generator。
             ///
             /// `config` 为复合层消息策略（`Option` 表示决定 `None` 字段是否
