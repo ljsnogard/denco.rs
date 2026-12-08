@@ -1,0 +1,5 @@
+error: #[denco(untagged)] 不可用：variant `A` 的 payload 不是叶子值；untagged 只支持标量 / String / Vec<u8> / Unit
+ --> tests/ui/untagged_non_leaf_.rs:7:6
+  |
+7 | enum Bad {
+  |      ^^^

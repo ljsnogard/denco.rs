@@ -2857,8 +2857,9 @@ fn derive_nested_seq_enum_inner_() {
 // 回归：Vec<enum> / Box<[enum]> 解码（子机自身 SeqEnd 与外层 SeqEnd 的区分）
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
-/// 作为序列元素的派生 enum。
+/// 作为序列元素的派生 enum（显式 tagged：本测试回归的是 tagged 子机的 SeqEnd）。
 #[derive(Debug, PartialEq, Encode, Decode)]
+#[denco(tagged)]
 enum VecElem {
     A(u64),
     B,

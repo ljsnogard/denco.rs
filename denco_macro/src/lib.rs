@@ -107,8 +107,38 @@
 //!     （`BTreeSet`/`HashSet`）的 allocator 参数仍不支持；
 //! - `#[denco(default)]` / `#[denco(skip)]`（struct 字段）。
 //!
+//! # untagged 叶子 enum（默认 auto）
+//!
+//! derive 在 schema 扫描阶段判定 enum 能否 untagged：所有 variant 必须是 unit 或
+//! 单个叶子 payload（标量 / `String<A>` / `Vec<u8>`），且 kind 集合能被 token
+//! 层唯一收敛（重复 kind、非整数族重叠不行）。eligible 的 enum **默认生成
+//! untagged 表示**：wire 就是 payload 本身，没有 enum 包裹 / variant tag。
+//!
+//! ```ignore
+//! #[derive(Clone, Debug, PartialEq, Eq, Decode, Encode)]
+//! enum HeaderKey<A: ::core::alloc::Allocator> {
+//!     Num(u16),
+//!     Text(abs_str::String<A>),
+//! }
+//! ```
+//!
+//! - `#[denco(tagged)]`：显式要求 tagged（MP `[variant_tag, payload]` / JSON
+//!   `["Variant", payload]`）。variant 的显式 `tag` / `rename` / `alias` 与显式
+//!   `tag_width` 也表达 tagged 意图；auto 下遇到它们退回 tagged。
+//! - `#[denco(untagged)]`：要求 untagged；扫描不可行时编译错误（不静默退回）。
+//! - 整数重叠（`u16` + `u32`）允许：由 token 层按值收敛（300 → 窄的 variant，
+//!   70000 → 宽的 variant）；非整数族必须 wire-disjoint（`String|Char`、
+//!   `Bytes|U128|I128`、`F32|F64`）。
+//! - `Option` payload、tuple / struct variant、借用 payload（`&'a str` /
+//!   `&'a [u8]`）不属于 eligible：auto 下退回 tagged，显式 `untagged` 时报错。
+//! - 这是 **compile-time 表示**：untagged 类型的 `MpFormatConfig::enum_repr`
+//!   与 JSON 的 enum 包裹配置不生效。
+//! - 默认 auto 意味着「同一类型在旧版本 tagged、新版本 untagged」是潜在 wire
+//!   breaking；需要稳定 tagged 的类型请写 `#[denco(tagged)]`。
+//!
 //! # 暂不支持
 //!
+
 //! - tuple struct、union、`where` 子句、非 allocator 的泛型参数；
 //! - **map value 位置的借用输出**（任意深度：`BTreeMap<K, &'a str>`、value 内
 //!   含借用切片的容器等）；借用 `BTreeSet` 等集合；`&mut [T]` 的

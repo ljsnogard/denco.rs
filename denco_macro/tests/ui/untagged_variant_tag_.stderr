@@ -1,0 +1,5 @@
+error: #[denco(untagged)] 不可用：variant `A` 显式声明了 tag；untagged 模式不接受 variant tag
+ --> tests/ui/untagged_variant_tag_.rs:7:6
+  |
+7 | enum Bad {
+  |      ^^^

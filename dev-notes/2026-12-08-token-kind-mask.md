@@ -93,7 +93,8 @@ denco 的落地不需要 serde 的整值缓冲：整数 token 的值域在解码
 - 复合变体（struct/vec/map）的无 tag enum、`DecodeAction` / `TokenEvent` 全量
   bitmask、`DecodeAny`；
 - 非整数族的 canonical 选择与「按用户声明顺序」的 ordered candidates API；
-- derive 的 `one_of` 语法（本 issue 只做手写 parser 可用的原语）；
+- derive 的自动 untagged 表示（已由 #12 落地，见
+  [`2026-12-08-auto-untagged-derive.md`](2026-12-08-auto-untagged-derive.md)）；
 - 下游 `mptp_wire` 改造（另仓）。
 
 ## 验证

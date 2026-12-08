@@ -20,15 +20,139 @@ use zyn::{
 
 use crate::schema_::{
     EnumSchema, FieldSchema, LeafKind, Presence, StructSchema, TypeSchema, TypeShape,
-    VariantSchema, VariantShape,
+    UntaggedSchema, VariantSchema, VariantShape,
 };
 
 /// 生成编码侧代码（trait impl + inherent 入口）。
 pub(crate) fn expand_encode_(schema: &TypeSchema) -> Result<TokenStream2> {
+    if let Some(untagged) = &schema.untagged {
+        return expand_untagged_encode_(schema, untagged);
+    }
     match &schema.shape {
         TypeShape::Struct(struct_schema) => expand_struct_encode_(schema, struct_schema),
         TypeShape::Enum(enum_schema) => expand_enum_encode_(schema, enum_schema),
     }
+}
+
+/// 生成 untagged enum 的 generator：直接 `WriteValue` 写出 variant payload，
+/// 不写 enum 包裹 / variant 标识。
+fn expand_untagged_encode_(schema: &TypeSchema, untagged: &UntaggedSchema) -> Result<TokenStream2> {
+    let ident = &schema.ident;
+    let encoder_ident = format_ident!("__DencoEncode{}", ident);
+    let tag_width = schema.tag_width.tokens();
+    let encoder_name = &schema.encoder_name;
+    let self_ty = schema.self_ty_tokens_();
+    let user_encode_params = schema.encode_impl_params_();
+    let user_generic_args = schema.generic_args_();
+    let use_tokens = if user_generic_args.is_empty() {
+        quote! { 'v }
+    } else {
+        quote! { 'v, #(#user_generic_args),* }
+    };
+
+    let mut next_arms: Vec<TokenStream2> = Vec::new();
+    for variant in &untagged.variants {
+        let variant_ident = &variant.ident;
+        match &variant.payload {
+            None => {
+                next_arms.push(quote! {
+                    #ident::#variant_ident => {
+                        ::abs_denco::message::EncodeAction::WriteValue {
+                            kind: ::abs_denco::message::TokenKind::Unit,
+                            value: ::abs_denco::message::ValueRef::Null,
+                        }
+                    }
+                });
+            }
+            Some(payload) if payload.kind == LeafKind::Unit => {
+                next_arms.push(quote! {
+                    #ident::#variant_ident(__payload) => {
+                        let _ = __payload;
+                        ::abs_denco::message::EncodeAction::WriteValue {
+                            kind: ::abs_denco::message::TokenKind::Unit,
+                            value: ::abs_denco::message::ValueRef::Null,
+                        }
+                    }
+                });
+            }
+            Some(payload) => {
+                let kind = payload.kind;
+                let kind_token = kind.token_kind();
+                let value_token = kind.value_variant();
+                let value_expr = match kind {
+                    LeafKind::String => quote! { &**__payload },
+                    LeafKind::Bytes => quote! { __payload.as_slice() },
+                    _ => quote! { *__payload },
+                };
+                next_arms.push(quote! {
+                    #ident::#variant_ident(__payload) => {
+                        ::abs_denco::message::EncodeAction::WriteValue {
+                            kind: #kind_token,
+                            value: #value_token(#value_expr),
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    Ok(quote! {
+        #[allow(non_camel_case_types)]
+        struct #encoder_ident<'v, #(#user_encode_params),*> {
+            value_: &'v #self_ty,
+            done_: bool,
+        }
+
+        impl<'v, #(#user_encode_params),*> #encoder_ident<'v, #(#user_generic_args),*> {
+            #[allow(clippy::too_many_arguments)]
+            fn new_(
+                __value: &'v #self_ty,
+                config: ::abs_denco::message::MessageConfig,
+            ) -> Self {
+                let _ = config;
+                #encoder_ident {
+                    value_: __value,
+                    done_: false,
+                }
+            }
+        }
+
+        #[automatically_derived]
+        impl<'v, #(#user_encode_params),*> ::abs_denco::message::TrMessageEncoder<'v>
+            for #encoder_ident<'v, #(#user_generic_args),*>
+        {
+            const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
+
+            fn next(&mut self) -> ::abs_denco::message::EncodeAction<'v> {
+                use ::abs_denco::message::EncodeAction;
+                if self.done_ {
+                    return EncodeAction::Done;
+                }
+                self.done_ = true;
+                match self.value_ {
+                    #(#next_arms,)*
+                }
+            }
+
+            fn ack(&mut self, __ack: ::abs_denco::message::EncodeAck) {
+                let _ = __ack;
+            }
+        }
+
+        impl<#(#user_encode_params),*> #self_ty {
+            /// 构造借用 `self` 的格式无关编码 generator。
+            ///
+            /// untagged enum 的 wire 就是 payload 本身，不写 enum 包裹或
+            /// variant 标识。
+            #[automatically_derived]
+            pub fn #encoder_name<'v>(
+                &'v self,
+                config: &::abs_denco::message::MessageConfig,
+            ) -> impl ::abs_denco::message::TrMessageEncoder<'v> + use<#use_tokens> {
+                #encoder_ident::new_(self, *config)
+            }
+        }
+    })
 }
 
 /// 字段是否写出的表达式；`__value` 是生成的 `&'v 用户类型` 局部变量，

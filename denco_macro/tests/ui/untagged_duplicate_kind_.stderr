@@ -1,0 +1,5 @@
+error: #[denco(untagged)] 不可用：多个 variant 映射到同一个 TokenKind（U16）；untagged 无法区分
+ --> tests/ui/untagged_duplicate_kind_.rs:7:6
+  |
+7 | enum Bad {
+  |      ^^^

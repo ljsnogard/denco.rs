@@ -24,6 +24,7 @@ use json_denco::message::{JsonDecoder, JsonEncoder, JsonFormatConfig};
 /// 测试用 enum：unit 与 newtype 两个 variant。
 /// Test enum: one unit variant and one newtype variant.
 #[derive(Clone, Debug, PartialEq, Eq, Encode, Decode)]
+#[denco(tagged)]
 enum Kind {
     /// unit variant（JSON wire 是 `["Unit",null]`）。
     Unit,
