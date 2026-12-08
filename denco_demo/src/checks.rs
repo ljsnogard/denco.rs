@@ -32,7 +32,7 @@ use json_denco::message::{JsonDecoder, JsonFormatConfig};
 
 use crate::{
     config::{Case, DencoConfig, config_for_},
-    model::Record,
+    protocol::record_parser_,
 };
 
 /// 取消自检的整体超时（不做真实 IO，正常 1 秒内完成）。
@@ -64,7 +64,7 @@ fn json_record_config_() -> Result<JsonFormatConfig, String> {
 /// return `Cancelled` immediately. Runs inside the compio runtime.
 pub async fn cancel_demo_buffex() -> Result<(), String> {
     let config = json_record_config_()?;
-    let parser = Record::denco_decoder(&config.message);
+    let parser = record_parser_(&config.message);
     let decoder = JsonDecoder::new(parser, config);
     let bytes: [u8; 0] = [];
     let mut reader = SliceBuffRead::new(&bytes[..]);
@@ -91,7 +91,7 @@ pub async fn cancel_demo_buffex() -> Result<(), String> {
 pub async fn cancel_demo_tokio() -> Result<(), String> {
     // ① 预先取消：duplex 保持打开，令牌已是取消态。
     let config = json_record_config_()?;
-    let parser = Record::denco_decoder(&config.message);
+    let parser = record_parser_(&config.message);
     let decoder = JsonDecoder::new(parser, config);
     let (_hold_tx, mut rx) = tokio::io::duplex(64usize);
     let mut window = [0u8; 8192usize];
@@ -106,7 +106,7 @@ pub async fn cancel_demo_tokio() -> Result<(), String> {
 
     // ② 运行中取消：静默 duplex + CancellationSource；扩展 `decode_async` 按住等待。
     let config = json_record_config_()?;
-    let parser = Record::denco_decoder(&config.message);
+    let parser = record_parser_(&config.message);
     let decoder = JsonDecoder::new(parser, config);
     let (_silent_tx, mut silent_rx) = tokio::io::duplex(64usize);
     let source = CancellationSource::new();
@@ -142,7 +142,7 @@ pub async fn cancel_demo_tokio() -> Result<(), String> {
 pub async fn cancel_demo_compio() -> Result<(), String> {
     // ① 预先取消：`compio::io::null()` 读端会立即 EOF，取消令牌先赢。
     let config = json_record_config_()?;
-    let parser = Record::denco_decoder(&config.message);
+    let parser = record_parser_(&config.message);
     let decoder = JsonDecoder::new(parser, config);
     let mut null = compio::io::null();
     match null
@@ -171,7 +171,7 @@ pub async fn cancel_demo_compio() -> Result<(), String> {
     let (mut reader, _writer) = stream.into_split();
 
     let config = json_record_config_()?;
-    let parser = Record::denco_decoder(&config.message);
+    let parser = record_parser_(&config.message);
     let decoder = JsonDecoder::new(parser, config);
     let source = CancellationSource::new();
     let task = reader

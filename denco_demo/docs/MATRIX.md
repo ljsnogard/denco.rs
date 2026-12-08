@@ -9,9 +9,35 @@
 本文件是**承诺边界**：只有表内标为 PASS/BYTE-EQUAL/SEMANTIC 的组合才可对外宣称已实测；
 `UNSUPPORTED` 是默认配置下不兼容（需适配层或避开），`TODO` 是尚未接入。
 
-状态：**CP3 最终**。四驱动（sync/buffex/tokio/compio）× 四对端（Rust serde_json、
-Rust rmp-serde、Go、C++、TS）+ 可选 interop-lab 五语言文件矩阵均已实测；矩阵下方
-逐条列出判据与不兼容项。
+状态：**P1/P2 已落地**（Rust 入口迁移 + 入库 Python peer）；下方 CP3 表是旧基线，
+Go/C++/TS 仍过渡、C#/Java 尚未入库，P3–P6 重跑后替换。当前矩阵以 §0 为准。
+
+---
+
+## 0. P1/P2 当前状态（2026-12-08）
+
+- Rust 服务端/`interop` 已迁移到 `TrEncode::encoder_with_ctx` /
+  `TrDecode::decoder_with_ctx`；`config.rs` 的字节判据统一走 `compat.rs` 的 Rust
+  profile。
+- Python peer 已入库：[`peers/python/`](../peers/python/)；`build-peers.sh` 构建，
+  参与真实 UDS 协议（不是外部文件校验器）。
+- 默认矩阵改为 Rust + Go + Python：四种驱动 × 4 case = **PASS=54 FAIL=0 SKIP=1**
+  （证据 `20261208-214226-4`；SKIP 为 sync 无取消令牌的按设计 SKIP）。
+- Python 单独四驱动 × 4 case：**PASS=20 FAIL=0 SKIP=1**（`20261208-213954-4`）。
+- 本文件下方 CP3 表仍描述旧基线；Go/C++/TS 仍是 `gen-peers.sh` 过渡，C#/Java
+  仍只在旧 `.tmp/interop-lab`，P3–P6 会迁入/重跑并替换。
+
+### 0.1 Python（P2）
+
+| case | Python 编码 | denco 配置 | 判据 | 结果 |
+| --- | --- | --- | --- | --- |
+| `json-null` | `json.dumps(dict)`，`None -> null` | JSON `Any/Error/Error/Null` | SEMANTIC | **PASS** |
+| `mp-mapname` | `msgpack.packb(dict, use_bin_type=True)` | MP `MapName` + `Null` | SEMANTIC | **PASS** |
+| `mp-array` | `msgpack.packb(list)`，字段顺序固定 | MP `array_default()` | SEMANTIC | **PASS** |
+| `mp-enum-h` | 手写 `BATCH`：unit 裸名 / payload 单 entry map | MP `external_name()` | SEMANTIC | **PASS** |
+
+Python 不承诺 BYTE-EQUAL；`json.dumps` 的空白/`ensure_ascii`、`msgpack` 的整数宽度
+都只影响字节，不影响语义判据。
 
 ---
 
@@ -111,6 +137,7 @@ SSOT（唯一事实来源）：`src/config.rs` 的 `config_for_`（编码/解码
 | Go `encoding/json` + `vmihailenco v5` | ✅ SEMANTIC | ✅ SEMANTIC | ✅ SEMANTIC | ✅ SEMANTIC（手写分派） | `scripts/gen-peers.sh` 生成；UDS |
 | C++ `nlohmann/json` + `msgpack-cxx` | ✅ SEMANTIC | ✅ SEMANTIC | ✅ SEMANTIC | ✅ SEMANTIC（手写分派） | `gen-peers.sh` 生成；UDS |
 | TS/Node 原生 `JSON` + `@msgpack/msgpack` | ✅ SEMANTIC | ✅ SEMANTIC | ✅ SEMANTIC | ✅ SEMANTIC（手写分派） | `gen-peers.sh` 生成（复用 interop-lab node_modules）；UDS |
+| Python `json` + `msgpack` | ✅ SEMANTIC | ✅ SEMANTIC | ✅ SEMANTIC | ✅ SEMANTIC（手写分派） | **入库 `peers/python/`**；`build-peers.sh`；UDS |
 | C# / Java（仅文件矩阵） | ✅ SEMANTIC | ✅ SEMANTIC | —（结果文件为 MapName） | — | interop-lab 文件矩阵（`--matrix interop-lab`） |
 
 ### 3.1 interop-lab 五语言文件矩阵（`--matrix interop-lab`）

@@ -10,8 +10,9 @@
 # 矩阵维度（默认全跑）：
 #   * 驱动：sync（UDS + stdio）、buffex（sans-io 内存设备，UDS 传输）、
 #     tokio（UDS）、compio（UDS；不可用/--no-compio 时显式 SKIP）；
-#   * 对端：Rust serde_json / rmp-serde（demo crate bin）与 Go/C++/TS
-#     （gen-peers.sh 生成到 denco/.tmp/demo-peers/，不入库；`--all-peers` 全跑）；
+#   * 对端：Rust serde_json / rmp-serde（demo crate bin）、Python（入库
+#     peers/python，build-peers.sh 构建）与 Go/C++/TS（gen-peers.sh 生成；
+#     P3-P5 会逐步迁入 peers/）；`--all-peers` 全跑可用对端；
 #   * case：json-null / mp-mapname / mp-array / mp-enum-h。
 # 另跑四个驱动的取消路径自检（`--cancel-demo`）与 compio 运行时自检；
 # `--matrix interop-lab` 追加五语言文件矩阵（可选，目录缺失时 SKIP）。
@@ -28,7 +29,7 @@ BINS="$TARGET_DIR/debug"
 RESULTS_ROOT="$REPO/.tmp/demo-results"
 PEERS_DIR="${DEMO_PEERS_DIR:-$REPO/.tmp/demo-peers}"
 
-PEERS="rust,go"
+PEERS="rust,go,python"
 PEERS_EXPLICIT=0
 DRIVERS="sync,buffex,tokio,compio"
 CASES=""
@@ -46,16 +47,18 @@ usage_() {
 选项 / options:
   --drivers <list>  驱动列表，逗号分隔；支持 sync、buffex、tokio、compio
                     driver list, comma separated (default: all four)
-  --peers <list>    对端语言，逗号分隔；支持 rust、go、cpp、ts（默认 rust,go）
-                    peer languages, comma separated; rust/go/cpp/ts (default rust,go)
+  --peers <list>    对端语言，逗号分隔；支持 rust、go、python、cpp、ts
+                    （默认 rust,go,python）
+                    peer languages, comma separated; rust/go/python/cpp/ts
   --cases <list>    case 列表，逗号分隔；默认全部
                     comma-separated case list; all cases by default
   --no-build        跳过 cargo 构建，复用 $CARGO_TARGET_DIR/debug 下已有 bin
                     skip the cargo build and reuse existing binaries
   --no-compio       显式跳过 compio 驱动（打印 SKIP，不得静默降级）
                     explicitly skip the compio driver (prints SKIP)
-  --all-peers       运行全部对端：rust,go,cpp,ts（工具链缺失的按 peer SKIP）
-                    run all peers: rust,go,cpp,ts (missing toolchains are SKIPped)
+  --all-peers       运行全部已接入对端：rust,go,python,cpp,ts
+                    （工具链缺失的按 peer SKIP）
+                    run all peers: rust,go,python,cpp,ts (missing toolchains SKIP)
   --strict          SKIP 视为 FAIL（用于 CI 强制可选对端/矩阵必须可跑）
                     treat SKIP as FAIL (CI mode; optional peers/matrix must run)
   --matrix <name>   可选矩阵，目前仅支持 interop-lab（五语言文件矩阵）
@@ -134,7 +137,7 @@ done
 
 # `--all-peers` 且未显式 --peers 时：默认全部对端（缺失工具链按 peer SKIP）。
 if [[ "$ALL_PEERS" -eq 1 && "$PEERS_EXPLICIT" -eq 0 ]]; then
-    PEERS="rust,go,cpp,ts"
+    PEERS="rust,go,python,cpp,ts"
 fi
 
 # 解析/校验对端列表。
@@ -145,9 +148,9 @@ if [[ "${#PEER_LIST[@]}" -eq 0 ]]; then
 fi
 for lang in "${PEER_LIST[@]}"; do
     case "$lang" in
-        rust | go | cpp | ts) ;;
+        rust | go | python | cpp | ts) ;;
         *)
-            echo "FAIL 未知对端 '$lang'（支持 rust、go、cpp、ts）" >&2
+            echo "FAIL 未知对端 '$lang'（支持 rust、go、python、cpp、ts）" >&2
             exit 2
             ;;
     esac
@@ -222,6 +225,8 @@ skip_by_design_() {
 }
 
 # ---- 构建 -------------------------------------------------------------------
+# 入库 Python peer（P2）的构建状态；缺失工具链/依赖时由 build-peers.sh 打印 SKIP。
+PYTHON_READY=0
 # 注意 `--features driver`：驱动模块与 demo 驱动 bin 是非默认 feature（默认启用
 # 会把 abs_denco/driver 泄漏进 `cargo test --workspace` 的 feature 统一，激活
 # abs_denco 的 4 个 D0 驱动测试 target，改变 workspace 默认 test target 数）。
@@ -241,6 +246,13 @@ if [[ "$NO_BUILD" -eq 1 ]]; then
             exit 1
         fi
     done
+    if has_peer_ python; then
+        if [[ ! -f "$PEERS_DIR/python-interpreter" || ! -f "$ROOT/peers/python/peer.py" ]]; then
+            echo "FAIL --no-build 但缺少 Python peer 构建产物（先运行 build-peers.sh python）" >&2
+            exit 1
+        fi
+        PYTHON_READY=1
+    fi
     if [[ -n "$MATRIX" && ! -x "$BINS/demo_interop" ]]; then
         echo "FAIL --no-build 但缺少已有二进制：$BINS/demo_interop" >&2
         exit 1
@@ -295,6 +307,23 @@ if has_peer_ go || has_peer_ cpp || has_peer_ ts; then
     done
 fi
 
+# ---- 构建入库 Python peer（P2） -------------------------------------------
+if has_peer_ python && [[ "$NO_BUILD" -ne 1 ]]; then
+    if (DEMO_PEERS_DIR="$PEERS_DIR" timeout 240 "$ROOT/scripts/build-peers.sh" python) \
+        >"$RUN_DIR/build-peers.log" 2>&1; then
+        if grep -q '^READY peer=python' "$RUN_DIR/build-peers.log" 2>/dev/null; then
+            PYTHON_READY=1
+            echo "==> 对端就绪：peer=python"
+        else
+            reason="$(grep -m1 '^SKIP peer=python（' "$RUN_DIR/build-peers.log" 2>/dev/null |
+                sed 's/^SKIP peer=python（//; s/）$//')"
+            skip_ "peer=python（${reason:-build-peers.sh 未产出 READY}）"
+        fi
+    else
+        fail_ "对端构建失败（build-peers.sh 退出非 0；日志：$RUN_DIR/build-peers.log）"
+    fi
+fi
+
 # ---- compio 可用性 ----------------------------------------------------------
 COMPIO_OK=0
 # buffex demo 优先使用 compio runtime（#[compio::main]，不使用 block_on），因此只选
@@ -343,6 +372,7 @@ peer_ready_() {
     case "$1" in
         rust) return 0 ;;
         go) [[ "$GO_READY" -eq 1 ]] ;;
+        python) [[ "$PYTHON_READY" -eq 1 ]] ;;
         cpp) [[ "$CPP_READY" -eq 1 ]] ;;
         ts) [[ "$TS_READY" -eq 1 ]] ;;
         *) return 1 ;;
@@ -363,6 +393,7 @@ peer_cmd_for_() {
     case "$lang" in
         rust) PEER_CMD=("$BINS/$(peer_bin_ "$(peer_for_case_ "$case_id")")") ;;
         go) PEER_CMD=("$PEERS_DIR/go/peer_go") ;;
+        python) PEER_CMD=("$(cat "$PEERS_DIR/python-interpreter")" "$ROOT/peers/python/peer.py") ;;
         cpp) PEER_CMD=("$PEERS_DIR/cpp/peer_cpp") ;;
         ts) PEER_CMD=("node" "$PEERS_DIR/ts/peer_ts.mjs") ;;
         *) PEER_CMD=() ;;
@@ -610,6 +641,7 @@ REPORT="$RUN_DIR/report.txt"
     echo "drivers: $DRIVERS"
     echo "peers: $PEERS"
     echo "peers_ready: rust=yes go=$([[ "$GO_READY" -eq 1 ]] && echo yes || echo no) \
+python=$([[ "$PYTHON_READY" -eq 1 ]] && echo yes || echo no) \
 cpp=$([[ "$CPP_READY" -eq 1 ]] && echo yes || echo no) \
 ts=$([[ "$TS_READY" -eq 1 ]] && echo yes || echo no)"
     echo "matrix: ${MATRIX:-none}"

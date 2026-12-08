@@ -25,12 +25,13 @@ pub(crate) struct Meta {
 
 /// canonical 记录：JSON 与 MP struct 两类 case 共用的用户模型。
 ///
-/// 编码/解码一律通过 derive 生成的 `denco_encoder` / `denco_decoder` 入口，
-/// 由格式 wrapper 持有所需状态，demo 不手写 token 层。
+/// 编码/解码一律通过 derive 生成的 `TrEncode::encoder_with_ctx` /
+/// `TrDecode::decoder_with_ctx` 入口，由格式 wrapper 持有所需状态，demo 不手写
+/// token 层。
 ///
 /// Canonical record shared by the JSON and MP-struct cases. Encoding/decoding
-/// always goes through the derive-generated `denco_encoder` / `denco_decoder`
-/// entry points wrapped by the format crates.
+/// always goes through the derive-generated `encoder_with_ctx` /
+/// `decoder_with_ctx` entry points wrapped by the format crates.
 #[derive(Clone, Debug, PartialEq, Encode, Decode)]
 pub(crate) struct Record {
     /// 记录 id。

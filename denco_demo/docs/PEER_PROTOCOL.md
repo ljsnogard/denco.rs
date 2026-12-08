@@ -10,9 +10,10 @@
 `src/protocol.rs` / `src/transport.rs`；对端实现见 `src/peers.rs`（Rust）与
 `scripts/gen-peers.sh`（Go 等）。
 
-状态：**CP3 最终**（sync/buffex/tokio/compio 四驱动 + Rust/Go/C++/TS 对端 +
-取消自检 + interop-lab 五语言文件矩阵）。**协议与驱动无关**：四种驱动共用本文的
-时序、EOF 边界与证据约定，只是 demo 侧使用不同的服务端 bin（§1.1）。
+状态：**P1/P2 已落地**：Rust 入口迁移 + **入库 Python peer**（`peers/python/`，
+`scripts/build-peers.sh` 构建）；Go/C++/TS 仍是 `gen-peers.sh` 过渡，C#/Java 尚未
+入库。**协议与驱动无关**：四种驱动共用本文的时序、EOF 边界与证据约定，只是 demo
+侧使用不同的服务端 bin（§1.1）。
 
 ---
 
@@ -40,14 +41,16 @@
 
 ### 1.2 非 Rust 对端（可选，`--all-peers`）
 
-`gen-peers.sh` 把对端源码 heredoc 生成到 `denco/.tmp/demo-peers/<lang>/`（不入库），
-CLI 与 Rust 对端完全一致：
+P1/P2 起新对端必须入库到 `denco_demo/peers/<lang>/`；Python 已按此落地。
+Go/C++/TS 仍由 `gen-peers.sh` 生成到 `.tmp`（过渡）。所有 peer 的 CLI 与 Rust 对端
+完全一致：
 
-| 语言 | 生成物 | 构建/运行 | 工具链缺失时 |
+| 语言 | 源码/生成物 | 构建/运行 | 工具链缺失时 |
 | --- | --- | --- | --- |
-| Go | `go/{main.go,go.mod,go.sum}` + `peer_go` | `GOFLAGS=-mod=mod go build -o peer_go .` | `SKIP peer=go` |
-| C++ | `cpp/main.cpp` + `peer_cpp` | `g++ -std=c++20 -O2 -o peer_cpp main.cpp` | `SKIP peer=cpp` |
-| TS | `ts/peer_ts.mjs` + `node_modules` 符号链接 | `node peer_ts.mjs` | `SKIP peer=ts` |
+| Python | **入库** `peers/python/peer.py` + `requirements.txt` | `scripts/build-peers.sh python`；解释器路径见 `.tmp/demo-peers/python-interpreter` | `SKIP peer=python` |
+| Go | 旧 `gen-peers.sh` 生成 `.tmp/demo-peers/go` + `peer_go` | `GOFLAGS=-mod=mod go build -o peer_go .` | `SKIP peer=go` |
+| C++ | 旧 `gen-peers.sh` 生成 `.tmp/demo-peers/cpp` + `peer_cpp` | `g++ -std=c++20 -O2 -o peer_cpp main.cpp` | `SKIP peer=cpp` |
+| TS | 旧 `gen-peers.sh` 生成 `.tmp/demo-peers/ts` + `peer_ts.mjs` | `node peer_ts.mjs` | `SKIP peer=ts` |
 
 `run-all.sh` 对不可用对端打印 `SKIP peer=<lang>（原因）`；`--strict` 下转为 FAIL
 （唯一例外：sync 驱动无取消令牌的取消项按设计 SKIP，不转 FAIL）。

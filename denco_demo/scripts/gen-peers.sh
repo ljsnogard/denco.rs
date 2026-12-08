@@ -25,6 +25,12 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" # denco_demo/
 REPO="$(cd "$ROOT/.." && pwd)"                           # denco 仓库根
 OUT="${DEMO_PEERS_DIR:-$REPO/.tmp/demo-peers}"
 
+# Go 默认把构建缓存放 `$HOME/.cache/go-build`；沙箱/CI 的 HOME 可能只读，导致
+# `go build` 因 trim cache 失败。把 GOCACHE 指到仓库 .tmp（用户显式设置时尊重）。
+GOCACHE="${GOCACHE:-$REPO/.tmp/go-cache}"
+export GOCACHE
+mkdir -p "$GOCACHE"
+
 NO_BUILD=0
 CLEAN=0
 while [[ $# -gt 0 ]]; do

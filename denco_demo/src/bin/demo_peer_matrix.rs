@@ -20,12 +20,13 @@ fn print_row_(profile: &LangProfile) {
     let cases: Vec<&str> = profile.cases.iter().map(|case| case.id()).collect();
     let byte_equal: Vec<&str> = profile.byte_equal.iter().map(|case| case.id()).collect();
     println!(
-        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
         profile.id,
         profile.source_dir,
         profile.json_library,
         profile.mp_library,
         profile.build.id_(),
+        profile.status.id_(),
         cases.join(","),
         byte_equal.join(","),
         profile.int_policy.id_(),
@@ -34,7 +35,7 @@ fn print_row_(profile: &LangProfile) {
 }
 
 fn main() {
-    println!("lang\tsource\tjson\tmp\tbuild\tcases\tbyte_equal\tint\tnotes");
+    println!("lang\tsource\tjson\tmp\tbuild\tstatus\tcases\tbyte_equal\tint\tnotes");
     for profile in LANG_PROFILES {
         print_row_(profile);
     }

@@ -1,6 +1,6 @@
 # denco_demo 重写计划：显式多语言 peer（含 Python）
 
-> **状态：草案 / 多会话执行计划（2026-12-08，未定稿）**。
+> **状态：多会话执行计划（2026-12-08）——P0–P2 已落地，P3–P6 待续**。
 >
 > 本文件按用户要求先落 dev-notes；它不是最终设计定稿。落地过程中涉及公共 API/
 > 仓库布局的取舍，仍应在对应 issue 或本文件后续更新中确认。
@@ -169,6 +169,7 @@ pub(crate) fn config_for_(case: Case) -> DencoConfig {
 
 ```rust
 pub enum PeerLang { Rust, Go, Cpp, CSharp, Java, TypeScript, Python }
+pub enum PeerStatus { InRepo, LegacyGenerated, Planned }
 
 pub struct LangProfile {
     pub lang: PeerLang,
@@ -177,6 +178,7 @@ pub struct LangProfile {
     pub json_library: &'static str,
     pub mp_library: &'static str,
     pub build: PeerBuild,
+    pub status: PeerStatus, // InRepo / LegacyGenerated / Planned
     pub cases: &'static [Case],
     pub byte_equal: &'static [Case],
     pub int_policy: IntPolicy,
@@ -358,11 +360,12 @@ fn mp_batch_encoder_(value: &Batch, config: MpFormatConfig) -> impl abs_denco::m
 
 ## 8. 迁移阶段（建议按此顺序，多会话）
 
-1. **P0 计划与 Rust 档案**（本次）：本 dev-note + `compat.rs` + 各语言工程约定；
-2. **P1 Rust 侧迁移**：`protocol.rs` / `interop` 改用 `TrEncode`/`TrDecode`；
-   `config.rs` 与 `compat.rs` 的判据统一；默认构建仍不激活 driver；
-3. **P2 Python peer**：`peers/python/` + `build-peers.sh` Python 分支 + run-all；
-   先跑通 Python 的 4 case（Python 通常最容易获得工具链）；
+1. **P0 计划与 Rust 档案**（已完成）：本 dev-note + `compat.rs` + 各语言工程约定；
+2. **P1 Rust 侧迁移**（已完成）：`protocol.rs` / `interop.rs` / `checks.rs` 改用
+   `TrEncode::encoder_with_ctx` / `TrDecode::decoder_with_ctx`；`config.rs` 与
+   `compat.rs` 的字节判据统一；默认构建仍不激活 driver；
+3. **P2 Python peer**（已完成）：`peers/python/` + `build-peers.sh` Python 分支 +
+   run-all；四驱动 × 4 case 全 PASS；
 4. **P3 Go peer 入库**：从 `gen-peers.sh` 提取 `main.go`/`go.mod`/`go.sum` 到
    `peers/go/`，删除 heredoc，验证 4 case；
 5. **P4 C++ / TS 入库**：CMake/package.json + 源码；验证 4 case；
@@ -408,12 +411,44 @@ fn mp_batch_encoder_(value: &Batch, config: MpFormatConfig) -> impl abs_denco::m
 
 ## 11. 本次已落地的 Rust 侧代码
 
+### P0
+
 - `denco_demo/src/compat.rs`：`PeerLang` / `LangProfile` / `PeerBuild` / `IntPolicy`
   + 七种语言的档案 + `byte_equal_required_` / `profile_for_` / `supports_case_`；
 - `denco_demo/src/bin/demo_peer_matrix.rs`：把档案打印成稳定 TSV，供
   `run-all.sh` / CI / 文档生成读取（不依赖 `driver` feature）；
-- `denco_demo/src/lib.rs`：逐项 re-export（无 `*`）；
-- 本次不创建 `peers/<lang>/` 工程、不改 `protocol.rs`；这些按 §8 后续阶段执行。
+- `denco_demo/src/lib.rs`：逐项 re-export（无 `*`）。
+
+### P1
+
+- `denco_demo/src/protocol.rs`：新增 `record_parser_` / `batch_parser_`，用
+  `DecodeCtx::<Global, _>::default_alloc` + `decoder_with_ctx` 构造 parser；
+  编码改为 `encoder_with_ctx`；
+- `denco_demo/src/interop.rs` / `checks.rs` 同步迁移；
+- `denco_demo/src/config.rs` 的 `byte_equal_required_` 委托 `compat.rs` 的 Rust
+  profile；
+- 旧入口 `denco_encoder` / `denco_decoder` 在 demo 源码中已清零。
+
+### P2
+
+- `denco_demo/peers/python/{peer.py,requirements.txt,README.md}`：stdlib `json` +
+  `msgpack`，实现四 case 与统一 CLI/证据/OK 行；
+- `denco_demo/peers/README.md`：入库 peer 约定与语言状态；
+- `denco_demo/scripts/build-peers.sh`：构建入库 peer；venv 不可用时回退系统
+  `python3`（需已装 msgpack），输出 `READY peer=python`；
+- `denco_demo/scripts/run-all.sh`：`--peers` 增加 `python`，默认
+  `rust,go,python`；`--all-peers` 为 `rust,go,python,cpp,ts`；构建/命令/ready/报告接入；
+- `gen-peers.sh` 的 Go 构建增加可写 `GOCACHE`（`.tmp/go-cache`），避免只读 HOME 下
+  trim cache 失败；Go 迁移仍属 P3。
+
+### 验证
+
+- 默认矩阵（Rust+Go+Python，四驱动 × 4 case）：
+  **PASS=54 FAIL=0 SKIP=1**（证据 `20261208-214226-4`；SKIP=sync 取消项）；
+- Python 单独四驱动 × 4 case：**PASS=20 FAIL=0 SKIP=1**（`20261208-213954-4`）；
+- Rust 回归（P1 后四驱动 + stdio）：全部 byte-equal/semantic PASS；
+- `cargo test --workspace` / `--all-features`、demo clippy/doc、rustfmt、
+  `format_use_imports.py --check` 均通过。
 
 运行：
 

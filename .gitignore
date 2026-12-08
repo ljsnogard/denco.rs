@@ -5,3 +5,6 @@
 **/.vs
 **/.vscode
 **/.zed
+**/__pycache__/
+**/*.pyc
+**/.venv/

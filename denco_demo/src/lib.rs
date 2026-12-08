@@ -4,13 +4,14 @@
 //!
 //! * **驱动**：只调用 D0 在 `abs_denco::driver` 提供的现成 API（`sync` / `buffex` /
 //!   `tokio` / `compio`），demo 内不复制驱动循环、不手写 `feed`、不使用 `unsafe`；
-//! * **入口**：`T::denco_decoder` / `t.denco_encoder` + `JsonDecoder`/`JsonEncoder`、
+//! * **入口**：`T::decoder_with_ctx` / `value.encoder_with_ctx` + `JsonDecoder`/`JsonEncoder`、
 //!   `MpDecoder`/`MpEncoder` 的格式 wrapper，不绕过 token 层；
 //! * **协议**：UDS（或 stdio 对照）上「每连接一条消息 × 双向各一条」，JSON/MP 都是
 //!   自定界格式，因此没有长度前缀，响应以 EOF 结束；`buffex` 的字节传输仍是 UDS，
 //!   编解码在内存切片上由 sans-io 驱动完成（transport 标注仍为 `uds`）；
-//! * **对端**：Rust `serde_json` / `rmp-serde`（本 crate 的 bin）；Go 等其它语言
-//!   对端由 `scripts/gen-peers.sh` 生成到 `denco/.tmp/demo-peers/`（不入库）。
+//! * **对端**：Rust `serde_json` / `rmp-serde`（本 crate 的 bin）；Python 在
+//!   `denco_demo/peers/python/`（入库，`build-peers.sh` 构建）；Go/C++/TS 仍由
+//!   `scripts/gen-peers.sh` 过渡生成。
 //!
 //! 详细说明见 `denco_demo/README.md`、`denco_demo/docs/PEER_PROTOCOL.md` 与
 //! `denco_demo/docs/MATRIX.md`。
@@ -25,7 +26,7 @@
 //! # ② demo 可执行构建：打开非默认的 `driver` feature，构建 `demo_sync` 等驱动 bin。
 //! cargo build -p denco_demo --bins --features driver --offline
 //!
-//! # 一键跑互操作矩阵（内部用 ②，并用 gen-peers.sh 生成 Go 对端；证据落 .tmp）：
+//! # 一键跑互操作矩阵（内部用 ②；Python 由 build-peers.sh 构建，证据落 .tmp）：
 //! denco_demo/scripts/run-all.sh
 //! ```
 //!
@@ -53,8 +54,8 @@ pub mod cli;
 pub use checks::{cancel_demo_buffex, cancel_demo_compio, cancel_demo_tokio, self_check_compio};
 pub use cli::{Cli, Role, TransportKind};
 pub use compat::{
-    ALL_LANGS, IntPolicy, LANG_PROFILES, LangProfile, PeerBuild, PeerLang, byte_equal_required_,
-    profile_for_, supports_case_,
+    ALL_LANGS, IntPolicy, LANG_PROFILES, LangProfile, PeerBuild, PeerLang, PeerStatus,
+    byte_equal_required_, profile_for_, supports_case_,
 };
 pub use config::Case;
 #[cfg(feature = "driver")]

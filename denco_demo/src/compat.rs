@@ -59,6 +59,28 @@ pub enum PeerBuild {
     PythonVenv,
 }
 
+/// 该语言在仓库中的落地状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PeerStatus {
+    /// 源码已入库到 `peers/<lang>/`（Python）/ crate 内（Rust）。
+    InRepo,
+    /// 仍由旧 `gen-peers.sh` 生成到 `.tmp`，P3–P4 迁入 `peers/`。
+    LegacyGenerated,
+    /// 只有旧文件矩阵/计划，尚未成为协议 peer（P5）。
+    Planned,
+}
+
+impl PeerStatus {
+    /// 稳定的状态 id（TSV/报告用）。
+    pub fn id_(self) -> &'static str {
+        match self {
+            PeerStatus::InRepo => "in-repo",
+            PeerStatus::LegacyGenerated => "legacy-generated",
+            PeerStatus::Planned => "planned",
+        }
+    }
+}
+
 /// 该语言默认库的整数 wire 边界。
 ///
 /// denco 的 `u64` 解码只接受无符号 MP tag；对端若用有符号字段可能写 `0xd3`
@@ -94,6 +116,8 @@ pub struct LangProfile {
     pub mp_library: &'static str,
     /// 构建方式。
     pub build: PeerBuild,
+    /// 仓库落地状态。
+    pub status: PeerStatus,
     /// 该 peer 参与的全部 case（空表示尚未接入；不允许“看不见的 Python 校验”）。
     pub cases: &'static [Case],
     /// 承诺逐字节一致的 case；只允许 Rust rmp-serde 的 MP 组合。
@@ -112,6 +136,7 @@ pub const RUST: LangProfile = LangProfile {
     json_library: "serde_json",
     mp_library: "rmp-serde",
     build: PeerBuild::CargoBins,
+    status: PeerStatus::InRepo,
     cases: &[
         Case::JsonNull,
         Case::MpMapName,
@@ -131,6 +156,7 @@ pub const GO: LangProfile = LangProfile {
     json_library: "encoding/json",
     mp_library: "github.com/vmihailenco/msgpack/v5",
     build: PeerBuild::GoModule,
+    status: PeerStatus::LegacyGenerated,
     cases: &[
         Case::JsonNull,
         Case::MpMapName,
@@ -150,6 +176,7 @@ pub const CPP: LangProfile = LangProfile {
     json_library: "nlohmann/json",
     mp_library: "msgpack-cxx",
     build: PeerBuild::CMake,
+    status: PeerStatus::LegacyGenerated,
     cases: &[
         Case::JsonNull,
         Case::MpMapName,
@@ -169,12 +196,9 @@ pub const CSHARP: LangProfile = LangProfile {
     json_library: "System.Text.Json / Newtonsoft.Json",
     mp_library: "MessagePack-CSharp",
     build: PeerBuild::DotNet,
-    cases: &[
-        Case::JsonNull,
-        Case::MpMapName,
-        Case::MpArray,
-        Case::MpEnumH,
-    ],
+    status: PeerStatus::Planned,
+    // P5 目标：四个 case；当前只有旧 interop-lab 文件矩阵，不冒充协议 peer。
+    cases: &[],
     byte_equal: &[],
     int_policy: IntPolicy::VerifyPerLibrary,
     notes: "JSON 属性名需显式映射为小写；MP 的 Map/Array 由 Key 形状决定；只承诺语义。",
@@ -188,12 +212,9 @@ pub const JAVA: LangProfile = LangProfile {
     json_library: "Jackson databind",
     mp_library: "msgpack-java (msgpack-core)",
     build: PeerBuild::Maven,
-    cases: &[
-        Case::JsonNull,
-        Case::MpMapName,
-        Case::MpArray,
-        Case::MpEnumH,
-    ],
+    status: PeerStatus::Planned,
+    // P5 目标：四个 case；当前只有旧 interop-lab 文件矩阵，不冒充协议 peer。
+    cases: &[],
     byte_equal: &[],
     int_policy: IntPolicy::VerifyPerLibrary,
     notes: "Jackson 默认未知字段报错；MP 用显式 MessagePacker 控制 map/array/H；只承诺语义。",
@@ -207,6 +228,7 @@ pub const TYPESCRIPT: LangProfile = LangProfile {
     json_library: "JSON (Node 原生)",
     mp_library: "@msgpack/msgpack",
     build: PeerBuild::Npm,
+    status: PeerStatus::LegacyGenerated,
     cases: &[
         Case::JsonNull,
         Case::MpMapName,
@@ -226,6 +248,7 @@ pub const PYTHON: LangProfile = LangProfile {
     json_library: "json (stdlib)",
     mp_library: "msgpack",
     build: PeerBuild::PythonVenv,
+    status: PeerStatus::InRepo,
     cases: &[
         Case::JsonNull,
         Case::MpMapName,
@@ -337,5 +360,6 @@ pub fn byte_equal_required_(case: Case, lang: PeerLang) -> bool {
 
 /// 该语言是否支持某个 case。
 pub fn supports_case_(lang: PeerLang, case: Case) -> bool {
-    lang.profile_().cases.contains(&case)
+    let profile = lang.profile_();
+    profile.status != PeerStatus::Planned && profile.cases.contains(&case)
 }

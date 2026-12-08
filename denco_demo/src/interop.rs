@@ -20,13 +20,17 @@
 
 use std::{fs, path::Path};
 
-use abs_denco::driver::sync::{XtReadDecode, XtWriteEncode};
+use abs_denco::{
+    driver::sync::{XtReadDecode, XtWriteEncode},
+    message::TrEncode,
+};
 use json_denco::message::{JsonDecoder, JsonEncoder, JsonFormatConfig};
 use mp_denco::message::{MpDecoder, MpEncoder, MpFormatConfig};
 
 use crate::{
     config::{Case, DencoConfig, config_for_},
     model::{Record, record_sample_},
+    protocol::record_parser_,
 };
 
 /// interop-lab 结果目录里的五语言名字（与 `.tmp/interop-lab/verify.py` 一致）。
@@ -82,7 +86,7 @@ fn mp_mapname_config_() -> Result<MpFormatConfig, String> {
 fn encode_json_(config: JsonFormatConfig) -> Result<Vec<u8>, String> {
     let value = record_sample_();
     let mut out: Vec<u8> = Vec::new();
-    let mut encoder = JsonEncoder::new(value.denco_encoder(&config.message), config);
+    let mut encoder = JsonEncoder::new(value.encoder_with_ctx(config.message), config);
     let mut window = [0u8; 8192usize];
     out.encode::<Record, _>(&mut encoder, &mut window)
         .map_err(|err| format!("JSON 编码失败：{err}"))?;
@@ -94,7 +98,7 @@ fn encode_json_(config: JsonFormatConfig) -> Result<Vec<u8>, String> {
 fn encode_mp_(config: MpFormatConfig) -> Result<Vec<u8>, String> {
     let value = record_sample_();
     let mut out: Vec<u8> = Vec::new();
-    let mut encoder = MpEncoder::new(value.denco_encoder(&config.message), config);
+    let mut encoder = MpEncoder::new(value.encoder_with_ctx(config.message), config);
     let mut window = [0u8; 8192usize];
     out.encode::<Record, _>(&mut encoder, &mut window)
         .map_err(|err| format!("MP 编码失败：{err}"))?;
@@ -105,7 +109,7 @@ fn encode_mp_(config: MpFormatConfig) -> Result<Vec<u8>, String> {
 /// Decode JSON bytes to the canonical record with the sync `decode` extension.
 fn decode_json_(config: JsonFormatConfig, bytes: &[u8]) -> Result<Record, String> {
     let mut reader = bytes;
-    let parser = Record::denco_decoder(&config.message);
+    let parser = record_parser_(&config.message);
     let decoder = JsonDecoder::new(parser, config);
     let mut window = [0u8; 8192usize];
     reader
@@ -117,7 +121,7 @@ fn decode_json_(config: JsonFormatConfig, bytes: &[u8]) -> Result<Record, String
 /// Decode MP MapName bytes to the canonical record with the sync `decode` extension.
 fn decode_mp_(config: MpFormatConfig, bytes: &[u8]) -> Result<Record, String> {
     let mut reader = bytes;
-    let parser = Record::denco_decoder(&config.message);
+    let parser = record_parser_(&config.message);
     let decoder = MpDecoder::new(parser, config);
     let mut window = [0u8; 8192usize];
     reader

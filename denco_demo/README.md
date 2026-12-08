@@ -5,6 +5,13 @@
 > [`../dev-notes/2026-12-08-demo-multilang-rebuild.md`](../dev-notes/2026-12-08-demo-multilang-rebuild.md)。
 > 在计划完成前，旧结果仅作历史参考；未实际重跑的组合不得当作当前承诺。
 
+> **P1/P2 当前状态（2026-12-08）**：Rust 协议已迁移到
+> `TrEncode::encoder_with_ctx` / `TrDecode::decoder_with_ctx`；Python peer 已入库到
+> [`peers/python/`](peers/python/)（stdlib `json` + `msgpack`），由
+> [`scripts/build-peers.sh`](scripts/build-peers.sh) 构建。默认矩阵为
+> Rust + Go + Python，四种驱动 × 4 case = **PASS=54 FAIL=0 SKIP=1**（唯一 SKIP 是
+> sync 无取消令牌的按设计 SKIP）。C#/Java 与 Go/C++/TS 的入库迁移仍按
+> P3–P5 进行。
 
 本 crate（`denco_demo`，`publish = false`）演示**如何用 denco v0.2 的配置与各语言主流
 JSON / MessagePack 库按同一份 wire 约定双向互操作**。它不引入新协议：编解码全部由
@@ -30,37 +37,40 @@ denco 的 derive 用户入口 + 格式 wrapper 完成，IO 推进全部交给 `a
 denco_demo/
 ├── Cargo.toml                 # publish=false；driver 是**非默认** feature（见 §3）
 ├── README.md                  # 本文件
+├── peers/                     # **入库的多语言 peer 工程**
+│   ├── README.md              # 各语言构建/协议约定
+│   └── python/                # P2 已完成：peer.py + requirements.txt + README.md
 ├── docs/
 │   ├── PEER_PROTOCOL.md       # UDS/stdio 协议、时序、EOF 边界、退出码
 │   └── MATRIX.md              # case × 对端 × 驱动的判据矩阵 + 不兼容项
-├── fixtures/canonical.json    # canonical 语义值（与 interop-lab 同构，复用文件矩阵）
+├── fixtures/canonical.json    # canonical 语义值
 ├── src/
 │   ├── lib.rs                 # 逐项导出（无 `*`）
+│   ├── compat.rs              # Rust 侧语言档案 / 判据（compat/*）
 │   ├── model.rs               # Record/Meta（canonical）+ Batch/Kind（enum 四形态）
 │   ├── config.rs              # case 表 → denco 配置的唯一映射 + 字节级判据
 │   ├── cli.rs                 # demo/peer 统一命令行
 │   ├── transport.rs           # UDS / stdio 设备与生命周期
 │   ├── protocol.rs            # demo 服务端：四驱动 × 解码 → 校验 → 编码回写
 │   ├── checks.rs              # 取消路径自检（buffex/tokio/compio）+ compio 运行时自检
-│   ├── interop.rs             # interop-lab 文件矩阵桥（emit-canonical / read-results）
+│   ├── interop.rs             # 旧 interop-lab 文件矩阵桥（P6 删除）
 │   ├── peers.rs               # Rust serde_json / rmp-serde 对端
 │   └── bin/
-│       ├── demo_sync.rs       # 同步驱动服务端（abs_denco::driver::sync）
-│       ├── demo_buffex.rs     # sans-io 内存设备服务端（driver::buffex）
-│       ├── demo_tokio.rs      # tokio UDS 服务端（driver::tokio）
-│       ├── demo_compio.rs     # compio UDS 服务端（driver::compio）
-│       ├── demo_interop.rs    # interop-lab 文件矩阵桥（--emit-canonical/--read-results）
+│       ├── demo_*.rs          # 四驱动服务端
+│       ├── demo_peer_matrix.rs # 打印 Rust 侧语言/判据 TSV
+│       ├── demo_interop.rs    # 旧文件矩阵桥（P6 删除）
 │       ├── peer_serde_json.rs # Rust JSON 对端
 │       └── peer_rmp_serde.rs  # Rust MessagePack 对端
 └── scripts/
     ├── run-all.sh             # 一键编排：构建、逐 case 起进程、判定、证据落盘
-    ├── gen-peers.sh           # heredoc 生成 Go/C++/TS 对端到 denco/.tmp/demo-peers/（不入库）
-    └── prepare-interop.py     # interop-lab 五语言文件矩阵（追加 denco 的 verify + 反向解码）
+    ├── build-peers.sh         # **构建入库 peers/**（P2：Python）
+    ├── gen-peers.sh           # 过渡：仍生成 Go/C++/TS（P3–P5 迁入后删除）
+    └── prepare-interop.py     # 过渡：旧 interop-lab 矩阵（P6 删除）
 ```
 
-设计口径（handoff §2.D）：**对端工程不入库**。仓库只提交脚本（heredoc 内含 Go 源码）、
-文档与 fixtures；生成出的 Go 工程、二进制、运行证据全部落在 `denco/.tmp/`（被
-`.gitignore` 的 `**/.tmp` 忽略），可随时删除重建。
+设计口径（P1/P2 起）：**新对端必须入库到 `peers/<lang>/`**，用该语言自己的工具链
+构建；Python 已完成。Go/C++/TS 仍是旧 `gen-peers.sh` 过渡路径，C#/Java 仍只在
+旧 `.tmp/interop-lab`；它们会在 P3–P5 迁入 `peers/` 后删除生成器与外部矩阵。
 
 ---
 
@@ -69,15 +79,17 @@ denco_demo/
 | 依赖 | 版本/说明 | 用途 |
 | --- | --- | --- |
 | Rust nightly | 1.102 左右；`driver` feature 的依赖（gen_mcf2/abs_buff）需要 nightly | demo 与对端 |
-| Go | 1.24+；`github.com/vmihailenco/msgpack/v5 v5.4.1` 需已在模块缓存（interop-lab 已拉取） | 必跑第二语言对端 |
+| Go | 1.24+；`github.com/vmihailenco/msgpack/v5 v5.4.1` 需已在模块缓存 | P3 前仍由 `gen-peers.sh` 生成并构建 |
+| Python | Python 3.10+；`msgpack==1.0.3`（见 `peers/python/requirements.txt`） | P2 已完成；`build-peers.sh` 构建 |
 | Linux UDS | `std::os::unix::net` / `tokio` / `compio` 都走 Unix domain socket | 传输 |
 | 常用工具 | `mktemp` / `timeout` / `cmp` / `xxd` / `mkfifo` | `run-all.sh` |
 | 可选：C++ | g++ 14+、nlohmann/json、msgpack-cxx（Debian：`libmsgpack-cxx-dev`） | `--all-peers` 的 cpp 对端 |
 | 可选：TS | Node 24+ 与 `@msgpack/msgpack`（复用 `.tmp/interop-lab/ts/node_modules`） | `--all-peers` 的 ts 对端 |
-| 可选：矩阵 | python3-msgpack（`.tmp/interop-lab/verify.py` 已用） | `--matrix interop-lab` |
+| 可选：矩阵 | python3-msgpack（`.tmp/interop-lab/verify.py` 已用） | 旧 `--matrix interop-lab`（P6 删除） |
 
 > 可选工具链缺失时，`run-all.sh` 对该 peer/matrix **显式 SKIP**（`--strict` 时
-> SKIP→FAIL）；默认矩阵只要求 Rust nightly + Go，因此默认运行始终可绿。
+> SKIP→FAIL）；默认矩阵要求 Rust nightly + Go + Python（Python 通常使用系统
+> `python3` + msgpack），因此默认运行始终可绿。
 
 ---
 
@@ -123,10 +135,10 @@ compio}_`，45 个测试）：默认可执行 test target 会从 36 变 40、pas
 ```bash
 cd /root/projects/me.noli/old-cantare/denco
 
-# 默认跑四种驱动 × Rust+Go 对端 × 全部 case（UDS）+ sync 的 stdio 对照 + 取消自检
+# 默认跑四种驱动 × Rust+Go+Python 对端 × 全部 case（UDS）+ sync 的 stdio 对照 + 取消自检
 denco_demo/scripts/run-all.sh
 
-# 全部对端（Rust + Go + C++ + TS；工具链缺失的按 peer SKIP）
+# 全部**已接入** 对端（Rust + Go + Python + C++ + TS；工具链缺失的按 peer SKIP）
 denco_demo/scripts/run-all.sh --all-peers
 
 # 追加 interop-lab 五语言文件矩阵（denco→5语言 + 5语言→denco）
@@ -137,9 +149,9 @@ denco_demo/scripts/run-all.sh --all-peers --matrix interop-lab --strict
 
 # 只跑某个/某几个驱动、对端或 case
 denco_demo/scripts/run-all.sh --drivers sync,buffex
-denco_demo/scripts/run-all.sh --drivers tokio,compio --peers rust,go
+denco_demo/scripts/run-all.sh --drivers tokio,compio --peers rust,go,python
 denco_demo/scripts/run-all.sh --peers rust
-denco_demo/scripts/run-all.sh --peers rust,go,cpp,ts --cases mp-array,mp-enum-h
+denco_demo/scripts/run-all.sh --peers rust,go,python,cpp,ts --cases mp-array,mp-enum-h
 
 # 复用已构建二进制（不跑 cargo build；适合 D0/核心 crate 正在改动时复跑证据）
 denco_demo/scripts/run-all.sh --no-build
@@ -187,6 +199,10 @@ case 的 denco 配置只在 `src/config.rs` 构造；对端侧表示见各 peer 
 
 > JSON 只承诺语义互解：字段顺序、转义、浮点文本都不保证字节一致（虽然当前
 > `serde_json`/Go 实测与 denco 输出恰好相同）。
+>
+> Python peer 使用同一批 case 配置（`json-null` / `mp-mapname` / `mp-array` /
+> `mp-enum-h`），只承诺 SEMANTIC；`stdlib json` 的空白/ensure_ascii 与
+> `msgpack` 的整数宽度不影响语义判据。
 
 ---
 
@@ -225,28 +241,31 @@ case 的 denco 配置只在 `src/config.rs` 构造；对端侧表示见各 peer 
    case 分支）；
 4. 更新 `docs/MATRIX.md` 的 case × 对端 × 判据行。
 
-### 7.2 非 Rust 对端（不入库，heredoc 生成）
+### 7.2 非 Rust 对端（P1/P2 起：入库工程）
 
-**当前已内置三种**（`gen-peers.sh` 一次生成/构建，工具链缺失自动 SKIP）：
+**P2 已完成 Python**：源码在 [`peers/python/`](peers/python/)，由
+`scripts/build-peers.sh` 构建（venv 可选，系统 `python3` 已有 msgpack 时回退）。
+直接命令见 [`peers/python/README.md`](peers/python/README.md)；无需 `gen-peers.sh`。
+
+**过渡中的旧路径**（P3–P5 会迁入 `peers/` 并删除生成器）：
 
 | 语言 | 库 | 目录 | 构建/运行 |
 | --- | --- | --- | --- |
-| Go | `encoding/json` + `vmihailenco/msgpack v5` | `$OUT/go` | `go build -o peer_go .`（`GOFLAGS=-mod=mod`） |
-| C++ | `nlohmann/json` + `msgpack-cxx`（`MSGPACK_DEFINE`/`_MAP` + 手写 H） | `$OUT/cpp` | `g++ -std=c++20 -O2 -o peer_cpp main.cpp` |
-| TS | Node ESM + `@msgpack/msgpack`（复用 `.tmp/interop-lab/ts/node_modules`） | `$OUT/ts` | `node peer_ts.mjs`（`node_modules` 为符号链接） |
+| Go | `encoding/json` + `vmihailenco/msgpack v5` | `.tmp/demo-peers/go`（`gen-peers.sh` 生成） | `go build -o peer_go .`（`GOFLAGS=-mod=mod`；GOCACHE 指向 `.tmp`） |
+| C++ | `nlohmann/json` + `msgpack-cxx` | `.tmp/demo-peers/cpp`（生成） | `g++ -std=c++20 -O2 -o peer_cpp main.cpp` |
+| TS | Node ESM + `@msgpack/msgpack` | `.tmp/demo-peers/ts`（生成） | `node peer_ts.mjs`（旧 `interop-lab` node_modules 符号链接） |
 
-新增语言时：
+新增/迁移语言时：
 
-1. 在 `scripts/gen-peers.sh` 中用 `cat > "$OUT/<lang>/..." <<'EOF'` 写对端源码与
-   依赖清单（如 `go.mod`/`go.sum`），输出固定落到 `denco/.tmp/demo-peers/<lang>`，
-   并在构建段用「工具链/依赖缺失 → `SKIP peer=<lang>（原因）`，真实编译失败 →
-   `FAIL peer=<lang>`」区分环境缺失与代码错误；
-2. 对端实现 §8 的 CLI 与协议（先写自己的编码 → 关闭写半部 → 读到 EOF → 校验 demo
+1. 在 `peers/<lang>/` 写源码 + 依赖清单 + README，**不再**用 heredoc；
+2. 在 `scripts/build-peers.sh` 增加构建函数，输出 `READY peer=<lang>` 或
+   `SKIP peer=<lang>（原因）`；源码编译错误必须是 `FAIL`；
+3. 对端实现 §8 的 CLI 与协议（先写自己的编码 → 关闭写半部 → 读到 EOF → 校验 demo
    响应）；证据文件命名 `<peer>-request.bin` / `<peer>-response.bin`；
-3. `run-all.sh` 中登记语言名、构建命令与 case 映射；
-4. 更新 `docs/MATRIX.md`（含不兼容项，例如 Go 的定宽整数/uint64 要求）。
+4. 在 `src/compat.rs` 的 `LangProfile` 与 `docs/MATRIX.md` 登记；
+5. `run-all.sh` 的 `--peers` / `peer_cmd_for_` / `peer_ready_` 增加该语言。
 
-生成目录可用 `scripts/gen-peers.sh --clean` 删除，重新生成不影响仓库状态。
+旧生成目录可用 `scripts/gen-peers.sh --clean` 删除；P6 会移除该脚本。
 
 ---
 
@@ -328,6 +347,8 @@ case 的 denco 配置只在 `src/config.rs` 构造；对端侧表示见各 peer 
 
 | run-id | 命令 | 结果 |
 | --- | --- | --- |
+| `20261208-214226-4` | `run-all.sh`（P1/P2 后默认：Rust+Go+Python，四驱动 × 4 case） | **PASS=54 FAIL=0 SKIP=1**（SKIP=sync 取消项） |
+| `20261208-213954-4` | `run-all.sh --peers python`（四驱动 × Python × 4 case） | **PASS=20 FAIL=0 SKIP=1** |
 | `20261206-023823-673482` | `run-all.sh`（默认：Rust+Go，四驱动 + stdio + 取消自检，完整构建） | **PASS=38 FAIL=0 SKIP=1** |
 | `20261206-023910-674337` | `run-all.sh --all-peers --matrix interop-lab`（+ C++/TS + 五语言矩阵，完整构建） | **PASS=71 FAIL=0 SKIP=1** |
 | `20261206-024003-675804` | 同上 + `--strict`（SKIP→FAIL 的 CI 模式，完整构建） | **PASS=71 FAIL=0 SKIP=1** |
