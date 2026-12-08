@@ -40,17 +40,16 @@
     `TokenKindMask` + `NeedValueOneOf`（不引入 `DecodeAny`）；只支持叶子
     `TokenKind`：整数族允许重叠并按值收敛（`U16|U32` 等），非整数族仍要求
     wire-disjoint；复合变体（struct/vec/map）的无 tag enum 明确不支持。
-    **状态：已提 PR [#11](https://github.com/ljsnogard/denco.rs/pull/11)
-    （2026-12-08，目标 `dev/v0.2.0`，待合并）**；技术摘要见
+    **状态：已合并（2026-12-08，PR [#11](https://github.com/ljsnogard/denco.rs/pull/11)）**；
+    技术摘要见
     [`2026-12-08-token-kind-mask.md`](2026-12-08-token-kind-mask.md)，交接提示词已
     归档到
     [`v0.2-archived/2026-12-08-next-session-token-kind-mask.md`](v0.2-archived/2026-12-08-next-session-token-kind-mask.md)
-<<<<<<< HEAD
   - [#12](https://github.com/ljsnogard/denco.rs/issues/12) derive 自动 untagged：
     eligible 的叶子 enum 默认无 tag；`#[denco(tagged)]` opt-out，
     `#[denco(untagged)]` 严格标记；整数重叠按值收敛，非整数族仍要求
     wire-disjoint。
-    **状态：实现完成（2026-12-08，分支 `feat/auto-untagged-derive`，待 PR）**；
+    **状态：已合并（2026-12-08，PR [#13](https://github.com/ljsnogard/denco.rs/pull/13)）**；
     技术摘要见
     [`2026-12-08-auto-untagged-derive.md`](2026-12-08-auto-untagged-derive.md)
   - [#14](https://github.com/ljsnogard/denco.rs/issues/14) 用户类型 codec trait：
@@ -58,8 +57,8 @@
     `TrEncodeCtx` / `TrDecodeCtx`，只统一入口构造，不改生成的状态机与 wire；
     provider ctx 同时覆盖 `Default` / `Clone` allocator，方法名为
     `encoder_with_ctx` / `decoder_with_ctx`。
-    **状态：已提 PR [#15](https://github.com/ljsnogard/denco.rs/pull/15)
-    （2026-12-08，目标 `dev/v0.2.0`，待合并）**；技术摘要见
+    **状态：已合并（2026-12-08，PR [#15](https://github.com/ljsnogard/denco.rs/pull/15)）**；
+    技术摘要见
     [`2026-12-08-tr-codec-traits.md`](2026-12-08-tr-codec-traits.md)，交接提示词
     归档在
     [`v0.2-archived/2026-12-08-next-session-tr-encode-decode-traits.md`](v0.2-archived/2026-12-08-next-session-tr-encode-decode-traits.md)。
