@@ -78,7 +78,7 @@
     **状态：open（2026-12-09 提出）。方案 A 已定稿并实现（2026-12-09）：`where`
     子句与任意泛型参数保存/透传，allocator 约束可从声明或 `where` 识别；泛型
     参与 wire 仍明确报错。方案 B（状态机层泛型）暂缓。** 定稿与实现见 issue #17
-    评论。
+    评论与 [PR #18](https://github.com/ljsnogard/denco.rs/pull/18)。
 
 ## 命名规则
 
