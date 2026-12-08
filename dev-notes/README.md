@@ -84,13 +84,13 @@
     与方案 B [PR #19](https://github.com/ljsnogard/denco.rs/pull/19)。
 
   - [#20](https://github.com/ljsnogard/denco.rs/issues/20) `denco_macro`：
-    `BTreeMap<K, V, A>` 的 allocator 支持与 `AllocatorClone` 识别缺口。
-    实现前 `BTreeMap` 只接受两个泛型实参（allocator 属 P3），且 allocator 约束
-    识别只匹配 `Allocator`、不匹配当前 nightly map 要求的 `AllocatorClone`；影响
-    allocator-aware map derive（`mptp_wire::Headers` 为触发来源，Headers 的其它
-    派生阻塞不在本 issue 范围）。**状态：open（2026-12-09 提出）；
-    `BTreeMap<K,V,A>` + `AllocatorClone` 已实现（PR
-    [#21](https://github.com/ljsnogard/denco.rs/pull/21)），待验证/合并**。
+    map / set 容器的 allocator 与 hasher 支持，以及 `AllocatorClone` 识别缺口。
+    实现前 `BTreeMap`/`BTreeSet` 只接受两个泛型实参（allocator 属 P3），且
+    allocator 约束识别只匹配 `Allocator`、不匹配当前 nightly BTree 容器要求的
+    `AllocatorClone`（`mptp_wire::Headers` 为触发来源，Headers 的其它派生阻塞
+    不在本 issue 范围）。**状态：open（2026-12-09 提出）；
+    `BTreeMap`/`BTreeSet`/`HashMap`/`HashSet` 的 allocator 与 hasher 已实现
+    （PR [#21](https://github.com/ljsnogard/denco.rs/pull/21)），待验证/合并**。
 
 ## 命名规则
 
