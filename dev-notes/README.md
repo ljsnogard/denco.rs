@@ -45,6 +45,7 @@
     [`2026-12-08-token-kind-mask.md`](2026-12-08-token-kind-mask.md)，交接提示词已
     归档到
     [`v0.2-archived/2026-12-08-next-session-token-kind-mask.md`](v0.2-archived/2026-12-08-next-session-token-kind-mask.md)
+<<<<<<< HEAD
   - [#12](https://github.com/ljsnogard/denco.rs/issues/12) derive 自动 untagged：
     eligible 的叶子 enum 默认无 tag；`#[denco(tagged)]` opt-out，
     `#[denco(untagged)]` 严格标记；整数重叠按值收敛，非整数族仍要求
@@ -52,6 +53,11 @@
     **状态：实现完成（2026-12-08，分支 `feat/auto-untagged-derive`，待 PR）**；
     技术摘要见
     [`2026-12-08-auto-untagged-derive.md`](2026-12-08-auto-untagged-derive.md)
+  - [#14](https://github.com/ljsnogard/denco.rs/issues/14) 用户类型 codec trait：
+    表达「T 可编码/可解码」的约束。决定走方案 B：`TrEncode` / `TrDecode` +
+    `TrEncodeCtx` / `TrDecodeCtx`，只统一入口构造，不改生成的状态机与 wire。
+    **状态：设计定稿，待实现（2026-12-08）**；下一会话提示词见
+    [`2026-12-08-next-session-tr-encode-decode-traits.md`](2026-12-08-next-session-tr-encode-decode-traits.md)
   - [#8](https://github.com/ljsnogard/denco.rs/issues/8) 恢复 v0.1 的 type-id
     （结构化类型指纹）到 v0.2：公开 API 名称沿用 v0.1，规范输入升级到 v2
     （新增 `BYTES`），`tag`/`tag_width` 不入指纹，`abs_str::String<A>` 由
