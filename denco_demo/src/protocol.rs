@@ -18,7 +18,10 @@
 //! → encode the echo response. All IO progress is delegated to the D0 driver
 //! layer; this module only wires devices, verifies semantics and re-encodes.
 
-use std::io::{Read, Write};
+use std::{
+    alloc::Global,
+    io::{Read, Write},
+};
 
 use abs_denco::driver::{
     buffex::{self, XtBuffReadDecode as _, XtBuffWriteEncode as _},
@@ -26,6 +29,7 @@ use abs_denco::driver::{
     sync::{XtReadDecode as _, XtWriteEncode as _},
     tokio::{XtReadDecode as _, XtWriteEncode as _},
 };
+use abs_denco::message::{DecodeCtx, MessageConfig, TrDecode, TrEncode, TrMessageDecoder};
 use compio::{
     buf::BufResult,
     io::{AsyncReadExt as _, AsyncWrite as _, AsyncWriteExt as _},
@@ -61,6 +65,19 @@ enum MessageTask {
     /// MP enum H（`Batch`）。
     /// MP enum H (`Batch`).
     MpBatch(MpFormatConfig),
+}
+
+/// 构造 `Record` 的格式无关 parser。
+///
+/// `Record` 没有 allocator 参数，`TrDecode::Alloc = Global`；用 `DefaultProvider`
+/// 生成 `DecodeCtx`，parser 实际不读取 provider。
+pub(crate) fn record_parser_(config: &MessageConfig) -> impl TrMessageDecoder<Output = Record> {
+    Record::decoder_with_ctx(DecodeCtx::<Global, _>::default_alloc(*config))
+}
+
+/// 构造 `Batch` 的格式无关 parser。
+pub(crate) fn batch_parser_(config: &MessageConfig) -> impl TrMessageDecoder<Output = Batch> {
+    Batch::decoder_with_ctx(DecodeCtx::<Global, _>::default_alloc(*config))
 }
 
 /// case → 消息任务的唯一映射（配置来自 `config.rs`）。
@@ -410,7 +427,7 @@ fn check_mp_batch_(got: &Batch) -> Result<(), String> {
 /// 用 `XtReadDecode::decode` 解码一条 JSON 消息（禁止手写 feed 循环）。
 /// Decode one JSON message with the `XtReadDecode::decode` extension.
 fn decode_json_sync_(config: JsonFormatConfig, reader: &mut impl Read) -> Result<Record, String> {
-    let parser = Record::denco_decoder(&config.message);
+    let parser = record_parser_(&config.message);
     let decoder = JsonDecoder::new(parser, config);
     let mut window = [0u8; DRIVER_WINDOW_];
     reader
@@ -425,7 +442,7 @@ fn encode_json_sync_(
     value: &Record,
     writer: &mut impl Write,
 ) -> Result<usize, String> {
-    let mut encoder = JsonEncoder::new(value.denco_encoder(&config.message), config);
+    let mut encoder = JsonEncoder::new(value.encoder_with_ctx(config.message), config);
     let mut window = [0u8; DRIVER_WINDOW_];
     writer
         .encode::<Record, _>(&mut encoder, &mut window)
@@ -438,7 +455,7 @@ fn decode_mp_record_sync_(
     config: MpFormatConfig,
     reader: &mut impl Read,
 ) -> Result<Record, String> {
-    let parser = Record::denco_decoder(&config.message);
+    let parser = record_parser_(&config.message);
     let decoder = MpDecoder::new(parser, config);
     let mut window = [0u8; DRIVER_WINDOW_];
     reader
@@ -453,7 +470,7 @@ fn encode_mp_record_sync_(
     value: &Record,
     writer: &mut impl Write,
 ) -> Result<usize, String> {
-    let mut encoder = MpEncoder::new(value.denco_encoder(&config.message), config);
+    let mut encoder = MpEncoder::new(value.encoder_with_ctx(config.message), config);
     let mut window = [0u8; DRIVER_WINDOW_];
     writer
         .encode::<Record, _>(&mut encoder, &mut window)
@@ -463,7 +480,7 @@ fn encode_mp_record_sync_(
 /// 用 `XtReadDecode::decode` 解码一条 MP enum H 消息。
 /// Decode one MP-enum-H message with the `XtReadDecode::decode` extension.
 fn decode_mp_batch_sync_(config: MpFormatConfig, reader: &mut impl Read) -> Result<Batch, String> {
-    let parser = Batch::denco_decoder(&config.message);
+    let parser = batch_parser_(&config.message);
     let decoder = MpDecoder::new(parser, config);
     let mut window = [0u8; DRIVER_WINDOW_];
     reader
@@ -478,7 +495,7 @@ fn encode_mp_batch_sync_(
     value: &Batch,
     writer: &mut impl Write,
 ) -> Result<usize, String> {
-    let mut encoder = MpEncoder::new(value.denco_encoder(&config.message), config);
+    let mut encoder = MpEncoder::new(value.encoder_with_ctx(config.message), config);
     let mut window = [0u8; DRIVER_WINDOW_];
     writer
         .encode::<Batch, _>(&mut encoder, &mut window)
@@ -492,7 +509,7 @@ fn encode_mp_batch_sync_(
 /// 用 `XtBuffReadDecode::decode_async` 在请求字节上解码一条 JSON 消息。
 /// Decode one JSON message over the request bytes with `decode_async`.
 async fn decode_json_buffex_(config: JsonFormatConfig, request: &[u8]) -> Result<Record, String> {
-    let parser = Record::denco_decoder(&config.message);
+    let parser = record_parser_(&config.message);
     let decoder = JsonDecoder::new(parser, config);
     let mut reader = buffex::SliceBuffRead::new(request);
     reader
@@ -508,7 +525,7 @@ async fn encode_json_buffex_(
     value: &Record,
     out: &mut [u8],
 ) -> Result<usize, String> {
-    let mut encoder = JsonEncoder::new(value.denco_encoder(&config.message), config);
+    let mut encoder = JsonEncoder::new(value.encoder_with_ctx(config.message), config);
     let mut writer = buffex::SliceBuffWrite::new(out);
     writer
         .encode_async::<_, Record>(&mut encoder)
@@ -522,7 +539,7 @@ async fn decode_mp_record_buffex_(
     config: MpFormatConfig,
     request: &[u8],
 ) -> Result<Record, String> {
-    let parser = Record::denco_decoder(&config.message);
+    let parser = record_parser_(&config.message);
     let decoder = MpDecoder::new(parser, config);
     let mut reader = buffex::SliceBuffRead::new(request);
     reader
@@ -538,7 +555,7 @@ async fn encode_mp_record_buffex_(
     value: &Record,
     out: &mut [u8],
 ) -> Result<usize, String> {
-    let mut encoder = MpEncoder::new(value.denco_encoder(&config.message), config);
+    let mut encoder = MpEncoder::new(value.encoder_with_ctx(config.message), config);
     let mut writer = buffex::SliceBuffWrite::new(out);
     writer
         .encode_async::<_, Record>(&mut encoder)
@@ -549,7 +566,7 @@ async fn encode_mp_record_buffex_(
 /// 用 `XtBuffReadDecode::decode_async` 在请求字节上解码一条 MP enum H 消息。
 /// Decode one MP-enum-H message over the request bytes with `decode_async`.
 async fn decode_mp_batch_buffex_(config: MpFormatConfig, request: &[u8]) -> Result<Batch, String> {
-    let parser = Batch::denco_decoder(&config.message);
+    let parser = batch_parser_(&config.message);
     let decoder = MpDecoder::new(parser, config);
     let mut reader = buffex::SliceBuffRead::new(request);
     reader
@@ -565,7 +582,7 @@ async fn encode_mp_batch_buffex_(
     value: &Batch,
     out: &mut [u8],
 ) -> Result<usize, String> {
-    let mut encoder = MpEncoder::new(value.denco_encoder(&config.message), config);
+    let mut encoder = MpEncoder::new(value.encoder_with_ctx(config.message), config);
     let mut writer = buffex::SliceBuffWrite::new(out);
     writer
         .encode_async::<_, Batch>(&mut encoder)
@@ -583,7 +600,7 @@ async fn decode_json_tokio_(
     config: JsonFormatConfig,
     mut reader: tokio::net::unix::OwnedReadHalf,
 ) -> Result<Record, String> {
-    let parser = Record::denco_decoder(&config.message);
+    let parser = record_parser_(&config.message);
     let decoder = JsonDecoder::new(parser, config);
     let mut window = [0u8; DRIVER_WINDOW_];
     reader
@@ -599,7 +616,7 @@ async fn encode_json_tokio_(
     value: &Record,
     mut writer: tokio::net::unix::OwnedWriteHalf,
 ) -> Result<usize, String> {
-    let mut encoder = JsonEncoder::new(value.denco_encoder(&config.message), config);
+    let mut encoder = JsonEncoder::new(value.encoder_with_ctx(config.message), config);
     let mut window = [0u8; DRIVER_WINDOW_];
     writer
         .encode_close_async::<_, Record>(&mut encoder, &mut window)
@@ -613,7 +630,7 @@ async fn decode_mp_record_tokio_(
     config: MpFormatConfig,
     mut reader: tokio::net::unix::OwnedReadHalf,
 ) -> Result<Record, String> {
-    let parser = Record::denco_decoder(&config.message);
+    let parser = record_parser_(&config.message);
     let decoder = MpDecoder::new(parser, config);
     let mut window = [0u8; DRIVER_WINDOW_];
     reader
@@ -629,7 +646,7 @@ async fn encode_mp_record_tokio_(
     value: &Record,
     mut writer: tokio::net::unix::OwnedWriteHalf,
 ) -> Result<usize, String> {
-    let mut encoder = MpEncoder::new(value.denco_encoder(&config.message), config);
+    let mut encoder = MpEncoder::new(value.encoder_with_ctx(config.message), config);
     let mut window = [0u8; DRIVER_WINDOW_];
     writer
         .encode_close_async::<_, Record>(&mut encoder, &mut window)
@@ -643,7 +660,7 @@ async fn decode_mp_batch_tokio_(
     config: MpFormatConfig,
     mut reader: tokio::net::unix::OwnedReadHalf,
 ) -> Result<Batch, String> {
-    let parser = Batch::denco_decoder(&config.message);
+    let parser = batch_parser_(&config.message);
     let decoder = MpDecoder::new(parser, config);
     let mut window = [0u8; DRIVER_WINDOW_];
     reader
@@ -659,7 +676,7 @@ async fn encode_mp_batch_tokio_(
     value: &Batch,
     mut writer: tokio::net::unix::OwnedWriteHalf,
 ) -> Result<usize, String> {
-    let mut encoder = MpEncoder::new(value.denco_encoder(&config.message), config);
+    let mut encoder = MpEncoder::new(value.encoder_with_ctx(config.message), config);
     let mut window = [0u8; DRIVER_WINDOW_];
     writer
         .encode_close_async::<_, Batch>(&mut encoder, &mut window)
@@ -677,7 +694,7 @@ async fn decode_json_compio_(
     config: JsonFormatConfig,
     mut reader: compio::net::UnixStream,
 ) -> Result<Record, String> {
-    let parser = Record::denco_decoder(&config.message);
+    let parser = record_parser_(&config.message);
     let decoder = JsonDecoder::new(parser, config);
     reader
         .decode_async(decoder, vec![0u8; DRIVER_WINDOW_])
@@ -692,7 +709,7 @@ async fn encode_json_compio_(
     value: &Record,
     mut writer: compio::net::UnixStream,
 ) -> Result<usize, String> {
-    let mut encoder = JsonEncoder::new(value.denco_encoder(&config.message), config);
+    let mut encoder = JsonEncoder::new(value.encoder_with_ctx(config.message), config);
     writer
         .encode_close_async::<_, Record, _>(&mut encoder, vec![0u8; DRIVER_WINDOW_])
         .await
@@ -705,7 +722,7 @@ async fn decode_mp_record_compio_(
     config: MpFormatConfig,
     mut reader: compio::net::UnixStream,
 ) -> Result<Record, String> {
-    let parser = Record::denco_decoder(&config.message);
+    let parser = record_parser_(&config.message);
     let decoder = MpDecoder::new(parser, config);
     reader
         .decode_async(decoder, vec![0u8; DRIVER_WINDOW_])
@@ -720,7 +737,7 @@ async fn encode_mp_record_compio_(
     value: &Record,
     mut writer: compio::net::UnixStream,
 ) -> Result<usize, String> {
-    let mut encoder = MpEncoder::new(value.denco_encoder(&config.message), config);
+    let mut encoder = MpEncoder::new(value.encoder_with_ctx(config.message), config);
     writer
         .encode_close_async::<_, Record, _>(&mut encoder, vec![0u8; DRIVER_WINDOW_])
         .await
@@ -733,7 +750,7 @@ async fn decode_mp_batch_compio_(
     config: MpFormatConfig,
     mut reader: compio::net::UnixStream,
 ) -> Result<Batch, String> {
-    let parser = Batch::denco_decoder(&config.message);
+    let parser = batch_parser_(&config.message);
     let decoder = MpDecoder::new(parser, config);
     reader
         .decode_async(decoder, vec![0u8; DRIVER_WINDOW_])
@@ -748,7 +765,7 @@ async fn encode_mp_batch_compio_(
     value: &Batch,
     mut writer: compio::net::UnixStream,
 ) -> Result<usize, String> {
-    let mut encoder = MpEncoder::new(value.denco_encoder(&config.message), config);
+    let mut encoder = MpEncoder::new(value.encoder_with_ctx(config.message), config);
     writer
         .encode_close_async::<_, Batch, _>(&mut encoder, vec![0u8; DRIVER_WINDOW_])
         .await

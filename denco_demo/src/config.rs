@@ -144,7 +144,13 @@ impl Peer {
 ///
 /// Whether this (case, peer) pair promises **byte** equality.
 pub(crate) fn byte_equal_required_(case: Case, peer: Peer) -> bool {
-    !case.is_json_() && peer == Peer::RmpSerde
+    // Rust 两个对端共用同一条语言档案；具体“哪些 case 字节一致”在
+    // `compat.rs` 的 Rust profile 里，避免 bash / Rust 两套判据漂移。
+    match peer {
+        Peer::SerdeJson | Peer::RmpSerde => {
+            crate::compat::byte_equal_required_(case, crate::compat::PeerLang::Rust)
+        }
+    }
 }
 
 #[cfg(all(test, feature = "driver"))]

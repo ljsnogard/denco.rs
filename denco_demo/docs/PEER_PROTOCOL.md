@@ -1,12 +1,16 @@
 # denco demo 对端协议（UDS / stdio）
 
+> **P6 完成（2026-12-08）**：七个语言对端全部入库——Rust 是 crate bin，Go / C++ /
+> C# / Java / TypeScript / Python 在 `denco_demo/peers/<lang>/`；旧 `gen-peers.sh`
+> 与 `.tmp/interop-lab` 依赖已删除。矩阵结果与承诺边界见 [`MATRIX.md`](MATRIX.md)。
+
 本文档是与 demo 通信的**对端进程**必须遵守的完整约定。demo 侧实现见
 `src/protocol.rs` / `src/transport.rs`；对端实现见 `src/peers.rs`（Rust）与
-`scripts/gen-peers.sh`（Go 等）。
+`peers/<lang>/`（其它六种语言）。
 
-状态：**CP3 最终**（sync/buffex/tokio/compio 四驱动 + Rust/Go/C++/TS 对端 +
-取消自检 + interop-lab 五语言文件矩阵）。**协议与驱动无关**：四种驱动共用本文的
-时序、EOF 边界与证据约定，只是 demo 侧使用不同的服务端 bin（§1.1）。
+状态：**P6 完成**——Rust 入口迁移完成，六个非 Rust 语言都是入库的独立工程，由
+`scripts/build-peers.sh` 构建。**协议与驱动无关**：四种驱动共用本文的时序、EOF
+边界与证据约定，只是 demo 侧使用不同的服务端 bin（§1.1）。
 
 ---
 
@@ -32,17 +36,22 @@
 `--cancel-demo` / `--self-check` 是自包含模式：不需要 `--role`/`--transport`/`--path`
 （`--case` 仍要求但被忽略，便于 `run-all.sh` 用统一 CLI 调用）。
 
-### 1.2 非 Rust 对端（可选，`--all-peers`）
+### 1.2 多语言对端（`denco_demo/peers/<lang>/`）
 
-`gen-peers.sh` 把对端源码 heredoc 生成到 `denco/.tmp/demo-peers/<lang>/`（不入库），
-CLI 与 Rust 对端完全一致：
+所有非 Rust 对端都入库到 `denco_demo/peers/<lang>/`，用该语言自己的工具链构建；
+`scripts/build-peers.sh` 只做编排（命令与各 README 一致）。所有 peer 的 CLI 与
+Rust 对端完全一致：
 
-| 语言 | 生成物 | 构建/运行 | 工具链缺失时 |
+| 语言 | 入库源码 | 构建 / 运行 | 工具链缺失时 |
 | --- | --- | --- | --- |
-| Go | `go/{main.go,go.mod,go.sum}` + `peer_go` | `GOFLAGS=-mod=mod go build -o peer_go .` | `SKIP peer=go` |
-| C++ | `cpp/main.cpp` + `peer_cpp` | `g++ -std=c++20 -O2 -o peer_cpp main.cpp` | `SKIP peer=cpp` |
-| TS | `ts/peer_ts.mjs` + `node_modules` 符号链接 | `node peer_ts.mjs` | `SKIP peer=ts` |
+| Go | `peers/go/{main.go,go.mod,go.sum}` | `cd peers/go && go build -o peer_go .`（`build-peers.sh go`） | `SKIP peer=go` |
+| C++ | `peers/cpp/{main.cpp,CMakeLists.txt}` | CMake 或 `g++ -std=c++20 -O2 -o peer_cpp main.cpp`（`build-peers.sh cpp`） | `SKIP peer=cpp` |
+| C# | `peers/csharp/{PeerCsharp.csproj,Program.cs}` | `dotnet build … -c Release --artifacts-path …`（`build-peers.sh csharp`） | `SKIP peer=csharp` |
+| Java | `peers/java/{pom.xml,src/main/java/lab/peer/PeerJava.java}` | `mvn -f peers/java/pom.xml package`（`build-peers.sh java`） | `SKIP peer=java` |
+| TypeScript | `peers/typescript/{package.json,package-lock.json,tsconfig.json,src/peer.ts}` | `npm ci && npm run build`（`build-peers.sh ts`），运行 `node dist/peer.js` | `SKIP peer=ts` |
+| Python | `peers/python/{peer.py,requirements.txt}` | venv 或系统 `python3`（`build-peers.sh python`） | `SKIP peer=python` |
 
+构建产物统一写 `denco/.tmp/demo-peers/`（`bin/peer_*`、`logs/<lang>.log`），不入库。
 `run-all.sh` 对不可用对端打印 `SKIP peer=<lang>（原因）`；`--strict` 下转为 FAIL
 （唯一例外：sync 驱动无取消令牌的取消项按设计 SKIP，不转 FAIL）。
 
@@ -52,8 +61,8 @@ CLI 与 Rust 对端完全一致：
 | --- | --- | --- | --- | --- |
 | `abs_denco::driver::sync` | `demo_sync` | 阻塞 `std::io` | `uds` / `stdio` | 无令牌（SKIP） |
 | `abs_denco::driver::buffex` | `demo_buffex` | `SliceBuffRead/Write` 内存设备（UDS 收整条后驱动） | `uds` | `--cancel-demo` |
-| `abs_denco::driver::tokio` | `demo_tokio` | tokio UDS 读/写半部（按值传入） | `uds` | `--cancel-demo`（预先 + 运行中） |
-| `abs_denco::driver::compio` | `demo_compio` | compio UDS（按值传入，runtime 内） | `uds` | `--cancel-demo`（预先 + 运行中）+ `--self-check` |
+| `abs_denco::driver::tokio` | `demo_tokio` | tokio UDS 读/写半部（按值传入） | `uds` | 无令牌（SKIP；取消靠 drop future） |
+| `abs_denco::driver::compio` | `demo_compio` | compio UDS（按值传入，runtime 内） | `uds` | 无令牌（SKIP；取消靠 drop future）+ `--self-check` |
 
 退出码：`0` 成功；`1` 运行失败（解码/校验/IO）；`2` 用法错误。
 成功时双方各打印一行 `OK ...`（demo：`OK demo case=... driver=...`；对端：
@@ -130,7 +139,7 @@ peer_serde_json --role client --transport stdio --case json-null >"$tmp/in" <"$t
 | `<peer>-response.bin` | demo → 对端的原始字节（denco 的编码） |
 
 `run-all.sh` 的证据目录按 `<case>/<driver>-<transport>-<peer>/` 组织（四驱动 ×
-Rust/Go 对端），并在每 case 目录写 `demo.log`、`peer.log`；BYTE-EQUAL case 写
+七语言对端），并在每 case 目录写 `demo.log`、`peer.log`；BYTE-EQUAL case 写
 `byte-equal.txt`（driver/transport/case/peer、字节数、前 64 B hex、`cmp: equal|DIFFER`）。
 另在 `<run-id>/cancel/<driver>.log`（取消自检）与 `<run-id>/self-check/compio.log`
 （compio 运行时自检）。判定分级见 [`MATRIX.md`](MATRIX.md)。
@@ -158,13 +167,18 @@ Rust/Go 对端），并在每 case 目录写 `demo.log`、`peer.log`；BYTE-EQUA
   实现 `--self-check` 并接入 SKIP 逻辑；
 - [ ] 如需取消路径演示，在 `src/checks.rs` 加自检并接入 `--cancel-demo`。
 
-Go 对端实现要点（本仓库 `scripts/gen-peers.sh` 生成）：
+各语言对端实现要点（详见 `peers/<lang>/README.md`）：
 
-- MP `u64` 字段必须用 **`uint64`**（vmihailenco 对 `int64` 默认写 `int64` tag `0xd3`，
-  denco 的 u64 解码只接受无符号 tag，会报 `InvalidTag`）；
-- 默认 struct→map 是 MapName 布局；`UseArrayEncodedStructs(true)` 是 Array 布局；
-  两者都按定宽整数写出，因此字节与 denco 最小编码不同（只承诺语义）；
-- enum H 无库默认，需手写分派：unit → 裸 variant 名；payload → 单 entry map。
+- **整数必须是无符号 tag**：denco 的 MP `u64` 解码只接受 positive fixint /
+  uint8/16/32/64。Go 用 `uint64`（`int64` 默认写 `0xd3`）、C# 用 `ulong`；Java
+  `msgpack-core`、C++ `msgpack-cxx`、TS `@msgpack/msgpack`、Python `msgpack` 的
+  正整数实测都是无符号最小表示（Java 显式探测到 128→`cc 80`、300→`cd 01 2c`）。
+- **布局**：Go 默认 struct→map 是 MapName，`UseArrayEncodedStructs(true)` 是 Array；
+  C++ 用 `MSGPACK_DEFINE_MAP` / `MSGPACK_DEFINE`；C# 由 `[Key("id")]` / `[Key(0)]`
+  决定 MapName / Array；Java/TS/Python 手写 map/array。
+- **enum H 没有库默认**（Rust 的 serde 外部标签是唯一例外）：各语言都手写分派——
+  unit → 裸 variant 名；payload → 单 entry map。
+- **字节判据只给 Rust rmp-serde**：其它语言即使实测字节相同，也只写 SEMANTIC。
 
 ---
 

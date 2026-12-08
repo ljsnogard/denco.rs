@@ -4,11 +4,11 @@
 //! 交给 `abs_denco::driver::tokio` 的扩展 `decode_async` / `encode_close_async`；
 //! `encode_close_async` 负责 flush + shutdown，让对端读到 EOF。
 //!
-//! `--cancel-demo` 时运行 tokio 取消自检（预先取消 + 20ms 后运行中取消，均返回
-//! `DriverError::Cancelled`）。
+//! `--cancel-demo` 只是 CLI 兼容入口：tokio 驱动是普通 `async fn`，不提供令牌
+//! 取消（取消由调用方 drop future；token 取消由 buffex 演示），因此返回明确错误。
 //!
-//! Tokio demo server: a thin wrapper over `denco_demo::serve_tokio`;
-//! `--cancel-demo` runs the tokio cancellation self-check.
+//! Tokio demo server: a thin wrapper over `denco_demo::serve_tokio`; `--cancel-demo`
+//! is rejected with a clear message because the tokio driver has no token path.
 
 use std::{env, process};
 
@@ -23,7 +23,10 @@ async fn main() {
         }
     };
     let result = if cli.cancel_demo {
-        denco_demo::cancel_demo_tokio().await
+        Err(
+            "tokio 驱动不提供令牌取消（取消由调用方 drop future；token 取消由 buffex 演示）"
+                .to_string(),
+        )
     } else {
         denco_demo::serve_tokio(&cli).await
     };

@@ -6,12 +6,12 @@
 > 协议推进仍由 sans-io 状态机完成；默认构建保持 `no_std` + 零依赖边界不变。错误
 > 统一为 `DriverError`（EOF 由驱动层合成）。
 >
-> **公开形状**：每个后端在**设备侧**提供两个扩展 trait（解码 / 编码），方法直接
-> 返回 `gen_mcf2` 生成的命名 `*Async`；`*Async` 实现 `TrMayCancel`，调用方用
-> `.await` 或 `.may_cancel_with(token).await` 选择取消路径。同步后端直接叫
-> `decode` / `encode`，返回 `Result`、不可取消。窗口由调用方提供；buffex 设备自带
-> 缓冲；**buffex 不提供 `block_on`**，其测试在 tokio / smol / compio 三个真实
-> 执行器下各跑一遍。命名与最终 API 见 §9，定稿讨论见 issue #6。
+> **公开形状**：每个后端在设备侧提供两个扩展 trait（解码 / 编码）。`sync` 返回
+> `Result`、不可取消；`buffex` 返回 `gen_mcf2` 生成的命名 `*Async`（`.await` 或
+> `.may_cancel_with(token).await`）；`tokio` / `smol` / `compio` 是普通
+> `async fn`（2026-12-09 起，stable 可用，取消靠 drop future）。窗口由调用方提供；
+> buffex 设备自带缓冲；**buffex 不提供 `block_on`**，其测试在 tokio / smol /
+> compio 三个真实执行器下各跑一遍。命名与最终 API 见 §9，定稿讨论见 issue #6。
 >
 > 本文记录该决策的因果与抽象原理。**2026-12-06 用户对 D0 首版的两条设计决策明确
 > 反对，已返工**：
@@ -65,12 +65,17 @@ optional feature。
 
 | feature | 后端 | 隐含 | nightly |
 | --- | --- | --- | --- |
+| `nightly` | 驱动层的 nightly-only 实现（`impl_trait_in_assoc_type`） | — | 是 |
 | `driver-std` | 同步 `std::io::{Read,Write}` | `std` | 否 |
-| `driver-buffex` | 泛型 over `abs_buff` 的 sans-io 异步驱动 | `abs_buff`、`abs_cancel`、`gen_mcf2` | 是 |
-| `driver-tokio` | tokio 设备**独立驱动**（不依赖 buffex） | `std`、`tokio`、`abs_cancel/ok_or`、`gen_mcf2` | 是 |
-| `driver-smol` | futures-lite 设备**独立驱动**（不依赖 smol 本体 / buffex） | `std`、`futures-lite`、`abs_cancel/ok_or`、`gen_mcf2` | 是 |
-| `driver-compio` | compio 设备**独立驱动**（不依赖 buffex） | `std`、`compio`、`abs_cancel/ok_or`、`gen_mcf2` | 是 |
-| `driver` | umbrella（五者全开） | 全部 | 是 |
+| `driver-buffex` | 泛型 over `abs_buff` 的 sans-io 异步驱动 | `nightly`、`abs_buff`、`abs_cancel`、`gen_mcf2` | 是 |
+| `driver-tokio` | tokio 设备**独立驱动**（不依赖 buffex） | `nightly`、`std`、`tokio`、`abs_cancel/ok_or`、`gen_mcf2` | 是 |
+| `driver-smol` | futures-lite 设备**独立驱动**（不依赖 smol 本体 / buffex） | `nightly`、`std`、`futures-lite`、`abs_cancel/ok_or`、`gen_mcf2` | 是 |
+| `driver-compio` | compio 设备**独立驱动**（不依赖 buffex） | `nightly`、`std`、`compio`、`abs_cancel/ok_or`、`gen_mcf2` | 是 |
+| `driver` | umbrella（五者全开） | `nightly` + 全部 | 是 |
+
+> 2026-12-08 收敛：`#![cfg_attr]` 的条件从「任意 driver-* feature」改为显式
+> `nightly` feature；四个异步/内存 driver feature 都隐含它，`driver-std` 不变。
+> 仓库根 `rust-toolchain.toml` 默认 nightly，stable 门禁用 `cargo +stable build`。
 
 **feature 真隔离是返工的第一动机**（不是代码量）：复用一个泛型驱动 + 适配器确实
 代码更少，但 `driver-tokio` 会传递启用 `driver-buffex`，于是 `abs_buff` 变成
@@ -160,35 +165,24 @@ panic/报错），因此**整体删除** `InitError` 与 `DriverError::Init`：�
 `UnexpectedEof`。这是泛型驱动侧的已知限制（长期可在 buffex 侧区分 tag）；
 `tokio`/`smol`/`compio` 独立实现直接用设备 `read` 返回 0 判 EOF，没有这个歧义。
 
-## 5. 取消：`gen_mcf2` 契约与公开 `*Async`
+## 5. 取消：buffex 保留 token；tokio / smol / compio 无令牌（2026-12-09 变更）
 
-AGENTS #4 要求公开异步方法用 `gen_may_cancel_future` 封装、且不得假定调用者不会
-取消。定稿后的取舍：
+**2026-12-09 变更**：tokio / smol / compio 三个驱动改为普通 `async fn`——不依赖
+`gen_mcf2` / `abs_cancel`，不接收取消令牌，**stable 工具链可用**；取消由调用方
+drop future 决定（`select` / 超时 / 关闭设备）。只有 `driver-buffex` 保留命名
+`*Async` + `.may_cancel_with(token)`（它依赖 `abs_buff`，本身仍需要 nightly）。
 
-- **公开面是设备侧扩展 trait 的方法**（`decode_async` / `encode_async`），方法
-  **不接收取消令牌**，返回 `gen_mcf2` 生成的命名 `*Async`。生成类型同时实现
-  `IntoFuture`（`.await` 不可取消）与 `TrMayCancel`
-  （`.may_cancel_with(token).await` 可取消）；调用方自行选择路径。
-- **生成 `*Async` 的 async fn 一律私有**：crate 内没有其他调用者，外部也不应直接
-  调用；只保证生成类型 `pub` 并 re-export。`*Async::new` 保持 `pub(crate)`，外部
-  只能经扩展方法构造。
-- **`driver-buffex`**：设备 future（`abs_buff` 的 `read_async`/`write_async`）本身
-  实现了 `TrMayCancel`，每个 await 点 `.may_cancel_with(cancel.child_token())`，
-  循环头再查 `is_cancelled()` 快速失败。
-- **`driver-tokio` / `driver-smol` / `driver-compio`**：runtime 原生 IO future
-  **不实现** `TrMayCancel`，内部用 `abs_cancel::ok_or::XtOkOr` 把设备 future 与
-  `cancel.child_token().cancellation()` 竞速；不再维护 `driver/cancel_.rs`。
-- **E0309 的实现细节**：gen_mcf2 对以值传入的泛型参数不生成 outlives 谓词，而
-  `TrMayCancel` impl 需要 `Self: 'lt_fut__`；内部 async fn 用显式 `'a` / `'f`
-  约束（按项目风格，lifetime 放在 where 谓词冒号后的第一位）满足。
-- **命名**：trait 名不带 runtime 前缀（tokio / smol / compio 都叫
-  `XtReadDecode` / `XtWriteEncode`，靠模块 path 区分）；buffex 按基准形状叫
-  `XtBuffReadDecode` / `XtBuffWriteEncode`。生成类型保留后端前缀
-  （`TokioReadDecodeAsync` 等）。
+- `driver-buffex`：设备 future（`abs_buff` 的 `read_async`/`write_async`）实现
+  `TrMayCancel`，每个 await 点 `.may_cancel_with(cancel.child_token())`，循环头
+  再查 `is_cancelled()` 快速失败；令牌触发返回 `DriverError::Cancelled`。
+- `driver-tokio` / `driver-smol` / `driver-compio`：普通 `async fn`，不产生
+  `Cancelled`；内部不再有 `abs_cancel::ok_or::XtOkOr` 与 `gen_mcf2` 生成物，
+  也不再有命名 `*Async` 类型。
+- 旧的 D0 决策（三个 runtime 用 `gen_mcf2` + 令牌竞速）已被本条替换；`driver-std`
+  仍不可取消。
 
-**取消后不可续**：`decode_async` 消费 decoder（成功才 `try_into_output`），
-取消/EOF 时消息不完整、decoder 随 future 释放。这是「一连接一条消息」场景的取舍；
-若将来要「可续读」，需要 decoder 状态恢复/机器 clone 语义，属独立议题。
+**取消后不可续**：decode future 消费 decoder，取消 / EOF 时消息不完整，decoder 随
+future 释放（buffex 的令牌取消也如此）。
 
 ## 6. unsafe 取舍：手动提交设备段，去掉每调用一次 memcpy
 

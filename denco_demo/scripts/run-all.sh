@@ -3,21 +3,24 @@
 #
 # 用法 / usage:
 #   denco_demo/scripts/run-all.sh [--drivers sync,buffex,tokio,compio]
-#                                 [--peers rust,go] [--cases json-null,...]
+#                                 [--peers rust,go,cpp,csharp,java,ts,python]
+#                                 [--cases json-null,...]
 #                                 [--no-build] [--no-compio] [--all-peers]
-#                                 [--strict] [--matrix interop-lab]
+#                                 [--strict]
 #
 # 矩阵维度（默认全跑）：
 #   * 驱动：sync（UDS + stdio）、buffex（sans-io 内存设备，UDS 传输）、
 #     tokio（UDS）、compio（UDS；不可用/--no-compio 时显式 SKIP）；
-#   * 对端：Rust serde_json / rmp-serde（demo crate bin）与 Go/C++/TS
-#     （gen-peers.sh 生成到 denco/.tmp/demo-peers/，不入库；`--all-peers` 全跑）；
+#   * 对端：Rust serde_json / rmp-serde（demo crate bin）与
+#     `denco_demo/peers/<lang>/` 中**入库的独立工程**（go/cpp/csharp/java/ts/python，
+#     由 build-peers.sh 构建）；默认 rust,go,python，`--all-peers` 全跑；
 #   * case：json-null / mp-mapname / mp-array / mp-enum-h。
-# 另跑四个驱动的取消路径自检（`--cancel-demo`）与 compio 运行时自检；
-# `--matrix interop-lab` 追加五语言文件矩阵（可选，目录缺失时 SKIP）。
+# 另跑四个驱动的取消路径自检（`--cancel-demo`）与 compio 运行时自检。
 #
 # 证据落盘：`denco/.tmp/demo-results/<run-id>/<case>/<driver>-<transport>-<peer>/`
-# （request/response 原始字节、双方日志、byte-equal.txt）与 `report.txt`。
+# （request/response 原始字节、双方日志、byte-equal.txt）、`build/<lang>.log` 与
+# `report.txt`。字节级判据来自 `demo_peer_matrix`（Rust `compat.rs` 的 TSV），
+# bash 不再手写第二份语言/判据表。
 
 set -uo pipefail
 
@@ -28,7 +31,7 @@ BINS="$TARGET_DIR/debug"
 RESULTS_ROOT="$REPO/.tmp/demo-results"
 PEERS_DIR="${DEMO_PEERS_DIR:-$REPO/.tmp/demo-peers}"
 
-PEERS="rust,go"
+PEERS="rust,go,python"
 PEERS_EXPLICIT=0
 DRIVERS="sync,buffex,tokio,compio"
 CASES=""
@@ -36,7 +39,6 @@ NO_BUILD=0
 NO_COMPIO=0
 ALL_PEERS=0
 STRICT=0
-MATRIX=""
 
 usage_() {
     cat <<'EOF'
@@ -46,20 +48,20 @@ usage_() {
 选项 / options:
   --drivers <list>  驱动列表，逗号分隔；支持 sync、buffex、tokio、compio
                     driver list, comma separated (default: all four)
-  --peers <list>    对端语言，逗号分隔；支持 rust、go、cpp、ts（默认 rust,go）
-                    peer languages, comma separated; rust/go/cpp/ts (default rust,go)
+  --peers <list>    对端语言，逗号分隔；支持 rust、go、cpp、csharp、java、ts、python
+                    （默认 rust,go,python）
+                    peer languages, comma separated; rust/go/cpp/csharp/java/ts/python
   --cases <list>    case 列表，逗号分隔；默认全部
                     comma-separated case list; all cases by default
-  --no-build        跳过 cargo 构建，复用 $CARGO_TARGET_DIR/debug 下已有 bin
-                    skip the cargo build and reuse existing binaries
+  --no-build        跳过 cargo 与 peer 构建，复用 .tmp 下已有产物
+                    skip cargo/peer builds and reuse existing artifacts
   --no-compio       显式跳过 compio 驱动（打印 SKIP，不得静默降级）
                     explicitly skip the compio driver (prints SKIP)
-  --all-peers       运行全部对端：rust,go,cpp,ts（工具链缺失的按 peer SKIP）
-                    run all peers: rust,go,cpp,ts (missing toolchains are SKIPped)
-  --strict          SKIP 视为 FAIL（用于 CI 强制可选对端/矩阵必须可跑）
-                    treat SKIP as FAIL (CI mode; optional peers/matrix must run)
-  --matrix <name>   可选矩阵，目前仅支持 interop-lab（五语言文件矩阵）
-                    optional matrix; only `interop-lab` (five-language file matrix)
+  --all-peers       运行全部入库对端：rust,go,cpp,csharp,java,ts,python
+                    （工具链缺失的按 peer SKIP）
+                    run all in-repo peers (missing toolchains SKIP)
+  --strict          SKIP 视为 FAIL（用于 CI 强制可选对端必须可跑）
+                    treat SKIP as FAIL (CI mode)
   -h, --help        显示本帮助 / show this help
 EOF
 }
@@ -95,10 +97,6 @@ while [[ $# -gt 0 ]]; do
             STRICT=1
             shift
             ;;
-        --matrix)
-            MATRIX="${2:-}"
-            shift 2
-            ;;
         -h | --help)
             usage_
             exit 0
@@ -110,11 +108,6 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
-
-if [[ -n "$MATRIX" && "$MATRIX" != "interop-lab" ]]; then
-    echo "未知矩阵 / unknown matrix: $MATRIX（仅支持 interop-lab）" >&2
-    exit 2
-fi
 
 # 解析/校验驱动列表。
 IFS=',' read -r -a DRIVER_LIST <<<"$DRIVERS"
@@ -132,9 +125,9 @@ for driver in "${DRIVER_LIST[@]}"; do
     esac
 done
 
-# `--all-peers` 且未显式 --peers 时：默认全部对端（缺失工具链按 peer SKIP）。
+# `--all-peers` 且未显式 --peers 时：默认全部入库对端（缺失工具链按 peer SKIP）。
 if [[ "$ALL_PEERS" -eq 1 && "$PEERS_EXPLICIT" -eq 0 ]]; then
-    PEERS="rust,go,cpp,ts"
+    PEERS="rust,go,cpp,csharp,java,ts,python"
 fi
 
 # 解析/校验对端列表。
@@ -145,9 +138,9 @@ if [[ "${#PEER_LIST[@]}" -eq 0 ]]; then
 fi
 for lang in "${PEER_LIST[@]}"; do
     case "$lang" in
-        rust | go | cpp | ts) ;;
+        rust | go | cpp | csharp | java | ts | python) ;;
         *)
-            echo "FAIL 未知对端 '$lang'（支持 rust、go、cpp、ts）" >&2
+            echo "FAIL 未知对端 '$lang'（支持 rust、go、cpp、csharp、java、ts、python）" >&2
             exit 2
             ;;
     esac
@@ -183,6 +176,7 @@ mkdir -p "$RESULTS_ROOT"
 RUN_ID="$(date +%Y%m%d-%H%M%S)-$$"
 RUN_DIR="$RESULTS_ROOT/$RUN_ID"
 mkdir -p "$RUN_DIR"
+mkdir -p "$RUN_DIR/build"
 
 # ---- 汇总状态 ---------------------------------------------------------------
 FAILED=0
@@ -201,7 +195,7 @@ fail_() {
     echo "FAIL $*" >&2
 }
 skip_() {
-    # `--strict`（CI 模式）下 SKIP → FAIL：可选对端/矩阵/环境缺失不再被容忍。
+    # `--strict`（CI 模式）下 SKIP → FAIL：可选对端/环境缺失不再被容忍。
     if [[ "$STRICT" -eq 1 ]]; then
         FAILED=$((FAILED + 1))
         SUMMARY+=("FAIL --strict: $*")
@@ -214,21 +208,22 @@ skip_() {
 }
 
 # 按设计（而非环境缺失）的 SKIP：`--strict` 下也不转 FAIL。
-# 目前只有「sync 驱动无取消令牌」这一条（D0 文档明确 sync 不接收取消令牌）。
+# 目前有 sync / tokio / compio 三条：sync 无令牌（靠设备超时），
+# tokio / compio 是普通 async fn（取消靠 drop future）；token 取消只由 buffex 演示。
 skip_by_design_() {
     SKIPPED=$((SKIPPED + 1))
     SUMMARY+=("SKIP $*")
     echo "SKIP $*"
 }
 
-# ---- 构建 -------------------------------------------------------------------
+# ---- cargo 构建 -------------------------------------------------------------
 # 注意 `--features driver`：驱动模块与 demo 驱动 bin 是非默认 feature（默认启用
 # 会把 abs_denco/driver 泄漏进 `cargo test --workspace` 的 feature 统一，激活
 # abs_denco 的 4 个 D0 驱动测试 target，改变 workspace 默认 test target 数）。
 echo "==> 构建 denco_demo --features driver（CARGO_TARGET_DIR=$TARGET_DIR）"
 if [[ "$NO_BUILD" -eq 1 ]]; then
     echo "SKIP cargo build（--no-build：复用已有二进制）"
-    for bin in peer_serde_json peer_rmp_serde; do
+    for bin in peer_serde_json peer_rmp_serde demo_peer_matrix; do
         if [[ ! -x "$BINS/$bin" ]]; then
             echo "FAIL --no-build 但缺少已有二进制：$BINS/$bin" >&2
             exit 1
@@ -241,10 +236,6 @@ if [[ "$NO_BUILD" -eq 1 ]]; then
             exit 1
         fi
     done
-    if [[ -n "$MATRIX" && ! -x "$BINS/demo_interop" ]]; then
-        echo "FAIL --no-build 但缺少已有二进制：$BINS/demo_interop" >&2
-        exit 1
-    fi
 elif ! (cd "$REPO" && CARGO_TARGET_DIR="$TARGET_DIR" timeout 300 \
     cargo build -p denco_demo --bins --features driver --offline) \
     >"$RUN_DIR/build.log" 2>&1; then
@@ -253,46 +244,69 @@ elif ! (cd "$REPO" && CARGO_TARGET_DIR="$TARGET_DIR" timeout 300 \
     exit 1
 fi
 
-# ---- 生成并构建非 Rust 对端（Go / C++ / TS） --------------------------------
-GO_READY=0
-CPP_READY=0
-TS_READY=0
-GEN_RC=0
-if has_peer_ go || has_peer_ cpp || has_peer_ ts; then
-    if (DEMO_PEERS_DIR="$PEERS_DIR" timeout 240 "$ROOT/scripts/gen-peers.sh") \
-        >"$RUN_DIR/gen-peers.log" 2>&1; then
-        GEN_RC=0
-    else
-        GEN_RC=1
-        fail_ "对端生成/构建失败（gen-peers.sh 退出非 0；日志：$RUN_DIR/gen-peers.log）"
-    fi
-    [[ -x "$PEERS_DIR/go/peer_go" ]] && GO_READY=1
-    [[ -x "$PEERS_DIR/cpp/peer_cpp" ]] && CPP_READY=1
-    [[ -f "$PEERS_DIR/ts/peer_ts.mjs" &&
-        -e "$PEERS_DIR/ts/node_modules/@msgpack/msgpack" ]] && TS_READY=1
+# ---- 构建入库多语言 peer（go/cpp/csharp/java/ts/python） -------------------
+# 就绪状态来自 build-peers.sh 的 READY/SKIP 行；bash 不再手写各语言的构建命令。
+declare -A PEER_READY=()
+PEER_READY[rust]=1
 
-    for lang in go cpp ts; do
-        has_peer_ "$lang" || continue
-        case "$lang" in
-            go) ready="$GO_READY" ;;
-            cpp) ready="$CPP_READY" ;;
-            ts) ready="$TS_READY" ;;
-        esac
-        if [[ "$ready" -eq 1 ]]; then
-            echo "==> 对端就绪：peer=$lang"
-            continue
-        fi
-        reason="$(grep -m1 "SKIP peer=$lang（" "$RUN_DIR/gen-peers.log" 2>/dev/null |
-            sed "s/^SKIP peer=$lang（//; s/）$//")"
-        if [[ -z "$reason" ]]; then
-            if [[ "$GEN_RC" -ne 0 ]]; then
-                reason="gen-peers.sh 构建失败（见 gen-peers.log）"
-            else
-                reason="gen-peers 未产出可执行（见 gen-peers.log）"
+NON_RUST_PEERS=()
+for lang in "${PEER_LIST[@]}"; do
+    [[ "$lang" == "rust" ]] && continue
+    NON_RUST_PEERS+=("$lang")
+done
+
+peer_artifact_() {
+    case "$1" in
+        python) echo "$PEERS_DIR/python-interpreter" ;;
+        ts) echo "$ROOT/peers/typescript/dist/peer.js" ;;
+        *) echo "$PEERS_DIR/bin/peer_$1" ;;
+    esac
+}
+
+peer_check_artifact_() {
+    local lang="$1" artifact
+    artifact="$(peer_artifact_ "$lang")"
+    if [[ "$lang" == "python" ]]; then
+        [[ -f "$artifact" ]]
+    else
+        [[ -e "$artifact" ]]
+    fi
+}
+
+if [[ "${#NON_RUST_PEERS[@]}" -gt 0 ]]; then
+    PEER_BUILD_RC=0
+    if [[ "$NO_BUILD" -eq 1 ]]; then
+        for lang in "${NON_RUST_PEERS[@]}"; do
+            if ! peer_check_artifact_ "$lang"; then
+                echo "FAIL --no-build 但缺少 peer=$lang 的构建产物（先运行 scripts/build-peers.sh $lang）" >&2
+                exit 1
             fi
+            PEER_READY[$lang]=1
+        done
+    else
+        if ! (DEMO_PEERS_DIR="$PEERS_DIR" timeout 900 "$ROOT/scripts/build-peers.sh" \
+            "${NON_RUST_PEERS[@]}") >"$RUN_DIR/build-peers.log" 2>&1; then
+            PEER_BUILD_RC=1
         fi
-        skip_ "peer=$lang（$reason）"
-    done
+        for lang in "${NON_RUST_PEERS[@]}"; do
+            [[ -f "$PEERS_DIR/logs/$lang.log" ]] &&
+                cp "$PEERS_DIR/logs/$lang.log" "$RUN_DIR/build/$lang.log"
+            if grep -q "^READY peer=$lang" "$RUN_DIR/build-peers.log" 2>/dev/null; then
+                PEER_READY[$lang]=1
+                echo "==> 对端就绪：peer=$lang"
+                continue
+            fi
+            reason="$(grep -m1 "^SKIP peer=$lang（" "$RUN_DIR/build-peers.log" 2>/dev/null |
+                sed "s/^SKIP peer=$lang（//; s/）$//")"
+            if [[ -n "$reason" ]]; then
+                skip_ "peer=$lang（$reason）"
+            elif [[ "$PEER_BUILD_RC" -ne 0 ]]; then
+                fail_ "peer=$lang 构建失败（见 $RUN_DIR/build-peers.log 与 $RUN_DIR/build/$lang.log）"
+            else
+                fail_ "peer=$lang 未产出 READY（见 $RUN_DIR/build-peers.log）"
+            fi
+        done
+    fi
 fi
 
 # ---- compio 可用性 ----------------------------------------------------------
@@ -338,15 +352,9 @@ peer_bin_() {
     esac
 }
 
-# 非 Rust 对端是否就绪（rust 恒可用；其它见 gen-peers 构建结果）。
+# 对端是否就绪（rust 恒可用；其它见 build-peers.sh 的 READY）。
 peer_ready_() {
-    case "$1" in
-        rust) return 0 ;;
-        go) [[ "$GO_READY" -eq 1 ]] ;;
-        cpp) [[ "$CPP_READY" -eq 1 ]] ;;
-        ts) [[ "$TS_READY" -eq 1 ]] ;;
-        *) return 1 ;;
-    esac
+    [[ "${PEER_READY[$1]:-0}" -eq 1 ]]
 }
 
 # 证据/日志里使用的对端标签（rust 对端按 case 区分 serde_json / rmp_serde）。
@@ -357,21 +365,37 @@ peer_label_for_() {
     esac
 }
 
-# 设置全局对端命令数组 PEER_CMD（TS 需要 `node script.mjs` 两个词）。
+# 设置全局对端命令数组 PEER_CMD。
 peer_cmd_for_() {
     local lang="$1" case_id="$2"
     case "$lang" in
         rust) PEER_CMD=("$BINS/$(peer_bin_ "$(peer_for_case_ "$case_id")")") ;;
-        go) PEER_CMD=("$PEERS_DIR/go/peer_go") ;;
-        cpp) PEER_CMD=("$PEERS_DIR/cpp/peer_cpp") ;;
-        ts) PEER_CMD=("node" "$PEERS_DIR/ts/peer_ts.mjs") ;;
+        go) PEER_CMD=("$PEERS_DIR/bin/peer_go") ;;
+        cpp) PEER_CMD=("$PEERS_DIR/bin/peer_cpp") ;;
+        csharp) PEER_CMD=("$PEERS_DIR/bin/peer_csharp") ;;
+        java) PEER_CMD=("$PEERS_DIR/bin/peer_java") ;;
+        ts) PEER_CMD=("node" "$ROOT/peers/typescript/dist/peer.js") ;;
+        python) PEER_CMD=("$(cat "$PEERS_DIR/python-interpreter")" "$ROOT/peers/python/peer.py") ;;
         *) PEER_CMD=() ;;
     esac
 }
 
+# 字节级判据来自 Rust 侧 `compat.rs` 的 rust profile（demo_peer_matrix 的 TSV），
+# bash 不再维护第二份「哪些 case 承诺字节一致」的表。
+RUST_BYTE_EQUAL_CASES="$(
+    timeout 30 "$BINS/demo_peer_matrix" 2>/dev/null |
+        awk -F'\t' '$1 == "rust" { print $8 }'
+)"
+if [[ -z "$RUST_BYTE_EQUAL_CASES" ]]; then
+    # 判据表不可用时不静默降级：记录一条 FAIL，并让字节判据退化为语义判据。
+    fail_ "无法从 demo_peer_matrix 读取 Rust 字节判据（$BINS/demo_peer_matrix）"
+fi
+
 byte_equal_required_() {
-    # 与 config.rs::byte_equal_required_ 保持一致：MP × rmp-serde 才承诺字节级。
-    [[ "$1" != "json-null" && "$2" == "rmp_serde" ]]
+    local case_id="$1" peer="$2"
+    # 只有 Rust rmp-serde 的 MP 组合承诺字节级；其它语言/JSON 一律语义。
+    [[ "$peer" == "rmp_serde" ]] || return 1
+    [[ ",$RUST_BYTE_EQUAL_CASES," == *",$case_id,"* ]]
 }
 
 # 等待服务端打印 READY（最多 5 秒）。
@@ -563,44 +587,24 @@ for driver in "${DRIVER_LIST[@]}"; do
         skip_ "driver=$driver transport=memory case=cancel-demo（compio runtime 不可用；buffex demo 优先使用 compio）"
         continue
     fi
-    if [[ "$driver" == "sync" ]]; then
-        skip_by_design_ "driver=sync transport=memory case=cancel-demo（sync 驱动无取消令牌，按 D0 文档靠设备超时/信号；取消路径由 buffex/tokio/compio 演示）"
+    if [[ "$driver" == "sync" || "$driver" == "tokio" || "$driver" == "compio" ]]; then
+        skip_by_design_ "driver=$driver transport=memory case=cancel-demo（该驱动无取消令牌：sync 靠设备超时/信号，tokio/compio 靠 drop future；token 取消由 buffex 演示）"
         continue
     fi
     run_cancel_demo_ "$driver"
 done
 
-# ---- 可选矩阵：interop-lab 五语言文件矩阵 ----------------------------------
-if [[ -n "$MATRIX" && "$MATRIX" == "interop-lab" ]]; then
-    interop_dir="$REPO/.tmp/interop-lab"
-    if [[ ! -d "$interop_dir" ]]; then
-        skip_ "matrix=interop-lab（$interop_dir 不存在；可选矩阵未跑）"
-    else
-        mkdir -p "$RUN_DIR/interop"
-        timeout 180 python3 "$ROOT/scripts/prepare-interop.py" \
-            --run-dir "$RUN_DIR/interop" \
-            --demo-bin "$BINS/demo_interop" \
-            --interop-lab "$interop_dir" \
-            >"$RUN_DIR/interop/matrix.log" 2>&1
-        matrix_rc=$?
-        case "$matrix_rc" in
-            0)
-                matrix_summary="$(grep -o 'verify=[0-9/]* read-results=[0-9/]* skip=[0-9]*' \
-                    "$RUN_DIR/interop/matrix.log" | tail -1)"
-                pass_ "matrix=interop-lab ${matrix_summary:-verify=ok}（denco→5语言 + 5语言→denco；见 $RUN_DIR/interop/matrix.log）"
-                ;;
-            3)
-                skip_ "matrix=interop-lab（interop-lab 结果/fixtures 缺失；可选矩阵未跑，见 $RUN_DIR/interop/matrix.log）"
-                ;;
-            *)
-                fail_ "matrix=interop-lab（prepare-interop.py 退出码 $matrix_rc；见 $RUN_DIR/interop/matrix.log）"
-                ;;
-        esac
-    fi
-fi
-
 # ---- 报告 -------------------------------------------------------------------
 REPORT="$RUN_DIR/report.txt"
+PEERS_READY_LINE=""
+for lang in "${PEER_LIST[@]}"; do
+    if peer_ready_ "$lang"; then
+        PEERS_READY_LINE+=" $lang=yes"
+    else
+        PEERS_READY_LINE+=" $lang=no"
+    fi
+done
+
 {
     echo "denco demo run report"
     echo "run-id: $RUN_ID"
@@ -609,13 +613,11 @@ REPORT="$RUN_DIR/report.txt"
     echo "cargo target dir: $TARGET_DIR"
     echo "drivers: $DRIVERS"
     echo "peers: $PEERS"
-    echo "peers_ready: rust=yes go=$([[ "$GO_READY" -eq 1 ]] && echo yes || echo no) \
-cpp=$([[ "$CPP_READY" -eq 1 ]] && echo yes || echo no) \
-ts=$([[ "$TS_READY" -eq 1 ]] && echo yes || echo no)"
-    echo "matrix: ${MATRIX:-none}"
+    echo "peers_ready:$PEERS_READY_LINE"
+    echo "rust_byte_equal_cases: ${RUST_BYTE_EQUAL_CASES:-<unavailable>}"
     echo "strict: $STRICT"
     echo "cases: ${CASE_LIST[*]}"
-    echo "build: $([[ "$NO_BUILD" -eq 1 ]] && echo "reused (--no-build)" || echo "cargo build --features driver")"
+    echo "build: $([[ "$NO_BUILD" -eq 1 ]] && echo "reused (--no-build)" || echo "cargo build --features driver + build-peers.sh")"
     echo
     echo "== 结果 / results =="
     printf '%s\n' "${SUMMARY[@]}"

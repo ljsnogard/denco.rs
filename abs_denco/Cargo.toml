@@ -41,6 +41,12 @@ type-id = ["dep:abs_str"]
 type-id-murmur3 = ["type-id"]
 
 # == D0 驱动层（默认全关；默认构建仍是 no_std core，不拉 tokio/compio/buffex） ==
+# 驱动层的 nightly-only 实现：`#![cfg_attr(feature = "nightly",
+# feature(impl_trait_in_assoc_type))]`。当前只有 `driver-buffex` 隐含它
+# （`gen_mcf2` 生成的可取消 future 需要）；`driver-std` / `driver-tokio` /
+# `driver-smol` / `driver-compio` 都不需要 nightly。
+nightly = []
+
 # S1：同步 `std::io::{Read,Write}` 驱动（stdio / 阻塞 UDS / 内存设备）。
 # 隐含既有 `std` feature（`driver-std` 需要 `std::io`）。
 driver-std = ["std"]
@@ -48,19 +54,22 @@ driver-std = ["std"]
 # S2：泛型 over `abs_buff` trait 的 sans-io 异步驱动 + `block_on`。
 # **不隐含 `std`**（驱动只用 core + abs_buff + abs_cancel）；需要 nightly
 # （abs_buff 的 nightly features + gen_mcf2 生成物用 impl_trait_in_assoc_type）。
-driver-buffex = ["dep:abs_buff", "dep:abs_cancel", "dep:gen_mcf2"]
+driver-buffex = ["nightly", "dep:abs_buff", "dep:abs_cancel", "dep:gen_mcf2"]
 
 # S3：tokio 独立驱动（直接对 `tokio::io::AsyncRead/AsyncWrite` 写驱动循环，
 # **不经 abs_buff / 适配器**，因此本 feature 的依赖树不含 abs_buff）。
-driver-tokio = ["std", "dep:tokio", "dep:abs_cancel", "abs_cancel/ok_or", "dep:gen_mcf2"]
+# 普通 `async fn`，不依赖 gen_mcf2 / abs_cancel，**不需要 nightly**。
+driver-tokio = ["std", "dep:tokio"]
 
 # S4：compio 独立驱动（直接对 `compio::io::AsyncRead/AsyncWrite` 写驱动循环，
 # **不经 abs_buff / 适配器**，因此本 feature 的依赖树不含 abs_buff）。
-driver-compio = ["std", "dep:compio", "dep:abs_cancel", "abs_cancel/ok_or", "dep:gen_mcf2"]
+# 普通 `async fn`，不依赖 gen_mcf2 / abs_cancel，**不需要 nightly**。
+driver-compio = ["std", "dep:compio"]
 
 # S5：smol 独立驱动（直接对 `futures_lite::io::AsyncRead/AsyncWrite` 写驱动循环；
 # smol 不做 IO，设备 trait 的正身在 futures-lite，因此本 feature 不依赖 smol 本体）。
-driver-smol = ["std", "dep:futures-lite", "dep:abs_cancel", "abs_cancel/ok_or", "dep:gen_mcf2"]
+# 普通 `async fn`，不依赖 gen_mcf2 / abs_cancel，**不需要 nightly**。
+driver-smol = ["std", "dep:futures-lite"]
 
 # S6：umbrella feature = 五种后端全开（demo/集成测试方便；**不加入 default**）。
 # 库用户建议按需启用细粒度 feature，避免把多个 runtime 都拉进依赖图。

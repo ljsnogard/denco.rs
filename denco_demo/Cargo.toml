@@ -32,7 +32,6 @@ driver = [
     "dep:mp_denco",
     "dep:tokio",
     "dep:compio",
-    "dep:cantok_rs",
     "abs_denco/driver",
 ]
 
@@ -72,10 +71,9 @@ required-features = ["driver"]
 test = false
 
 [[bin]]
-name = "demo_interop"
-path = "src/bin/demo_interop.rs"
-# interop-lab 文件矩阵桥（仅在 `--matrix interop-lab` 时使用）。
-required-features = ["driver"]
+name = "demo_peer_matrix"
+path = "src/bin/demo_peer_matrix.rs"
+# 只读取 Rust 侧 compat 档案，不依赖 driver feature；用于打印语言/判据表。
 test = false
 
 [[bin]]
@@ -115,10 +113,6 @@ compio = { version = "0.19.*", features = [
     "runtime",
     "time",
 ], optional = true }
-# 动态取消源（`CancellationSource`）用于驱动取消路径演示；与 abs_denco 的
-# `abs_cancel` 同源（同一 gitee 仓库 / 同一版本），不引入新的第三方依赖。
-cantok_rs = { git = "https://gitee.com/lino_snsalias/cancel_rs.git", optional = true }
-
 # Rust 对端（peer_serde_json / peer_rmp_serde）用；版本与核心 crate 测试一致。
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.*"
