@@ -211,7 +211,6 @@ struct VecBorrowed<'a, A: Allocator> {
     opt_texts: Vec<Option<&'a str>, A>,
     bytes: Vec<&'a [u8], A>,
     mut_bytes: Vec<&'a mut [u8], A>,
-    #[denco(skip)]
     _alloc: PhantomData<A>,
 }
 
@@ -302,7 +301,6 @@ struct ArrayBorrowed<'a, A: Allocator> {
     texts: [&'a str; 2usize],
     opt_texts: Option<[&'a str; 2usize]>,
     mut_bytes: [&'a mut [u8]; 2usize],
-    #[denco(skip)]
     _alloc: PhantomData<A>,
 }
 
@@ -407,7 +405,6 @@ struct WrappedBorrowed<'a, A: Allocator> {
     arc_bytes: Arc<&'a [u8]>,
     opt_text: Option<Box<&'a str>>,
     boxed_in: Box<&'a str, A>,
-    #[denco(skip)]
     _alloc: PhantomData<A>,
 }
 

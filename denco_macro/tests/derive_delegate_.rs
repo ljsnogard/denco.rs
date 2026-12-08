@@ -94,7 +94,6 @@ where
 {
     tag: u32,
     data: B,
-    #[denco(skip)]
     _alloc: PhantomData<A>,
 }
 

@@ -8,7 +8,7 @@
 //! `MpStructLayout::MapTag` / `MpEnumIdentity::Tagged` 等 format 级布局下生效，
 //! 属于运行时 `MpFormatConfig` 的选择，不是类型 schema 的一部分。
 //!
-//! `#[denco(skip)]` 字段（含 `PhantomData` allocator witness）不参与；
+//! `#[denco(skip)]` 字段与 `PhantomData<T>` 字段不参与；
 //! `#[denco(default)]` / `#[denco(alias)]` 不参与；`#[denco(rename)]` 参与。
 
 use zyn::{

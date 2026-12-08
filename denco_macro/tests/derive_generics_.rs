@@ -40,7 +40,6 @@ where
     A: Allocator + Clone,
 {
     data: &'a [u8],
-    #[denco(skip)]
     _alloc: PhantomData<A>,
 }
 
@@ -51,7 +50,6 @@ where
     B: abs_denco::message::TrEncode + abs_denco::message::TrDecode,
 {
     id: u64,
-    #[denco(skip)]
     _marker: PhantomData<B>,
 }
 
@@ -65,7 +63,6 @@ struct WitnessPayload {
 #[derive(Debug, PartialEq, Encode, Decode)]
 struct ConstWitness<const N: usize> {
     id: u64,
-    #[denco(skip)]
     _marker: PhantomData<[(); N]>,
 }
 

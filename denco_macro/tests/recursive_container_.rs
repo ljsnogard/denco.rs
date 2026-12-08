@@ -676,7 +676,6 @@ struct BorrowedRowInner<'a, A: Allocator> {
     /// 标量字段。
     id: u64,
     /// allocator 参数 witness。
-    #[denco(skip)]
     _alloc: PhantomData<A>,
 }
 
@@ -688,7 +687,6 @@ struct BorrowedRows<'a, A: Allocator> {
     /// `Vec<Option<BorrowedRowInner<'a, A>>>`。
     maybe_rows: Vec<Option<BorrowedRowInner<'a, A>>>,
     /// allocator 参数 witness。
-    #[denco(skip)]
     _alloc: PhantomData<A>,
 }
 
@@ -993,7 +991,6 @@ struct BorrowedSliceRow<'a, A: Allocator> {
     /// 字段位置 `Option<&'a [u64]>`（`or_null()` 适配器）。
     maybe_nums: Option<&'a [u64]>,
     /// allocator 参数 witness。
-    #[denco(skip)]
     _alloc: PhantomData<A>,
 }
 
@@ -1005,7 +1002,6 @@ struct BorrowedUserSliceRow<'a, A: Allocator> {
     /// 可变用户类型借用切片。
     mut_inners: &'a mut [SliceRowInner],
     /// allocator 参数 witness。
-    #[denco(skip)]
     _alloc: PhantomData<A>,
 }
 
@@ -1020,7 +1016,6 @@ struct BorrowedSliceDefaultRow<'a, A: Allocator> {
     /// 字段位置 Option 借用切片。
     maybe: Option<&'a [u64]>,
     /// allocator 参数 witness。
-    #[denco(skip)]
     _alloc: PhantomData<A>,
 }
 
@@ -1426,7 +1421,6 @@ struct BorrowedStringSliceRow<'a, A: Allocator> {
     /// 元素为 `abs_str::String<A>` 的共享借用切片。
     texts: &'a [abs_str::String<A>],
     /// allocator 参数 witness。
-    #[denco(skip)]
     _alloc: PhantomData<A>,
 }
 
@@ -1477,7 +1471,6 @@ struct NestedArena<A: Allocator> {
     /// `BTreeMap<String, Vec<u64, A>>`：map value 内联序列用 arena。
     map_rows: BTreeMap<String, Vec<u64, A>>,
     /// allocator 参数 witness。
-    #[denco(skip)]
     _alloc: PhantomData<A>,
 }
 
@@ -2240,7 +2233,6 @@ struct ArrayBorrowedRow<'a, A: Allocator> {
     /// 字段位置 `Option<[&'a str; 2]>`。
     maybe_texts: Option<[&'a str; 2]>,
     /// allocator 参数 witness。
-    #[denco(skip)]
     _alloc: PhantomData<A>,
 }
 
@@ -2267,7 +2259,6 @@ struct OwnedSliceArenaRow<A: Allocator> {
     /// arena 上分配的 owned 切片。
     nums: Box<[u64], A>,
     /// allocator 参数 witness。
-    #[denco(skip)]
     _alloc: PhantomData<A>,
 }
 
@@ -2310,7 +2301,6 @@ struct WrapperArenaRow<'a, A: Allocator> {
     /// `Option<Box<&'a str>>`（字段 Option 包装借用 leaf，继续走旧路径）。
     maybe_text: Option<Box<&'a str>>,
     /// allocator 参数 witness。
-    #[denco(skip)]
     _alloc: PhantomData<A>,
 }
 
@@ -3396,7 +3386,6 @@ struct BorrowSliceSeqRow<'a, A: Allocator> {
     /// `Option<Box<&'a [u64]>>`：字段位置 Option 包装借用切片。
     maybe_boxed: Option<Box<&'a [u64]>>,
     /// allocator 参数 witness。
-    #[denco(skip)]
     _alloc: PhantomData<A>,
 }
 

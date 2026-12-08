@@ -74,7 +74,6 @@ struct DefaultOnly<A: Allocator + Default> {
 #[derive(Debug, PartialEq, Encode, Decode)]
 struct Borrowed<'a, A: Allocator> {
     text: &'a str,
-    #[denco(skip)]
     _alloc: PhantomData<A>,
 }
 
@@ -96,7 +95,6 @@ struct RenamedAlloc<A: Allocator> {
 #[derive(Debug, PartialEq, Encode)]
 struct TwoAlloc<A: Allocator, B: Allocator> {
     nums: Vec<u64, A>,
-    #[denco(skip)]
     _second: PhantomData<B>,
 }
 
