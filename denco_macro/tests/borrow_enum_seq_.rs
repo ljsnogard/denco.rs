@@ -778,7 +778,6 @@ fn borrowed_tuple_seq_enum_async_1byte_() {
 struct BorrowedInner<'a, A: Allocator> {
     name: &'a str,
     id: u64,
-    #[denco(skip)]
     _alloc: core::marker::PhantomData<A>,
 }
 

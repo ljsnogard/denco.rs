@@ -16,7 +16,8 @@
 //! - 借用输出字段对 allocator 类型参数个数的约束（0 个 / ≥2 个无法表达 arena）；
 //! - 泛型委托的**非直接位置**（#17 方案 B）：`Option<B>` / `Vec<B>` 等需要
 //!   null / 元素形态信息的位置仍拒绝；必填直接字段 / payload 已支持委托；
-//! - 泛型委托的 allocator 边界：≥2 个 allocator 参数时无法确定子机 allocator。
+//! - 泛型委托的 allocator 边界：≥2 个 allocator 参数时无法确定子机 allocator；
+//! - `PhantomData<T>` 字段自动跳过，不能与 `#[denco(default)]` 同用。
 //!
 //! S4 放开「任意深度 / 位置组合」（三层及以上嵌套容器、数组元素容器、
 //! `Vec<&'a [T]>` / `Box<&'a [T]>` 等）后，删除了旧的 `three_level_nesting_`
@@ -26,8 +27,9 @@
 //! `Option<container>` / nested sequences / borrowed containers, borrowed map
 //! values, nested containers inside wrappers, unwired deep user-typed elements,
 //! the allocator type parameter arity required by borrowed output fields,
-//! non-direct generic delegate positions, and the allocator bound of generic
-//! delegation (#17 plan B boundaries).
+//! non-direct generic delegate positions, the allocator bound of generic
+//! delegation (#17 plan B boundaries), and `PhantomData<T>` fields (auto-skipped,
+//! so `#[denco(default)]` on them is rejected).
 
 /// 验证 derive 在不支持的类型形状上给出稳定、可读的编译错误。
 /// Verify that derive reports stable, readable compile errors for unsupported

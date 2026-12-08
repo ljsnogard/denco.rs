@@ -47,6 +47,8 @@ struct Skipped {
     c: u32,
     #[denco(alias = "d_alias")]
     d: u64,
+    /// `PhantomData` 自动跳过，不参与指纹。
+    _marker: PhantomData<u8>,
 }
 
 /// 测试类型：枚举四种变体形状。
@@ -70,7 +72,6 @@ struct Nested {
 #[derive(denco_macro::TrHasTypeId)]
 struct Borrowed<'a, A: Allocator> {
     text: &'a str,
-    #[denco(skip)]
     _alloc: PhantomData<A>,
 }
 
@@ -99,7 +100,6 @@ where
     A: Allocator,
 {
     id: u64,
-    #[denco(skip)]
     _alloc: PhantomData<A>,
 }
 

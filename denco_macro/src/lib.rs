@@ -55,8 +55,8 @@
 //!   - 1 allocator 父类型：要求 `B: TrDecode<Alloc = A>`，父 provider 原样传给
 //!     子机（旧入口 / `denco_decoder_in` 均可）；
 //!   - ≥2 allocator 父类型：decode 侧在宏展开期报错（无法确定子机 allocator）；
-//!   - `#[denco(skip)]` 的泛型字段不构造子机；`#[denco(default)]` 的委托字段
-//!     缺省时不读取子机；
+//!   - `#[denco(skip)]` / `PhantomData<T>` 字段不构造子机；
+//!     `#[denco(default)]` 的委托字段缺省时不读取子机；
 //!   - `Option<B>`、`Vec<B>`、`Box<B>`、map value、`Inner<B>` 泛型实参等仍
 //!     不支持（需要 null / 元素形态或具体 wire 结构，属后续阶段）；
 //! - 标量：`u8`..`u128`、`i8`..`i128`、`f32`/`f64`、`bool`、`char`、`()`、
@@ -108,10 +108,10 @@
 //!   - **约束**（由生成物强制）：借用必须写**命名生命周期**；类型必须**恰好
 //!     声明 1 个 allocator 类型参数**作为 arena（如 `Foo<'a, A: Allocator>`），
 //!     解码时用 `denco_decoder_in(alloc, config)`（`A: Allocator + Clone`）；
-//!     借用-only 的 struct 需 `#[denco(skip)] _alloc: PhantomData<A>` 占住
-//!     allocator 参数（`PhantomData` 特判为无 wire 字段）；**enum 没有字段级
-//!     witness**，纯借用 enum 的 `A` 必须出现在某个 payload 中（否则用户类型
-//!     本身 E0392，derive 无法修复）；
+//!     借用-only 的 struct 用 `_alloc: PhantomData<A>` 占住 allocator 参数
+//!     （`PhantomData` 字段自动不参与 wire / 扫描，不需要 `#[denco(skip)]`）；
+//!     **enum 没有字段级 witness**，纯借用 enum 的 `A` 必须出现在某个 payload
+//!     中（否则用户类型本身 E0392，derive 无法修复）；
 //!   - 旧入口 `denco_decoder` 也生成（要求 `A: Default + 'a`），借用内存经
 //!     `A::default()` 分配的 arena 泄漏；生产环境建议用 `_in`，旧入口主要保留
 //!     兼容性（`A = Global` 时可用但会永久泄漏）；
@@ -155,7 +155,8 @@
 //!       `HashMap<K, V, S>` 同样支持自定义 hasher；
 //!     - `HashMap` / `HashSet` 的生成物引用 `::std::collections`，因此只要求
 //!       **用户 crate** 启用 std；`abs_denco` 仍是 no_std，不需要 `std` feature；
-//! - `#[denco(default)]` / `#[denco(skip)]`（struct 字段）。
+//! - `#[denco(default)]` / `#[denco(skip)]`（struct 字段）；
+//! - `PhantomData<T>` 字段自动跳过（不需要注解，见下）。
 //!
 //! # untagged 叶子 enum（默认 auto）
 //!
@@ -240,8 +241,10 @@
 //! - `#[denco(tag = 1234)]`：显式 tag（冲突直接编译错误）；
 //! - `#[denco(default)]`：字段可缺省，缺省时填 `Default::default()`；
 //! - `#[denco(skip)]`：字段不出现在 wire 上，值取 `Default::default()`；
-//!   `#[denco(skip)] _alloc: PhantomData<A>` 是借用输出类型的 allocator 参数
-//!   witness（`PhantomData` 特判为无 wire 字段，不参与编解码）。
+//! - `PhantomData<T>` 字段：自动「不参与 wire、不参与扫描」，不需要任何注解；
+//!   常用于给借用输出类型占住 allocator 参数（`_alloc: PhantomData<A>`）或纯
+//!   标记。若将来需要「从 `PhantomData<A>` 提取 allocator 类型」的特殊语义，
+//!   应另起属性名，不复用 `skip`。
 //!
 //! # 用户类型 codec trait
 //!
@@ -330,9 +333,9 @@ pub fn derive_encode_(input: TokenStream) -> TokenStream {
 /// 显式派生由调用方选择：递归类型、手写 codec 类型或需要固定线上 ID 的类型
 /// 不要派生本宏，直接手写 `impl abs_denco::type_id::TrHasTypeId`。
 ///
-/// `#[denco(tag)]` / `#[denco(tag_width)]` 不参与指纹；`#[denco(skip)]` 字段
-/// 不参与；`#[denco(default)]` / `#[denco(alias)]` 不影响；`#[denco(rename)]`
-/// 参与。规范输入与稳定性契约见 `abs_denco::type_id` 模块文档。
+/// `#[denco(tag)]` / `#[denco(tag_width)]` 不参与指纹；`#[denco(skip)]` 与
+/// `PhantomData<T>` 字段不参与；`#[denco(default)]` / `#[denco(alias)]` 不影响；
+/// `#[denco(rename)]` 参与。规范输入与稳定性契约见 `abs_denco::type_id` 模块文档。
 #[cfg(feature = "type-id")]
 #[proc_macro_derive(TrHasTypeId, attributes(denco))]
 pub fn derive_tr_has_type_id_(input: TokenStream) -> TokenStream {

@@ -678,7 +678,8 @@ pub(crate) enum Presence {
     Optional,
     /// `#[denco(default)]`：可缺省，缺省填 `Default::default()`；编码总是写出。
     Default,
-    /// `#[denco(skip)]`：不在 wire 上出现，值为 `Default::default()`。
+    /// `#[denco(skip)]` 或 `PhantomData<T>` 字段：不在 wire 上出现，
+    /// 值为 `Default::default()`。
     Skipped,
 }
 
@@ -1079,7 +1080,7 @@ impl TypeSchema {
     ///
     /// 这些类型是用户声明的非 allocator 类型参数（`data: B`）；wire 结构在
     /// 派生期不可知，父机通过 `TrEncode` / `TrDecode` 构造子机。
-    /// `#[denco(skip)]` 字段不参与（不需要子机）。
+    /// `#[denco(skip)]` / `PhantomData<T>` 字段不参与（不需要子机）。
     pub(crate) fn delegate_types_(&self) -> Vec<Type> {
         let mut out = Vec::new();
         match &self.shape {
@@ -1517,7 +1518,7 @@ pub(crate) fn array_elem_decl_ty_(ty: &Type) -> Type {
     (*array.elem).clone()
 }
 
-/// struct 字段里是否存在借用输出字段（`#[denco(skip)]` 字段不参与）。
+/// struct 字段里是否存在借用输出字段（`#[denco(skip)]` / `PhantomData<T>` 字段不参与）。
 pub(crate) fn struct_has_borrowed_(struct_schema: &StructSchema) -> bool {
     struct_schema
         .fields
@@ -1734,12 +1735,12 @@ fn analyze_node_(
             ),
         });
     }
-    // `PhantomData<...>`：只允许作为 `#[denco(skip)]` 字段（allocator witness），
-    // 由 `struct_schema_` 特判为无 wire 的跳过字段；其余位置没有 wire 语义。
+    // `PhantomData<...>`：只允许作为 struct 字段（`struct_schema_` 自动按无 wire
+    // 的跳过字段处理）；容器元素 / enum payload 等位置没有 wire 语义。
     if is_phantom_data_(ty) {
         return Err(Error::new_spanned(
             ty,
-            "`PhantomData` 只能作为 `#[denco(skip)]` 字段（用于为只有借用字段的类型声明 allocator 参数 witness）",
+            "`PhantomData` 只能作为 struct 字段（自动不参与 wire / 扫描）；不能作为容器元素或 enum payload",
         ));
     }
     // `()`（unit）
@@ -2291,10 +2292,17 @@ fn struct_schema_(
     let mut parsed: Vec<(Field, FieldAttrs, AnalyzedNode)> = Vec::new();
     for field in &named.named {
         let attrs = field_attrs_(&field.attrs)?;
-        // `#[denco(skip)]` 的 `PhantomData<A>` 是「allocator 参数 witness」：
-        // 它没有 wire 语义，只用于让只有借用字段的类型在声明处使用 allocator
-        // 参数；按无 wire 的跳过字段处理（存在性/编解码都跳过）。
-        let analyzed = if attrs.skip && is_phantom_data_(&field.ty) {
+        // `PhantomData<T>` 字段没有 wire 语义：自动「不参与 wire、不参与扫描」，
+        // 不需要 `#[denco(skip)]`。它常用于给只有借用字段的类型占住 allocator
+        // 参数，或纯标记；`#[denco(skip)]` 的既有语义（不上 wire + Default）不变。
+        let is_phantom = is_phantom_data_(&field.ty);
+        if is_phantom && attrs.default {
+            return Err(Error::new_spanned(
+                &field.ty,
+                "`PhantomData` 字段自动跳过，不能与 `#[denco(default)]` 同用",
+            ));
+        }
+        let analyzed = if is_phantom {
             AnalyzedNode {
                 optional: false,
                 node: tree_node_(
@@ -2322,14 +2330,20 @@ fn struct_schema_(
         .collect();
     let explicit: Vec<Option<u32>> = parsed
         .iter()
-        .map(|(_, attrs, _)| if attrs.skip { None } else { attrs.tag })
+        .map(|(field, attrs, _)| {
+            if attrs.skip || is_phantom_data_(&field.ty) {
+                None
+            } else {
+                attrs.tag
+            }
+        })
         .collect();
     // skip 字段不参与 tag 分配与碰撞检测。
     let mut tag_names: Vec<String> = Vec::new();
     let mut tag_explicit: Vec<Option<u32>> = Vec::new();
     let mut tag_index_to_field: Vec<usize> = Vec::new();
-    for (index, (_, attrs, _)) in parsed.iter().enumerate() {
-        if attrs.skip {
+    for (index, (field, attrs, _)) in parsed.iter().enumerate() {
+        if attrs.skip || is_phantom_data_(&field.ty) {
             continue;
         }
         tag_names.push(names[index].clone());
@@ -2344,7 +2358,7 @@ fn struct_schema_(
     let mut fields = Vec::with_capacity(parsed.len());
     for (index, (field, attrs, analyzed)) in parsed.into_iter().enumerate() {
         let ident = field.ident.clone().expect("具名字段必有 ident");
-        let presence = if attrs.skip {
+        let presence = if attrs.skip || is_phantom_data_(&field.ty) {
             Presence::Skipped
         } else if attrs.default {
             Presence::Default

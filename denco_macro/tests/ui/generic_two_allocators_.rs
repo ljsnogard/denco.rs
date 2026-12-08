@@ -11,7 +11,6 @@ where
 {
     nums: Vec<u64, A>,
     data: B,
-    #[denco(skip)]
     _second: PhantomData<C>,
 }
 

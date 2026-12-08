@@ -57,7 +57,6 @@ struct Borrowed<'a, A: Allocator> {
     /// `Option<&'a [u64]>`。
     opt_nums: Option<&'a [u64]>,
     /// allocator 参数 witness（无 wire，解码跳过）。
-    #[denco(skip)]
     _alloc: PhantomData<A>,
 }
 
@@ -558,7 +557,6 @@ fn borrowed_empty_and_null_() {
 #[derive(Encode, Decode)]
 struct BorrowedMutBytes<'a, A: Allocator> {
     data: &'a mut [u8],
-    #[denco(skip)]
     _alloc: PhantomData<A>,
 }
 
@@ -569,7 +567,6 @@ struct BorrowedDefault<'a, A: Allocator> {
     text: &'a str,
     #[denco(default)]
     nums: &'a [u64],
-    #[denco(skip)]
     _alloc: PhantomData<A>,
 }
 
@@ -628,7 +625,6 @@ struct BorrowedWithOwned<'a, A: Allocator> {
     text: &'a str,
     data: Vec<u8, A>,
     nums: &'a [u64],
-    #[denco(skip)]
     _alloc: PhantomData<A>,
 }
 
@@ -675,7 +671,6 @@ fn borrowed_with_owned_container_() {
 struct BorrowedOptWrapped<'a, A: Allocator> {
     maybe_muts: Option<&'a mut [u16]>,
     maybe_bytes: Option<&'a [u8]>,
-    #[denco(skip)]
     _alloc: PhantomData<A>,
 }
 
@@ -752,7 +747,6 @@ fn borrowed_option_wrapped_() {
 struct BorrowedUserInner<'a, A: Allocator> {
     name: &'a str,
     id: u64,
-    #[denco(skip)]
     _alloc: PhantomData<A>,
 }
 
@@ -762,7 +756,6 @@ struct BorrowedUserSlices<'a, A: Allocator> {
     items: &'a [BorrowedUserInner<'a, A>],
     mut_items: &'a mut [BorrowedUserInner<'a, A>],
     opt_items: Option<&'a [BorrowedUserInner<'a, A>]>,
-    #[denco(skip)]
     _alloc: PhantomData<A>,
 }
 
@@ -771,7 +764,6 @@ struct BorrowedUserSlices<'a, A: Allocator> {
 struct BorrowedUserSliceDefault<'a, A: Allocator> {
     #[denco(default)]
     items: &'a [BorrowedUserInner<'a, A>],
-    #[denco(skip)]
     _alloc: PhantomData<A>,
 }
 
