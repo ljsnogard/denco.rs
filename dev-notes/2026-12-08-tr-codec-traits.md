@@ -47,5 +47,5 @@
 - `abs_denco/src/message/codec_.rs` 单元测试与 doctest 覆盖 ctx 构造器。
 - 既有 `cargo test --workspace` / clippy / doc 保持全绿。
 
-相关：issue [#14](https://github.com/ljsnogard/denco.rs/issues/14)；
+相关：issue [#14](https://github.com/ljsnogard/denco.rs/issues/14)、PR [#15](https://github.com/ljsnogard/denco.rs/pull/15)；
 实现见 `abs_denco/src/message/codec_.rs` 与 `denco_macro/src/{decode_,encode_}.rs`。

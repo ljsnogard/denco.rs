@@ -58,7 +58,8 @@
     `TrEncodeCtx` / `TrDecodeCtx`，只统一入口构造，不改生成的状态机与 wire；
     provider ctx 同时覆盖 `Default` / `Clone` allocator，方法名为
     `encoder_with_ctx` / `decoder_with_ctx`。
-    **状态：已实现（2026-12-08）**；技术摘要见
+    **状态：已提 PR [#15](https://github.com/ljsnogard/denco.rs/pull/15)
+    （2026-12-08，目标 `dev/v0.2.0`，待合并）**；技术摘要见
     [`2026-12-08-tr-codec-traits.md`](2026-12-08-tr-codec-traits.md)，交接提示词
     归档在
     [`v0.2-archived/2026-12-08-next-session-tr-encode-decode-traits.md`](v0.2-archived/2026-12-08-next-session-tr-encode-decode-traits.md)。
