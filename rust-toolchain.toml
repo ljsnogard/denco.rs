@@ -1,0 +1,10 @@
+# 开发与测试默认使用 nightly：
+#   * driver 的四个异步 / 内存 feature（driver-buffex / driver-tokio /
+#     driver-smol / driver-compio）隐含 abs_denco 的 `nightly` feature；
+#   * 测试依赖链（abs_sync、abs_mm 经 mm_ptr / buffex_*_adapt）也依赖 nightly-only
+#     的 crate。
+#
+# 稳定构建门禁请显式覆盖工具链：
+#   cargo +stable build --workspace
+[toolchain]
+channel = "nightly"

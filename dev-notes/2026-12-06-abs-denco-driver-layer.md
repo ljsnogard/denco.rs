@@ -65,12 +65,17 @@ optional feature。
 
 | feature | 后端 | 隐含 | nightly |
 | --- | --- | --- | --- |
+| `nightly` | 驱动层的 nightly-only 实现（`impl_trait_in_assoc_type`） | — | 是 |
 | `driver-std` | 同步 `std::io::{Read,Write}` | `std` | 否 |
-| `driver-buffex` | 泛型 over `abs_buff` 的 sans-io 异步驱动 | `abs_buff`、`abs_cancel`、`gen_mcf2` | 是 |
-| `driver-tokio` | tokio 设备**独立驱动**（不依赖 buffex） | `std`、`tokio`、`abs_cancel/ok_or`、`gen_mcf2` | 是 |
-| `driver-smol` | futures-lite 设备**独立驱动**（不依赖 smol 本体 / buffex） | `std`、`futures-lite`、`abs_cancel/ok_or`、`gen_mcf2` | 是 |
-| `driver-compio` | compio 设备**独立驱动**（不依赖 buffex） | `std`、`compio`、`abs_cancel/ok_or`、`gen_mcf2` | 是 |
-| `driver` | umbrella（五者全开） | 全部 | 是 |
+| `driver-buffex` | 泛型 over `abs_buff` 的 sans-io 异步驱动 | `nightly`、`abs_buff`、`abs_cancel`、`gen_mcf2` | 是 |
+| `driver-tokio` | tokio 设备**独立驱动**（不依赖 buffex） | `nightly`、`std`、`tokio`、`abs_cancel/ok_or`、`gen_mcf2` | 是 |
+| `driver-smol` | futures-lite 设备**独立驱动**（不依赖 smol 本体 / buffex） | `nightly`、`std`、`futures-lite`、`abs_cancel/ok_or`、`gen_mcf2` | 是 |
+| `driver-compio` | compio 设备**独立驱动**（不依赖 buffex） | `nightly`、`std`、`compio`、`abs_cancel/ok_or`、`gen_mcf2` | 是 |
+| `driver` | umbrella（五者全开） | `nightly` + 全部 | 是 |
+
+> 2026-12-08 收敛：`#![cfg_attr]` 的条件从「任意 driver-* feature」改为显式
+> `nightly` feature；四个异步/内存 driver feature 都隐含它，`driver-std` 不变。
+> 仓库根 `rust-toolchain.toml` 默认 nightly，stable 门禁用 `cargo +stable build`。
 
 **feature 真隔离是返工的第一动机**（不是代码量）：复用一个泛型驱动 + 适配器确实
 代码更少，但 `driver-tokio` 会传递启用 `driver-buffex`，于是 `abs_buff` 变成

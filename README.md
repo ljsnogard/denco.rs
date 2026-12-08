@@ -13,9 +13,9 @@ derive 给你的类型生成一台**与 IO 无关的状态机**，再由驱动�
 **118 PASS / 0 FAIL / 1 SKIP**（唯一 SKIP 是 sync 驱动无取消令牌的按设计项，见
 [`MATRIX.md`](denco_demo/docs/MATRIX.md)）。
 
-开发中（crate 版本 `0.1.0`，未发布）。核心 `no_std`；默认构建（含 `json_denco` /
-`mp_denco`）在 stable 可编译；只有四个异步 / 内存驱动与测试依赖需要 nightly
-（边界见 §5）。
+开发中（crate 版本 `0.1.0`，未发布）。核心 `no_std`；仓库默认工具链是 nightly
+（根 `rust-toolchain.toml`，测试与 driver 需要），stable 构建用
+`cargo +stable build --workspace`（默认 feature，不含 driver）。
 
 ---
 
@@ -143,11 +143,12 @@ parser / generator、五种驱动、demo 的协议与判据都不需要改。完
 ## 4. 快速开始
 
 ```bash
-# 默认构建（stable 即可）：workspace 全部成员，含 json_denco / mp_denco
+# 默认工具链 nightly（rust-toolchain.toml）：构建 + 测试
 cargo build --workspace
+cargo test --workspace
 
-# 测试与 driver 需要 nightly（测试依赖与 driver feature 含 nightly-only crate）
-cargo +nightly test --workspace
+# stable 门禁（默认 feature，不含 driver）
+cargo +stable build --workspace
 
 # 跑 demo 的完整互操作矩阵（需要 nightly；先构建 driver feature 与各语言 peer）
 denco_demo/scripts/run-all.sh --all-peers
@@ -182,11 +183,12 @@ rm -rf "$T"
 
 - 128 位整数、JSON bytes、时间 / ext、NaN / Inf：跨语言不承诺（见 MATRIX §4）；
 - 非 Rust 对端只承诺语义（SEMANTIC），不承诺字节一致；
-- nightly 只在驱动与测试依赖：① `abs_denco` 的 `driver-buffex` / `driver-tokio` /
-  `driver-smol` / `driver-compio`（`impl_trait_in_assoc_type` + `gen_mcf2`，并拉入
-  `abs_buff` / `abs_sync` 等）；② 测试依赖链（`abs_sync`、`abs_mm` 经 `mm_ptr` /
-  `buffex_*_adapt`）。默认 `cargo build --workspace` 在 stable 通过（已实测）；
-  `--all-features` 与 `cargo test --workspace` 需要 nightly；
+- nightly 配置：根 `rust-toolchain.toml` 默认 nightly；`abs_denco` 的四个异步 /
+  内存 driver feature（`driver-buffex` / `driver-tokio` / `driver-smol` /
+  `driver-compio`）都隐含 `nightly` feature（`impl_trait_in_assoc_type` +
+  `gen_mcf2`，并拉入 `abs_buff` / `abs_sync` 等），`driver-std` 不需要；
+  测试依赖链（`abs_sync`、`abs_mm` 经 `mm_ptr` / `buffex_*_adapt`）同样需要
+  nightly。`cargo +stable build --workspace`（默认 feature）已实测通过；
 - `MapTag`（FNV 整数 key 的 denco 私有布局）没有库的默认对应，跨语言矩阵未覆盖；
 - git 依赖（`abs_buff` / `cancel_rs`）意味着驱动 feature 暂不能发布到 crates.io。
 

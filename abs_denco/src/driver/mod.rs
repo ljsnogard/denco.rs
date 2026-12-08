@@ -57,12 +57,13 @@
 //!
 //! | feature | 提供的后端 | 隐含 | 需要 nightly |
 //! | --- | --- | --- | --- |
+//! | `nightly` | 驱动层的 nightly-only 实现（`impl_trait_in_assoc_type`）；四个异步/内存后端都隐含它 | — | 是 |
 //! | `driver-std` | `sync`：同步 `std::io` 驱动（stdio / 阻塞 UDS / 内存设备） | `std` | 否 |
-//! | `driver-buffex` | `buffex`：泛型 over `abs_buff` 的 sans-io 异步驱动（**no_std**） | `abs_buff`、`abs_cancel`、`gen_mcf2` | 是 |
-//! | `driver-tokio` | `tokio`：tokio 设备独立驱动 | `std`、`tokio`、`abs_cancel/ok_or`、`gen_mcf2`；**不隐含 `abs_buff` / `driver-buffex`** | 是 |
-//! | `driver-smol` | `smol`：futures-lite 设备独立驱动 | `std`、`futures-lite`、`abs_cancel/ok_or`、`gen_mcf2`；**不隐含 `abs_buff` / `driver-buffex`** | 是 |
-//! | `driver-compio` | `compio`：compio 设备独立驱动 | `std`、`compio`、`abs_cancel/ok_or`、`gen_mcf2`；**不隐含 `abs_buff` / `driver-buffex`** | 是 |
-//! | `driver` | umbrella：以上五种全开（demo/集成测试方便） | 以上全部 | 是 |
+//! | `driver-buffex` | `buffex`：泛型 over `abs_buff` 的 sans-io 异步驱动（**no_std**） | `nightly`、`abs_buff`、`abs_cancel`、`gen_mcf2` | 是 |
+//! | `driver-tokio` | `tokio`：tokio 设备独立驱动 | `nightly`、`std`、`tokio`、`abs_cancel/ok_or`、`gen_mcf2`；**不隐含 `abs_buff` / `driver-buffex`** | 是 |
+//! | `driver-smol` | `smol`：futures-lite 设备独立驱动 | `nightly`、`std`、`futures-lite`、`abs_cancel/ok_or`、`gen_mcf2`；**不隐含 `abs_buff` / `driver-buffex`** | 是 |
+//! | `driver-compio` | `compio`：compio 设备独立驱动 | `nightly`、`std`、`compio`、`abs_cancel/ok_or`、`gen_mcf2`；**不隐含 `abs_buff` / `driver-buffex`** | 是 |
+//! | `driver` | umbrella：以上五种全开（demo/集成测试方便） | `nightly` + 以上全部 | 是 |
 //!
 //! 要点：
 //!
