@@ -13,8 +13,9 @@ derive 给你的类型生成一台**与 IO 无关的状态机**，再由驱动�
 **118 PASS / 0 FAIL / 1 SKIP**（唯一 SKIP 是 sync 驱动无取消令牌的按设计项，见
 [`MATRIX.md`](denco_demo/docs/MATRIX.md)）。
 
-开发中（crate 版本 `0.1.0`，未发布）。核心 `no_std`；tokio / smol / compio / buffex
-驱动需要 nightly。
+开发中（crate 版本 `0.1.0`，未发布）。核心 `no_std`；默认 feature、`denco_macro` 与
+`driver-std` 在 stable 可构建，四个异步 / 内存驱动与两个格式 crate 需要 nightly
+（边界见 §5）。
 
 ---
 
@@ -142,7 +143,9 @@ parser / generator、五种驱动、demo 的协议与判据都不需要改。完
 ## 4. 快速开始
 
 ```bash
-# 默认构建：不拉任何驱动依赖（workspace 基线与 test target 数不变）
+# workspace 构建需要 nightly（json_denco / mp_denco 依赖 abs_str）；
+# 只想用 stable 验证核心（abs_denco 默认 + 宏 + demo 默认）时：
+#   cargo build -p abs_denco -p denco_macro -p denco_demo
 cargo build --workspace
 cargo test --workspace
 
@@ -179,8 +182,11 @@ rm -rf "$T"
 
 - 128 位整数、JSON bytes、时间 / ext、NaN / Inf：跨语言不承诺（见 MATRIX §4）；
 - 非 Rust 对端只承诺语义（SEMANTIC），不承诺字节一致；
-- tokio / smol / compio / buffex 驱动需要 nightly（`gen_mcf2` 生成物），
-  `driver-std` 不需要；
+- nightly 只有两处：① `abs_denco` 的 `driver-buffex` / `driver-tokio` /
+  `driver-smol` / `driver-compio`（`impl_trait_in_assoc_type` + `gen_mcf2` 生成物 +
+  `abs_buff`）；② `json_denco` / `mp_denco` 依赖的 `abs_str` 使用
+  `#![feature(allocator_ext)]`。`abs_denco` 默认 feature、`denco_macro`、
+  `driver-std` 与 `denco_demo` 默认构建均可在 stable 上通过（已实测）；
 - `MapTag`（FNV 整数 key 的 denco 私有布局）没有库的默认对应，跨语言矩阵未覆盖；
 - git 依赖（`abs_buff` / `cancel_rs`）意味着驱动 feature 暂不能发布到 crates.io。
 
