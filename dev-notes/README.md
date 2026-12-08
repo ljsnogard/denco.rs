@@ -95,11 +95,12 @@
   - [#22](https://github.com/ljsnogard/denco.rs/issues/22) `denco_macro`：
     自定义 map key（叶子形状用户类型）。限制在四层：schema 白名单、
     `Wire::Map.key` 只能是 `Leaf`、map 子机、公开动作
-    `NeedEntryOrEnd{key: TokenKind}`。**状态：已实现（2026-12-09，PR
-    [#24](https://github.com/ljsnogard/denco.rs/pull/24)）。最终形状：
-    `NeedEntryOrEnd{key: ElemKind}` + `TrMapKey`（`: TrDecode`，`KINDS` +
-    `key_ref`）+ `WriteEntryBeginOneOf`；JSON 两侧都报 `UnsupportedMapKey`；
-    同时补齐 untagged enum 缺失的 `TrDecode`。** 技术摘要见
+    `NeedEntryOrEnd{key: TokenKind}`。**状态：已合并（2026-12-09，PR
+    [#24](https://github.com/ljsnogard/denco.rs/pull/24)，merge commit
+    `458cb5f`）。最终形状：`NeedEntryOrEnd{key: ElemKind}` + `TrMapKey`
+    （`: TrDecode`，`KINDS` + `key_ref`）+ `WriteEntryBeginOneOf`；JSON 两侧
+    都报 `UnsupportedMapKey`；同时补齐 untagged enum 缺失的 `TrDecode`。**
+    技术摘要见
     [`2026-12-09-custom-map-key.md`](2026-12-09-custom-map-key.md)；
     `Headers<A>` 的端到端验证见 #23。
   - [#23](https://github.com/ljsnogard/denco.rs/issues/23) denco derive：
