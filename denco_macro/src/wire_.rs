@@ -26,6 +26,8 @@
 //! - `Wire::Delegate` 表示「泛型委托」：字段类型是普通类型参数 `B`，父机不展开
 //!   其 wire，而是通过 `TrEncode` / `TrDecode` 构造子机并转发动作 / 事件。
 
+use zyn::syn::Type;
+
 use crate::schema_::{
     AllocatorKind, BorrowedLeaf, LeafKind, MapContainerKind, OwnedSliceContainer, SeqContainerKind,
     WrapperKind,
@@ -148,6 +150,8 @@ pub(crate) enum Wire {
         container: SeqContainerKind,
         /// 元素节点。
         elem: Box<Node>,
+        /// 自定义 hasher（`HashSet<T, S, A>` 的 `S`）；`None` 表示默认 hasher。
+        hasher: Option<Type>,
     },
     /// 自由 map `BTreeMap<K, V>` / `HashMap<K, V>`。
     Map {
@@ -157,6 +161,8 @@ pub(crate) enum Wire {
         key: Box<Node>,
         /// value 节点。
         value: Box<Node>,
+        /// 自定义 hasher（`HashMap<K, V, S, A>` 的 `S`）；`None` 表示默认 hasher。
+        hasher: Option<Type>,
     },
     /// 单值包装容器 `Box<T>` / `Rc<T>` / `Arc<T>`。
     Wrapper {
@@ -230,9 +236,17 @@ pub(crate) fn elem_node_(
 }
 
 /// 序列 / 集合容器节点：集合容器用 [`Wire::Set`]，其余用 [`Wire::Seq`]。
-pub(crate) fn container_wire_(container: SeqContainerKind, elem: Box<Node>) -> Wire {
+pub(crate) fn container_wire_(
+    container: SeqContainerKind,
+    elem: Box<Node>,
+    hasher: Option<Type>,
+) -> Wire {
     if container.is_set_() {
-        Wire::Set { container, elem }
+        Wire::Set {
+            container,
+            elem,
+            hasher,
+        }
     } else {
         Wire::Seq { container, elem }
     }
@@ -287,9 +301,10 @@ impl Node {
     /// 序列 / 集合的结构：(容器种类, 元素节点)。
     pub(crate) fn seq_parts_(&self) -> Option<(SeqContainerKind, &Node)> {
         match &self.wire_ {
-            Wire::Seq { container, elem } | Wire::Set { container, elem } => {
-                Some((*container, elem))
-            }
+            Wire::Seq { container, elem }
+            | Wire::Set {
+                container, elem, ..
+            } => Some((*container, elem)),
             _ => None,
         }
     }
@@ -309,6 +324,7 @@ impl Node {
                 container,
                 key,
                 value,
+                ..
             } => Some((*container, key.leaf_kind_()?, value)),
             _ => None,
         }
@@ -588,7 +604,7 @@ mod tests_ {
                 alloc_: alloc,
                 borrow_: BorrowPlan::Owned,
             },
-            wire_: container_wire_(container, Box::new(elem)),
+            wire_: container_wire_(container, Box::new(elem), None),
         }
     }
 
@@ -601,13 +617,13 @@ mod tests_ {
     fn tree_depth_three_nesting_() {
         let leaf = owned_elem_(leaf_wire_(LeafKind::U64), ElemPosition::SeqElem);
         let level3 = elem_node_(
-            container_wire_(SeqContainerKind::Vec, Box::new(leaf)),
+            container_wire_(SeqContainerKind::Vec, Box::new(leaf), None),
             ElemPosition::SeqElem,
             false,
             BorrowPlan::Owned,
         );
         let level2 = elem_node_(
-            container_wire_(SeqContainerKind::Vec, Box::new(level3)),
+            container_wire_(SeqContainerKind::Vec, Box::new(level3), None),
             ElemPosition::SeqElem,
             false,
             BorrowPlan::Owned,
@@ -619,7 +635,7 @@ mod tests_ {
                 alloc_: AllocatorKind::None,
                 borrow_: BorrowPlan::Owned,
             },
-            wire_: container_wire_(SeqContainerKind::Vec, Box::new(level2)),
+            wire_: container_wire_(SeqContainerKind::Vec, Box::new(level2), None),
         };
         assert!(root.seq_leaf_parts_().is_none());
         let (container, elem1) = root.seq_parts_().expect("根是序列");
@@ -693,7 +709,7 @@ mod tests_ {
     fn tree_first_user_position_() {
         let user = owned_elem_(Wire::User, ElemPosition::SeqElem);
         let inner = elem_node_(
-            container_wire_(SeqContainerKind::Vec, Box::new(user)),
+            container_wire_(SeqContainerKind::Vec, Box::new(user), None),
             ElemPosition::SeqElem,
             false,
             BorrowPlan::Owned,
@@ -797,6 +813,7 @@ mod tests_ {
                     leaf_wire_(LeafKind::U64),
                     ElemPosition::SeqElem,
                 )),
+                None,
             ),
         };
         let outer = seq_node_(
@@ -846,6 +863,7 @@ mod tests_ {
                     leaf_wire_(LeafKind::String),
                     ElemPosition::SeqElem,
                 )),
+                None,
             ),
         };
         assert_eq!(
@@ -883,6 +901,7 @@ mod tests_ {
                     leaf_wire_(LeafKind::U64),
                     ElemPosition::MapValue,
                 )),
+                hasher: None,
             },
         };
         assert_eq!(

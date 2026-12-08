@@ -249,9 +249,10 @@ pub(crate) fn emit_dec_machines_(
         },
         // 借用 `&'l str`：即时拷贝叶子（不是容器）。
         Wire::Str => emit_dec_borrowed_leaf_machine_(false, &decl_ty, ordinal, ctx),
-        Wire::Seq { container, elem } | Wire::Set { container, elem } => {
-            emit_dec_seq_machine_(*container, node, elem, &decl_ty, ordinal, ctx)
-        }
+        Wire::Seq { container, elem }
+        | Wire::Set {
+            container, elem, ..
+        } => emit_dec_seq_machine_(*container, node, elem, &decl_ty, ordinal, ctx),
         Wire::Slice { mutable, elem } => {
             emit_dec_slice_machine_(*mutable, node, elem, &decl_ty, ordinal, ctx)
         }
@@ -259,6 +260,7 @@ pub(crate) fn emit_dec_machines_(
             container,
             key,
             value,
+            ..
         } => emit_dec_map_machine_(*container, node, key, value, &decl_ty, ordinal, ctx),
         // batch 6：定长数组 `[T; N]`（leaf / 借 leaf / 用户类型元素）。
         Wire::Array { len, elem } => emit_dec_list_machine_(
@@ -572,8 +574,12 @@ fn emit_dec_seq_machine_(
         child_output_ty.clone()
     };
     let allocator = &node.site_.alloc_;
-    let container_ty = container_ty_tokens_(container, &slot_ty, allocator);
-    let buffer_new = container.new_expr_(allocator);
+    let hasher = match &node.wire_ {
+        Wire::Set { hasher, .. } => hasher.clone(),
+        _ => None,
+    };
+    let container_ty = container_ty_tokens_(container, &slot_ty, allocator, hasher.as_ref());
+    let buffer_new = container.new_expr_(allocator, hasher.as_ref());
     let push_value = container.push_stmt_(quote! { __buffer }, quote! { __value });
     let push_null =
         container.push_stmt_(quote! { __buffer }, quote! { ::core::option::Option::None });
@@ -678,6 +684,32 @@ fn emit_dec_seq_machine_(
         let alloc_ty = allocator.type_tokens_();
         predicates.push(quote! { #alloc_ty: ::core::default::Default });
     }
+    match container {
+        SeqContainerKind::BTreeSet => {
+            // BTreeSet 的 `new_in` 要求 AllocatorClone（与 BTreeMap 一致）。
+            match allocator {
+                AllocatorKind::Param { ident, .. } => {
+                    predicates.push(quote! { #ident: ::core::alloc::AllocatorClone });
+                }
+                AllocatorKind::Concrete(ty) => {
+                    predicates.push(quote! { #ty: ::core::alloc::AllocatorClone });
+                }
+                AllocatorKind::None => {}
+            }
+        }
+        SeqContainerKind::HashSet => {
+            // 自定义 hasher：`S::default()` + `insert` 需要 BuildHasher。
+            if let Some(hasher) = &hasher {
+                predicates.push(quote! {
+                    #hasher: ::core::default::Default + ::core::hash::BuildHasher
+                });
+            }
+            if let AllocatorKind::Concrete(ty) = allocator {
+                predicates.push(quote! { #ty: ::core::alloc::Allocator });
+            }
+        }
+        _ => {}
+    }
     predicates.extend(child_predicates.iter().cloned());
     let where_tokens = if predicates.is_empty() {
         quote! {}
@@ -691,7 +723,7 @@ fn emit_dec_seq_machine_(
     let definition = quote! {
         /// denco 内部：序列 / 集合解码子机（S2 可组合容器子机）。
         #[allow(non_camel_case_types)]
-        struct #name<#(#generics),*> {
+        struct #name<#(#generics),*> #where_tokens {
             config_: ::abs_denco::message::MessageConfig,
             #factory_field
             #child_provider_field
@@ -1408,8 +1440,41 @@ fn emit_dec_map_machine_(
     let generics = dedupe_generics_(&generics);
     let args = generic_args_(&generics);
     let path = container.path_tokens_();
-    let map_ty = quote! { #path<#key_ty, #child_output_ty> };
-    let map_new = container.new_expr_();
+    let hasher = match &node.wire_ {
+        Wire::Map { hasher, .. } => hasher.clone(),
+        _ => None,
+    };
+    let map_ty = match container {
+        MapContainerKind::BTreeMap => match &node.site_.alloc_ {
+            AllocatorKind::None => quote! { #path<#key_ty, #child_output_ty> },
+            kind => {
+                let alloc_ty = kind.type_tokens_();
+                quote! { #path<#key_ty, #child_output_ty, #alloc_ty> }
+            }
+        },
+        MapContainerKind::HashMap => match (&hasher, &node.site_.alloc_) {
+            (None, AllocatorKind::None) => quote! { #path<#key_ty, #child_output_ty> },
+            (Some(hasher), AllocatorKind::None) => {
+                quote! { #path<#key_ty, #child_output_ty, #hasher> }
+            }
+            (Some(hasher), kind) => {
+                let alloc_ty = kind.type_tokens_();
+                quote! { #path<#key_ty, #child_output_ty, #hasher, #alloc_ty> }
+            }
+            (None, kind) => {
+                let alloc_ty = kind.type_tokens_();
+                quote! {
+                    #path<
+                        #key_ty,
+                        #child_output_ty,
+                        ::std::hash::RandomState,
+                        #alloc_ty,
+                    >
+                }
+            }
+        },
+    };
+    let map_new = container.new_expr_(&node.site_.alloc_, hasher.as_ref());
     let insert = container.insert_stmt_(quote! { __map }, quote! { __key }, quote! { __value });
     let key_slot = format_ident!("key_");
     let key_store = build_leaf_store_(
@@ -1425,9 +1490,33 @@ fn emit_dec_map_machine_(
     match container {
         MapContainerKind::BTreeMap => {
             predicates.push(quote! { #key_ty: ::core::cmp::Ord });
+            // allocator-aware `new_in` 要求 `A: AllocatorClone`；该约束只在
+            // map 真正带显式 allocator 时出现，用户 crate 也必须为此启用
+            // nightly `allocator_ext`（否则 BTreeMap 本身无法使用显式 allocator）。
+            match &node.site_.alloc_ {
+                AllocatorKind::Param { ident, .. } => {
+                    predicates.push(quote! { #ident: ::core::alloc::AllocatorClone });
+                }
+                AllocatorKind::Concrete(ty) => {
+                    predicates.push(quote! {
+                        #ty: ::core::alloc::AllocatorClone + ::core::default::Default
+                    });
+                }
+                AllocatorKind::None => {}
+            }
         }
         MapContainerKind::HashMap => {
             predicates.push(quote! { #key_ty: ::core::cmp::Eq + ::core::hash::Hash });
+            if let Some(hasher) = &hasher {
+                predicates.push(quote! {
+                    #hasher: ::core::default::Default + ::core::hash::BuildHasher
+                });
+            }
+            if let AllocatorKind::Concrete(ty) = &node.site_.alloc_ {
+                predicates.push(quote! {
+                    #ty: ::core::alloc::Allocator + ::core::default::Default
+                });
+            }
         }
     }
     predicates.extend(child_predicates.iter().cloned());
@@ -1473,7 +1562,7 @@ fn emit_dec_map_machine_(
     let definition = quote! {
         /// denco 内部：自由 map 解码子机（S2 可组合容器子机）。
         #[allow(non_camel_case_types)]
-        struct #name<#(#generics),*> {
+        struct #name<#(#generics),*> #where_tokens {
             config_: ::abs_denco::message::MessageConfig,
             #factory_field
             #child_provider_field
@@ -3400,9 +3489,24 @@ fn container_ty_tokens_(
     container: SeqContainerKind,
     slot_ty: &TokenStream2,
     allocator: &AllocatorKind,
+    hasher: Option<&Type>,
 ) -> TokenStream2 {
     if container == SeqContainerKind::HashSet {
-        return quote! { ::std::collections::HashSet<#slot_ty> };
+        let path = container.path_tokens_();
+        return match (hasher, allocator) {
+            (None, AllocatorKind::None) => quote! { #path<#slot_ty> },
+            (Some(hasher), AllocatorKind::None) => quote! { #path<#slot_ty, #hasher> },
+            (Some(hasher), kind) => {
+                let alloc_ty = kind.type_tokens_();
+                quote! { #path<#slot_ty, #hasher, #alloc_ty> }
+            }
+            (None, kind) => {
+                let alloc_ty = kind.type_tokens_();
+                quote! {
+                    #path<#slot_ty, ::std::hash::RandomState, #alloc_ty>
+                }
+            }
+        };
     }
     let path = container.path_tokens_();
     if allocator.is_none_() {
@@ -3546,6 +3650,7 @@ mod tests_ {
                     site_: site_(AllocatorKind::None, ElemPosition::MapValue, false),
                     wire_: Wire::User,
                 }),
+                hasher: None,
             },
         }
     }

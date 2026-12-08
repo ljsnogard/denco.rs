@@ -378,9 +378,10 @@ pub(crate) enum SeqContainerKind {
     LinkedList,
     /// `BinaryHeap<T, A>` / `BinaryHeap<T>`。
     BinaryHeap,
-    /// `BTreeSet<T, A>` / `BTreeSet<T>`。
+    /// `BTreeSet<T>` / `BTreeSet<T, A>`。
     BTreeSet,
-    /// `HashSet<T, S>` / `HashSet<T>`（需要 std；`S` 用 `Default` 构造）。
+    /// `HashSet<T>` / `HashSet<T, S>` / `HashSet<T, S, A>`（需要 std；
+    /// `S` 用 `Default` 构造）。
     HashSet,
 }
 
@@ -404,17 +405,39 @@ impl SeqContainerKind {
 
     /// 解码侧「构造空容器」表达式。
     ///
-    /// `allocator` 为 [`AllocatorKind::None`] 时用各容器稳定的 `new()`（对 `Vec`
-    /// 用 `Vec::new_in(Global)` 亦可，但这里保持与其余容器一致的 `new()`）；
-    /// `Param` / `Concrete` 时用 `new_in`（allocator 值由生成物按 provider /
-    /// `<Ty as Default>::default()` 构造；集合容器暂不支持 allocator 参数，见
-    /// schema 校验）。
+    /// - `allocator` 为 [`AllocatorKind::None`]：用容器稳定的 `new()` / `default()`；
+    /// - `Param` / `Concrete`：用 `new_in`（allocator 值由生成物按 provider /
+    ///   `<Ty as Default>::default()` 构造）；
+    /// - `HashSet<T, S, A>`：用 `with_hasher(S::default())` 或
+    ///   `with_hasher_in(S::default(), alloc)`。
     ///
     /// 该表达式生成在 parser 的 `on_event` 内部（`self` 在作用域内）。
-    pub(crate) fn new_expr_(&self, allocator: &AllocatorKind) -> TokenStream2 {
+    pub(crate) fn new_expr_(
+        &self,
+        allocator: &AllocatorKind,
+        hasher: Option<&Type>,
+    ) -> TokenStream2 {
         let path = self.path_tokens_();
         if *self == SeqContainerKind::HashSet {
-            return quote! { #path::default() };
+            return match (hasher, allocator) {
+                (None, AllocatorKind::None) => quote! { #path::default() },
+                (Some(hasher), AllocatorKind::None) => quote! {
+                    #path::with_hasher(<#hasher as ::core::default::Default>::default())
+                },
+                (Some(hasher), kind) => {
+                    let alloc = kind.alloc_value_self_();
+                    quote! {
+                        #path::with_hasher_in(
+                            <#hasher as ::core::default::Default>::default(),
+                            #alloc,
+                        )
+                    }
+                }
+                (None, kind) => {
+                    let alloc = kind.alloc_value_self_();
+                    quote! { #path::new_in(#alloc) }
+                }
+            };
         }
         match allocator {
             AllocatorKind::None => quote! { #path::new() },
@@ -516,10 +539,11 @@ impl WrapperKind {
 /// 自由 map 容器种类（运行时任意 key 的 map）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MapContainerKind {
-    /// `BTreeMap<K, V>`（默认 allocator；`BTreeMap<K, V, A>` 的自定义
-    /// allocator 仍是 nightly `btreemap_alloc`，留 P3）。
+    /// `BTreeMap<K, V>` / `BTreeMap<K, V, A>`（显式 allocator 走
+    /// `new_in`；nightly `allocator_ext` / `btreemap_alloc`）。
     BTreeMap,
-    /// `HashMap<K, V, S>` / `HashMap<K, V>`（需要 std；`S` 用 `Default` 构造）。
+    /// `HashMap<K, V>` / `HashMap<K, V, S>` / `HashMap<K, V, S, A>`（需要
+    /// std；`S` 用 `Default` 构造）。
     HashMap,
 }
 
@@ -533,11 +557,44 @@ impl MapContainerKind {
     }
 
     /// 解码侧「构造空 map」表达式。
-    pub(crate) fn new_expr_(self) -> TokenStream2 {
+    ///
+    /// `allocator` 为 [`AllocatorKind::None`] 时用默认 allocator 的 `new()`；
+    /// `Param` / `Concrete` 时用 `new_in`（allocator 值由生成物按 provider /
+    /// `<Ty as Default>::default()` 构造）。BTreeMap 的 allocator-aware
+    /// `new_in` 要求 `A: AllocatorClone`，由生成物补约束。
+    pub(crate) fn new_expr_(
+        self,
+        allocator: &AllocatorKind,
+        hasher: Option<&Type>,
+    ) -> TokenStream2 {
         let path = self.path_tokens_();
         match self {
-            MapContainerKind::BTreeMap => quote! { #path::new() },
-            MapContainerKind::HashMap => quote! { #path::default() },
+            MapContainerKind::BTreeMap => match allocator {
+                AllocatorKind::None => quote! { #path::new() },
+                kind => {
+                    let alloc = kind.alloc_value_self_();
+                    quote! { #path::new_in(#alloc) }
+                }
+            },
+            MapContainerKind::HashMap => match (hasher, allocator) {
+                (None, AllocatorKind::None) => quote! { #path::default() },
+                (Some(hasher), AllocatorKind::None) => quote! {
+                    #path::with_hasher(<#hasher as ::core::default::Default>::default())
+                },
+                (Some(hasher), kind) => {
+                    let alloc = kind.alloc_value_self_();
+                    quote! {
+                        #path::with_hasher_in(
+                            <#hasher as ::core::default::Default>::default(),
+                            #alloc,
+                        )
+                    }
+                }
+                (None, kind) => {
+                    let alloc = kind.alloc_value_self_();
+                    quote! { #path::new_in(#alloc) }
+                }
+            },
         }
     }
 
@@ -1788,8 +1845,10 @@ fn analyze_node_(
         }
         return Ok(optional_node_(inner_analyzed));
     }
-    // 序列 / 集合容器：`Vec<T> / VecDeque<T> / LinkedList<T> / BinaryHeap<T> /
-    // BTreeSet<T>`（可选 allocator 实参；集合暂不支持 allocator 参数）。
+    // 序列 / 集合容器：
+    // - `Vec<T>` / `VecDeque<T>` / `LinkedList<T>` / `BinaryHeap<T>`：可选 allocator；
+    // - `BTreeSet<T>` / `BTreeSet<T, A>`：可选 allocator；
+    // - `HashSet<T>` / `HashSet<T, S>` / `HashSet<T, S, A>`：可选 hasher 与 allocator。
     let container = match ident.to_string().as_str() {
         "Vec" => Some(SeqContainerKind::Vec),
         "VecDeque" => Some(SeqContainerKind::VecDeque),
@@ -1803,23 +1862,36 @@ fn analyze_node_(
         let Some(first) = args.first() else {
             return Err(Error::new_spanned(ty, "序列容器必须至少有一个元素类型实参"));
         };
-        if args.len() > 2usize {
-            return Err(Error::new_spanned(
-                ty,
-                "denco derive 的序列容器最多支持一个元素类型与一个 allocator 实参",
-            ));
+        let max_args = if container == SeqContainerKind::HashSet {
+            3usize
+        } else {
+            2usize
+        };
+        if args.len() > max_args {
+            let message = if container == SeqContainerKind::HashSet {
+                "denco derive 的 HashSet 最多支持 T、hasher S 与 allocator A 三个类型实参"
+            } else {
+                "denco derive 的序列容器最多支持一个元素类型与一个 allocator 实参"
+            };
+            return Err(Error::new_spanned(ty, message));
         }
-        // 集合的第二个实参是 hasher（`HashSet<T, S>`），没有 allocator 投影。
-        let allocator = args
-            .get(1usize)
-            .map(|allocator| classify_allocator_(allocator, scope.allocator_params_))
-            .unwrap_or(AllocatorKind::None);
-        if container.is_set_() && container != SeqContainerKind::HashSet && !allocator.is_none_() {
-            return Err(Error::new_spanned(
-                ty,
-                "denco derive 暂不支持 allocator 泛型的 BTreeSet（P3；默认 allocator 集合可用）",
-            ));
-        }
+        // HashSet 的第 2 个实参是 hasher（`HashSet<T, S>`），第 3 个才是
+        // allocator；BTreeSet 与其它序列容器的第 2 个实参是 allocator。
+        let (hasher, allocator) = if container == SeqContainerKind::HashSet {
+            (
+                args.get(1usize).map(|ty| (*ty).clone()),
+                args.get(2usize)
+                    .map(|allocator| classify_allocator_(allocator, scope.allocator_params_))
+                    .unwrap_or(AllocatorKind::None),
+            )
+        } else {
+            (
+                None,
+                args.get(1usize)
+                    .map(|allocator| classify_allocator_(allocator, scope.allocator_params_))
+                    .unwrap_or(AllocatorKind::None),
+            )
+        };
         // 只有 `Vec<u8>` 映射 Bytes（与既有约定一致）；其余容器 u8 仍是元素序列。
         if container == SeqContainerKind::Vec && is_u8_(first) {
             return Ok(AnalyzedNode {
@@ -1868,7 +1940,7 @@ fn analyze_node_(
         return Ok(AnalyzedNode {
             optional: false,
             node: tree_node_(
-                container_wire_(container, Box::new(element.node)),
+                container_wire_(container, Box::new(element.node), hasher),
                 position,
                 false,
                 allocator,
@@ -1876,25 +1948,46 @@ fn analyze_node_(
             ),
         });
     }
-    // 自由 map 容器 `BTreeMap<K, V>` / `HashMap<K, V, S>`（P2 只支持默认
-    // allocator；value 支持 leaf 与已派生用户类型）。
+    // 自由 map 容器 `BTreeMap<K, V>` / `BTreeMap<K, V, A>` /
+    // `HashMap<K, V, S>`（BTreeMap 支持显式 allocator；HashMap 的 allocator
+    // 仍不支持；value 支持 leaf 与已派生用户类型）。
     let map_container = match ident.to_string().as_str() {
         "BTreeMap" => Some(MapContainerKind::BTreeMap),
         "HashMap" => Some(MapContainerKind::HashMap),
         _ => None,
     };
     if let Some(container) = map_container {
+        // BTreeMap<K, V[, A]>：最多 3 个实参，第 3 个是 allocator；
+        // HashMap<K, V[, S[, A]]>：最多 4 个实参，第 3 个是 hasher、第 4 个是
+        // allocator。
         let max_args = if container == MapContainerKind::HashMap {
-            3usize
+            4usize
         } else {
-            2usize
+            3usize
         };
         if args.len() < 2usize || args.len() > max_args {
-            return Err(Error::new_spanned(
-                ty,
-                "denco derive 的 map 需要 K, V（HashMap 可选 hasher）；allocator 参数属 P3",
-            ));
+            let message = if container == MapContainerKind::BTreeMap {
+                "denco derive 的 map 需要 K, V（BTreeMap 可选 allocator A）；最多三个类型实参"
+            } else {
+                "denco derive 的 map 需要 K, V（HashMap 可选 hasher S 与 allocator A）；最多四个类型实参"
+            };
+            return Err(Error::new_spanned(ty, message));
         }
+        let (hasher, allocator) = if container == MapContainerKind::HashMap {
+            (
+                args.get(2usize).map(|ty| (*ty).clone()),
+                args.get(3usize)
+                    .map(|allocator| classify_allocator_(allocator, scope.allocator_params_))
+                    .unwrap_or(AllocatorKind::None),
+            )
+        } else {
+            (
+                None,
+                args.get(2usize)
+                    .map(|allocator| classify_allocator_(allocator, scope.allocator_params_))
+                    .unwrap_or(AllocatorKind::None),
+            )
+        };
         let key_ty = args[0usize];
         let value_ty = args[1usize];
         let Some(key) = leaf_kind_(key_ty) else {
@@ -1934,10 +2027,11 @@ fn analyze_node_(
                     container,
                     key: Box::new(map_key_node_(key)),
                     value: Box::new(value.node),
+                    hasher,
                 },
                 position,
                 false,
-                AllocatorKind::None,
+                allocator,
                 BorrowPlan::Owned,
             ),
         });
@@ -2360,15 +2454,22 @@ fn enum_schema_(
     Ok(EnumSchema { variants })
 }
 
-/// 判断一个 trait bound 是否为 `Allocator`（按路径最后一段识别，因此
-/// `Allocator` / `core::alloc::Allocator` 都算）。
+/// 判断一个 trait bound 是否为 allocator 类约束（按路径最后一段识别）。
+///
+/// 识别 `Allocator` 与 `AllocatorClone`：
+///
+/// - `Allocator` / `core::alloc::Allocator` 是既有 allocator 约束；
+/// - `AllocatorClone`（`AllocatorClone: Allocator + Clone`）是 nightly
+///   `BTreeMap<K, V, A>` / `BTreeSet<T, A>` 等 allocator-aware 容器的约束；
+///   不识别它会把类型参数误判成具体 allocator（生成 `<A as Default>::default()`
+///   并报 `A: Default`）。
 fn is_allocator_bound_(bound: &zyn::syn::TypeParamBound) -> bool {
     let zyn::syn::TypeParamBound::Trait(bound) = bound else {
         return false;
     };
     matches!(
         bound.path.segments.last(),
-        Some(segment) if segment.ident == "Allocator"
+        Some(segment) if segment.ident == "Allocator" || segment.ident == "AllocatorClone"
     )
 }
 
