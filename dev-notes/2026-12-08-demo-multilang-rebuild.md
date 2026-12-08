@@ -1,6 +1,7 @@
 # denco_demo 重写计划：显式多语言 peer（含 Python）
 
-> **状态：多会话执行计划（2026-12-08）——P0–P2 已落地，P3–P6 待续**。
+> **状态：已完成（2026-12-08）——P0–P6 全部落地**；全量证据
+> `20261208-220433-1824321`（七语言 × 四驱动 × 4 case：PASS=118 FAIL=0 SKIP=1）。
 >
 > 本文件按用户要求先落 dev-notes；它不是最终设计定稿。落地过程中涉及公共 API/
 > 仓库布局的取舍，仍应在对应 issue 或本文件后续更新中确认。
@@ -366,13 +367,13 @@ fn mp_batch_encoder_(value: &Batch, config: MpFormatConfig) -> impl abs_denco::m
    `compat.rs` 的字节判据统一；默认构建仍不激活 driver；
 3. **P2 Python peer**（已完成）：`peers/python/` + `build-peers.sh` Python 分支 +
    run-all；四驱动 × 4 case 全 PASS；
-4. **P3 Go peer 入库**：从 `gen-peers.sh` 提取 `main.go`/`go.mod`/`go.sum` 到
-   `peers/go/`，删除 heredoc，验证 4 case；
-5. **P4 C++ / TS 入库**：CMake/package.json + 源码；验证 4 case；
-6. **P5 C# / Java 入库**：从 `.tmp/interop-lab` 迁移为协议 peer；补构建清单与
-   README；验证 4 case；
-7. **P6 清理与证据**：删除旧脚本/矩阵/bin，重跑 `run-all.sh --all-peers`，
-   更新 `MATRIX.md`、`README.md`、`PEER_PROTOCOL.md`，落最终证据。
+4. **P3 Go peer 入库**（已完成）：`peers/go/{main.go,go.mod,go.sum,README.md}`；
+5. **P4 C++ / TS 入库**（已完成）：`peers/cpp/`（CMake + g++）与
+   `peers/typescript/`（package.json + package-lock.json + src/peer.ts）；
+6. **P5 C# / Java 入库**（已完成）：`peers/csharp/`（net10.0 + MessagePack 3.1.12）
+   与 `peers/java/`（Java 21 + Jackson + msgpack-core），都是真实 UDS 协议 peer；
+7. **P6 清理与证据**（已完成）：删除旧脚本/矩阵/bin，`run-all.sh --all-peers`
+   PASS=118 FAIL=0 SKIP=1，`MATRIX.md`/`README.md`/`PEER_PROTOCOL.md` 已更新。
 
 每阶段都必须保持：
 
@@ -441,12 +442,40 @@ fn mp_batch_encoder_(value: &Batch, config: MpFormatConfig) -> impl abs_denco::m
 - `gen-peers.sh` 的 Go 构建增加可写 `GOCACHE`（`.tmp/go-cache`），避免只读 HOME 下
   trim cache 失败；Go 迁移仍属 P3。
 
+### P3–P6（多语言 peer 入库与清理）
+
+- `peers/go/`：`go.mod` / `go.sum` / `main.go` / `README.md`（从 heredoc 提取，
+  `uint64` 字段与手写 H 分派保留）；
+- `peers/cpp/`：`CMakeLists.txt` / `main.cpp` / `README.md`（CMake 优先，`g++` 回退）；
+- `peers/typescript/`：`package.json` / `package-lock.json` / `tsconfig.json` /
+  `src/peer.ts` / `README.md`（不再复用 `.tmp/interop-lab/ts/node_modules`）；
+- `peers/csharp/`：`PeerCsharp.csproj`（net10.0、MessagePack 3.1.12）/ `Program.cs` /
+  `README.md`（`System.Text.Json` + 手写 H；整数用 `ulong`）；
+- `peers/java/`：`pom.xml`（Java 21、Jackson 2.23.0、msgpack-core 0.9.12）/
+  `src/main/java/lab/peer/PeerJava.java` / `README.md`（`UnixDomainSocketAddress`，
+  整数实测 `packLong` 正数写最小无符号 tag）；
+- `scripts/build-peers.sh`：六种语言构建编排，`READY`/`SKIP`/`FAIL` 三态，产物统一
+  写 `.tmp/demo-peers/`（`bin/peer_*`、`logs/<lang>.log`）；
+- `scripts/run-all.sh`：`--peers` 支持七种语言、`--all-peers` 为全量；字节判据从
+  `demo_peer_matrix`（`compat.rs`）读取；删除 `--matrix interop-lab`；
+- 删除 `scripts/gen-peers.sh`、`scripts/prepare-interop.py`、`src/interop.rs`、
+  `src/bin/demo_interop.rs` 与 `Cargo.toml` 的 `demo_interop` 项；
+- `src/compat.rs`：七个语言全部 `PeerStatus::InRepo` + 四个 case；
+  `PeerStatus` 的 `LegacyGenerated` / `Planned` 仅保留为历史状态 id；
+- `.gitignore` 增加 `peers/typescript/{node_modules,dist}` 与 `peers/csharp/{bin,obj}`。
+
 ### 验证
 
+- **P6 主证据（全量）**：`run-all.sh --all-peers`（四驱动 × 4 case × 七语言 × UDS +
+  sync stdio + 取消自检 + compio self-check）→
+  **PASS=118 FAIL=0 SKIP=1**（证据 `20261208-220433-1824321`；SKIP=sync 无取消令牌
+  的按设计项）；
 - 默认矩阵（Rust+Go+Python，四驱动 × 4 case）：
-  **PASS=54 FAIL=0 SKIP=1**（证据 `20261208-214226-4`；SKIP=sync 取消项）；
-- Python 单独四驱动 × 4 case：**PASS=20 FAIL=0 SKIP=1**（`20261208-213954-4`）；
-- Rust 回归（P1 后四驱动 + stdio）：全部 byte-equal/semantic PASS；
+  **PASS=54 FAIL=0 SKIP=1**（`20261208-214226-4`，历史）；
+- Python 单独四驱动 × 4 case：**PASS=20 FAIL=0 SKIP=1**（`20261208-213954-4`，历史）；
+- 每语言四 case 字节：Rust MP 三 case BYTE-EQUAL；Go `mp-mapname`/`mp-array`
+  117→101 / 69→53（定宽 `0xcf`）；C# JSON 146→137（STJ 转义中文）；其余实测字节
+  相同但只承诺 SEMANTIC；
 - `cargo test --workspace` / `--all-features`、demo clippy/doc、rustfmt、
   `format_use_imports.py --check` 均通过。
 

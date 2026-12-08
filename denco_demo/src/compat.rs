@@ -60,13 +60,20 @@ pub enum PeerBuild {
 }
 
 /// 该语言在仓库中的落地状态。
+///
+/// P6 之后七个语言全部是 [`PeerStatus::InRepo`]：Rust 在 crate 内，其余六种在
+/// `denco_demo/peers/<lang>/`。`LegacyGenerated` / `Planned` 保留为历史状态 id
+/// （旧报告/工具可能仍解析它们），当前语言档案不再使用。
+///
+/// After P6 all seven languages are [`PeerStatus::InRepo`]. The two legacy
+/// variants stay for backward-compatible report parsing only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PeerStatus {
-    /// 源码已入库到 `peers/<lang>/`（Python）/ crate 内（Rust）。
+    /// 源码已入库（`peers/<lang>/` 或 crate 内），并参与真实 UDS 协议矩阵。
     InRepo,
-    /// 仍由旧 `gen-peers.sh` 生成到 `.tmp`，P3–P4 迁入 `peers/`。
+    /// 历史状态：旧 `gen-peers.sh` 生成到 `.tmp`（已删除该脚本）。
     LegacyGenerated,
-    /// 只有旧文件矩阵/计划，尚未成为协议 peer（P5）。
+    /// 历史状态：只有计划/外部文件矩阵，尚未成为协议 peer。
     Planned,
 }
 
@@ -156,7 +163,7 @@ pub const GO: LangProfile = LangProfile {
     json_library: "encoding/json",
     mp_library: "github.com/vmihailenco/msgpack/v5",
     build: PeerBuild::GoModule,
-    status: PeerStatus::LegacyGenerated,
+    status: PeerStatus::InRepo,
     cases: &[
         Case::JsonNull,
         Case::MpMapName,
@@ -176,7 +183,7 @@ pub const CPP: LangProfile = LangProfile {
     json_library: "nlohmann/json",
     mp_library: "msgpack-cxx",
     build: PeerBuild::CMake,
-    status: PeerStatus::LegacyGenerated,
+    status: PeerStatus::InRepo,
     cases: &[
         Case::JsonNull,
         Case::MpMapName,
@@ -196,9 +203,15 @@ pub const CSHARP: LangProfile = LangProfile {
     json_library: "System.Text.Json / Newtonsoft.Json",
     mp_library: "MessagePack-CSharp",
     build: PeerBuild::DotNet,
-    status: PeerStatus::Planned,
-    // P5 目标：四个 case；当前只有旧 interop-lab 文件矩阵，不冒充协议 peer。
-    cases: &[],
+    status: PeerStatus::InRepo,
+    // P5：`peers/csharp/` 协议 peer 已入库（System.Text.Json + MessagePack-CSharp），
+    // 四个 case 实测通过。
+    cases: &[
+        Case::JsonNull,
+        Case::MpMapName,
+        Case::MpArray,
+        Case::MpEnumH,
+    ],
     byte_equal: &[],
     int_policy: IntPolicy::VerifyPerLibrary,
     notes: "JSON 属性名需显式映射为小写；MP 的 Map/Array 由 Key 形状决定；只承诺语义。",
@@ -212,9 +225,14 @@ pub const JAVA: LangProfile = LangProfile {
     json_library: "Jackson databind",
     mp_library: "msgpack-java (msgpack-core)",
     build: PeerBuild::Maven,
-    status: PeerStatus::Planned,
-    // P5 目标：四个 case；当前只有旧 interop-lab 文件矩阵，不冒充协议 peer。
-    cases: &[],
+    status: PeerStatus::InRepo,
+    // P5：`peers/java/` 协议 peer 已入库（Jackson + msgpack-core），四个 case 实测通过。
+    cases: &[
+        Case::JsonNull,
+        Case::MpMapName,
+        Case::MpArray,
+        Case::MpEnumH,
+    ],
     byte_equal: &[],
     int_policy: IntPolicy::VerifyPerLibrary,
     notes: "Jackson 默认未知字段报错；MP 用显式 MessagePacker 控制 map/array/H；只承诺语义。",
@@ -228,7 +246,7 @@ pub const TYPESCRIPT: LangProfile = LangProfile {
     json_library: "JSON (Node 原生)",
     mp_library: "@msgpack/msgpack",
     build: PeerBuild::Npm,
-    status: PeerStatus::LegacyGenerated,
+    status: PeerStatus::InRepo,
     cases: &[
         Case::JsonNull,
         Case::MpMapName,

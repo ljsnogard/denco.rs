@@ -9,9 +9,9 @@
 //! * **协议**：UDS（或 stdio 对照）上「每连接一条消息 × 双向各一条」，JSON/MP 都是
 //!   自定界格式，因此没有长度前缀，响应以 EOF 结束；`buffex` 的字节传输仍是 UDS，
 //!   编解码在内存切片上由 sans-io 驱动完成（transport 标注仍为 `uds`）；
-//! * **对端**：Rust `serde_json` / `rmp-serde`（本 crate 的 bin）；Python 在
-//!   `denco_demo/peers/python/`（入库，`build-peers.sh` 构建）；Go/C++/TS 仍由
-//!   `scripts/gen-peers.sh` 过渡生成。
+//! * **对端**：Rust `serde_json` / `rmp-serde`（本 crate 的 bin）；Go / C++ / C# /
+//!   Java / TypeScript / Python 的独立工程都在 `denco_demo/peers/<lang>/`（入库，
+//!   由 `scripts/build-peers.sh` 构建，经真实 UDS 协议参与矩阵）。
 //!
 //! 详细说明见 `denco_demo/README.md`、`denco_demo/docs/PEER_PROTOCOL.md` 与
 //! `denco_demo/docs/MATRIX.md`。
@@ -26,7 +26,7 @@
 //! # ② demo 可执行构建：打开非默认的 `driver` feature，构建 `demo_sync` 等驱动 bin。
 //! cargo build -p denco_demo --bins --features driver --offline
 //!
-//! # 一键跑互操作矩阵（内部用 ②；Python 由 build-peers.sh 构建，证据落 .tmp）：
+//! # 一键跑互操作矩阵（内部用 ②；多语言 peer 由 build-peers.sh 构建，证据落 .tmp）：
 //! denco_demo/scripts/run-all.sh
 //! ```
 //!
@@ -42,8 +42,6 @@ mod transport;
 #[cfg(feature = "driver")]
 mod checks;
 #[cfg(feature = "driver")]
-mod interop;
-#[cfg(feature = "driver")]
 mod model;
 #[cfg(feature = "driver")]
 mod protocol;
@@ -58,8 +56,6 @@ pub use compat::{
     byte_equal_required_, profile_for_, supports_case_,
 };
 pub use config::Case;
-#[cfg(feature = "driver")]
-pub use interop::{emit_canonical, read_results};
 pub use peers::{run_rmp_serde, run_serde_json};
 #[cfg(feature = "driver")]
 pub use protocol::{serve_buffex, serve_compio, serve_sync, serve_tokio};

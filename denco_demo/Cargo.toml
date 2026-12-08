@@ -72,13 +72,6 @@ required-features = ["driver"]
 test = false
 
 [[bin]]
-name = "demo_interop"
-path = "src/bin/demo_interop.rs"
-# interop-lab 文件矩阵桥（仅在 `--matrix interop-lab` 时使用）。
-required-features = ["driver"]
-test = false
-
-[[bin]]
 name = "demo_peer_matrix"
 path = "src/bin/demo_peer_matrix.rs"
 # 只读取 Rust 侧 compat 档案，不依赖 driver feature；用于打印语言/判据表。

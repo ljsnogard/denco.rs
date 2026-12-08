@@ -1,8 +1,8 @@
 # denco_demo 多语言 peer 工程
 
 本目录是 denco demo 的**入库多语言对端源码**。每个子目录是一个独立工程，必须能用
-该语言自己的工具链构建/运行，不依赖 `scripts/gen-peers.sh` 的 heredoc，也不依赖
-`denco/.tmp/interop-lab`。
+该语言自己的工具链构建/运行；P6 起不再有源码 heredoc 生成器（旧 `gen-peers.sh`
+已删除），也不依赖 `denco/.tmp/interop-lab`。
 
 ## 约定
 
@@ -13,16 +13,23 @@
 - 失败打印 `FAIL peer=<id>: ...` 并以非 0 退出；
 - 构建清单与运行命令写在各自 README；`scripts/build-peers.sh` 只做编排。
 
-## 状态
+## 状态（P6 完成：七个语言全部入库）
 
-| 语言 | 目录 | 状态 |
-| --- | --- | --- |
-| Python | `python/` | P2 已接入：stdlib `json` + `msgpack` |
-| Go | `go/` | 待从 `gen-peers.sh` 迁入 |
-| C++ | `cpp/` | 待从 `gen-peers.sh` 迁入 |
-| C# | `csharp/` | 待从 `.tmp/interop-lab` 迁入为协议 peer |
-| Java | `java/` | 待从 `.tmp/interop-lab` 迁入为协议 peer |
-| TypeScript | `typescript/` | 待从 `gen-peers.sh` 迁入 |
+| 语言 | 目录 | 库 | 构建方式 |
+| --- | --- | --- | --- |
+| Rust | `../src/bin/` | `serde_json` / `rmp-serde` | crate bin（`cargo build --features driver`） |
+| Go | `go/` | `encoding/json` + `vmihailenco/msgpack v5` | `go build` |
+| C++ | `cpp/` | `nlohmann/json` + `msgpack-cxx` | CMake 或 `g++` |
+| C# | `csharp/` | `System.Text.Json` + `MessagePack-CSharp` | `dotnet build` |
+| Java | `java/` | Jackson databind + `msgpack-core` | `mvn package` |
+| TypeScript | `typescript/` | Node 原生 `JSON` + `@msgpack/msgpack` | `npm ci && npm run build` |
+| Python | `python/` | stdlib `json` + `msgpack` | venv / 系统 `python3` |
+
+七个语言各 4 case，四种驱动 × 4 case × 7 peer 全量实测：
+**PASS=118 FAIL=0 SKIP=1**（唯一 SKIP 是 sync 驱动无取消令牌的按设计项），
+证据 `denco/.tmp/demo-results/20261208-220433-1824321/`。判据与边界见
+[`../docs/MATRIX.md`](../docs/MATRIX.md)；构建编排见
+[`../scripts/build-peers.sh`](../scripts/build-peers.sh)（只编排，命令与各 README 一致）。
 
 ## canonical 语义值
 

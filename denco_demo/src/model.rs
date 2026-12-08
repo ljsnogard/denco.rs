@@ -1,13 +1,13 @@
 //! demo 的用户模型：canonical `Record`（JSON / MP struct）与 `Batch`（MP enum 四形态）。
 //!
-//! 字段与 `.tmp/interop-lab/fixtures/canonical.json` 完全一致（`tags` 是字符串数组、
-//! `note` 是 `Option<String>`），因此同一份语义值可以复用 interop-lab 的文件矩阵
-//! （`run-all.sh --matrix interop-lab`）。字符串使用 `std::string::String`（derive
-//! 对无 allocator 实参的 `String` 走 `Into::into`），demo 不需要声明 allocator 参数。
+//! 字段与 `fixtures/canonical.json`、`peers/` 下各语言工程完全一致（`tags` 是
+//! 字符串数组、`note` 是 `Option<String>`），因此同一份语义值可以在所有语言 peer
+//! 之间复用。字符串使用 `std::string::String`（derive 对无 allocator 实参的
+//! `String` 走 `Into::into`），demo 不需要声明 allocator 参数。
 //!
 //! User model of the demo: the canonical `Record` (JSON / MP struct) and `Batch`
-//! (the four MP enum shapes). The fields mirror `interop-lab`'s canonical fixture
-//! exactly so the same semantic value can be reused by the optional file matrix.
+//! (the four MP enum shapes). The fields mirror the canonical fixture and every
+//! language peer exactly, so one semantic value is shared across all peers.
 
 use denco_macro::{Decode, Encode};
 
@@ -104,9 +104,9 @@ pub(crate) struct Batch {
     pub kinds: Vec<Kind>,
 }
 
-/// 构造 canonical `Record` 样例（与 interop-lab 的 `canonical.json` 同一语义值）。
-/// Build the canonical `Record` sample (same semantic value as interop-lab's
-/// `canonical.json`).
+/// 构造 canonical `Record` 样例（与 `fixtures/canonical.json` 同一语义值）。
+/// Build the canonical `Record` sample (same semantic value as
+/// `fixtures/canonical.json`).
 pub(crate) fn record_sample_() -> Record {
     Record {
         id: 42u64,

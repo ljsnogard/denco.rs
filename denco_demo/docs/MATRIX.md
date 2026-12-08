@@ -1,43 +1,50 @@
 # denco demo 互操作矩阵（case × 对端 × 驱动 × 判据）
 
-> **2026-12-08 重写计划**：本文件记录的是旧 CP3 基线；新的多语言（含 Python）
-> 显式 peer 工程与迁移阶段见
-> [`../../dev-notes/2026-12-08-demo-multilang-rebuild.md`](../../dev-notes/2026-12-08-demo-multilang-rebuild.md)。
-> 在计划完成前，旧结果仅作历史参考；未实际重跑的组合不得当作当前承诺。
-
-
-本文件是**承诺边界**：只有表内标为 PASS/BYTE-EQUAL/SEMANTIC 的组合才可对外宣称已实测；
-`UNSUPPORTED` 是默认配置下不兼容（需适配层或避开），`TODO` 是尚未接入。
-
-状态：**P1/P2 已落地**（Rust 入口迁移 + 入库 Python peer）；下方 CP3 表是旧基线，
-Go/C++/TS 仍过渡、C#/Java 尚未入库，P3–P6 重跑后替换。当前矩阵以 §0 为准。
+> **状态：P6 完成（2026-12-08）**——七个语言对端全部入库到
+> [`peers/`](../peers/)，经真实 UDS 协议参与矩阵；旧 `gen-peers.sh`、`prepare-interop.py`
+> 与 `--matrix interop-lab` 已删除。本文件是**承诺边界**：只有表内标为
+> PASS/BYTE-EQUAL/SEMANTIC 的组合才可对外宣称已实测；`UNSUPPORTED` 是默认配置下
+> 不兼容（需适配层或避开），`TODO` 是尚未接入。
+>
+> 全量主证据：`denco/.tmp/demo-results/20261208-220433-1824321/`
+> （`--all-peers`，完整构建）——**PASS=118 FAIL=0 SKIP=1**；唯一 SKIP 是 sync
+> 驱动无取消令牌的按设计项（`--strict` 下也不转 FAIL）。
 
 ---
 
-## 0. P1/P2 当前状态（2026-12-08）
+## 0. 当前状态（P6，2026-12-08）
 
-- Rust 服务端/`interop` 已迁移到 `TrEncode::encoder_with_ctx` /
-  `TrDecode::decoder_with_ctx`；`config.rs` 的字节判据统一走 `compat.rs` 的 Rust
-  profile。
-- Python peer 已入库：[`peers/python/`](../peers/python/)；`build-peers.sh` 构建，
-  参与真实 UDS 协议（不是外部文件校验器）。
-- 默认矩阵改为 Rust + Go + Python：四种驱动 × 4 case = **PASS=54 FAIL=0 SKIP=1**
-  （证据 `20261208-214226-4`；SKIP 为 sync 无取消令牌的按设计 SKIP）。
-- Python 单独四驱动 × 4 case：**PASS=20 FAIL=0 SKIP=1**（`20261208-213954-4`）。
-- 本文件下方 CP3 表仍描述旧基线；Go/C++/TS 仍是 `gen-peers.sh` 过渡，C#/Java
-  仍只在旧 `.tmp/interop-lab`，P3–P6 会迁入/重跑并替换。
+- 对端：Rust `serde_json` / `rmp-serde`（crate bin）+ Go / C++ / C# / Java /
+  TypeScript / Python（`peers/<lang>/` 独立工程，`scripts/build-peers.sh` 构建）；
+- 驱动：`sync`（UDS + stdio 对照）、`buffex`（sans-io 内存设备、UDS 传输）、
+  `tokio`（UDS）、`compio`（UDS，含 io_uring `--self-check`）；
+- case：`json-null` / `mp-mapname` / `mp-array` / `mp-enum-h`；
+- 结果构成：4 驱动 × 4 case × 7 peer = **112 条 UDS PASS**；sync stdio 对照 2 条；
+  取消路径自检 3 条；compio self-check 1 条 → **PASS=118**；SKIP=1（sync 取消项）；
+- 判据：**只有 Rust `rmp-serde` 的 MP 三个 case 承诺 BYTE-EQUAL**；JSON 与全部非 Rust
+  对端一律 SEMANTIC；
+- 字节判据由 `demo_peer_matrix`（`src/compat.rs` 的 TSV）驱动，`run-all.sh` 不再手写
+  第二份「哪些 case 承诺字节一致」的表。
 
-### 0.1 Python（P2）
+### 0.1 各语言实测（四驱动一致；request → response 字节数）
 
-| case | Python 编码 | denco 配置 | 判据 | 结果 |
-| --- | --- | --- | --- | --- |
-| `json-null` | `json.dumps(dict)`，`None -> null` | JSON `Any/Error/Error/Null` | SEMANTIC | **PASS** |
-| `mp-mapname` | `msgpack.packb(dict, use_bin_type=True)` | MP `MapName` + `Null` | SEMANTIC | **PASS** |
-| `mp-array` | `msgpack.packb(list)`，字段顺序固定 | MP `array_default()` | SEMANTIC | **PASS** |
-| `mp-enum-h` | 手写 `BATCH`：unit 裸名 / payload 单 entry map | MP `external_name()` | SEMANTIC | **PASS** |
+| case | Rust `serde_json` | Rust `rmp-serde` | Go | C++ | C# | Java | TS | Python |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `json-null` | 137↔137 SEMANTIC | — | 137↔137 SEMANTIC | 137↔137 SEMANTIC | 146↔137 SEMANTIC | 137↔137 SEMANTIC | 137↔137 SEMANTIC | 137↔137 SEMANTIC |
+| `mp-mapname` | — | 101↔101 **BYTE-EQUAL** | 117↔101 SEMANTIC | 101↔101 SEMANTIC | 101↔101 SEMANTIC | 101↔101 SEMANTIC | 101↔101 SEMANTIC | 101↔101 SEMANTIC |
+| `mp-array` | — | 53↔53 **BYTE-EQUAL** | 69↔53 SEMANTIC | 53↔53 SEMANTIC | 53↔53 SEMANTIC | 53↔53 SEMANTIC | 53↔53 SEMANTIC | 53↔53 SEMANTIC |
+| `mp-enum-h` | — | 52↔52 **BYTE-EQUAL** | 52↔52 SEMANTIC | 52↔52 SEMANTIC | 52↔52 SEMANTIC | 52↔52 SEMANTIC | 52↔52 SEMANTIC | 52↔52 SEMANTIC |
 
-Python 不承诺 BYTE-EQUAL；`json.dumps` 的空白/`ensure_ascii`、`msgpack` 的整数宽度
-都只影响字节，不影响语义判据。
+说明：
+
+- C# JSON 请求 146 B 是 `System.Text.Json` 默认把中文转义成 `\uXXXX`（6 字符/汉字）；
+  只影响文本，判据仍是 SEMANTIC（denco 解码后逐字段校验）。
+- Go MP 的 117/69 B 是 `uint64` 字段的**定宽** `0xcf` 造成的；denco 回写最小编码
+  （101/53 B），语义一致。见 §4 #6。
+- 多个非 Rust 对端本次实测与 denco 字节完全相同（101/53/52 B），但这只是库策略的
+  观察值，**不升级为契约**：只有 Rust `rmp-serde` 写 BYTE-EQUAL。
+- Python / Java / C# / C++ / TS 的 MP 整数宽度均已实测为无符号最小表示（见各
+  `peers/<lang>/README.md`），因此 denco `u64` 解码可直接解。
 
 ---
 
@@ -57,64 +64,24 @@ Python 不承诺 BYTE-EQUAL；`json.dumps` 的空白/`ensure_ascii`、`msgpack` 
 
 ---
 
-## 2. 当前已覆盖（CP3 最终，完整构建，基线 = D0 最终提交 `04050d4`）
-
-> 最终主证据（`--all-peers --matrix interop-lab`，含 C++/TS 与五语言矩阵）：
-> **PASS=71 FAIL=0 SKIP=1**；默认矩阵（Rust+Go+四驱动）**PASS=38 FAIL=0 SKIP=1**。
-> 四驱动 × 4 case × Rust/Go = 32 条 UDS PASS；`--all-peers` 再加 C++/TS 各 16 条
-> UDS PASS（共 64 条 UDS）；sync stdio 对照 2 条；取消自检 3 条；compio
-> self-check 1 条；interop-lab 矩阵 1 条 PASS。唯一 SKIP = sync 取消项（无令牌）。
-> 最终 API 无 `InitError`/`DriverError::Init`，`driver-tokio`/`driver-compio` 不再
-> 隐含 `driver-buffex`；demo 用 umbrella `driver` 一次全开（见 README §12）。
-
-### 2.1 case × 对端（对**全部四个驱动**成立）
-
-> 下表的判据对 `sync`/`buffex`/`tokio`/`compio` 四种驱动**分别实测**（CP2 证据：
-> 每种驱动 × 3 个 MP case × rmp-serde 都落一份 `byte-equal.txt`，共 12 份 + stdio
-> 1 份）。传输列写 `UDS` 即四驱动都跑过；`stdio` 仅同步驱动支持。
-
-| case | 传输 | 对端 | 对端表示 | denco 配置 | 判据 | 结果 |
-| --- | --- | --- | --- | --- | --- | --- |
-| `json-null` | UDS | Rust `serde_json` | object、`None→null` | JSON `{order:Any, unknown:Error, duplicate:Error, option_repr:Null}` | SEMANTIC | **PASS**（137 B↔137 B） |
-| `json-null` | UDS | Go `encoding/json` | object、`*string` nil→null | 同上 | SEMANTIC | **PASS**（137 B↔137 B） |
-| `json-null` | stdio | Rust `serde_json` | 同上 | 同上 | SEMANTIC | **PASS**（对照路径） |
-| `mp-mapname` | UDS | Rust `rmp-serde` | `to_vec_named`（map + str key，最小整数） | `map_name_default().with_option_repr(Null)` | **BYTE-EQUAL** | **PASS**（101 B 逐字节一致） |
-| `mp-mapname` | UDS | Go `vmihailenco/msgpack v5` | 默认 struct→map，`uint64` 定宽（0xcf） | 同上 | SEMANTIC | **PASS**（117 B→101 B，定宽 vs 最小整数） |
-| `mp-array` | UDS | Rust `rmp-serde` | `to_vec`（位置数组，最小整数） | `array_default()`（默认 Null） | **BYTE-EQUAL** | **PASS**（53 B 逐字节一致） |
-| `mp-array` | UDS | Go `vmihailenco` | `UseArrayEncodedStructs(true)`，`uint64` 定宽 | 同上 | SEMANTIC | **PASS**（69 B→53 B） |
-| `mp-array` | stdio | Rust `rmp-serde` | 同上 | 同上 | **BYTE-EQUAL** | **PASS**（对照路径） |
-| `mp-enum-h` | UDS | Rust `rmp-serde` | serde 默认外部标签 = H（unit 裸名 / payload 单 entry map） | `map_name_default().with_option_repr(Null).with_enum_repr(MpEnumRepr::external_name())` | **BYTE-EQUAL** | **PASS**（52 B；与 `mp_denco/tests/fixtures/enum/h/batch.msgpack` 同字节） |
-| `mp-enum-h` | UDS | Go 手写 H 分派 | 同 H（手拼 wire） | 同上 | SEMANTIC | **PASS**（52 B↔52 B，实测字节相同但只承诺语义） |
-| `json-null` | UDS | C++ `nlohmann/json` | object、显式 `null` | 同上 | SEMANTIC | **PASS**（137 B↔137 B） |
-| `json-null` | UDS | TS 原生 `JSON` | object、`null` | 同上 | SEMANTIC | **PASS**（137 B↔137 B） |
-| `mp-mapname` | UDS | C++ `msgpack-cxx` | `MSGPACK_DEFINE_MAP`（str key map） | `map_name_default().with_option_repr(Null)` | SEMANTIC | **PASS**（101 B↔101 B，实测字节相同但只承诺语义） |
-| `mp-mapname` | UDS | TS `@msgpack/msgpack` | object → map（默认） | 同上 | SEMANTIC | **PASS**（101 B↔101 B） |
-| `mp-array` | UDS | C++ `msgpack-cxx` | `MSGPACK_DEFINE`（位置数组） | `array_default()` | SEMANTIC | **PASS**（53 B↔53 B） |
-| `mp-array` | UDS | TS `@msgpack/msgpack` | 手写位置数组 | 同上 | SEMANTIC | **PASS**（53 B↔53 B） |
-| `mp-enum-h` | UDS | C++ 手写 H 分派 | H（`msgpack::packer` 手拼） | `external_name()` | SEMANTIC | **PASS**（52 B↔52 B） |
-| `mp-enum-h` | UDS | TS 手写 H 分派 | H（`@msgpack/msgpack` 编码单 entry object） | 同上 | SEMANTIC | **PASS**（52 B↔52 B） |
-
-SSOT（唯一事实来源）：`src/config.rs` 的 `config_for_`（编码/解码共用同一配置）与
-`byte_equal_required_`（字节级判据）；`run-all.sh` 的 `byte_equal_required_` 与之保持一致。
-
-### 2.2 驱动覆盖（handoff §2.D 验收第 3 条：**已满足**）
+## 2. 驱动覆盖（P6 主证据 `20261208-220433-1824321`）
 
 | 驱动 | bin | 设备/路径 | 状态 | 备注 |
 | --- | --- | --- | --- | --- |
-| `driver::sync` | `demo_sync` | 阻塞 UDS + stdio | **已跑通** | 4 case × Rust/Go × UDS + stdio 2 case；取消项 SKIP（无令牌） |
-| `driver::buffex` | `demo_buffex` | `SliceBuffRead/Write` 内存设备（无 runtime） | **已跑通** | UDS 收整条后 sans-io 驱动；取消自检 PASS |
-| `driver::tokio` | `demo_tokio` | tokio UDS 读/写半部（按值传入） | **已跑通** | 4 case × Rust/Go × UDS；取消自检 PASS（预先 + 运行中） |
-| `driver::compio` | `demo_compio` | compio UDS（按值传入，runtime 内） | **已跑通** | 4 case × Rust/Go × UDS；`--self-check` PASS；取消自检 PASS |
+| `driver::sync` | `demo_sync` | 阻塞 UDS + stdio | **已跑通** | 4 case × 7 peer × UDS + 2 条 stdio；取消项 SKIP（无令牌） |
+| `driver::buffex` | `demo_buffex` | `SliceBuffRead/Write` 内存设备（compio runtime 内 `block_on`） | **已跑通** | UDS 收整条后 sans-io 驱动；取消自检 PASS |
+| `driver::tokio` | `demo_tokio` | tokio UDS 读/写半部（按值传入） | **已跑通** | 4 case × 7 peer × UDS；取消自检 PASS（预先 + 运行中） |
+| `driver::compio` | `demo_compio` | compio UDS（按值传入，runtime 内） | **已跑通** | 4 case × 7 peer × UDS；`--self-check` PASS；取消自检 PASS |
 
 - `run-all.sh` 在 `--no-compio` 或 compio `--self-check` 失败时显式打印
   `SKIP driver=compio ...（验收第 3 条 compio 项不通过）`，不静默降级；
-- 取消路径（token + 异步取消）：buffex（预先取消）、tokio（预先 + 运行中）、
-  compio（预先 + 运行中）三条 PASS；sync 驱动按 D0 设计无取消令牌，显式 SKIP
-  （`--strict` 下也不转 FAIL）。
-- 对端覆盖：Rust `serde_json`/`rmp-serde`、Go、C++、TS；每驱动 × 每 case 均与
-  全部可用对端跑一遍（`--all-peers`），证据目录 `<case>/<driver>-uds-<peer>/`。
+- 取消路径：buffex（预先取消）、tokio（预先 + 运行中）、compio（预先 + 运行中）
+  三条 PASS；sync 按 D0 设计无取消令牌，显式 SKIP（`--strict` 下也不转 FAIL）；
+- 每种驱动 × 每个 case × 每个可用对端各跑一遍，证据目录
+  `<case>/<driver>-uds-<peer>/`；BYTE-EQUAL case 附 `byte-equal.txt`（本次 13 份：
+  4 驱动 × 3 MP case × Rust，加 1 条 stdio）。
 
-### 2.3 可选/计划 case（尚未实现，不得宣称支持）
+### 2.1 可选/计划 case（尚未实现，不得宣称支持）
 
 | case | 说明 | 状态 |
 | --- | --- | --- |
@@ -128,30 +95,33 @@ SSOT（唯一事实来源）：`src/config.rs` 的 `config_for_`（编码/解码
 
 ---
 
-## 3. 对端/语言覆盖
+## 3. 对端/语言覆盖（P6）
 
 | 语言 | JSON | MP struct MapName | MP struct Array | MP enum H | 交互方式 |
 | --- | --- | --- | --- | --- | --- |
-| Rust `serde_json` | ✅ SEMANTIC | — | — | — | demo crate bin；UDS + stdio |
-| Rust `rmp-serde` | — | ✅ BYTE-EQUAL | ✅ BYTE-EQUAL | ✅ BYTE-EQUAL | demo crate bin；UDS + stdio |
-| Go `encoding/json` + `vmihailenco v5` | ✅ SEMANTIC | ✅ SEMANTIC | ✅ SEMANTIC | ✅ SEMANTIC（手写分派） | `scripts/gen-peers.sh` 生成；UDS |
-| C++ `nlohmann/json` + `msgpack-cxx` | ✅ SEMANTIC | ✅ SEMANTIC | ✅ SEMANTIC | ✅ SEMANTIC（手写分派） | `gen-peers.sh` 生成；UDS |
-| TS/Node 原生 `JSON` + `@msgpack/msgpack` | ✅ SEMANTIC | ✅ SEMANTIC | ✅ SEMANTIC | ✅ SEMANTIC（手写分派） | `gen-peers.sh` 生成（复用 interop-lab node_modules）；UDS |
-| Python `json` + `msgpack` | ✅ SEMANTIC | ✅ SEMANTIC | ✅ SEMANTIC | ✅ SEMANTIC（手写分派） | **入库 `peers/python/`**；`build-peers.sh`；UDS |
-| C# / Java（仅文件矩阵） | ✅ SEMANTIC | ✅ SEMANTIC | —（结果文件为 MapName） | — | interop-lab 文件矩阵（`--matrix interop-lab`） |
+| Rust `serde_json` | ✅ SEMANTIC | — | — | — | crate bin；UDS + stdio |
+| Rust `rmp-serde` | — | ✅ **BYTE-EQUAL** | ✅ **BYTE-EQUAL** | ✅ **BYTE-EQUAL** | crate bin；UDS + stdio |
+| Go `encoding/json` + `vmihailenco v5` | ✅ SEMANTIC | ✅ SEMANTIC | ✅ SEMANTIC | ✅ SEMANTIC（手写分派） | **入库 `peers/go/`**；`build-peers.sh`；UDS |
+| C++ `nlohmann/json` + `msgpack-cxx` | ✅ SEMANTIC | ✅ SEMANTIC | ✅ SEMANTIC | ✅ SEMANTIC（手写分派） | **入库 `peers/cpp/`**；CMake/`g++`；UDS |
+| C# `System.Text.Json` + `MessagePack-CSharp` | ✅ SEMANTIC | ✅ SEMANTIC | ✅ SEMANTIC | ✅ SEMANTIC（手写分派） | **入库 `peers/csharp/`**；`dotnet build`；UDS |
+| Java Jackson + `msgpack-core` | ✅ SEMANTIC | ✅ SEMANTIC | ✅ SEMANTIC | ✅ SEMANTIC（手写分派） | **入库 `peers/java/`**；`mvn package`；UDS |
+| TS/Node 原生 `JSON` + `@msgpack/msgpack` | ✅ SEMANTIC | ✅ SEMANTIC | ✅ SEMANTIC | ✅ SEMANTIC（手写分派） | **入库 `peers/typescript/`**；`npm ci && npm run build`；UDS |
+| Python `json` + `msgpack` | ✅ SEMANTIC | ✅ SEMANTIC | ✅ SEMANTIC | ✅ SEMANTIC（手写分派） | **入库 `peers/python/`**；venv/系统 python3；UDS |
 
-### 3.1 interop-lab 五语言文件矩阵（`--matrix interop-lab`）
+每个 `peers/<lang>/` 都有自己的依赖清单、README 与**不经过 `run-all.sh`** 的直接
+构建/运行命令（验收要求可直接复制执行）。
 
-证据：`<run-id>/interop/`（`matrix.log`、`results/` 拷贝、追加 `denco` 的
-`verify.py` 副本、`fixtures` 符号链接）。最终结果：
+### 3.1 已移除的旧矩阵
 
-| 方向 | 内容 | 结果 |
-| --- | --- | --- |
-| denco → 五语言（中立校验） | demo 写 `denco.json`（JSON Null）/ `denco.msgpack`（MapName Null），中立 `verify.py` 与 cpp/go/csharp/java/ts 一起校验 | **PASS verify all 6 languages**（6/6） |
-| 五语言 → denco | `demo_interop --read-results` 解码五语言写出的 JSON/MP 并与 canonical 比较 | **pass=9 / skip=1**；skip = `denco<-go msgpack`（interop-lab Go 用 int64 tag 0xd3，denco u64 只接受无符号 tag，见 §4 #6；JSON 与其余 4 语言 MP 全 PASS） |
+| 旧路径 | 处理 |
+| --- | --- |
+| `scripts/gen-peers.sh`（源码 heredoc） | **已删除**；源码入库到 `peers/{go,cpp,typescript}/` |
+| `.tmp/demo-peers/{go,cpp,ts}` 生成物 | 不再使用（构建产物改到 `.tmp/demo-peers/bin/`） |
+| `scripts/prepare-interop.py` + `--matrix interop-lab` | **已删除**；C#/Java 改为真实协议 peer |
+| `src/interop.rs` + `demo_interop` bin | **已删除**；不再依赖仓库外 `.tmp/interop-lab` |
+| 复用 `.tmp/interop-lab/ts/node_modules` | 改为 `peers/typescript/` 自己的 `package-lock.json` |
 
-> 该矩阵依赖 `.tmp/interop-lab`（不在仓库内）与 python3-msgpack；目录/结果缺失时
-> 显式 `SKIP matrix=interop-lab`（可选矩阵未跑），`--strict` 下转 FAIL。
+当前矩阵只依赖仓库内源码 + 本机工具链；缺工具链时按 peer 显式 SKIP。
 
 ---
 
@@ -166,7 +136,7 @@ SSOT（唯一事实来源）：`src/config.rs` 的 `config_for_`（编码/解码
 | 3 | Date/time/ext | 无时间类型、无 ext 抽象 | C#/Go/TS 默认 timestamp ext(-1)；Java 数字；Newtonsoft/ISO 字符串 | **UNSUPPORTED** | 模型用 `u64`/`String` 显式约定，无时间字段 |
 | 4 | NaN/±Inf（JSON） | 编码报 `UnsupportedFloat` | serde_json/nlohmann/JSON.stringify → `null`；Go 报错 | **UNSUPPORTED**（JSON） | JSON 不使用非有限浮点；MP 无此限制 |
 | 5 | `MapTag` 布局 | 私有：`FNV-1a32(name)&mask` 固定宽度整数 key（u16/u32） | 无库默认对应；C# `[Key(int)]` 是数组索引不是 map key | **UNSUPPORTED**（默认） | 不放进跨语言矩阵；仅 demo 自证（TODO case） |
-| 6 | Go 定宽整数（**S6 新发现细化**） | MP `u64` 解码**只接受** fixint/uint8/16/32/64 无符号 tag；`int8/16/32/64` 与负 fixint 报 `InvalidTag` | vmihailenco 对 `int64` 字段默认写 `int64` tag（`0xd3`），对 `uint64` 写 `uint64`（`0xcf`） | **适配**：`uint64` 字段可语义互解；`int64` 字段反向不可解 | Go 对端整数一律 `uint64`；仍与 denco 最小编码字节不同 → 只承诺 SEMANTIC |
+| 6 | 对端有符号/定宽整数 | MP `u64` 解码**只接受** fixint/uint8/16/32/64 无符号 tag；`int8/16/32/64` 与负 fixint 报 `InvalidTag` | vmihailenco 对 `int64` 字段默认写 `int64` tag（`0xd3`），对 `uint64` 写 `0xcf`（定宽）；其余库实测正数均写无符号最小表示 | **适配**：Go 用 `uint64` 字段可语义互解；`int64` 字段反向不可解 | 六个语言的整数策略各自在 README 记录并实测；Go 仍需定宽 `0xcf` → 只承诺 SEMANTIC |
 | 7 | `u64 > 2^53` 经 JS | 精确十进制 | TS/JS `number` = IEEE754 double，丢精度；`BigInt` 直接 TypeError | **UNSUPPORTED**（TS/JS） | TS 只演示安全整数；本 demo 不含大 u64 |
 | 8 | JSON enum | 固定 2 元数组 `["V", payload]`，unit payload `null` | serde 外部标签 `{"V": payload}`/`"V"`；C#/Go/Java/TS 常为整数/字符串 | **UNSUPPORTED**（JSON enum 不做跨语言） | 本 demo 的 enum 只在 MP 做（H/NameArray 等）；文档标注 |
 | 9 | `rmp-serde` 的 `Vec<u8>` | MP `bin` | rmp-serde 默认把 `Vec<u8>` 编成数字数组 | **适配** | Rust peer 若含 bytes 需 `serde_bytes` 或 `with_bytes(ForceAll)`；当前模型无 bytes |
@@ -178,7 +148,7 @@ SSOT（唯一事实来源）：`src/config.rs` 的 `config_for_`（编码/解码
 | 15 | enum 默认表示差异 | 默认 MP enum 是 `{Array2, Tagged, Null}`（`[u16 tag, nil]`），私有 tag | rmp-serde 默认 H；其它语言整数/字符串 | **UNSUPPORTED**（默认 tag 表示） | 跨语言只用 H（`external_name()`）等显式配置；默认 tag 仅 denco 内部 |
 | 16 | JSON 字段顺序 | 编码按声明顺序 | 多为声明顺序但对象无序；对端解码不依赖顺序（denco `order:Any`） | **SEMANTIC only** | JSON 判据只到语义 |
 
-> **§4 #6 的跟踪**：Go `int64` tag 兼容缺口的方案讨论与定稿见
+> **§4 #6 的跟踪**：对端有符号整数 tag 兼容缺口的方案讨论与定稿见
 > [issue #2](https://github.com/ljsnogard/denco.rs/issues/2)（L1 标识位读宽松 / L2 负 tag /
 > struct 数值字段策略）；本表只记录现状与 demo 的处理方式。
 
@@ -188,46 +158,45 @@ SSOT（唯一事实来源）：`src/config.rs` 的 `config_for_`（编码/解码
 
 ```bash
 cd /root/projects/me.noli/old-cantare/denco
-denco_demo/scripts/run-all.sh                    # 完整构建 + Rust+Go
-denco_demo/scripts/run-all.sh --no-build         # 复用现有二进制
-denco_demo/scripts/run-all.sh --peers rust       # 只 Rust
+denco_demo/scripts/run-all.sh --all-peers          # 七语言 × 四驱动 × 4 case（完整构建）
+denco_demo/scripts/run-all.sh                      # 默认 rust,go,python
+denco_demo/scripts/run-all.sh --no-build           # 复用 .tmp 下已有二进制/peer 产物
+denco_demo/scripts/run-all.sh --peers rust         # 只 Rust
+denco_demo/scripts/build-peers.sh go java          # 只构建指定 peer
 denco_demo/scripts/run-all.sh --cases mp-array,mp-enum-h
 ```
 
-证据目录：`denco/.tmp/demo-results/<run-id>/`；报告 `report.txt` 内逐条 PASS/FAIL/SKIP。
-字节级证据：`<case>/uds-<peer>/byte-equal.txt`（request/response 字节数、前 64 B hex、
-`cmp: equal`）。
+证据目录：`denco/.tmp/demo-results/<run-id>/`；报告 `report.txt` 内逐条 PASS/FAIL/SKIP、
+`peers_ready` 与 `rust_byte_equal_cases`（判据来自 `demo_peer_matrix`）。字节级证据：
+`<case>/<driver>-uds-<peer>/byte-equal.txt`（request/response 字节数、前 64 B hex、
+`cmp: equal`）。各语言构建日志：`<run-id>/build/<lang>.log`。
 
 已知证据轮次：
 
 | run-id | 内容 | 结果 |
 | --- | --- | --- |
-| `20261206-021002-627050` | CP1：同步驱动 sync × Rust 对端 × 4 case × UDS + stdio | PASS=6 FAIL=0 SKIP=1 |
-| `20261206-023910-674337` | **CP3 主证据**：`--all-peers --matrix interop-lab`（4 驱动 × 4 case × Rust/Go/C++/TS × UDS + stdio + 取消自检 + 五语言矩阵，完整构建） | PASS=71 FAIL=0 SKIP=1 |
-| `20261206-023823-673482` | CP3 默认矩阵：`run-all.sh`（Rust+Go，四驱动 + stdio + 取消自检，完整构建） | PASS=38 FAIL=0 SKIP=1 |
-| `20261206-024003-675804` | CP3 `--strict`（同全对端+矩阵，SKIP→FAIL 模式，完整构建） | PASS=71 FAIL=0 SKIP=1 |
-| `20261206-022752-662070` | **CP2（主证据，D0 最终 API `04050d4`）**：四驱动 × Rust+Go × 4 case × UDS + sync stdio + 取消自检 + compio 自检（完整构建） | PASS=38 FAIL=0 SKIP=1 |
-| `20261206-022533-651319` | CP2 早期轮（D0 C2 提交前状态，结论相同） | PASS=38 FAIL=0 SKIP=1 |
-| `20261206-022526-650118` | CP2 复核（`--no-build`，结论相同） | PASS=38 FAIL=0 SKIP=1 |
-| `20261206-022543-653412` | `--no-compio`：compio 相关项显式 SKIP | PASS=28 FAIL=0 SKIP=2 |
-| `20261206-021610-634292` | S6：sync × Rust+Go × 4 case × UDS + Rust stdio | PASS=10 FAIL=0 SKIP=1 |
+| `20261208-220433-1824321` | **P6 主证据**：`--all-peers`（四驱动 × 4 case × 七语言 × UDS + stdio + 取消自检 + compio self-check，完整构建） | **PASS=118 FAIL=0 SKIP=1** |
+| `20261208-214226-4` | P1/P2 默认矩阵（Rust+Go+Python，四驱动 × 4 case） | PASS=54 FAIL=0 SKIP=1 |
+| `20261208-213954-4` | P2 Python 单独（四驱动 × 4 case） | PASS=20 FAIL=0 SKIP=1 |
+| `20261206-023910-674337` | 旧 CP3 主证据（`--all-peers --matrix interop-lab`） | PASS=71 FAIL=0 SKIP=1（历史） |
+| `20261206-023823-673482` | 旧 CP3 默认矩阵（Rust+Go） | PASS=38 FAIL=0 SKIP=1（历史） |
 
 ---
 
 ## 6. 更新记录
 
-- 2026-12-06（S6）：新增 Go 对端（`scripts/gen-peers.sh`），`run-all.sh` 默认
-  `--peers rust,go`（并新增 `--no-build`）；补本矩阵与 PEER_PROTOCOL/README 骨架；
-  发现并记录 Go `int64` tag 与 denco `u64` 解码的兼容边界（§4 #6）。
-- 2026-12-06（CP2）：接入 buffex/tokio/compio 三驱动 bin 与取消自检，
-  `run-all.sh` 增加 `--drivers` 维度与 compio `--self-check` 可用性探测；
-  §2.2 四驱动全部跑通（handoff §2.D 验收第 3 条满足），主证据
-  `20261206-022533-651319`（PASS=38 FAIL=0 SKIP=1）。
-- 2026-12-06（CP3）：新增 C++（nlohmann/json + msgpack-cxx）与 TS/Node
-  （@msgpack/msgpack）对端（`gen-peers.sh` heredoc 生成，工具链缺失 SKIP，
-  `--strict` 转 FAIL）；新增 `demo_interop` 与 `scripts/prepare-interop.py` 的
-  interop-lab 五语言文件矩阵（verify 6/6、反向 9/10 + 1 documented skip）；
-  `run-all.sh` 支持 `--all-peers`（PASS=71）与 `--matrix interop-lab`；
-  文档最终收口（README §11 验收五条自查、§12 D0 最终 API/feature 表）。
-- 未完成/不做：默认矩阵不依赖可选工具链；`interop-lab` 反向 Go msgpack 的 1 条
-  skip 属已记录的核心兼容边界（§4 #6），不删除检查。
+- 2026-12-06（S6）：新增 Go 对端，`run-all.sh` 默认 `--peers rust,go`，补本矩阵与
+  PEER_PROTOCOL/README 骨架；记录 Go `int64` tag 与 denco `u64` 解码的兼容边界（§4 #6）。
+- 2026-12-06（CP2）：接入 buffex/tokio/compio 三驱动 bin 与取消自检、compio
+  `--self-check`；四驱动全部跑通（旧证据 PASS=38）。
+- 2026-12-06（CP3）：新增 C++/TS 对端（heredoc 生成）与 interop-lab 五语言文件矩阵；
+  `--all-peers` 与 `--matrix interop-lab`（旧证据 PASS=71）。
+- 2026-12-08（P1/P2）：Rust 入口迁移到 `encoder_with_ctx` / `decoder_with_ctx`；
+  Python peer 入库；默认矩阵改 Rust+Go+Python（PASS=54）。
+- 2026-12-08（P6）：**多语言重写完成**——Go/C++/TS 从 heredoc 迁入 `peers/`，C#/Java
+  从 `.tmp/interop-lab` 迁入为真实协议 peer；删除 `gen-peers.sh`、`prepare-interop.py`、
+  `demo_interop`/`interop.rs` 与 `--matrix interop-lab`；`run-all.sh` 的字节判据改由
+  `demo_peer_matrix`（`compat.rs`）驱动；全量 `--all-peers`
+  **PASS=118 FAIL=0 SKIP=1**（`20261208-220433-1824321`）。
+- 未完成/不做：默认矩阵不依赖可选工具链；sync 取消项按设计 SKIP；§2.1 的 TODO case
+  未实现，未在本表宣称支持。
