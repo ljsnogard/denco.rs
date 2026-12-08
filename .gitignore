@@ -8,3 +8,7 @@
 **/__pycache__/
 **/*.pyc
 **/.venv/
+denco_demo/peers/typescript/node_modules/
+denco_demo/peers/typescript/dist/
+denco_demo/peers/csharp/bin/
+denco_demo/peers/csharp/obj/

@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <RootNamespace>DencoPeerCsharp</RootNamespace>
+    <AssemblyName>PeerCsharp</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- 固定 3.1.12：4.0 的 MessagePackWriter/Reader 是 ref struct 且 API 改名，
+         本协议 peer 以稳定 API 为基线（与 .tmp/interop-lab 的 C# 矩阵一致）。 -->
+    <PackageReference Include="MessagePack" Version="3.1.12" />
+    <!-- Newtonsoft.Json 仅用于旧文件矩阵对照，不参与本 peer 的协议路径，故不引用。 -->
+  </ItemGroup>
+
+</Project>

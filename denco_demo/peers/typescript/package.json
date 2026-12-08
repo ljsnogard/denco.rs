@@ -1,0 +1,18 @@
+{
+  "name": "denco-peer-ts",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "denco demo 的 TypeScript/Node 对端（JSON + @msgpack/msgpack）",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/peer.js"
+  },
+  "dependencies": {
+    "@msgpack/msgpack": "3.1.3"
+  },
+  "devDependencies": {
+    "@types/node": "24.19.4",
+    "typescript": "7.0.2"
+  }
+}

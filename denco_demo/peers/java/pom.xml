@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  denco demo Java 协议对端（Java 21）。
+  denco demo Java protocol peer (Java 21).
+
+  构建产物默认写到 target/；CI / 本地演示可传入 -Ddemo.build.dir=<abs-or-rel>
+  把 classes 与 deps 重定向到仓库的 .tmp 下，避免污染工作区。
+  The build output defaults to target/; pass -Ddemo.build.dir=... to redirect
+  classes/deps (e.g. into the repository's .tmp directory).
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>lab.denco</groupId>
+    <artifactId>peer-java</artifactId>
+    <version>1.0.0</version>
+    <packaging>jar</packaging>
+
+    <properties>
+        <maven.compiler.release>21</maven.compiler.release>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <!-- 产物目录；默认在工程自身的 target/ 下。 -->
+        <!-- Build output directory; defaults to the project's own target/. -->
+        <demo.build.dir>${project.basedir}/target</demo.build.dir>
+    </properties>
+
+    <dependencies>
+        <!-- JSON：Jackson databind（版本与 interop-lab 固定版本一致）。 -->
+        <!-- JSON: Jackson databind (pinned, same as interop-lab). -->
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+            <version>2.23.0</version>
+        </dependency>
+        <!-- MessagePack：官方 msgpack-java core（版本固定）。 -->
+        <!-- MessagePack: official msgpack-java core (pinned). -->
+        <dependency>
+            <groupId>org.msgpack</groupId>
+            <artifactId>msgpack-core</artifactId>
+            <version>0.9.12</version>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <!-- 可用 -Ddemo.build.dir=<dir> 重定向 classes/deps，便于 .tmp 构建。 -->
+        <!-- -Ddemo.build.dir=<dir> redirects classes/deps into e.g. .tmp. -->
+        <directory>${demo.build.dir}</directory>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <version>3.14.1</version>
+            </plugin>
+            <!-- package 阶段把运行时依赖复制到 ${project.build.directory}/deps，
+                 运行时直接以 <classes>:<deps/*> 作为 classpath。 -->
+            <!-- Copy runtime dependencies into ${project.build.directory}/deps at
+                 package time so the peer can run with <classes>:<deps/*>. -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <version>3.7.0</version>
+                <executions>
+                    <execution>
+                        <id>copy-runtime-deps</id>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>copy-dependencies</goal>
+                        </goals>
+                        <configuration>
+                            <outputDirectory>${project.build.directory}/deps</outputDirectory>
+                            <includeScope>runtime</includeScope>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+</project>
