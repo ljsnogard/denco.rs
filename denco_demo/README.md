@@ -1,5 +1,11 @@
 # denco v0.2 跨语言 JSON / MessagePack 互操作 demo
 
+> **2026-12-08 重写计划**：本文件记录的是旧 CP3 基线；新的多语言（含 Python）
+> 显式 peer 工程与迁移阶段见
+> [`../dev-notes/2026-12-08-demo-multilang-rebuild.md`](../dev-notes/2026-12-08-demo-multilang-rebuild.md)。
+> 在计划完成前，旧结果仅作历史参考；未实际重跑的组合不得当作当前承诺。
+
+
 本 crate（`denco_demo`，`publish = false`）演示**如何用 denco v0.2 的配置与各语言主流
 JSON / MessagePack 库按同一份 wire 约定双向互操作**。它不引入新协议：编解码全部由
 denco 的 derive 用户入口 + 格式 wrapper 完成，IO 推进全部交给 `abs_denco::driver`

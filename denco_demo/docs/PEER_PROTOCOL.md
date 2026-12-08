@@ -1,5 +1,11 @@
 # denco demo 对端协议（UDS / stdio）
 
+> **2026-12-08 重写计划**：本文件记录的是旧 CP3 基线；新的多语言（含 Python）
+> 显式 peer 工程与迁移阶段见
+> [`../../dev-notes/2026-12-08-demo-multilang-rebuild.md`](../../dev-notes/2026-12-08-demo-multilang-rebuild.md)。
+> 在计划完成前，旧结果仅作历史参考；未实际重跑的组合不得当作当前承诺。
+
+
 本文档是与 demo 通信的**对端进程**必须遵守的完整约定。demo 侧实现见
 `src/protocol.rs` / `src/transport.rs`；对端实现见 `src/peers.rs`（Rust）与
 `scripts/gen-peers.sh`（Go 等）。

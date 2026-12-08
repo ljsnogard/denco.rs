@@ -33,6 +33,7 @@
 //! IO progress is delegated to the D0 driver layer (`abs_denco::driver`); no
 //! hand-written feed loops and no `unsafe` live in this crate.
 
+mod compat;
 mod config;
 mod peers;
 mod transport;
@@ -51,6 +52,10 @@ pub mod cli;
 #[cfg(feature = "driver")]
 pub use checks::{cancel_demo_buffex, cancel_demo_compio, cancel_demo_tokio, self_check_compio};
 pub use cli::{Cli, Role, TransportKind};
+pub use compat::{
+    ALL_LANGS, IntPolicy, LANG_PROFILES, LangProfile, PeerBuild, PeerLang, byte_equal_required_,
+    profile_for_, supports_case_,
+};
 pub use config::Case;
 #[cfg(feature = "driver")]
 pub use interop::{emit_canonical, read_results};

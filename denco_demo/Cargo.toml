@@ -79,6 +79,12 @@ required-features = ["driver"]
 test = false
 
 [[bin]]
+name = "demo_peer_matrix"
+path = "src/bin/demo_peer_matrix.rs"
+# 只读取 Rust 侧 compat 档案，不依赖 driver feature；用于打印语言/判据表。
+test = false
+
+[[bin]]
 name = "peer_serde_json"
 path = "src/bin/peer_serde_json.rs"
 test = false

@@ -1,5 +1,11 @@
 # denco demo 互操作矩阵（case × 对端 × 驱动 × 判据）
 
+> **2026-12-08 重写计划**：本文件记录的是旧 CP3 基线；新的多语言（含 Python）
+> 显式 peer 工程与迁移阶段见
+> [`../../dev-notes/2026-12-08-demo-multilang-rebuild.md`](../../dev-notes/2026-12-08-demo-multilang-rebuild.md)。
+> 在计划完成前，旧结果仅作历史参考；未实际重跑的组合不得当作当前承诺。
+
+
 本文件是**承诺边界**：只有表内标为 PASS/BYTE-EQUAL/SEMANTIC 的组合才可对外宣称已实测；
 `UNSUPPORTED` 是默认配置下不兼容（需适配层或避开），`TODO` 是尚未接入。
 
