@@ -184,8 +184,9 @@ rm -rf "$T"
 - 非 Rust 对端只承诺语义（SEMANTIC），不承诺字节一致；
 - nightly 只有两处：① `abs_denco` 的 `driver-buffex` / `driver-tokio` /
   `driver-smol` / `driver-compio`（`impl_trait_in_assoc_type` + `gen_mcf2` 生成物 +
-  `abs_buff`）；② `json_denco` / `mp_denco` 依赖的 `abs_str` 使用
-  `#![feature(allocator_ext)]`。`abs_denco` 默认 feature、`denco_macro`、
+  `abs_buff`）；② `json_denco` / `mp_denco` 依赖的 `abs_str` 在 crate 级
+  `#![feature(allocator_ext)]`（`AllocatorNightly` 只出现在 `String::insert` /
+  `remove` / `retain` 三个方法，`str_alloc` feature 无法规避）。`abs_denco` 默认 feature、`denco_macro`、
   `driver-std` 与 `denco_demo` 默认构建均可在 stable 上通过（已实测）；
 - `MapTag`（FNV 整数 key 的 denco 私有布局）没有库的默认对应，跨语言矩阵未覆盖；
 - git 依赖（`abs_buff` / `cancel_rs`）意味着驱动 feature 暂不能发布到 crates.io。
