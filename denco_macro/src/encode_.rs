@@ -920,6 +920,7 @@ fn expand_struct_encode_(
     } else {
         quote! { 'v, #(#user_generic_args),* }
     };
+    let tr_encode_impl = build_tr_encode_impl_(schema);
     let fields = &struct_schema.fields;
     let field_count = fields.len();
     let children = struct_children_(fields)?;
@@ -1771,7 +1772,43 @@ fn expand_struct_encode_(
                 #encoder_ident::new_(self, *config, #(#all_child_ctor_args),*)
             }
         }
+
+        #tr_encode_impl
     })
+}
+
+/// 生成用户类型上的 `TrEncode` impl。
+///
+/// 编码入口只接收 `TrEncodeCtx`（消息配置），不需要 allocator；生成物调用
+/// 同类型的 inherent `denco_encoder`（或改名后的入口），不触碰 generator
+/// 状态机。`Self: 'v` 给 generator 的 `&'v Self` 提供 outlives，借用类型的
+/// `'a: 'v` / `A: 'v` 由它自动展开。
+fn build_tr_encode_impl_(schema: &TypeSchema) -> TokenStream2 {
+    let self_ty = schema.self_ty_tokens_();
+    let impl_params = schema.encode_impl_params_();
+    let generics = if impl_params.is_empty() {
+        quote! {}
+    } else {
+        quote! { <#(#impl_params),*> }
+    };
+    let encoder_name = &schema.encoder_name;
+    quote! {
+        #[automatically_derived]
+        impl #generics ::abs_denco::message::TrEncode for #self_ty {
+            fn encoder_with_ctx<'__v, __C>(
+                &'__v self,
+                ctx: __C,
+            ) -> impl ::abs_denco::message::TrMessageEncoder<'__v>
+            where
+                __C: ::abs_denco::message::TrEncodeCtx,
+                Self: '__v,
+            {
+                let __config =
+                    ::abs_denco::message::TrEncodeCtx::message_config(&ctx);
+                self.#encoder_name(&__config)
+            }
+        }
+    }
 }
 
 /// 生成 `Fields` 状态命中字段后的动作（leaf 直接 `WriteField`，序列先
@@ -2756,6 +2793,7 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
     } else {
         quote! { 'v, #(#user_generic_args),* }
     };
+    let tr_encode_impl = build_tr_encode_impl_(schema);
     let variants = &enum_schema.variants;
     let children = enum_children_(enum_schema)?;
 
@@ -3723,6 +3761,8 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
                 #encoder_ident::new_(self, *config, #(#all_child_ctor_args),*)
             }
         }
+
+        #tr_encode_impl
     })
 }
 

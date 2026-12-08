@@ -1,5 +1,13 @@
 # derive 用户入口：RPIT + format 泛型 wrapper（方案 A）
 
+> **2026-12-08 修订（#14）**：在方案 A 之上新增**用户类型入口 trait**
+> `abs_denco::message::TrEncode` / `TrDecode`（方法 `encoder_with_ctx` /
+> `decoder_with_ctx`）。它们只统一“构造 parser / generator”，**不改变**本文定稿的
+> 私有生成物、状态机、wire 与 format wrapper；`TrDecode` 对 1 allocator 类型经
+> provider ctx 覆盖 `A: Default` 与 `A: Clone` 两条路径。因此下文 §1/§2/§3 中
+> “不引入用户类型层 trait”的结论应理解为“不恢复 v0.1 的 GAT 工厂 trait +
+> visitor 方向”；入口 trait 是 #14 的 additive 例外。详见 issue #14。
+>
 > **当前结论（已采纳并落地）**：采用方案 A —— derive 生成**私有** parser/generator，
 > 在用户类型上生成 inherent 方法返回 `impl TrMessageDecoder<Output = Self>` /
 > `impl TrMessageEncoder<'_>`；format crate 提供 `MpDecoder<P>`/`MpEncoder<'v, G>`

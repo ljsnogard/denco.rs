@@ -1,9 +1,10 @@
-//! 隐藏的 allocator 提供者抽象：让同一份 derive 生成的 parser 状态机既能从
+//! allocator 提供者抽象：让同一份 derive 生成的 parser 状态机既能从
 //! `Default::default()` 取 allocator（旧入口 `denco_decoder`），也能从调用方显式
 //! 传入的 allocator 实例派生（新入口 `denco_decoder_in`）。
 //!
-//! 本模块是 derive 生成物的内部约定（`#[doc(hidden)]`），不是稳定的用户 API；
-//! 设计见 `denco/.tmp/p3-plan/PLAN.md` §2.2 与
+//! 本模块保留 `__alloc` 路径供 derive 生成物兼容；公开路径是
+//! `abs_denco::message::{AllocProvider, DefaultProvider, ValueProvider}`（由
+//! `message` 模块 re-export）。设计见 `denco/.tmp/p3-plan/PLAN.md` §2.2 与
 //! `dev-notes/2026-12-01-v0.2-sans-io-and-allocator.md` §8。
 //!
 //! # 为什么需要 provider
@@ -24,10 +25,14 @@ use core::{alloc::Allocator, clone::Clone, default::Default};
 /// 同一份 parser 状态机，因此 trait 自身只要求 `Self: Clone`（parser 需要用
 /// `provider.clone()` 把同一个 provider 分发给子机与工厂闭包）。
 ///
+/// 该 trait 也是用户类型 codec 入口 [`TrDecodeCtx`](crate::message::TrDecodeCtx)
+/// 的 allocator 来源：`TrDecodeCtx::Provider` 通过它同时覆盖 `Default` 与
+/// `Clone` 两条路径。
+///
 /// # Examples
 ///
 /// ```
-/// use abs_denco::message::__alloc::{AllocProvider, DefaultProvider};
+/// use abs_denco::message::{AllocProvider, DefaultProvider};
 /// use std::alloc::Global;
 ///
 /// fn take<P: AllocProvider<Global>>(provider: P) -> Global {
@@ -53,7 +58,7 @@ pub trait AllocProvider<A: Allocator>: Clone {
 /// # Examples
 ///
 /// ```
-/// use abs_denco::message::__alloc::{AllocProvider, DefaultProvider};
+/// use abs_denco::message::{AllocProvider, DefaultProvider};
 /// use std::alloc::Global;
 ///
 /// fn take<P: AllocProvider<Global>>(provider: P) -> Global {
@@ -82,7 +87,7 @@ where
 /// # Examples
 ///
 /// ```
-/// use abs_denco::message::__alloc::{AllocProvider, ValueProvider};
+/// use abs_denco::message::{AllocProvider, ValueProvider};
 /// use std::alloc::Global;
 ///
 /// fn take<P: AllocProvider<&'static Global>>(provider: P) -> &'static Global {
