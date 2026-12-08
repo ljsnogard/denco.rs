@@ -187,8 +187,66 @@ fn expand_untagged_decode_(schema: &TypeSchema, untagged: &UntaggedSchema) -> Re
         provider_: Vec::new(),
         ctx_: Vec::new(),
     };
+    // 自由 map 的 key 契约：只有「全部 variant 都是 String / 整数叶子」的无 tag
+    // enum 才生成 `TrMapKey`。其它形状不生成，把这种 enum 放进 map key 位置会在
+    // 派生处得到 trait 未实现的编译错误。
+    let key_eligible = !untagged.variants.is_empty()
+        && untagged.variants.iter().all(|variant| {
+            variant
+                .payload
+                .as_ref()
+                .map(|payload| schema_::is_map_key_kind_(payload.kind))
+                .unwrap_or(false)
+        });
+    let map_key_impl = if key_eligible {
+        let mut key_arms: Vec<TokenStream2> = Vec::new();
+        for variant in &untagged.variants {
+            let variant_ident = &variant.ident;
+            let Some(payload) = &variant.payload else {
+                continue;
+            };
+            let kind = payload.kind;
+            let kind_token = kind.token_kind();
+            let value_token = kind.value_variant();
+            let value_expr = match kind {
+                LeafKind::String => quote! { &**__key },
+                _ => quote! { *__key },
+            };
+            key_arms.push(quote! {
+                #ident::#variant_ident(__key) => (
+                    #kind_token,
+                    #value_token(#value_expr),
+                ),
+            });
+        }
+        let key_kinds = quote! { #first_mask #(#rest_masks)* };
+        quote! {
+            #[automatically_derived]
+            impl<#(#entry_impl_params),*> ::abs_denco::message::TrMapKey for #self_ty
+            #entry_where
+            {
+                const KINDS: ::abs_denco::message::TokenKindMask = #key_kinds;
+
+                fn key_ref(
+                    &self,
+                ) -> (
+                    ::abs_denco::message::TokenKind,
+                    ::abs_denco::message::ValueRef<'_>,
+                ) {
+                    match self {
+                        #(#key_arms)*
+                    }
+                }
+            }
+        }
+    } else {
+        quote! {}
+    };
     let entry_tokens =
         build_decode_entry_tokens_(schema, &decoder_ident, &no_child_ctor_args, &[], None);
+    // untagged 分支此前绕过了公共的 `TrDecode` impl（#14 要求每个派生类型都有），
+    // 这里补齐：`TrMapKey` 以 `TrDecode` 为父 trait，map key 也依赖它构造 key 子机。
+    let tr_decode_impl = build_tr_decode_impl_(schema, None);
     let old_entry_where = &entry_tokens.old_where;
     let old_entry_body = &entry_tokens.old_body;
     let public_in_entry = &entry_tokens.public_in_entry;
@@ -279,6 +337,10 @@ fn expand_untagged_decode_(schema: &TypeSchema, untagged: &UntaggedSchema) -> Re
             #public_in_entry
             #hidden_entry
         }
+
+        #tr_decode_impl
+
+        #map_key_impl
     })
 }
 
@@ -1591,7 +1653,7 @@ fn collect_seq_machines_(
         // `Box<&'a [Inner]>`）里的用户类型元素复用 `vec_children_` 收集到的
         // 泛型对与工厂槽；其余「含用户类型但接线不支持」的深层组合（如
         // `Vec<Vec<Vec<Inner>>>`）在宏期给出明确错误，而不是生成无法编译的机器。
-        let (pair, factory_slot) = if pair.is_none() && node.contains_user_() {
+        let (pair, factory_slot) = if pair.is_none() && node.contains_paired_user_() {
             let child = children
                 .vec_children_
                 .iter()
@@ -4213,7 +4275,7 @@ fn enum_payload_machines_decode_(
         // 含用户类型但现有 payload 接线不支持的组合（如 payload
         // `Vec<&'a [Inner]>` / 深层用户嵌套）：宏期给出明确错误，避免生成无法
         // 编译的机器。
-        if pair.is_none() && site.node.contains_user_() {
+        if pair.is_none() && site.node.contains_paired_user_() {
             let position = site
                 .node
                 .first_user_position_description_()

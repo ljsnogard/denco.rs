@@ -9,10 +9,11 @@ use abs_denco::{de::TrDecodeError, en::TrEncodeError};
 pub enum MpEncodeKind {
     /// 长度超出 MessagePack 的 32 位长度字段。
     LengthOverflow,
-    /// 自由 map 的 key kind 不受协议支持。
+    /// 自由 map 的 key 形状不受协议支持。
     ///
-    /// `String` 与整数 kind 之外的叶子类型（bool / char / float / unit /
-    /// `Bytes`）不能作为 map key；该错误在 key 写出前报出（尚未写出任何字节）。
+    /// `WriteEntryBegin` / `WriteEntryBeginOneOf` 的 kind 必须是 `String` 或整数；
+    /// 联合 key 的 concrete kind 还必须属于声明的 `keys`。该错误在 key 写出前
+    /// 报出（尚未写出任何字节）。
     UnsupportedMapKey,
     /// enum 表示含 `Auto` 轴，不能用于编码。
     ///

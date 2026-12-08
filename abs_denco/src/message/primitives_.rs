@@ -623,19 +623,28 @@ pub enum DecodeAction {
     /// 自由 map 的 entry 位置：下一个 token 可能是 map 结束，也可能是下一个
     /// entry 的 key。
     ///
-    /// key 是一个 leaf 值，kind 由 schema 的 `K` 类型决定；parser 收到 key 的
-    /// [`TokenEvent::Value`]（`kind == key`）后返回该 entry **value** 的动作
-    /// （[`DecodeAction::NeedValue`] / [`DecodeAction::NeedSeqBegin`] /
-    /// [`DecodeAction::NeedStructBegin`] / [`DecodeAction::NeedMapBegin`] ...）。
-    /// value 完成后 parser 再次返回本动作；token 层据此推进 entry 计数，
-    /// 计数用尽（MP）或 peek `}`（JSON）时发 [`TokenEvent::MapEnd`]。
+    /// `key` 是该位置可接受的元素形状，复用 [`ElemKind`]：
     ///
-    /// `key` 只支持 [`TokenKind::String`] 与整数 kind（`U8`..`U128`、
-    /// `I8`..`I128`）；bool / char / float / unit / `Bytes` 作为 map key 由
-    /// token 层报格式错误（JSON 与 MP 一致），derive 侧应拒绝这些 `K` 类型。
+    /// - [`ElemKind::Value`]：单个叶子 kind（String 与整数族）；
+    /// - [`ElemKind::ValueOneOf`]：叶子级无 tag 联合（自定义 key 类型，如
+    ///   `u16 | str`），token 层按首 tag 收敛到 concrete kind 后发
+    ///   [`TokenEvent::Value`]；
+    /// - 其它容器形状（`Struct` / `Seq` / `Map` / `Enum`）在 key 位置不受支持，
+    ///   由 token 层报格式错误。
+    ///
+    /// parser 收到 key 的 [`TokenEvent::Value`]（`kind` 是 concrete kind）后返回
+    /// 该 entry **value** 的动作（[`DecodeAction::NeedValue`] /
+    /// [`DecodeAction::NeedSeqBegin`] / [`DecodeAction::NeedStructBegin`] /
+    /// [`DecodeAction::NeedMapBegin`] ...）。value 完成后 parser 再次返回本动作；
+    /// token 层据此推进 entry 计数，计数用尽（MP）或 peek `}`（JSON）时发
+    /// [`TokenEvent::MapEnd`]。
+    ///
+    /// key 的 concrete kind 只支持 [`TokenKind::String`] 与整数 kind
+    /// （`U8`..`U128`、`I8`..`I128`）；bool / char / float / unit / `Bytes`
+    /// 由 token 层报格式错误（JSON 与 MP 一致）。
     NeedEntryOrEnd {
-        /// key 的叶子语义种类。
-        key: TokenKind,
+        /// key 的元素形状（单叶子或叶子级无 tag 联合）。
+        key: ElemKind,
     },
     /// 解码完成。
     Done,
@@ -806,6 +815,23 @@ pub enum EncodeAction<'v> {
         /// 借出的 key 值。
         value: ValueRef<'v>,
     },
+    /// 写 entry 的 key（叶子级无 tag 联合形状）。
+    ///
+    /// 与 [`EncodeAction::WriteEntryBegin`] 一样写 key，额外用 `keys` 声明该 key
+    /// 在 wire 上可能的 concrete kind 集合（`kind` 必须属于 `keys`）。token 层用
+    /// `keys` 判断 key 形状是否被格式支持：JSON 对象 key 恒为字符串，无 tag 联合
+    /// 无法双向区分，因此 JSON 报 `UnsupportedMapKey`；MP 按 `kind` / `value`
+    /// 写出该叶子。value 容器随后写出，最后用
+    /// [`EncodeAction::WriteEntryEnd`] 收尾，完成时回报
+    /// [`EncodeAck::EntryBegin`]（与 [`EncodeAction::WriteEntryBegin`] 共用）。
+    WriteEntryBeginOneOf {
+        /// key 可能出现的 concrete kind 集合。
+        keys: TokenKindMask,
+        /// 本次 key 的 concrete kind（必须属于 `keys`）。
+        kind: TokenKind,
+        /// 借出的 key 值。
+        value: ValueRef<'v>,
+    },
     /// 结束一个 `WriteEntryBegin` 开始的 entry。
     ///
     /// JSON / MP 都无字节输出，仅用于把 ack 推进到 generator（generator 据此
@@ -903,7 +929,7 @@ pub enum EncodeAck {
     MapBegin,
     /// `WriteMapEnd` 完成。
     MapEnd,
-    /// `WriteEntryBegin` 完成（key 已写出）。
+    /// `WriteEntryBegin` / `WriteEntryBeginOneOf` 完成（key 已写出）。
     EntryBegin,
     /// `WriteEntryEnd` 完成。
     EntryEnd,

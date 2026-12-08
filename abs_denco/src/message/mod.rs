@@ -35,6 +35,11 @@
 //!
 //! # 叶子级无 tag 联合
 //!
+//! [`TrMapKey`] 约束自由 map 的 key 位置：它声明 key 的候选 kind 集合与编码
+//! 投影，解码仍用 [`TrDecode`] 构造 key 子机；动作侧对应
+//! [`DecodeAction::NeedEntryOrEnd`] 的 [`ElemKind`] 与
+//! [`EncodeAction::WriteEntryBeginOneOf`]。
+//!
 //! [`DecodeAction::NeedValueOneOf`] 用 [`TokenKindMask`] 显式声明「这些叶子 kind
 //! 都接受」，token 层按格式首字节 / 首字符把候选收敛到唯一 concrete kind 后走既有
 //! leaf codec；它不引入 `DecodeAny`、不回溯、不缓冲整值，也不支持 struct/vec/map
@@ -74,7 +79,7 @@ pub mod __alloc;
 // `__alloc` 继续保留给 derive 生成物兼容；两者指向同一组类型。
 pub use __alloc::{AllocProvider, DefaultProvider, ValueProvider};
 
-pub use codec_::{DecodeCtx, TrDecode, TrDecodeCtx, TrEncode, TrEncodeCtx};
+pub use codec_::{DecodeCtx, TrDecode, TrDecodeCtx, TrEncode, TrEncodeCtx, TrMapKey};
 pub use config_::{DuplicatePolicy, MessageConfig, OptionRepr, OrderPolicy, UnknownPolicy};
 pub use decoder_::TrMessageDecoder;
 pub use encoder_::TrMessageEncoder;

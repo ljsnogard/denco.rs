@@ -1209,12 +1209,14 @@ fn emit_enc_map_machine_(
     ordinal: &mut usize,
     ctx: &EncMachineCtx<'_>,
 ) -> Result<EncMachineTokens> {
-    let key_kind = match &key.wire_ {
-        Wire::Leaf(kind) => *kind,
+    // key 形状：内置叶子，或由 `TrMapKey` 声明编码投影的叶子形状用户类型。
+    let key_leaf = match &key.wire_ {
+        Wire::Leaf(kind) => Some(*kind),
+        Wire::User => None,
         _ => {
             return Err(Error::new_spanned(
                 decl_ty,
-                "自由 map 的 key 必须是叶子类型（schema 应已拒绝）",
+                "自由 map 的 key 必须是叶子或叶子形状用户类型（schema 应已拒绝）",
             ));
         }
     };
@@ -1299,8 +1301,32 @@ fn emit_enc_map_machine_(
     let args = generic_args_(&generics);
     let data_ty = quote! { &'v #decl_ty };
     let state_name = enc_state_name_(ctx, *ordinal);
-    let key_tokens = key_kind.token_kind();
-    let key_payload = leaf_payload_from_ref_(key_kind, quote! { __key });
+    let key_action = match key_leaf {
+        Some(key_kind) => {
+            let tokens = key_kind.token_kind();
+            let payload = leaf_payload_from_ref_(key_kind, quote! { __key });
+            quote! {
+                ::abs_denco::message::EncodeAction::WriteEntryBegin {
+                    kind: #tokens,
+                    value: #payload,
+                }
+            }
+        }
+        None => {
+            let key_ty = schema_::map_key_ty_(decl_ty);
+            quote! {
+                {
+                    let (__key_kind, __key_value) =
+                        <#key_ty as ::abs_denco::message::TrMapKey>::key_ref(__key);
+                    ::abs_denco::message::EncodeAction::WriteEntryBeginOneOf {
+                        keys: <#key_ty as ::abs_denco::message::TrMapKey>::KINDS,
+                        kind: __key_kind,
+                        value: __key_value,
+                    }
+                }
+            }
+        }
+    };
     let factory_field = child_factory_ty
         .as_ref()
         .map(|ty| quote! { __factory_: #ty, });
@@ -1424,10 +1450,7 @@ fn emit_enc_map_machine_(
                             };
                             let __child = #child_create;
                             self.state_ = #state_name::Value(__child);
-                            return ::abs_denco::message::EncodeAction::WriteEntryBegin {
-                                kind: #key_tokens,
-                                value: #key_payload,
-                            };
+                            return #key_action;
                         }
                         #state_name::Value(_) => {
                             let __action = match self.__denco_child_mut_() {

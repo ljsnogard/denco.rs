@@ -55,7 +55,7 @@ use core::{alloc::Allocator, marker::PhantomData};
 
 use super::{
     __alloc::{AllocProvider, DefaultProvider, ValueProvider},
-    MessageConfig, TrMessageDecoder, TrMessageEncoder,
+    MessageConfig, TokenKind, TokenKindMask, TrMessageDecoder, TrMessageEncoder, ValueRef,
 };
 
 /// 编码方向的用户类型上下文。
@@ -329,6 +329,119 @@ pub trait TrDecode: Sized {
     fn decoder_with_ctx<C>(ctx: C) -> impl TrMessageDecoder<Output = Self>
     where
         C: TrDecodeCtx<Alloc = Self::Alloc>;
+}
+
+/// 「可作为自由 map key」的叶子形状用户类型。
+///
+/// 自由 map 的 key 在 wire 上只占一个 leaf token（String 或整数族）。derive
+/// 无法展开用户类型的 wire，因此 key 的形状与编码投影由本 trait 声明：
+///
+/// - [`KINDS`](Self::KINDS)：token 层可接受的 concrete kind 集合，解码时映射成
+///   [`ElemKind::ValueOneOf`](crate::message::ElemKind::ValueOneOf)；
+/// - [`key_ref`](Self::key_ref)：编码时借出当前 key 的 concrete kind 与值。
+///
+/// 本 trait 以 [`TrDecode`] 为父 trait：解码用
+/// [`TrDecode::decoder_with_ctx`] 构造 key 子机，再把 key 位置的
+/// [`TokenEvent::Value`](crate::message::TokenEvent::Value) 喂给它产出 key。
+///
+/// # 由 derive 生成
+///
+/// `#[derive(Decode)]` 会为**无 tag** 且**所有 variant 都是 String / 整数叶子**
+/// 的 enum 自动实现本 trait（例如
+/// `enum Key<A> { Num(u16), Text(abs_str::String<A>) }`）。其它形状（unit /
+/// bool / float / `Bytes` variant、带 tag 的 enum）不生成，因此把它们放进
+/// `BTreeMap` / `HashMap` 的 key 位置会得到 `TrMapKey` 未实现的编译错误。
+///
+/// 手写 codec 的类型可以手动实现 `TrDecode` + `TrMapKey`：`KINDS` 必须与
+/// `decoder_with_ctx` 的起始动作一致，`key_ref` 返回的 concrete kind 必须属于
+/// `KINDS`。
+///
+/// # 格式支持
+///
+/// MessagePack 按 concrete kind 写出整数或字符串，因此 `u16 | str` 这类无 tag
+/// 联合可以无损往返。JSON 对象 key 恒为字符串，联合无法区分 `"42"` 是整数
+/// 还是字符串；JSON 的解码与编码都报 `UnsupportedMapKey`。
+///
+/// # Examples
+///
+/// ```
+/// use abs_denco::message::{
+///     DecodeAction, TagWidth, TokenEvent, TokenKind, TokenKindMask, TrDecode,
+///     TrDecodeCtx, TrMapKey, TrMessageDecoder, TrMessageError, ValueRef,
+/// };
+/// use std::alloc::Global;
+///
+/// /// `u16` 形状的 key。
+/// struct NumKey(u16);
+///
+/// struct NumKeyDecoder {
+///     got_: Option<NumKey>,
+/// }
+///
+/// impl TrMessageDecoder for NumKeyDecoder {
+///     type Output = NumKey;
+///
+///     const TAG_WIDTH: TagWidth = TagWidth::U16;
+///
+///     fn start(&self) -> DecodeAction {
+///         DecodeAction::NeedValueOneOf { kinds: TokenKindMask::U16 }
+///     }
+///
+///     fn on_event(
+///         &mut self,
+///         event: TokenEvent<'_>,
+///     ) -> Result<DecodeAction, TrMessageError> {
+///         match event {
+///             TokenEvent::Value {
+///                 kind: TokenKind::U16,
+///                 value: ValueRef::U16(value),
+///             } => {
+///                 self.got_ = Some(NumKey(value));
+///                 Ok(DecodeAction::Done)
+///             }
+///             _ => Err(TrMessageError::WrongType),
+///         }
+///     }
+///
+///     fn finish(self) -> Result<Self::Output, Self> {
+///         match self.got_ {
+///             Some(key) => Ok(key),
+///             None => Err(self),
+///         }
+///     }
+/// }
+///
+/// impl TrDecode for NumKey {
+///     type Alloc = Global;
+///
+///     fn decoder_with_ctx<C>(_ctx: C) -> impl TrMessageDecoder<Output = Self>
+///     where
+///         C: TrDecodeCtx<Alloc = Self::Alloc>,
+///     {
+///         NumKeyDecoder { got_: None }
+///     }
+/// }
+///
+/// impl TrMapKey for NumKey {
+///     const KINDS: TokenKindMask = TokenKindMask::U16;
+///
+///     fn key_ref(&self) -> (TokenKind, ValueRef<'_>) {
+///         (TokenKind::U16, ValueRef::U16(self.0))
+///     }
+/// }
+///
+/// assert!(NumKey::KINDS.contains(TokenKind::U16));
+/// assert_eq!(NumKey(7).key_ref().0, TokenKind::U16);
+/// ```
+pub trait TrMapKey: TrDecode {
+    /// wire 上可能出现的 concrete key kind 集合（只含 String 与整数 kind）。
+    const KINDS: TokenKindMask;
+
+    /// 借出当前 key 的 concrete kind 与值。
+    ///
+    /// 返回的 kind 必须属于 [`KINDS`](Self::KINDS)；map 编码据此生成
+    /// [`EncodeAction::WriteEntryBeginOneOf`](crate::message::EncodeAction::WriteEntryBeginOneOf)。
+    fn key_ref(&self) -> (TokenKind, ValueRef<'_>);
 }
 
 #[cfg(test)]

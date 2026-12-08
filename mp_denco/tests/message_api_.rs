@@ -568,6 +568,8 @@ fn ack_for_(action: &EncodeAction<'_>) -> EncodeAck {
         EncodeAction::WriteMapBegin { .. } => EncodeAck::MapBegin,
         EncodeAction::WriteMapEnd => EncodeAck::MapEnd,
         EncodeAction::WriteEntryBegin { .. } => EncodeAck::EntryBegin,
+        // 联合 key 与单叶子 key 共用 `EntryBegin` ack。
+        EncodeAction::WriteEntryBeginOneOf { .. } => EncodeAck::EntryBegin,
         EncodeAction::WriteEntryEnd => EncodeAck::EntryEnd,
         EncodeAction::WriteEntry { .. } => EncodeAck::Entry,
         EncodeAction::WriteVariantTag { .. } => EncodeAck::VariantTag,

@@ -351,6 +351,17 @@ fn make_writer_<'v>(
                 EncodeAck::EntryBegin,
             ))
         }
+        EncodeAction::WriteEntryBeginOneOf { keys, kind, value } => {
+            // `kind` 必须是声明集合里的候选；越界说明 generator 语义错误，
+            // 与「kind 本身不能作 key」一样在写出前报错。
+            if !keys.contains(kind) || !map_key_supported_(kind) {
+                return Err(unsupported_map_key_());
+            }
+            Some((
+                ActionWriter::Leaf(LeafEncoder::new_(value)),
+                EncodeAck::EntryBegin,
+            ))
+        }
         EncodeAction::WriteEntryEnd => Some((ActionWriter::Noop, EncodeAck::EntryEnd)),
         EncodeAction::WriteEntry {
             key_kind,

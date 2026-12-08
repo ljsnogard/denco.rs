@@ -4580,7 +4580,7 @@ impl TrMessageDecoder for MapU64U64Parser {
             TokenEvent::MapBegin { count } => {
                 self.count_ = count.ok_or(TrMessageError::UnexpectedToken)?;
                 Ok(DecodeAction::NeedEntryOrEnd {
-                    key: TokenKind::U64,
+                    key: ::abs_denco::message::ElemKind::Value(TokenKind::U64),
                 })
             }
             TokenEvent::Value {
@@ -4596,7 +4596,7 @@ impl TrMessageDecoder for MapU64U64Parser {
                 Some(key) => {
                     self.entries_.push((key, value));
                     Ok(DecodeAction::NeedEntryOrEnd {
-                        key: TokenKind::U64,
+                        key: ::abs_denco::message::ElemKind::Value(TokenKind::U64),
                     })
                 }
             },
@@ -4723,7 +4723,7 @@ impl TrMessageDecoder for MapStrU64Parser {
             TokenEvent::MapBegin { count } => {
                 self.count_ = count.ok_or(TrMessageError::UnexpectedToken)?;
                 Ok(DecodeAction::NeedEntryOrEnd {
-                    key: TokenKind::String,
+                    key: ::abs_denco::message::ElemKind::Value(TokenKind::String),
                 })
             }
             TokenEvent::Value {
@@ -4742,7 +4742,7 @@ impl TrMessageDecoder for MapStrU64Parser {
                 let key = self.key_.take().ok_or(TrMessageError::UnexpectedToken)?;
                 self.entries_.push((key, value));
                 Ok(DecodeAction::NeedEntryOrEnd {
-                    key: TokenKind::String,
+                    key: ::abs_denco::message::ElemKind::Value(TokenKind::String),
                 })
             }
             TokenEvent::MapEnd => {
@@ -4877,7 +4877,7 @@ impl TrMessageDecoder for MapU64VecParser {
                 self.map_count_ = count.ok_or(TrMessageError::UnexpectedToken)?;
                 self.phase_ = MapU64VecPhase::Key;
                 Ok(DecodeAction::NeedEntryOrEnd {
-                    key: TokenKind::U64,
+                    key: ::abs_denco::message::ElemKind::Value(TokenKind::U64),
                 })
             }
             (
@@ -4922,7 +4922,7 @@ impl TrMessageDecoder for MapU64VecParser {
                 self.entries_.push((key, bucket));
                 self.phase_ = MapU64VecPhase::Key;
                 Ok(DecodeAction::NeedEntryOrEnd {
-                    key: TokenKind::U64,
+                    key: ::abs_denco::message::ElemKind::Value(TokenKind::U64),
                 })
             }
             (MapU64VecPhase::Key, TokenEvent::MapEnd) => {
@@ -5105,7 +5105,7 @@ impl TrMessageDecoder for NestedMapParser {
                 }
                 self.phase_ = NestedMapPhase::OuterKey;
                 Ok(DecodeAction::NeedEntryOrEnd {
-                    key: TokenKind::U64,
+                    key: ::abs_denco::message::ElemKind::Value(TokenKind::U64),
                 })
             }
             (
@@ -5124,7 +5124,7 @@ impl TrMessageDecoder for NestedMapParser {
                 self.inner_ = Vec::new();
                 self.phase_ = NestedMapPhase::InnerEntries;
                 Ok(DecodeAction::NeedEntryOrEnd {
-                    key: TokenKind::U64,
+                    key: ::abs_denco::message::ElemKind::Value(TokenKind::U64),
                 })
             }
             (
@@ -5154,7 +5154,7 @@ impl TrMessageDecoder for NestedMapParser {
                 self.inner_.push((key, value));
                 self.phase_ = NestedMapPhase::InnerEntries;
                 Ok(DecodeAction::NeedEntryOrEnd {
-                    key: TokenKind::U64,
+                    key: ::abs_denco::message::ElemKind::Value(TokenKind::U64),
                 })
             }
             (NestedMapPhase::InnerEntries, TokenEvent::MapEnd) => {
@@ -5169,7 +5169,7 @@ impl TrMessageDecoder for NestedMapParser {
                 self.entries_.push((key, inner));
                 self.phase_ = NestedMapPhase::OuterKey;
                 Ok(DecodeAction::NeedEntryOrEnd {
-                    key: TokenKind::U64,
+                    key: ::abs_denco::message::ElemKind::Value(TokenKind::U64),
                 })
             }
             (NestedMapPhase::OuterKey, TokenEvent::MapEnd) => {
@@ -5359,7 +5359,7 @@ impl TrMessageDecoder for StructMapParser {
                 self.map_count_ = count.ok_or(TrMessageError::UnexpectedToken)?;
                 self.phase_ = StructMapPhase::MapKey;
                 Ok(DecodeAction::NeedEntryOrEnd {
-                    key: TokenKind::U64,
+                    key: ::abs_denco::message::ElemKind::Value(TokenKind::U64),
                 })
             }
             (
@@ -5386,7 +5386,7 @@ impl TrMessageDecoder for StructMapParser {
                 self.entries_.push((key, value));
                 self.phase_ = StructMapPhase::MapKey;
                 Ok(DecodeAction::NeedEntryOrEnd {
-                    key: TokenKind::U64,
+                    key: ::abs_denco::message::ElemKind::Value(TokenKind::U64),
                 })
             }
             (StructMapPhase::MapKey, TokenEvent::MapEnd) => {
@@ -5530,7 +5530,7 @@ impl TrMessageDecoder for UnsupportedKeyParser {
     fn on_event(&mut self, event: TokenEvent<'_>) -> Result<DecodeAction, TrMessageError> {
         match event {
             TokenEvent::MapBegin { .. } => Ok(DecodeAction::NeedEntryOrEnd {
-                key: TokenKind::Bool,
+                key: ::abs_denco::message::ElemKind::Value(TokenKind::Bool),
             }),
             _ => Err(TrMessageError::UnexpectedToken),
         }
@@ -5989,7 +5989,7 @@ impl TrMessageDecoder for OptionMapParser {
                 self.count_ = count.ok_or(TrMessageError::UnexpectedToken)?;
                 self.state_ = OptionMapPhase::Entries;
                 Ok(DecodeAction::NeedEntryOrEnd {
-                    key: TokenKind::U64,
+                    key: ::abs_denco::message::ElemKind::Value(TokenKind::U64),
                 })
             }
             (
@@ -6008,7 +6008,7 @@ impl TrMessageDecoder for OptionMapParser {
                 Some(key) => {
                     self.entries_.push((key, value));
                     Ok(DecodeAction::NeedEntryOrEnd {
-                        key: TokenKind::U64,
+                        key: ::abs_denco::message::ElemKind::Value(TokenKind::U64),
                     })
                 }
             },
@@ -6162,7 +6162,7 @@ impl TrMessageDecoder for MapSeqParser {
                 self.map_count_ = count.ok_or(TrMessageError::UnexpectedToken)?;
                 self.state_ = MapSeqPhase::MapEntries;
                 Ok(DecodeAction::NeedEntryOrEnd {
-                    key: TokenKind::U64,
+                    key: ::abs_denco::message::ElemKind::Value(TokenKind::U64),
                 })
             }
             (
@@ -6181,7 +6181,7 @@ impl TrMessageDecoder for MapSeqParser {
                 Some(key) => {
                     self.map_entries_.push((key, value));
                     Ok(DecodeAction::NeedEntryOrEnd {
-                        key: TokenKind::U64,
+                        key: ::abs_denco::message::ElemKind::Value(TokenKind::U64),
                     })
                 }
             },

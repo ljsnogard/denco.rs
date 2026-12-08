@@ -730,7 +730,7 @@ fn collect_seq_enc_machines_(
         // S4：新放开的容器组合（`Vec<&'a [Inner]>` / `[&'a [Inner]; N]` /
         // `Box<&'a [Inner]>`）里的用户类型元素复用 `vec_children_` 的工厂槽；
         // 其余「含用户类型但接线不支持」的深层组合在宏期给出明确错误。
-        let (pair, factory_slot) = if pair.is_none() && node.contains_user_() {
+        let (pair, factory_slot) = if pair.is_none() && node.contains_paired_user_() {
             let child = children
                 .vec_children_
                 .iter()
@@ -2654,7 +2654,7 @@ fn enum_payload_machines_encode_(
             None
         };
         // 含用户类型但现有 payload 接线不支持的组合：宏期给出明确错误。
-        if pair.is_none() && site.node.contains_user_() {
+        if pair.is_none() && site.node.contains_paired_user_() {
             let position = site
                 .node
                 .first_user_position_description_()
