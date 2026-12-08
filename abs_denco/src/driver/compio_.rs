@@ -5,16 +5,17 @@
 //! `driver-compio` 不会把 `abs_buff` 带进依赖图（feature 真隔离，见
 //! [`crate::driver`] 的 feature 表）。
 //!
-//! # 形状：设备侧扩展 trait + 命名 `*Async`
+//! # 形状：设备侧扩展 trait + 普通 `async fn`
 //!
-//! * [`XtReadDecode::decode_async`] → [`CompioReadDecodeAsync`]；
-//! * [`XtWriteEncode::encode_async`] → [`CompioWriteEncodeAsync`]（写完 `flush`）；
-//! * [`XtWriteEncode::encode_close_async`] → [`CompioWriteEncodeCloseAsync`]
-//!   （写完 `flush` + `shutdown`，对端读到 EOF）。
+//! * [`XtReadDecode::decode_async`]：读取并解码一条完整消息；
+//! * [`XtWriteEncode::encode_async`]：编码并写出，随后 `flush`；
+//! * [`XtWriteEncode::encode_close_async`]：编码并写出，`flush` 后 `shutdown`，
+//!   让对端读到 EOF。
 //!
-//! 方法签名里**没有取消令牌**：返回的 `*Async` 实现了
-//! [`TrMayCancel`](abs_cancel::TrMayCancel)，由调用方选择路径——
-//! `.await` 不可取消，`.may_cancel_with(token).await` 可取消（AGENTS #4）。
+//! 三个入口都是**普通 `async fn`**：不依赖 `gen_mcf2`，也不接收取消令牌，
+//! 因此 **stable 工具链即可使用**。取消由调用方通过 drop future 决定；
+//! 需要逐 await 点响应令牌时，使用 `driver::buffex` 的 `.may_cancel_with(token)`
+//! 路径。
 //!
 //! # 窗口缓冲由调用方提供（完成式 IO 转移所有权）
 //!
@@ -34,15 +35,9 @@
 //!   线程 runtime；
 //! * 内部不构造适配器，因此没有「初始化失败」这一类错误。
 //!
-//! # 取消与收尾
+//! # 收尾
 //!
-//! 内部每个设备 await 点用
-//! `device_future.ok_or(cancel.child_token().cancellation())`（`abs_cancel` 的
-//! [`XtOkOr`]）与令牌竞速，循环头再查 `is_cancelled()` 快速失败；令牌触发时返回
-//! [`DriverError::Cancelled`](super::DriverError::Cancelled)，不 panic、不静默挂起。
-//! 被取消时 decoder/encoder 与调用方缓冲随 future 释放，不能续读/续写。
-//!
-//! 写侧收尾：`encode_async` 只 `flush`；`encode_close_async` 额外 `shutdown`。
+//! `encode_async` 只 `flush`；`encode_close_async` 额外 `shutdown` 写半部。
 //!
 //! # 命名提示
 //!
@@ -54,14 +49,12 @@ use compio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
 };
 
-use abs_cancel::{TrCancellationToken, ok_or::XtOkOr};
-use gen_mcf2::gen_may_cancel_future;
-
 use super::error_::DriverError;
 use crate::{
     de::{TrDecodeMachine, TrDecoder},
     en::{EncodeMachineStatus, TrEncodeError, TrEncodeMachine, TrEncoder},
 };
+
 //== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 // 解码
 //== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
@@ -70,8 +63,8 @@ use crate::{
 ///
 /// # Examples
 ///
-/// 在 compio runtime 内从空设备解码一条零长消息（最小 `DoneDecoder` 只用于演示
-/// 入口形状；真实 decoder 来自格式 crate 或 derive 用户入口）：
+/// 在 compio runtime 内从内存设备解码一条零长消息（最小 `DoneDecoder` 只用于
+/// 演示入口形状；真实 decoder 来自格式 crate 或 derive 用户入口）：
 ///
 /// ```no_run
 /// use abs_denco::{
@@ -111,24 +104,22 @@ use crate::{
 /// #[compio::main]
 /// async fn main() {
 ///     let mut reader = compio::io::null();
-///     // 缓冲按值传入，被 future 消费；可取消路径为 `.may_cancel_with(token).await`。
 ///     let () = reader
 ///         .decode_async(DoneDecoder, [0u8; 8])
 ///         .await
 ///         .expect("零长消息无需输入");
 /// }
 /// ```
+#[allow(async_fn_in_trait)]
 pub trait XtReadDecode: AsyncRead + Sized {
-    /// 读取并解码一条完整消息，返回命名的可取消任务。
+    /// 读取并解码一条完整消息。
     ///
     /// `buffer` 是调用方提供的窗口缓冲（`IoBufMut`），按值传入并被 future 消费。
     ///
     /// # Errors
     ///
-    /// 返回的 future 以 [`DriverError`](super::DriverError) 报告失败：
     /// * [`DriverError::Machine`]：格式/状态机错误（带偏移）；
     /// * [`DriverError::Io`]：设备读错误；
-    /// * [`DriverError::Cancelled`]：取消令牌触发；
     /// * [`DriverError::UnexpectedEof`]：消息完成前对端关闭（`sum` 为已消费字节数）；
     /// * [`DriverError::Contract`]：驱动与状态机契约被破坏（机器 bug 或空缓冲）。
     ///
@@ -136,40 +127,35 @@ pub trait XtReadDecode: AsyncRead + Sized {
     ///
     /// 不在 compio runtime 内轮询时，拒绝由 compio 自身的运行时检查负责（本模块
     /// 不做额外判定，也不返回初始化错误）。
-    fn decode_async<'f, D, T, B>(
+    async fn decode_async<'f, D, T, B>(
         &'f mut self,
         decoder: D,
         buffer: B,
-    ) -> CompioReadDecodeAsync<'f, 'f, Self, D, T, B>
+    ) -> Result<D::Output, DriverError<D::Error, std::io::Error>>
     where
         D: 'f + TrDecoder<T>,
         T: 'f + ?Sized,
         B: IoBufMut,
     {
-        CompioReadDecodeAsync::new(self, decoder, buffer)
+        compio_read_decode_async_(self, decoder, buffer).await
     }
 }
 
 impl<R> XtReadDecode for R where R: AsyncRead + Sized {}
 
-/// 读取并解码一条完整消息（`gen_may_cancel_future` 生成公开的
-/// [`CompioReadDecodeAsync`]）。
-#[gen_may_cancel_future(CompioReadDecode, pub, new(pub(crate)))]
-async fn compio_read_decode_async_<'a, R, D, T, B, C>(
+/// 读取并解码一条完整消息（普通 `async fn`；feature 见模块文档）。
+async fn compio_read_decode_async_<'a, R, D, T, B>(
     reader: &'a mut R,
     mut decoder: D,
     buffer: B,
-    cancel: C,
 ) -> Result<D::Output, DriverError<D::Error, std::io::Error>>
 where
     R: 'a + AsyncRead,
     D: 'a + TrDecoder<T>,
     T: 'a + ?Sized,
     B: IoBufMut,
-    C: TrCancellationToken,
 {
-    // 缓冲区按值在 `Option` 里传递：`append` 会取走它、完成后退还；取消时 runtime
-    // 侧会丢弃未完成的缓冲，本函数随 future 一起结束。
+    // 缓冲区按值在 `Option` 里传递：`append` 会取走它、完成后退还。
     let mut buffer = Some(buffer);
     // 调用方缓冲只作为「窗口」使用，初始长度被忽略（`vec![0u8; N]` / `[u8; N]`
     // 都会以满长度传入）。把长度清 0 后，`append` 才能从容量开头开始读。
@@ -183,10 +169,6 @@ where
     let mut total = 0usize;
     let mut machine = decoder.machine();
     let outcome = 'drive: loop {
-        // 取消的快速失败路径：即使上一轮设备 future 已完成，也先响应令牌（AGENTS #4）。
-        if cancel.is_cancelled() {
-            break Err(DriverError::Cancelled);
-        }
         let st = machine.status().map_err(DriverError::Machine)?;
         if st.total_consumed().is_some() {
             break Ok(());
@@ -202,15 +184,7 @@ where
             break Err(DriverError::Contract);
         }
         let taken = buffer.take().expect("缓冲在循环内始终存在");
-        let BufResult(res, buf) = match reader
-            .append(taken)
-            .ok_or(cancel.child_token().cancellation())
-            .await
-        {
-            Ok(x) => x,
-            // 取消时设备 future 被丢弃，缓冲随 compio runtime 的取消流程释放。
-            Err(_) => break Err(DriverError::Cancelled),
-        };
+        let BufResult(res, buf) = reader.append(taken).await;
         buffer = Some(buf);
         let n = res.map_err(DriverError::Io)?;
         if n == 0usize {
@@ -307,6 +281,7 @@ where
 ///     assert_eq!(n, 0usize);
 /// }
 /// ```
+#[allow(async_fn_in_trait)]
 pub trait XtWriteEncode: AsyncWrite + Sized {
     /// 编码一个值并写进设备，随后 `flush`，返回累计字节数。
     ///
@@ -316,19 +291,18 @@ pub trait XtWriteEncode: AsyncWrite + Sized {
     ///
     /// * [`DriverError::Machine`]：格式/状态机错误（`err.written()` 之前的前缀已写出）；
     /// * [`DriverError::Io`]：设备写 / flush 错误；
-    /// * [`DriverError::Cancelled`]：取消令牌触发；
     /// * [`DriverError::Contract`]：状态机在有输出空间时零进展（机器 bug）。
-    fn encode_async<'f, E, T, B>(
+    async fn encode_async<'f, E, T, B>(
         &'f mut self,
         encoder: &'f mut E,
         buffer: B,
-    ) -> CompioWriteEncodeAsync<'f, 'f, Self, E, T, B>
+    ) -> Result<usize, DriverError<E::Error, std::io::Error>>
     where
         E: 'f + TrEncoder<T>,
         T: 'f + ?Sized,
         B: IoBufMut,
     {
-        CompioWriteEncodeAsync::new(self, encoder, buffer)
+        encode_impl_(self, encoder, buffer, false).await
     }
 
     /// 同 [`Self::encode_async`]，但在 `flush` 后 `shutdown` 写半部，让对端读到 EOF。
@@ -336,74 +310,34 @@ pub trait XtWriteEncode: AsyncWrite + Sized {
     /// # Errors
     ///
     /// 同 [`Self::encode_async`]；`shutdown` 失败映射为 [`DriverError::Io`]。
-    fn encode_close_async<'f, E, T, B>(
+    async fn encode_close_async<'f, E, T, B>(
         &'f mut self,
         encoder: &'f mut E,
         buffer: B,
-    ) -> CompioWriteEncodeCloseAsync<'f, 'f, Self, E, T, B>
+    ) -> Result<usize, DriverError<E::Error, std::io::Error>>
     where
         E: 'f + TrEncoder<T>,
         T: 'f + ?Sized,
         B: IoBufMut,
     {
-        CompioWriteEncodeCloseAsync::new(self, encoder, buffer)
+        encode_impl_(self, encoder, buffer, true).await
     }
 }
 
 impl<W> XtWriteEncode for W where W: AsyncWrite + Sized {}
 
-/// 编码一个值并写进 compio 设备后 `flush`（`gen_may_cancel_future` 生成公开的
-/// [`CompioWriteEncodeAsync`]）。
-#[gen_may_cancel_future(CompioWriteEncode, pub, new(pub(crate)))]
-async fn compio_write_encode_async_<'a, W, E, T, B, C>(
-    writer: &'a mut W,
-    encoder: &'a mut E,
-    buffer: B,
-    cancel: C,
-) -> Result<usize, DriverError<E::Error, std::io::Error>>
-where
-    W: 'a + AsyncWrite,
-    E: 'a + TrEncoder<T>,
-    T: 'a + ?Sized,
-    B: IoBufMut,
-    C: TrCancellationToken,
-{
-    encode_impl_(writer, encoder, buffer, false, cancel).await
-}
-
-/// 编码一个值并写进 compio 设备后 `flush` + `shutdown`
-/// （`gen_may_cancel_future` 生成公开的 [`CompioWriteEncodeCloseAsync`]）。
-#[gen_may_cancel_future(CompioWriteEncodeClose, pub, new(pub(crate)))]
-async fn compio_write_encode_close_async_<'a, W, E, T, B, C>(
-    writer: &'a mut W,
-    encoder: &'a mut E,
-    buffer: B,
-    cancel: C,
-) -> Result<usize, DriverError<E::Error, std::io::Error>>
-where
-    W: 'a + AsyncWrite,
-    E: 'a + TrEncoder<T>,
-    T: 'a + ?Sized,
-    B: IoBufMut,
-    C: TrCancellationToken,
-{
-    encode_impl_(writer, encoder, buffer, true, cancel).await
-}
-
 /// `encode_async` / `encode_close_async` 的公共实现。
-async fn encode_impl_<'a, W, E, T, B, C>(
+async fn encode_impl_<'a, W, E, T, B>(
     writer: &'a mut W,
     encoder: &'a mut E,
     mut buffer: B,
     close: bool,
-    cancel: C,
 ) -> Result<usize, DriverError<E::Error, std::io::Error>>
 where
     W: 'a + AsyncWrite,
     E: 'a + TrEncoder<T>,
     T: 'a + ?Sized,
     B: IoBufMut,
-    C: TrCancellationToken,
 {
     // 状态机 `feed` 的输出参数是 `&mut [u8]`（已初始化），而 `IoBufMut` 的容量
     // 可能处于未初始化状态：调用一次 `ensure_init` 把整块窗口初始化，之后每轮
@@ -415,40 +349,22 @@ where
     let mut buffer = Some(buffer);
     let mut machine = encoder.machine();
     loop {
-        // 同解码：每个循环头先响应取消（AGENTS #4）。
-        if cancel.is_cancelled() {
-            return Err(DriverError::Cancelled);
-        }
         let buf = buffer.as_mut().expect("缓冲在循环内始终存在");
         match machine.feed(buf.as_mut_slice()) {
             Ok(EncodeMachineStatus::Progress { written, .. }) => {
                 if written == 0usize || written > capacity {
                     return Err(DriverError::Contract);
                 }
-                write_prefixed_::<E::Error, _, _, _>(
-                    writer,
-                    &mut buffer,
-                    capacity,
-                    written,
-                    &cancel,
-                )
-                .await?;
+                write_prefixed_::<E::Error, _, _>(writer, &mut buffer, capacity, written).await?;
             }
             Ok(EncodeMachineStatus::Success { written, sum }) => {
                 if written > capacity {
                     return Err(DriverError::Contract);
                 }
-                write_prefixed_::<E::Error, _, _, _>(
-                    writer,
-                    &mut buffer,
-                    capacity,
-                    written,
-                    &cancel,
-                )
-                .await?;
-                flush_(writer, &cancel).await?;
+                write_prefixed_::<E::Error, _, _>(writer, &mut buffer, capacity, written).await?;
+                flush_(writer).await?;
                 if close {
-                    shutdown_(writer, &cancel).await?;
+                    shutdown_(writer).await?;
                 }
                 return Ok(sum);
             }
@@ -456,14 +372,8 @@ where
                 // 错误也可能是「写了一半才发现」：有效前缀仍需交给设备。
                 let written = err.written();
                 if written > 0usize && written <= capacity {
-                    write_prefixed_::<E::Error, _, _, _>(
-                        writer,
-                        &mut buffer,
-                        capacity,
-                        written,
-                        &cancel,
-                    )
-                    .await?;
+                    write_prefixed_::<E::Error, _, _>(writer, &mut buffer, capacity, written)
+                        .await?;
                 }
                 return Err(DriverError::Machine(err));
             }
@@ -472,33 +382,21 @@ where
 }
 
 /// 把窗口的前 `written` 个字节交给 compio 设备写完，完成后把窗口恢复为整容量。
-///
-/// 取消时设备 future 被丢弃，缓冲随 compio runtime 的取消流程释放（`Option` 保持
-/// `None`，调用方随即返回 `Cancelled`）。
-async fn write_prefixed_<TyMachineErr, W, B, C>(
+async fn write_prefixed_<TyMachineErr, W, B>(
     writer: &mut W,
     buffer: &mut Option<B>,
     capacity: usize,
     written: usize,
-    cancel: &C,
 ) -> Result<(), DriverError<TyMachineErr, std::io::Error>>
 where
     W: AsyncWrite,
     B: IoBufMut,
-    C: TrCancellationToken + ?Sized,
 {
     let mut buf = buffer.take().expect("缓冲在循环内始终存在");
     // SAFETY: 调用方保证 `written <= capacity`，且状态机 `feed` 的输出契约保证
     // `[0, written)` 已初始化；缩短长度只暴露该前缀。
     unsafe { buf.set_len(written) };
-    let BufResult(res, mut buf) = match writer
-        .write_all(buf)
-        .ok_or(cancel.child_token().cancellation())
-        .await
-    {
-        Ok(x) => x,
-        Err(_) => return Err(DriverError::Cancelled),
-    };
+    let BufResult(res, mut buf) = writer.write_all(buf).await;
     match res {
         Ok(()) => {
             // SAFETY: 进入编码循环前已 `ensure_init` 整块容量，这些字节仍然初始化；
@@ -514,42 +412,22 @@ where
     }
 }
 
-/// flush compio 设备（与取消令牌竞速）。
-async fn flush_<TyMachineErr, W, C>(
+/// flush compio 设备。
+async fn flush_<TyMachineErr, W>(
     writer: &mut W,
-    cancel: &C,
 ) -> Result<(), DriverError<TyMachineErr, std::io::Error>>
 where
     W: AsyncWrite,
-    C: TrCancellationToken + ?Sized,
 {
-    match writer
-        .flush()
-        .ok_or(cancel.child_token().cancellation())
-        .await
-    {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(err)) => Err(DriverError::Io(err)),
-        Err(_) => Err(DriverError::Cancelled),
-    }
+    writer.flush().await.map_err(DriverError::Io)
 }
 
-/// shutdown compio 设备写半部（与取消令牌竞速）。
-async fn shutdown_<TyMachineErr, W, C>(
+/// shutdown compio 设备写半部。
+async fn shutdown_<TyMachineErr, W>(
     writer: &mut W,
-    cancel: &C,
 ) -> Result<(), DriverError<TyMachineErr, std::io::Error>>
 where
     W: AsyncWrite,
-    C: TrCancellationToken + ?Sized,
 {
-    match writer
-        .shutdown()
-        .ok_or(cancel.child_token().cancellation())
-        .await
-    {
-        Ok(Ok(())) => Ok(()),
-        Ok(Err(err)) => Err(DriverError::Io(err)),
-        Err(_) => Err(DriverError::Cancelled),
-    }
+    writer.shutdown().await.map_err(DriverError::Io)
 }

@@ -178,7 +178,7 @@ pub(crate) fn transport_id_(transport: TransportKind) -> &'static str {
 pub fn usage_() -> String {
     let mut text = String::from(
         "用法 / usage:\n  <bin> --role server|client --transport uds|stdio --case <case-id> \
-         [--path <uds-path>] [--evidence <dir>]\n  <driver-bin> --cancel-demo --case <case-id>   # 取消路径自检\n  <driver-bin> --self-check --case <case-id>   # 运行时自检（compio）\n\n可用 case / available cases:\n",
+         [--path <uds-path>] [--evidence <dir>]\n  <driver-bin> --cancel-demo --case <case-id>   # 取消路径自检（token 取消由 buffex 提供）\n  <driver-bin> --self-check --case <case-id>   # 运行时自检（compio）\n\n可用 case / available cases:\n",
     );
     for case in Case::ALL_ {
         text.push_str("  ");

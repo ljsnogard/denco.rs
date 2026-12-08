@@ -1,8 +1,8 @@
 //! D0 S3：tokio 独立驱动（`abs_denco::driver::tokio`）的集成测试。
 //!
 //! 用 `tokio::io::duplex`（无需 `net` feature）覆盖：双向编解码往返、1 字节窗口
-//! 往返、`encode_close_async` 的 EOF 语义、截断输入的 `UnexpectedEof`、预先取消与
-//! 运行中取消。测试**不再**依赖 buffex 适配器与初始化错误：设备是真实 tokio 设备，
+//! 往返、`encode_close_async` 的 EOF 语义、截断输入的 `UnexpectedEof`。
+//! 测试**不再**依赖 buffex 适配器与初始化错误：设备是真实 tokio 设备，
 //! 驱动直接对它读写；窗口由测试提供。
 
 mod driver_support;
@@ -11,13 +11,12 @@ use std::time::Duration;
 
 use abs_denco::driver::{
     DriverError,
-    tokio::{CancelledToken, TrMayCancel, XtReadDecode, XtWriteEncode},
+    tokio::{XtReadDecode, XtWriteEncode},
 };
-use cantok_rs::CancellationSource;
 use driver_support::{MiniDecoder, MiniEncoder, expected_wire_};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, duplex},
-    time::{sleep, timeout},
+    time::timeout,
 };
 
 /// 测试用默认窗口大小（与旧 `DEFAULT_WINDOW` 同值，仅测试侧常量）。
@@ -180,64 +179,5 @@ async fn truncated_input_reports_unexpected_eof_() {
             assert_eq!(sum, cut, "EOF 前应已消费全部截断输入");
         }
         other => panic!("截断输入应报 EOF，实际：{other:?}"),
-    }
-}
-
-/// 验证预先取消的令牌使解码立即返回 `Cancelled`。
-/// Verify an already-cancelled token makes decoding return `Cancelled` immediately.
-///
-/// - 测试目标 / Goal：取消令牌触发时不 panic、不挂起（AGENTS #4）。
-///   / A triggered token does not panic or hang (AGENTS #4).
-/// - 测试手段 / Method：对保持打开但无数据的 `duplex` 读半部用 `CancelledToken` 解码。
-///   / Decode from an open but silent duplex read half with `CancelledToken`.
-/// - 判定标准 / Criteria：返回 `DriverError::Cancelled`，且 5 秒内返回。
-///   / It returns `DriverError::Cancelled` within five seconds.
-#[tokio::test(flavor = "current_thread")]
-async fn pre_cancelled_decode_() {
-    let (_tx, mut rx) = duplex(16usize);
-    let mut window = [0u8; WINDOW_];
-    let result = timeout(
-        TIMEOUT_,
-        rx.decode_async(MiniDecoder::new_(), &mut window)
-            .may_cancel_with(CancelledToken::new()),
-    )
-    .await
-    .expect("预先取消应立刻返回");
-    match result {
-        Err(err) => assert!(err.is_cancelled(), "应返回 Cancelled，实际：{err:?}"),
-        Ok(_) => panic!("取消后不应解码成功"),
-    }
-}
-
-/// 验证运行中取消能在等待数据时打断解码。
-/// Verify runtime cancellation interrupts decoding while it waits for data.
-///
-/// - 测试目标 / Goal：future 已 park 在设备等待上时，`CancellationSource` 触发能让
-///   `decode_async` 返回取消错误（取消安全）。
-///   / When the future is parked waiting for device data, triggering
-///   `CancellationSource` makes `decode_async` return a cancellation error.
-/// - 测试手段 / Method：`duplex` 保持打开但不发送数据，20ms 后取消，等待 future。
-///   / Keep the duplex open but silent, cancel after 20ms, then await the future.
-/// - 判定标准 / Criteria：返回 `DriverError::Cancelled`，且 5 秒内结束。
-///   / It returns `DriverError::Cancelled` and finishes within five seconds.
-#[tokio::test(flavor = "current_thread")]
-async fn cancel_while_waiting_() {
-    let (_tx, mut rx) = duplex(16usize);
-    let mut window = [0u8; WINDOW_];
-    let source = CancellationSource::new();
-    let task = rx
-        .decode_async(MiniDecoder::new_(), &mut window)
-        .may_cancel_with(source.child_token());
-    let mut task = core::pin::pin!(task);
-    let result = timeout(TIMEOUT_, async {
-        sleep(Duration::from_millis(20u64)).await;
-        source.cancel();
-        task.as_mut().await
-    })
-    .await
-    .expect("取消后应在 5 秒内返回");
-    match result {
-        Err(err) => assert!(err.is_cancelled(), "应返回 Cancelled，实际：{err:?}"),
-        Ok(_) => panic!("取消后不应解码成功"),
     }
 }

@@ -208,7 +208,8 @@ skip_() {
 }
 
 # 按设计（而非环境缺失）的 SKIP：`--strict` 下也不转 FAIL。
-# 目前只有「sync 驱动无取消令牌」这一条（D0 文档明确 sync 不接收取消令牌）。
+# 目前有 sync / tokio / compio 三条：sync 无令牌（靠设备超时），
+# tokio / compio 是普通 async fn（取消靠 drop future）；token 取消只由 buffex 演示。
 skip_by_design_() {
     SKIPPED=$((SKIPPED + 1))
     SUMMARY+=("SKIP $*")
@@ -586,8 +587,8 @@ for driver in "${DRIVER_LIST[@]}"; do
         skip_ "driver=$driver transport=memory case=cancel-demo（compio runtime 不可用；buffex demo 优先使用 compio）"
         continue
     fi
-    if [[ "$driver" == "sync" ]]; then
-        skip_by_design_ "driver=sync transport=memory case=cancel-demo（sync 驱动无取消令牌，按 D0 文档靠设备超时/信号；取消路径由 buffex/tokio/compio 演示）"
+    if [[ "$driver" == "sync" || "$driver" == "tokio" || "$driver" == "compio" ]]; then
+        skip_by_design_ "driver=$driver transport=memory case=cancel-demo（该驱动无取消令牌：sync 靠设备超时/信号，tokio/compio 靠 drop future；token 取消由 buffex 演示）"
         continue
     fi
     run_cancel_demo_ "$driver"

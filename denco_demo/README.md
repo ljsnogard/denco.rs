@@ -2,7 +2,8 @@
 
 > **状态：P6 完成（2026-12-08）**——七个语言对端全部入库（Rust crate bin +
 > Go/C++/C#/Java/TypeScript/Python 在 `peers/`），真实 UDS 协议矩阵全绿：
-> `--all-peers` **PASS=118 FAIL=0 SKIP=1**（唯一 SKIP 是 sync 无取消令牌的按设计项），
+> `--all-peers` **PASS=116 FAIL=0 SKIP=3**（SKIP 是 sync / tokio / compio 无令牌
+> 驱动的取消自检；token 取消由 buffex 演示），
 > 证据 `denco/.tmp/demo-results/20261208-220433-1824321/`。旧 `gen-peers.sh`、
 > `prepare-interop.py`、`demo_interop`/`interop.rs` 与 `--matrix interop-lab` 已删除。
 > 承诺边界见 [`docs/MATRIX.md`](docs/MATRIX.md)。
@@ -17,7 +18,7 @@ denco 的 derive 用户入口 + 格式 wrapper 完成，IO 推进全部交给 `a
 > `driver::compio`（UDS；不可用或 `--no-compio` 时显式 SKIP）；对端为
 > **Rust `serde_json` / `rmp-serde` + Go / C++ / C# / Java / TypeScript / Python**，
 > 六种非 Rust 语言都是 `peers/<lang>/` 里可独立构建/运行的工程。另有
-> buffex/tokio/compio 取消路径自检与 compio 运行时自检。
+> buffex 的取消路径自检（token 取消只保留在 buffex）与 compio 运行时自检。
 > **未接入的组合不得在文档/汇报中宣称已支持。**
 
 ---
@@ -48,7 +49,7 @@ denco_demo/
 │   ├── cli.rs                 # demo/peer 统一命令行
 │   ├── transport.rs           # UDS / stdio 设备与生命周期
 │   ├── protocol.rs            # demo 服务端：四驱动 × 解码 → 校验 → 编码回写
-│   ├── checks.rs              # 取消路径自检（buffex/tokio/compio）+ compio 运行时自检
+│   ├── checks.rs              # 取消路径自检（buffex）+ compio 运行时自检
 │   ├── peers.rs               # Rust serde_json / rmp-serde 对端
 │   └── bin/
 │       ├── demo_*.rs          # 四驱动服务端
@@ -209,13 +210,14 @@ case 的 denco 配置只在 `src/config.rs` 构造；对端侧表示见各 `peer
 | --- | --- | --- | --- | --- | --- |
 | `driver::sync` | `demo_sync` | `std::io::Read/Write` | UDS + stdio | **无令牌**（D0 设计：靠设备读超时/信号） | 阻塞驱动；stdio 对照路径仅此驱动 |
 | `driver::buffex` | `demo_buffex` | `SliceBuffRead`/`SliceBuffWrite`（内存） | UDS（先收整条再 sans-io 驱动） | 预先取消令牌 → `Cancelled` | 无 async runtime；`block_on` 驱动 |
-| `driver::tokio` | `demo_tokio` | tokio UDS 读/写半部（按值） | UDS | 预先取消 + 20ms 后运行中取消 | must not `tokio::spawn`（future 非 Send） |
-| `driver::compio` | `demo_compio` | compio UDS（按值） | UDS | 预先取消 + 静默 UDS 上运行中取消 | 必须在 compio runtime 内；`--self-check` 探测 io_uring；`--no-compio` 或自检失败时显式 SKIP |
+| `driver::tokio` | `demo_tokio` | tokio UDS 读/写半部（按值） | UDS | 无令牌（drop future 取消） | must not `tokio::spawn`（future 非 Send）；stable 可用 |
+| `driver::compio` | `demo_compio` | compio UDS（按值） | UDS | 无令牌（drop future 取消） | 必须在 compio runtime 内；`--self-check` 探测 io_uring；`--no-compio` 或自检失败时显式 SKIP；stable 可用 |
 
 - `run-all.sh` 的 compio 项在 `--no-compio` 或 `--self-check` 失败时打印
   `SKIP driver=compio ...（验收第 3 条 compio 项不通过）`，**不静默降级**；
-- 取消自检：`demo_{buffex,tokio,compio} --cancel-demo --case json-null`；sync 无令牌
-  因此该项显式 SKIP（不是失败）；
+- 取消自检：`demo_buffex --cancel-demo --case json-null`（token 取消只在 buffex）；
+  sync 无令牌、tokio / compio 是普通 `async fn`（取消靠 drop future），这三项按设计
+  显式 SKIP（不是失败）；
 - 约定：demo 内**不得**手写 `feed` 循环、不得复制 `tests/support` 的驱动代码、不得
   使用 `unsafe`；每个驱动 bin 的 `main` 只做「socket 生命周期 + CLI + 一行驱动调用」。
 - 驱动 API 与 feature 的最终清单见 §12（与
@@ -292,7 +294,7 @@ case 的 denco 配置只在 `src/config.rs` 构造；对端侧表示见各 `peer
 ├── build.log / build-peers.log    # cargo 构建 / 六个入库 peer 的构建编排日志
 ├── build/<lang>.log               # 各语言构建日志（go/cpp/csharp/java/ts/python）
 ├── self-check/compio.log          # compio 运行时自检（io_uring/UDS）
-├── cancel/<driver>/<driver>.log   # 取消路径自检日志（buffex/tokio/compio）
+├── cancel/<driver>/<driver>.log   # 取消路径自检日志（buffex；其余驱动按设计 SKIP）
 ├── <case>/<driver>-uds-<peer>/    # 四驱动 × 七语言对端
 │   ├── demo.log / peer.log        # 双方日志（各含一行 OK）
 │   ├── <peer>-request.bin         # 对端 → denco 的原始字节
@@ -340,17 +342,20 @@ P6 最终证据（完整构建）：
 
 | run-id | 命令 | 结果 |
 | --- | --- | --- |
-| `20261208-220433-1824321` | `run-all.sh --all-peers`（四驱动 × 4 case × 七语言 × UDS + stdio + 取消自检 + self-check） | **PASS=118 FAIL=0 SKIP=1** |
+| `20261209-000527-1853346` | `run-all.sh --all-peers`（tokio / compio 去令牌后的当前主证据） | **PASS=116 FAIL=0 SKIP=3** |
+| `20261208-220433-1824321` | 同上（tokio / compio 仍带令牌的 P6 证据） | PASS=118 FAIL=0 SKIP=1（历史） |
 | `20261208-214226-4` | `run-all.sh`（P1/P2 默认：Rust+Go+Python） | PASS=54 FAIL=0 SKIP=1（历史） |
 | `20261206-023910-674337` | 旧 CP3 主证据（含已删除的 interop-lab 矩阵） | PASS=71 FAIL=0 SKIP=1（历史） |
 
-唯一 SKIP 是 sync 取消项（sync 驱动按 D0 设计无取消令牌，`--strict` 也不转 FAIL）。
+3 个 SKIP 都是「无令牌驱动」的按设计项：sync（靠设备超时/信号）、tokio / compio
+（普通 `async fn`，取消靠 drop future）；token 取消只由 buffex 演示，`--strict` 下
+也不转 FAIL。
 
 `dev-notes/2026-12-08-demo-multilang-rebuild.md` §9 验收标准逐条：
 
 1. **`peers/<lang>/` 每个工程可独立构建**：Go/C++/C#/Java/TS/Python 都只用各自
    工具链（README 的直接命令已实测），不依赖 `.tmp` 或其它语言；
-2. **`run-all.sh --all-peers` 七语言 × 四驱动 × 4 case 全 PASS**（118），工具链缺失
+2. **`run-all.sh --all-peers` 七语言 × 四驱动 × 4 case 全 PASS**（116），工具链缺失
    时 SKIP 并写进 `report.txt`；
 3. **无源码 heredoc、无 `prepare-interop.py`、无 `.tmp/interop-lab` 依赖**；
 4. **Rust 侧使用 `encoder_with_ctx` / `decoder_with_ctx`**，格式 wrapper 与驱动不变；

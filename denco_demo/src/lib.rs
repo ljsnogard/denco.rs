@@ -49,7 +49,7 @@ mod protocol;
 pub mod cli;
 
 #[cfg(feature = "driver")]
-pub use checks::{cancel_demo_buffex, cancel_demo_compio, cancel_demo_tokio, self_check_compio};
+pub use checks::{cancel_demo_buffex, self_check_compio};
 pub use cli::{Cli, Role, TransportKind};
 pub use compat::{
     ALL_LANGS, IntPolicy, LANG_PROFILES, LangProfile, PeerBuild, PeerLang, PeerStatus,

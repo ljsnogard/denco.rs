@@ -6,9 +6,10 @@
 > PASS/BYTE-EQUAL/SEMANTIC 的组合才可对外宣称已实测；`UNSUPPORTED` 是默认配置下
 > 不兼容（需适配层或避开），`TODO` 是尚未接入。
 >
-> 全量主证据：`denco/.tmp/demo-results/20261208-220433-1824321/`
-> （`--all-peers`，完整构建）——**PASS=118 FAIL=0 SKIP=1**；唯一 SKIP 是 sync
-> 驱动无取消令牌的按设计项（`--strict` 下也不转 FAIL）。
+> 全量主证据：`denco/.tmp/demo-results/20261209-000527-1853346/`
+> （`--all-peers`，完整构建）——**PASS=116 FAIL=0 SKIP=3**；3 个 SKIP 是
+> sync / tokio / compio 无令牌驱动的取消自检（token 取消只由 buffex 演示，
+> `--strict` 下也不转 FAIL）。
 
 ---
 
@@ -20,7 +21,8 @@
   `tokio`（UDS）、`compio`（UDS，含 io_uring `--self-check`）；
 - case：`json-null` / `mp-mapname` / `mp-array` / `mp-enum-h`；
 - 结果构成：4 驱动 × 4 case × 7 peer = **112 条 UDS PASS**；sync stdio 对照 2 条；
-  取消路径自检 3 条；compio self-check 1 条 → **PASS=118**；SKIP=1（sync 取消项）；
+  取消路径自检 1 条（buffex）；compio self-check 1 条 → **PASS=116**；SKIP=3
+  （sync / tokio / compio 无令牌取消项）；
 - 判据：**只有 Rust `rmp-serde` 的 MP 三个 case 承诺 BYTE-EQUAL**；JSON 与全部非 Rust
   对端一律 SEMANTIC；
 - 字节判据由 `demo_peer_matrix`（`src/compat.rs` 的 TSV）驱动，`run-all.sh` 不再手写
@@ -75,8 +77,9 @@
 
 - `run-all.sh` 在 `--no-compio` 或 compio `--self-check` 失败时显式打印
   `SKIP driver=compio ...（验收第 3 条 compio 项不通过）`，不静默降级；
-- 取消路径：buffex（预先取消）、tokio（预先 + 运行中）、compio（预先 + 运行中）
-  三条 PASS；sync 按 D0 设计无取消令牌，显式 SKIP（`--strict` 下也不转 FAIL）；
+- 取消路径：buffex（预先取消）1 条 PASS；sync 按 D0 设计无取消令牌，tokio /
+  compio 是普通 `async fn`（取消靠 drop future），三者显式 SKIP
+  （`--strict` 下也不转 FAIL）；
 - 每种驱动 × 每个 case × 每个可用对端各跑一遍，证据目录
   `<case>/<driver>-uds-<peer>/`；BYTE-EQUAL case 附 `byte-equal.txt`（本次 13 份：
   4 驱动 × 3 MP case × Rust，加 1 条 stdio）。
@@ -175,7 +178,8 @@ denco_demo/scripts/run-all.sh --cases mp-array,mp-enum-h
 
 | run-id | 内容 | 结果 |
 | --- | --- | --- |
-| `20261208-220433-1824321` | **P6 主证据**：`--all-peers`（四驱动 × 4 case × 七语言 × UDS + stdio + 取消自检 + compio self-check，完整构建） | **PASS=118 FAIL=0 SKIP=1** |
+| `20261209-000527-1853346` | **当前主证据**：`--all-peers`（tokio / compio 去令牌后；四驱动 × 4 case × 七语言 × UDS + stdio + buffex 取消自检 + compio self-check） | **PASS=116 FAIL=0 SKIP=3** |
+| `20261208-220433-1824321` | P6 主证据（tokio / compio 仍带令牌） | PASS=118 FAIL=0 SKIP=1（历史） |
 | `20261208-214226-4` | P1/P2 默认矩阵（Rust+Go+Python，四驱动 × 4 case） | PASS=54 FAIL=0 SKIP=1 |
 | `20261208-213954-4` | P2 Python 单独（四驱动 × 4 case） | PASS=20 FAIL=0 SKIP=1 |
 | `20261206-023910-674337` | 旧 CP3 主证据（`--all-peers --matrix interop-lab`） | PASS=71 FAIL=0 SKIP=1（历史） |
@@ -197,6 +201,10 @@ denco_demo/scripts/run-all.sh --cases mp-array,mp-enum-h
   从 `.tmp/interop-lab` 迁入为真实协议 peer；删除 `gen-peers.sh`、`prepare-interop.py`、
   `demo_interop`/`interop.rs` 与 `--matrix interop-lab`；`run-all.sh` 的字节判据改由
   `demo_peer_matrix`（`compat.rs`）驱动；全量 `--all-peers`
-  **PASS=118 FAIL=0 SKIP=1**（`20261208-220433-1824321`）。
+  **PASS=116 FAIL=0 SKIP=3**（`20261209-000527-1853346`）。
+- 2026-12-09：tokio / smol / compio 三个异步驱动去掉 `gen_mcf2` 与取消令牌，改为
+  普通 `async fn`（stable 可用）；只有 `driver-buffex` 保留 token 取消并隐含
+  `nightly` feature。demo 的取消自检因此只剩 buffex，sync / tokio / compio 三项
+  按设计 SKIP（PASS 118 → 116，SKIP 1 → 3）。
 - 未完成/不做：默认矩阵不依赖可选工具链；sync 取消项按设计 SKIP；§2.1 的 TODO case
   未实现，未在本表宣称支持。

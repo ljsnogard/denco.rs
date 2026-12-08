@@ -10,8 +10,8 @@ derive 给你的类型生成一台**与 IO 无关的状态机**，再由驱动�
 
 仓库里的 [`denco_demo/`](denco_demo/) 把它跑成了可复现的证据：七种语言的协议对端
 × 四种驱动 × 四个 case，112 条 UDS 互操作全部 PASS；加上 stdio 对照与自检共
-**118 PASS / 0 FAIL / 1 SKIP**（唯一 SKIP 是 sync 驱动无取消令牌的按设计项，见
-[`MATRIX.md`](denco_demo/docs/MATRIX.md)）。
+**116 PASS / 0 FAIL / 3 SKIP**（3 个 SKIP 是 sync / tokio / compio 三个无令牌驱动
+的取消自检；token 取消只由 buffex 演示，见 [`MATRIX.md`](denco_demo/docs/MATRIX.md)）。
 
 开发中（crate 版本 `0.1.0`，未发布）。核心 `no_std`；仓库默认工具链是 nightly
 （根 `rust-toolchain.toml`，测试与 driver 需要），stable 构建用
@@ -80,9 +80,9 @@ fn decoder_for(cfg: JsonFormatConfig) -> impl TrDecoder<Record, Output = Record>
 | --- | --- | --- | --- | --- |
 | `driver::sync` | `std::io::Read` / `Write` | 无 | 无令牌（靠设备超时/信号） | `flush`，不 close |
 | `driver::buffex` | `abs_buff::TrBuffRead` / `TrBuffWrite`（no_std） | 任意执行器 | `.may_cancel_with(token)` | 用户对 `TrBuffFlush` 决定 |
-| `driver::tokio` | `tokio::io::AsyncRead` / `AsyncWrite` | tokio | 同上 | `encode_close_async` = flush + shutdown |
-| `driver::smol` | `futures_lite::io::AsyncRead` / `AsyncWrite` | 任意执行器 | 同上 | 同上（`close`） |
-| `driver::compio` | `compio::io::AsyncRead` / `AsyncWrite` | compio | 同上 | 同上（`shutdown`） |
+| `driver::tokio` | `tokio::io::AsyncRead` / `AsyncWrite` | tokio | 无令牌（drop future） | `encode_close_async` = flush + shutdown |
+| `driver::smol` | `futures_lite::io::AsyncRead` / `AsyncWrite` | 任意执行器 | 无令牌（drop future） | 同上（`close`） |
+| `driver::compio` | `compio::io::AsyncRead` / `AsyncWrite` | compio | 无令牌（drop future） | 同上（`shutdown`） |
 
 如果没有驱动层，同样一条消息通常要写三套东西：同步的 `from_reader`、某个异步
 runtime 的流式解码、以及切片/内存设备上的手写解析——三套错误类型、三套偏移语义。
@@ -176,7 +176,8 @@ rm -rf "$T"
   `NameArray`、`IndexMin`、H 等布局与表示；
 - 未知字段 / 重复 key / 字段顺序 / `Option` 表示全部可配置；
 - 同一份用户类型同时产出 JSON 与 MP 的编解码状态机；
-- 同步、内存设备、tokio、smol、compio 五种驱动；异步路径逐 await 点可取消；
+- 同步、内存设备、tokio、smol、compio 五种驱动；buffex 的异步路径逐 await 点可取消，
+  tokio / smol / compio 是普通 `async fn`（取消靠 drop future）；
 - 解码可借用输入（零拷贝字符串）或按 allocator 分配（`Global` / arena）。
 
 **边界与限制**

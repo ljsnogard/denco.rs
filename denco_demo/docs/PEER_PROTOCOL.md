@@ -61,8 +61,8 @@ Rust 对端完全一致：
 | --- | --- | --- | --- | --- |
 | `abs_denco::driver::sync` | `demo_sync` | 阻塞 `std::io` | `uds` / `stdio` | 无令牌（SKIP） |
 | `abs_denco::driver::buffex` | `demo_buffex` | `SliceBuffRead/Write` 内存设备（UDS 收整条后驱动） | `uds` | `--cancel-demo` |
-| `abs_denco::driver::tokio` | `demo_tokio` | tokio UDS 读/写半部（按值传入） | `uds` | `--cancel-demo`（预先 + 运行中） |
-| `abs_denco::driver::compio` | `demo_compio` | compio UDS（按值传入，runtime 内） | `uds` | `--cancel-demo`（预先 + 运行中）+ `--self-check` |
+| `abs_denco::driver::tokio` | `demo_tokio` | tokio UDS 读/写半部（按值传入） | `uds` | 无令牌（SKIP；取消靠 drop future） |
+| `abs_denco::driver::compio` | `demo_compio` | compio UDS（按值传入，runtime 内） | `uds` | 无令牌（SKIP；取消靠 drop future）+ `--self-check` |
 
 退出码：`0` 成功；`1` 运行失败（解码/校验/IO）；`2` 用法错误。
 成功时双方各打印一行 `OK ...`（demo：`OK demo case=... driver=...`；对端：
