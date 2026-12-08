@@ -1,0 +1,5 @@
+error: denco derive 暂不支持 Option<泛型参数> 的委托（null 与值形态需要在派生期可知）；请把字段改成必填的 `B`，或使用具体类型
+ --> tests/ui/generic_option_field_.rs:5:11
+  |
+5 |     data: Option<B>,
+  |           ^^^^^^^^^

@@ -22,7 +22,9 @@
 //! - `Wire::Str` 只以 `borrow_ = CopyIntoArena` 出现（`&'l str`）；
 //! - `Wire::Slice` 的 `borrow_ = AccumulateAndLeak`（`&'l [T]` / `&'l mut [T]`）；
 //! - 容器节点自身的 `borrow_ = Owned`，借用策略只落在 leaf / slice 节点上；
-//! - `Wire::User` 表示「已派生用户类型」，子机由用户类型的 derive 入口提供。
+//! - `Wire::User` 表示「已派生用户类型」，子机由用户类型的 derive 入口提供；
+//! - `Wire::Delegate` 表示「泛型委托」：字段类型是普通类型参数 `B`，父机不展开
+//!   其 wire，而是通过 `TrEncode` / `TrDecode` 构造子机并转发动作 / 事件。
 
 use crate::schema_::{
     AllocatorKind, BorrowedLeaf, LeafKind, MapContainerKind, OwnedSliceContainer, SeqContainerKind,
@@ -176,6 +178,11 @@ pub(crate) enum Wire {
     },
     /// 已派生用户类型（struct / enum 由用户类型的 derive 入口决定，无需细分）。
     User,
+    /// 泛型委托：字段类型是非 allocator 类型参数（`data: B`）。
+    ///
+    /// wire 结构在派生期不可知，父机不展开该节点，而是通过 `TrEncode` /
+    /// `TrDecode` 构造子机并转发动作 / 事件（issue #17 方案 B）。
+    Delegate,
 }
 
 /// 递归 wire 树节点：位置语义 + 自身结构。
@@ -244,6 +251,11 @@ impl Node {
     /// 该节点是否是已派生用户类型（`Wire::User`）。
     pub(crate) fn is_user_(&self) -> bool {
         matches!(self.wire_, Wire::User)
+    }
+
+    /// 该节点是否是泛型委托（`Wire::Delegate`）。
+    pub(crate) fn is_delegate_(&self) -> bool {
+        matches!(self.wire_, Wire::Delegate)
     }
 
     /// `Wire::Leaf` 的 leaf kind；`Bytes` / `Str` 等其它形态返回 `None`。
@@ -479,7 +491,7 @@ impl Node {
             Wire::Map { key, value, .. } => key.contains_borrow_() || value.contains_borrow_(),
             Wire::Wrapper { inner, .. } => inner.contains_borrow_(),
             Wire::OwnedSlice { elem, .. } => elem.contains_borrow_(),
-            Wire::Leaf(_) | Wire::Bytes { .. } | Wire::Str | Wire::User => false,
+            Wire::Leaf(_) | Wire::Bytes { .. } | Wire::Str | Wire::User | Wire::Delegate => false,
         }
     }
 
@@ -501,7 +513,7 @@ impl Node {
                 .or_else(|| value.first_user_position_()),
             Wire::Wrapper { inner, .. } => inner.first_user_position_(),
             Wire::OwnedSlice { elem, .. } => elem.first_user_position_(),
-            Wire::Leaf(_) | Wire::Bytes { .. } | Wire::Str | Wire::User => None,
+            Wire::Leaf(_) | Wire::Bytes { .. } | Wire::Str | Wire::User | Wire::Delegate => None,
         }
     }
 
@@ -525,7 +537,7 @@ impl Node {
             Wire::Map { key, value, .. } => key.contains_user_() || value.contains_user_(),
             Wire::Wrapper { inner, .. } => inner.contains_user_(),
             Wire::OwnedSlice { elem, .. } => elem.contains_user_(),
-            Wire::Leaf(_) | Wire::Bytes { .. } | Wire::Str => false,
+            Wire::Leaf(_) | Wire::Bytes { .. } | Wire::Str | Wire::Delegate => false,
         }
     }
 
@@ -539,7 +551,11 @@ impl Node {
             Wire::Seq { elem, .. } | Wire::Set { elem, .. } => elem.borrowed_leaf_().is_some(),
             Wire::Array { elem, .. } => elem.borrowed_leaf_().is_some(),
             Wire::Wrapper { inner, .. } => inner.borrowed_leaf_().is_some(),
-            Wire::Leaf(_) | Wire::Map { .. } | Wire::OwnedSlice { .. } | Wire::User => false,
+            Wire::Leaf(_)
+            | Wire::Map { .. }
+            | Wire::OwnedSlice { .. }
+            | Wire::User
+            | Wire::Delegate => false,
         }
     }
 }

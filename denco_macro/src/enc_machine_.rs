@@ -201,6 +201,10 @@ pub(crate) fn emit_enc_machines_(
             &decl_ty,
             "编码子机（S2 CP1）暂未覆盖裸用户类型节点（由父 generator 的用户子机处理）",
         )),
+        Wire::Delegate => Err(Error::new_spanned(
+            &decl_ty,
+            "内部错误：泛型委托字段由父 generator 直接转发子机，不应进入容器子机",
+        )),
     }
 }
 
@@ -1491,6 +1495,8 @@ fn collect_allocator_params_into_(
                 out.push(index);
             }
         }
+        // 泛型委托不经过父类型的 allocator provider。
+        Wire::Delegate => {}
         // batch 6：数组 / owned 切片 / 单值包装递归收集（编码侧不需要容器自身
         // 的 allocator：数据源始终是借用的 `&'v [E]` / `&'v T`）。
         Wire::Array { elem, .. } => {

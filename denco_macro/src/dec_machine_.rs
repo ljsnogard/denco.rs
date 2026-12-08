@@ -288,6 +288,10 @@ pub(crate) fn emit_dec_machines_(
             &decl_ty,
             "解码子机（S2 CP1）暂未覆盖裸用户类型节点（由父 parser 的用户子机处理）",
         )),
+        Wire::Delegate => Err(Error::new_spanned(
+            &decl_ty,
+            "内部错误：泛型委托字段由父 parser 直接转发子机，不应进入容器子机",
+        )),
     }
 }
 
@@ -3133,6 +3137,8 @@ impl ProviderSpec {
                 }
                 Ok(())
             }
+            // 泛型委托不使用父类型的 allocator provider（由入口单独构造子机）。
+            Wire::Delegate => Ok(()),
             Wire::Map { key, value, .. } => {
                 let key_ty = schema_::map_key_ty_(decl_ty);
                 let value_ty = schema_::map_value_ty_(decl_ty);

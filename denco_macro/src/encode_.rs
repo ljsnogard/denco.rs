@@ -178,6 +178,15 @@ fn present_expr_(field: &FieldSchema, config: TokenStream2) -> TokenStream2 {
     }
 }
 
+/// 泛型委托字段的 `TrEncode` 约束。
+fn delegate_encode_bounds_(schema: &TypeSchema) -> Vec<TokenStream2> {
+    schema
+        .delegate_types_()
+        .into_iter()
+        .map(|ty| quote! { #ty: ::abs_denco::message::TrEncode })
+        .collect()
+}
+
 /// struct 的嵌套子 generator 槽信息。
 struct StructChild {
     field_index: usize,
@@ -188,6 +197,10 @@ struct StructChild {
     optional: bool,
     /// 单值包装容器种类（`Box<T>` / `Rc<T>` / `Arc<T>`）。
     wrapper: Option<crate::schema_::WrapperKind>,
+    /// 是否为泛型委托（`Wire::Delegate`）；`field_ident` 的类型是类型参数 `B`。
+    delegate: bool,
+    /// 字段声明类型（委托时就是类型参数 `B`）。
+    user_ty: Type,
 }
 
 /// 收集 struct 的嵌套用户类型字段（Required / Default / `Option<用户类型>`）。
@@ -197,7 +210,8 @@ fn struct_children_(fields: &[FieldSchema]) -> Result<Vec<StructChild>> {
         if field.presence == Presence::Skipped {
             continue;
         }
-        let wrapper = if field.node.is_user_() {
+        let delegate = field.node.is_delegate_();
+        let wrapper = if delegate || field.node.is_user_() {
             None
         } else if let Some(container) = field.node.wrapper_user_parts_() {
             Some(container)
@@ -212,6 +226,8 @@ fn struct_children_(fields: &[FieldSchema]) -> Result<Vec<StructChild>> {
             generic_ident: format_ident!("__G{}", ordinal),
             optional: field.presence == Presence::Optional,
             wrapper,
+            delegate,
+            user_ty: field.ty.clone(),
         });
     }
     Ok(children)
@@ -927,8 +943,13 @@ fn expand_struct_encode_(
     } else {
         quote! { 'v, #(#user_generic_args),* }
     };
-    let machine_where = schema_::where_tokens_(&schema.machine_where_predicates_());
-    let entry_where = schema_::where_tokens_(&schema.user_where_predicates_());
+    let delegate_bounds = delegate_encode_bounds_(schema);
+    let mut machine_predicates = schema.machine_where_predicates_();
+    machine_predicates.extend(delegate_bounds.iter().cloned());
+    let machine_where = schema_::where_tokens_(&machine_predicates);
+    let mut entry_predicates = schema.user_where_predicates_();
+    entry_predicates.extend(delegate_bounds);
+    let entry_where = schema_::where_tokens_(&entry_predicates);
     let tr_encode_impl = build_tr_encode_impl_(schema);
     let fields = &struct_schema.fields;
     let field_count = fields.len();
@@ -1015,7 +1036,15 @@ fn expand_struct_encode_(
         .iter()
         .map(|child| {
             let field_ident = &child.field_ident;
-            if child.optional {
+            if child.delegate {
+                let user_ty = &child.user_ty;
+                quote! {
+                    <#user_ty as ::abs_denco::message::TrEncode>::encoder_with_ctx(
+                        &self.#field_ident,
+                        *config,
+                    )
+                }
+            } else if child.optional {
                 quote! {
                     self.#field_ident
                         .as_ref()
@@ -1806,7 +1835,9 @@ fn build_tr_encode_impl_(schema: &TypeSchema) -> TokenStream2 {
         quote! { <#(#impl_params),*> }
     };
     let encoder_name = &schema.encoder_name;
-    let entry_where = schema_::where_tokens_(&schema.user_where_predicates_());
+    let mut entry_predicates = schema.user_where_predicates_();
+    entry_predicates.extend(delegate_encode_bounds_(schema));
+    let entry_where = schema_::where_tokens_(&entry_predicates);
     quote! {
         #[automatically_derived]
         impl #generics ::abs_denco::message::TrEncode for #self_ty
@@ -2012,7 +2043,7 @@ fn build_encode_field_arm_(
             }
         };
     }
-    if node.is_user_() || node.wrapper_user_parts_().is_some() {
+    if node.is_user_() || node.is_delegate_() || node.wrapper_user_parts_().is_some() {
         return if field.presence == Presence::Optional {
             quote! {
                 #index => {
@@ -2331,6 +2362,10 @@ struct EnumChild {
     generic_ident: Ident,
     /// struct variant 字段是否为 `Option<用户类型>`。
     optional: bool,
+    /// 是否为泛型委托（`Wire::Delegate`）；`user_ty` 是类型参数 `B`。
+    delegate: bool,
+    /// payload 声明类型（委托时就是类型参数 `B`）。
+    user_ty: Type,
 }
 
 /// enum 嵌套子机的所属位置。
@@ -2763,6 +2798,18 @@ fn build_enum_payload_machine_ack_arm_(machine: &EnumPayloadMachineEnc) -> Token
 fn enum_children_(enum_schema: &EnumSchema) -> Result<Vec<EnumChild>> {
     let mut children: Vec<EnumChild> = Vec::new();
     for site in enum_payload_sites_(enum_schema) {
+        if site.node.is_delegate_() {
+            let ordinal = children.len();
+            children.push(EnumChild {
+                context: site.context,
+                slot_ident: format_ident!("__child_{}_", ordinal),
+                generic_ident: format_ident!("__G{}", ordinal),
+                optional: site.optional,
+                delegate: true,
+                user_ty: site.ty.clone(),
+            });
+            continue;
+        }
         if site.node.is_user_() || site.node.wrapper_user_parts_().is_some() {
             // 裸用户类型 / 包装用户类型：复用既有子 generator 泛型与槽。
         } else if site.node.array_user_parts_().is_some()
@@ -2790,6 +2837,8 @@ fn enum_children_(enum_schema: &EnumSchema) -> Result<Vec<EnumChild>> {
             slot_ident: format_ident!("__child_{}_", ordinal),
             generic_ident: format_ident!("__G{}", ordinal),
             optional: site.optional,
+            delegate: false,
+            user_ty: site.ty.clone(),
         });
     }
     Ok(children)
@@ -2810,8 +2859,13 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
     } else {
         quote! { 'v, #(#user_generic_args),* }
     };
-    let machine_where = schema_::where_tokens_(&schema.machine_where_predicates_());
-    let entry_where = schema_::where_tokens_(&schema.user_where_predicates_());
+    let delegate_bounds = delegate_encode_bounds_(schema);
+    let mut machine_predicates = schema.machine_where_predicates_();
+    machine_predicates.extend(delegate_bounds.iter().cloned());
+    let machine_where = schema_::where_tokens_(&machine_predicates);
+    let mut entry_predicates = schema.user_where_predicates_();
+    entry_predicates.extend(delegate_bounds);
+    let entry_where = schema_::where_tokens_(&entry_predicates);
     let tr_encode_impl = build_tr_encode_impl_(schema);
     let variants = &enum_schema.variants;
     let children = enum_children_(enum_schema)?;
@@ -3800,6 +3854,22 @@ fn enum_child_ctor_arg_(
         EnumChildContext::Newtype(variant_index) => {
             let variant = &variants[variant_index];
             let variant_ident = &variant.ident;
+            if child.delegate {
+                let user_ty = &child.user_ty;
+                return quote! {
+                    match self {
+                        #ident::#variant_ident(__inner) => {
+                            ::core::option::Option::Some(
+                                <#user_ty as ::abs_denco::message::TrEncode>::encoder_with_ctx(
+                                    __inner,
+                                    *config,
+                                ),
+                            )
+                        }
+                        _ => ::core::option::Option::None,
+                    }
+                };
+            }
             quote! {
                 match self {
                     #ident::#variant_ident(__inner) => {
@@ -3827,6 +3897,22 @@ fn enum_child_ctor_arg_(
                 })
                 .map(|ident| quote! { #ident })
                 .collect();
+            if child.delegate {
+                let user_ty = &child.user_ty;
+                return quote! {
+                    match self {
+                        #ident::#variant_ident(#(#bindings),*) => {
+                            ::core::option::Option::Some(
+                                <#user_ty as ::abs_denco::message::TrEncode>::encoder_with_ctx(
+                                    __inner,
+                                    *config,
+                                ),
+                            )
+                        }
+                        _ => ::core::option::Option::None,
+                    }
+                };
+            }
             quote! {
                 match self {
                     #ident::#variant_ident(#(#bindings),*) => {
@@ -3850,6 +3936,22 @@ fn enum_child_ctor_arg_(
                 return quote! { ::core::option::Option::None };
             };
             let field_ident = &field.ident;
+            if child.delegate {
+                let user_ty = &child.user_ty;
+                return quote! {
+                    match self {
+                        #ident::#variant_ident { #field_ident: __inner, .. } => {
+                            ::core::option::Option::Some(
+                                <#user_ty as ::abs_denco::message::TrEncode>::encoder_with_ctx(
+                                    __inner,
+                                    *config,
+                                ),
+                            )
+                        }
+                        _ => ::core::option::Option::None,
+                    }
+                };
+            }
             if child.optional {
                 quote! {
                     match self {

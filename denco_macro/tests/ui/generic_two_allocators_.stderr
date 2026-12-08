@@ -1,0 +1,5 @@
+error: denco derive 的泛型委托字段要求类型有 0 或 1 个 allocator 类型参数；≥2 个 allocator 无法确定子机 allocator 来源
+ --> tests/ui/generic_two_allocators_.rs:6:8
+  |
+6 | struct TwoAlloc<A, B, C>
+  |        ^^^^^^^^
