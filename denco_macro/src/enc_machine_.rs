@@ -178,9 +178,10 @@ pub(crate) fn emit_enc_machines_(
         }
         // 借用 `&'l str`：编码载荷直接借出字符串（`AsRef<str>`）。
         Wire::Str => emit_enc_leaf_machine_(LeafKind::String, node, &decl_ty, ordinal, ctx),
-        Wire::Seq { container, elem } | Wire::Set { container, elem } => {
-            emit_enc_seq_machine_(*container, node, elem, &decl_ty, ordinal, ctx)
-        }
+        Wire::Seq { container, elem }
+        | Wire::Set {
+            container, elem, ..
+        } => emit_enc_seq_machine_(*container, node, elem, &decl_ty, ordinal, ctx),
         Wire::Slice { mutable, elem } => {
             emit_enc_slice_machine_(*mutable, node, elem, &decl_ty, ordinal, ctx)
         }
@@ -188,6 +189,7 @@ pub(crate) fn emit_enc_machines_(
             container,
             key,
             value,
+            ..
         } => emit_enc_map_machine_(*container, node, key, value, &decl_ty, ordinal, ctx),
         // batch 6：定长数组 / owned 切片统一按 `&'v [E]` 数据源写出。
         Wire::Array { elem, .. } | Wire::OwnedSlice { elem, .. } => {
@@ -431,6 +433,22 @@ fn emit_enc_seq_machine_(
     let factory_init = child_factory_ty
         .as_ref()
         .map(|_| quote! { __factory_: factory, });
+    // BTreeSet 的 allocator 实参出现在 `decl_ty` 里（`&'v BTreeSet<T,A>`），
+    // 其 WF 要求 `A: AllocatorClone`（与 BTreeMap 一致）。HashSet 的 allocator
+    // 只要求 `Allocator`（已由 allocator_generic_decls_ 收集）。
+    let allocator_where = if container == SeqContainerKind::BTreeSet {
+        match &node.site_.alloc_ {
+            AllocatorKind::Param { ident, .. } => {
+                quote! { , #ident: ::core::alloc::AllocatorClone }
+            }
+            AllocatorKind::Concrete(ty) => {
+                quote! { , #ty: ::core::alloc::AllocatorClone }
+            }
+            AllocatorKind::None => quote! {},
+        }
+    } else {
+        quote! {}
+    };
     let tag_width = &ctx.tag_width_;
     let ordinal_value = *ordinal;
     *ordinal += 1usize;
@@ -453,7 +471,8 @@ fn emit_enc_seq_machine_(
         #[allow(non_camel_case_types)]
         struct #name<#(#generics),*>
         where
-            #decl_ty: 'v,
+            #decl_ty: 'v
+            #allocator_where,
         {
             data_: #data_ty,
             config_: ::abs_denco::message::MessageConfig,
@@ -465,7 +484,8 @@ fn emit_enc_seq_machine_(
 
         impl<#(#generics),*> #name<#(#args),*>
         where
-            #decl_ty: 'v,
+            #decl_ty: 'v
+            #allocator_where,
         {
             /// 构造序列容器 generator。
             fn new_(
@@ -496,7 +516,8 @@ fn emit_enc_seq_machine_(
 
         impl<#(#generics),*> ::abs_denco::message::TrMessageEncoder<'v> for #name<#(#args),*>
         where
-            #decl_ty: 'v,
+            #decl_ty: 'v
+            #allocator_where,
         {
             const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
 
@@ -1731,6 +1752,7 @@ mod tests_ {
                     site_: site_(ElemPosition::MapValue, false),
                     wire_: Wire::User,
                 }),
+                hasher: None,
             },
         }
     }

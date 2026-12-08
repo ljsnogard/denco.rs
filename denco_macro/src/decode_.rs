@@ -3773,7 +3773,11 @@ fn build_seq_begin_arms_(
         }
         let field_index = field.index;
         let optional = field.presence == Presence::Optional;
-        let new_expr = container.new_expr_(&field.allocator);
+        let hasher = match &field.node.wire_ {
+            crate::wire_::Wire::Set { hasher, .. } => hasher.clone(),
+            _ => None,
+        };
+        let new_expr = container.new_expr_(&field.allocator, hasher.as_ref());
         let alloc = if optional {
             quote! {
                 self.#slot = ::core::option::Option::Some(
