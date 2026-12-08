@@ -582,6 +582,11 @@ fn make_writer_<'v>(
             let parts = make_entry_head_(comma, kind, value)?;
             Some((ChainWriter::new_(parts), EncodeAck::EntryBegin))
         }
+        // JSON 对象 key 恒为字符串；无 tag 联合（自定义 key 类型）无法双向区分
+        // `"42"` 与 `42`，与解码侧一致地在写出前报 `UnsupportedMapKey`。
+        EncodeAction::WriteEntryBeginOneOf { .. } => {
+            return Err(unsupported_map_key_());
+        }
         // JSON 的 entry 收尾无字节输出：只有 ack 推进。
         EncodeAction::WriteEntryEnd => Some((
             ChainWriter::new_([None, None, None, None, None, None]),

@@ -17,11 +17,13 @@ pub enum MpMessageDecodeKind {
     Token(MpDecodeKind),
     /// 复合层语义错误（字段/variant/类型/计数）。
     Message(TrMessageError),
-    /// 自由 map 的 key kind 不受协议支持。
+    /// 自由 map 的 key 形状不受协议支持。
     ///
     /// [`DecodeAction::NeedEntryOrEnd`](abs_denco::message::DecodeAction::NeedEntryOrEnd)
-    /// 的 `key` 只允许 `String` 与整数 kind；bool / char / float / unit /
-    /// `Bytes` 作为 key 是 schema 错误，由 token 层在 entry 位置报出。
+    /// 的 `key` 只接受叶子形状：[`ElemKind::Value`](abs_denco::message::ElemKind)
+    /// 的 `String` / 整数 kind，或 `ElemKind::ValueOneOf` 的无 tag 联合（候选同样
+    /// 只允许 `String` / 整数）。bool / char / float / unit / `Bytes` 候选与容器
+    /// 形状都在 entry 位置报出。
     UnsupportedMapKey,
 }
 

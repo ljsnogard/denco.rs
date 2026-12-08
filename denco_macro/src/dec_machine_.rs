@@ -1301,12 +1301,14 @@ fn emit_dec_map_machine_(
     ordinal: &mut usize,
     ctx: &DecMachineCtx<'_>,
 ) -> Result<DecMachineTokens> {
-    let key_kind = match &key.wire_ {
-        Wire::Leaf(kind) => *kind,
+    // key 形状：内置叶子，或由 `TrMapKey` / `TrDecode` 声明的叶子形状用户类型。
+    let key_leaf = match &key.wire_ {
+        Wire::Leaf(kind) => Some(*kind),
+        Wire::User => None,
         _ => {
             return Err(Error::new_spanned(
                 decl_ty,
-                "自由 map 的 key 必须是叶子类型（schema 应已拒绝）",
+                "自由 map 的 key 必须是叶子或叶子形状用户类型（schema 应已拒绝）",
             ));
         }
     };
@@ -1477,16 +1479,125 @@ fn emit_dec_map_machine_(
     let map_new = container.new_expr_(&node.site_.alloc_, hasher.as_ref());
     let insert = container.insert_stmt_(quote! { __map }, quote! { __key }, quote! { __value });
     let key_slot = format_ident!("key_");
-    let key_store = build_leaf_store_(
-        key_kind,
-        &key_slot,
-        false,
-        &AllocatorKind::None,
-        &key_ty,
-        ctx.alloc_ctx_,
-    );
-    let key_tokens = key_kind.token_kind();
+    let mut key_predicates: Vec<TokenStream2> = Vec::new();
+    let (key_check, key_store, key_action) = match key_leaf {
+        Some(key_kind) => {
+            let store = build_leaf_store_(
+                key_kind,
+                &key_slot,
+                false,
+                &AllocatorKind::None,
+                &key_ty,
+                ctx.alloc_ctx_,
+            );
+            let tokens = key_kind.token_kind();
+            (
+                quote! {
+                    if kind != #tokens {
+                        return ::core::result::Result::Err(
+                            TrMessageError::WrongType,
+                        );
+                    }
+                },
+                store,
+                quote! {
+                    ::abs_denco::message::DecodeAction::NeedEntryOrEnd {
+                        key: ::abs_denco::message::ElemKind::Value(#tokens),
+                    }
+                },
+            )
+        }
+        None => {
+            // 用户 key：候选 kind 由 `TrMapKey::KINDS` 声明，key 子机由
+            // `TrDecode` 构造（手写 codec 的类型同样适用）。key 只占一个叶子
+            // token，因此可以在 key 事件内当场解完。
+            let indices = ctx.alloc_ctx_.child_provider_indices_(&key_ty);
+            let (alloc_ty, ctx_expr) = match indices.as_slice() {
+                [] => (
+                    quote! { ::abs_denco::allocator::Global },
+                    quote! {
+                        ::abs_denco::message::DecodeCtx::value(
+                            self.config_,
+                            ::abs_denco::allocator::Global,
+                        )
+                    },
+                ),
+                [index] => {
+                    let alloc = allocator_param_ident_(*index, ctx)?;
+                    let provider = schema_::provider_field_ident_(*index);
+                    (
+                        quote! { #alloc },
+                        quote! {
+                            ::abs_denco::message::DecodeCtx::new(
+                                self.config_,
+                                self.#provider.clone(),
+                            )
+                        },
+                    )
+                }
+                _ => {
+                    return Err(Error::new_spanned(
+                        &key_ty,
+                        "denco derive 暂不支持带 ≥2 个 allocator 实参的用户 map key",
+                    ));
+                }
+            };
+            key_predicates.push(quote! {
+                #key_ty: ::abs_denco::message::TrMapKey
+            });
+            key_predicates.push(quote! {
+                #key_ty: ::abs_denco::message::TrDecode<Alloc = #alloc_ty>
+            });
+            (
+                quote! {
+                    if !<#key_ty as ::abs_denco::message::TrMapKey>::KINDS.contains(kind)
+                    {
+                        return ::core::result::Result::Err(
+                            TrMessageError::WrongType,
+                        );
+                    }
+                },
+                quote! {
+                    let mut __key_decoder =
+                        <#key_ty as ::abs_denco::message::TrDecode>::decoder_with_ctx(
+                            #ctx_expr,
+                        );
+                    let __key_action = ::abs_denco::message::TrMessageDecoder::on_event(
+                        &mut __key_decoder,
+                        ::abs_denco::message::TokenEvent::Value { kind, value },
+                    )?;
+                    if !matches!(
+                        __key_action,
+                        ::abs_denco::message::DecodeAction::Done
+                    ) {
+                        return ::core::result::Result::Err(
+                            TrMessageError::UnexpectedToken,
+                        );
+                    }
+                    let __key = match ::abs_denco::message::TrMessageDecoder::finish(
+                        __key_decoder,
+                    ) {
+                        ::core::result::Result::Ok(__key) => __key,
+                        ::core::result::Result::Err(_) => {
+                            return ::core::result::Result::Err(
+                                TrMessageError::UnexpectedToken,
+                            );
+                        }
+                    };
+                    self.#key_slot = ::core::option::Option::Some(__key);
+                },
+                quote! {
+                    ::abs_denco::message::DecodeAction::NeedEntryOrEnd {
+                        key: ::abs_denco::message::ElemKind::ValueOneOf(
+                            <#key_ty as ::abs_denco::message::TrMapKey>::KINDS,
+                        ),
+                    }
+                },
+            )
+        }
+    };
     let mut predicates: Vec<TokenStream2> = Vec::new();
+    predicates.extend(key_predicates.iter().cloned());
     match container {
         MapContainerKind::BTreeMap => {
             predicates.push(quote! { #key_ty: ::core::cmp::Ord });
@@ -1598,7 +1709,7 @@ fn emit_dec_map_machine_(
             /// entry 位置动作：请求下一个 key 或结束。
             fn __denco_entry_or_end_(
             ) -> ::abs_denco::message::DecodeAction {
-                ::abs_denco::message::DecodeAction::NeedEntryOrEnd { key: #key_tokens }
+                #key_action
             }
         }
 
@@ -1652,9 +1763,7 @@ fn emit_dec_map_machine_(
                             TrMessageError::UnexpectedToken,
                         );
                     };
-                    if kind != #key_tokens {
-                        return ::core::result::Result::Err(TrMessageError::WrongType);
-                    }
+                    #key_check
                     #key_store
                     let __child = #child_expr;
                     let __action =

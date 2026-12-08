@@ -72,7 +72,9 @@
 //!   `[[U; M]; N]`、`[Vec<T>; N]`、`[BTreeMap<K, V>; N]`、`[&'a [U]; N]` 等；
 //! - 自由 map：`BTreeMap<K, V>` / `BTreeMap<K, V, A>` /
 //!   `HashMap<K, V>` / `HashMap<K, V, S>` / `HashMap<K, V, S, A>`
-//!   （K = String 或整数标量；V = leaf、用户类型或**任意受支持的嵌套容器**，如
+//!   （K = String / 整数标量，或实现 `abs_denco::message::TrMapKey` 的叶子形状
+//!   用户类型（无 tag、且全部 variant 是 String / 整数叶子的 enum）；V = leaf、
+//!   用户类型或**任意受支持的嵌套容器**，如
 //!   `BTreeMap<K, Vec<Vec<T>>>` / `BTreeMap<K, [T; N]>`）；
 //! - 包装：`Box<T>`/`Box<T, A>`/`Rc<T>`/`Arc<T>`（内部为 leaf / 用户类型 /
 //!   借用 leaf / **借用切片** `Box<&'a [T]>` / `Box<&'a [Inner]>`）；
@@ -209,6 +211,11 @@
 //!   容器元素 / 数组元素 / map value（Bytes 单值不参与嵌套容器）；
 //! - 集合 / map 的 allocator 与 hasher 参数均已支持（见上）；`HashMap` /
 //!   `HashSet` 仍需要用户 crate 有 std；
+//! - **JSON 下的自定义 map key**：JSON 对象 key 恒为字符串，`u16 | str` 这类无
+//!   tag 联合无法区分 `"42"` 是整数还是字符串，因此 JSON 的解码与编码都报
+//!   `UnsupportedMapKey`；MessagePack 支持并保往返。自定义 key 类型必须是
+//!   `#[derive(Decode)]` 的无 tag enum（自动生成 `TrMapKey`），手写 codec 的
+//!   类型可手动实现 `TrDecode` + `TrMapKey`；
 //! - `HashMap`/`HashSet` 的 no_std 等价物（`BTreeMap`/`BTreeSet` 是 no_std
 //!   替代；注意 `HashMap` 迭代顺序随机、wire 不稳定）；
 //! - `Output = &'a mut T` 原地构造（placement + 部分初始化 drop guard +

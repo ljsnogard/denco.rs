@@ -768,6 +768,18 @@ fn map_key_supported_(kind: TokenKind) -> bool {
     )
 }
 
+/// JSON 对象 key 接受单叶子形状，并返回要解析的 concrete kind。
+///
+/// 无 tag 联合（`ValueOneOf`，自定义 key 类型）在 JSON 下无法区分 `"42"` 是
+/// 数字文本还是字符串，容器形状也不属于对象 key 模型：两者都返回 `None`，
+/// 由调用方报 [`JsonMessageDecodeKind::UnsupportedMapKey`]。
+fn map_key_value_kind_(key: ElemKind) -> Option<TokenKind> {
+    match key {
+        ElemKind::Value(kind) if map_key_supported_(kind) => Some(kind),
+        _ => None,
+    }
+}
+
 /// 自由 map key 不支持时的 token 层格式错误。
 fn unsupported_map_key_error_(state_: &JsonDecodeState, read: usize) -> JsonMessageDecodeError {
     JsonMessageDecodeError::new(
@@ -1551,10 +1563,10 @@ fn feed_impl_<P: TrMessageDecoder>(
                             close_map_(parser_, state_, read)?;
                         }
                         b'"' => {
-                            if !map_key_supported_(key) {
+                            let Some(kind) = map_key_value_kind_(key) else {
                                 return Err(unsupported_map_key_error_(state_, read));
-                            }
-                            start_map_key_(state_, key);
+                            };
+                            start_map_key_(state_, kind);
                         }
                         _ => return Err(syntax_error_(state_, read)),
                     },
@@ -1575,10 +1587,10 @@ fn feed_impl_<P: TrMessageDecoder>(
                     },
                     CommaState::AfterComma => match rx[read] {
                         b'"' => {
-                            if !map_key_supported_(key) {
+                            let Some(kind) = map_key_value_kind_(key) else {
                                 return Err(unsupported_map_key_error_(state_, read));
-                            }
-                            start_map_key_(state_, key);
+                            };
+                            start_map_key_(state_, kind);
                         }
                         // 尾逗号 `{"a":1,}` 非法。
                         _ => return Err(syntax_error_(state_, read)),

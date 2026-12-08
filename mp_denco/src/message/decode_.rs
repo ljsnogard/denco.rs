@@ -798,6 +798,25 @@ fn map_key_supported_(kind: TokenKind) -> bool {
     )
 }
 
+/// key 位置允许的元素形状：单叶子，或候选全部受支持的叶子级无 tag 联合。
+///
+/// 容器形状（`Struct` / `Seq` / `Map` / `Enum`）在 key 位置不实现；`Unit` 位
+/// 表示显式 null，map key 没有 null 表示，一并拒绝。
+fn map_key_elem_supported_(key: ElemKind) -> bool {
+    match key {
+        ElemKind::Value(kind) => map_key_supported_(kind),
+        ElemKind::ValueOneOf(kinds) => {
+            !kinds.contains(TokenKind::F32)
+                && !kinds.contains(TokenKind::F64)
+                && !kinds.contains(TokenKind::Bool)
+                && !kinds.contains(TokenKind::Char)
+                && !kinds.contains(TokenKind::Unit)
+                && !kinds.contains(TokenKind::Bytes)
+        }
+        ElemKind::Struct { .. } | ElemKind::Seq | ElemKind::Map | ElemKind::Enum => false,
+    }
+}
+
 /// 自由 map key 不支持时的 token 层格式错误。
 fn unsupported_map_key_error_(state_: &MpDecodeState, read: usize) -> MpMessageDecodeError {
     MpMessageDecodeError::new(
@@ -1622,11 +1641,43 @@ fn feed_impl_<P: TrMessageDecoder>(
                     emit_(parser_, state_, TokenEvent::MapEnd, read)?;
                     continue;
                 }
-                if !map_key_supported_(key) {
+                if !map_key_elem_supported_(key) {
                     return Err(unsupported_map_key_error_(state_, read));
                 }
-                state_.active_value_is_key_ = true;
-                start_leaf_(state_, key, read)?;
+                match key {
+                    ElemKind::Value(kind) => {
+                        state_.active_value_is_key_ = true;
+                        start_leaf_(state_, kind, read)?;
+                    }
+                    ElemKind::ValueOneOf(kinds) => {
+                        // 与 `NeedValueOneOf` 同一条收敛路径：只 peek 首 tag，
+                        // 整数族先宽探测再按 mask 收敛，其余族要求 wire-disjoint。
+                        let Some(&tag) = rx.get(read) else {
+                            return Ok(progress_(state_, read, 1usize));
+                        };
+                        let plan = match plan_(kinds, tag) {
+                            Some(plan) => plan,
+                            None => {
+                                return Err(message_error_(
+                                    state_,
+                                    TrMessageError::UnexpectedToken,
+                                    read,
+                                ));
+                            }
+                        };
+                        state_.active_value_is_key_ = true;
+                        match plan {
+                            OneOfPlan::Kind(kind) => start_leaf_(state_, kind, read)?,
+                            OneOfPlan::Integer { mask, family } => {
+                                start_int_probe_(state_, mask, family, read)?;
+                            }
+                        }
+                    }
+                    // `map_key_elem_supported_` 已挡掉容器形状与 Unit。
+                    ElemKind::Struct { .. } | ElemKind::Seq | ElemKind::Map | ElemKind::Enum => {
+                        return Err(unsupported_map_key_error_(state_, read));
+                    }
+                }
             }
             DecodeAction::NeedVariantTag { tag_width } => {
                 // 标识维度：固定宽度 tag / MP str 名 / 最小宽度整数索引；`Auto`

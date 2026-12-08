@@ -1566,6 +1566,48 @@ fn leaf_kind_(ty: &Type) -> Option<LeafKind> {
     Some(kind)
 }
 
+/// 分析自由 map 的 key 类型。
+///
+/// 内置叶子（String / 整数标量）沿用 `Wire::Leaf`；其它类型按已派生用户类型
+/// 处理（`Wire::User`），其 wire 形状由 `TrMapKey`（候选 kind 集合）与
+/// `TrDecode`（key 子机）声明，合规性由生成物的 trait 约束在编译期检查。
+/// `Option` / 借用 / 泛型参数（`Wire::Delegate`）等当前阶段仍拒绝。
+fn analyze_map_key_(ty: &Type, scope: &GenericScope<'_>) -> Result<Node> {
+    if let Some(kind) = leaf_kind_(ty) {
+        if !is_map_key_kind_(kind) {
+            return Err(Error::new_spanned(
+                ty,
+                "denco derive 的 map key 只支持 String 与整数标量",
+            ));
+        }
+        return Ok(map_key_node_(Wire::Leaf(kind)));
+    }
+    let analyzed = analyze_node_(ty, scope, ElemPosition::MapKey)?;
+    if analyzed.optional {
+        return Err(Error::new_spanned(
+            ty,
+            "denco derive 的 map key 不支持 Option（map key 没有 null 表示）",
+        ));
+    }
+    if analyzed.node.contains_borrow_() {
+        return Err(Error::new_spanned(
+            ty,
+            "denco derive 的 map key 不支持借用类型",
+        ));
+    }
+    match &analyzed.node.wire_ {
+        Wire::User => Ok(analyzed.node),
+        Wire::Delegate => Err(Error::new_spanned(
+            ty,
+            "denco derive 的 map key 暂不支持泛型参数：key 必须是具体类型，并实现 TrMapKey / TrDecode",
+        )),
+        _ => Err(Error::new_spanned(
+            ty,
+            "denco derive 的 map key 只支持 String / 整数标量，或叶子形状的用户类型（无 tag 叶子 enum）",
+        )),
+    }
+}
+
 /// 字段 / 元素类型分析结果：外层是否 `Option` + 递归 wire 树节点。
 ///
 /// 树节点自身记录位置语义、allocator（[`ElemSite::alloc_`]）与借用策略
@@ -1990,18 +2032,7 @@ fn analyze_node_(
         };
         let key_ty = args[0usize];
         let value_ty = args[1usize];
-        let Some(key) = leaf_kind_(key_ty) else {
-            return Err(Error::new_spanned(
-                key_ty,
-                "denco derive 的 map key 只支持 String 与整数标量",
-            ));
-        };
-        if !is_map_key_kind_(key) {
-            return Err(Error::new_spanned(
-                key_ty,
-                "denco derive 的 map key 只支持 String 与整数标量",
-            ));
-        }
+        let key = analyze_map_key_(key_ty, scope)?;
         let value = analyze_node_(value_ty, scope, ElemPosition::MapValue)?;
         if value.optional {
             return Err(Error::new_spanned(
@@ -2025,7 +2056,7 @@ fn analyze_node_(
             node: tree_node_(
                 Wire::Map {
                     container,
-                    key: Box::new(map_key_node_(key)),
+                    key: Box::new(key),
                     value: Box::new(value.node),
                     hasher,
                 },

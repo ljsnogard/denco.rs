@@ -17,11 +17,13 @@ pub enum JsonMessageDecodeKind {
     Token(JsonDecodeKind),
     /// 复合层语义错误（字段/variant/类型/计数）。
     Message(TrMessageError),
-    /// 自由 map 的 key kind 不受协议支持。
+    /// 自由 map 的 key 形状不受协议支持。
     ///
-    /// [`DecodeAction::NeedEntryOrEnd`](abs_denco::message::DecodeAction::NeedEntryOrEnd)
-    /// 的 `key` 只允许 `String` 与整数 kind；bool / char / float / unit /
-    /// `Bytes` 作为 key 是 schema 错误，由 token 层在 entry 位置报出。
+    /// JSON 对象 key 恒为字符串：只接受
+    /// [`ElemKind::Value`](abs_denco::message::ElemKind) 的 `String` / 整数 kind
+    /// （整数 key 以十进制文本出现）。无 tag 联合（`ElemKind::ValueOneOf`，
+    /// 自定义 key 类型）无法区分 `"42"` 是整数还是字符串，容器形状也不在对象
+    /// key 模型内，二者都在 entry 位置报出。
     UnsupportedMapKey,
 }
 

@@ -157,7 +157,7 @@ pub(crate) enum Wire {
     Map {
         /// 容器种类。
         container: MapContainerKind,
-        /// key 节点（`Leaf`，String 或整数）。
+        /// key 节点（`Leaf`，或叶子形状的 `User`）。
         key: Box<Node>,
         /// value 节点。
         value: Box<Node>,
@@ -252,9 +252,12 @@ pub(crate) fn container_wire_(
     }
 }
 
-/// 自由 map 的 key 节点（只允许 String / 整数 leaf）。
-pub(crate) fn map_key_node_(kind: LeafKind) -> Node {
-    owned_elem_(Wire::Leaf(kind), ElemPosition::MapKey)
+/// 自由 map 的 key 节点。
+///
+/// key 允许内置叶子（String / 整数标量）或叶子形状的用户类型（`Wire::User`，
+/// 由 `TrMapKey` 声明候选 kind 集合与编码投影）。
+pub(crate) fn map_key_node_(wire: Wire) -> Node {
+    owned_elem_(wire, ElemPosition::MapKey)
 }
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
@@ -317,15 +320,15 @@ impl Node {
         }
     }
 
-    /// 自由 map 的结构：(容器种类, key leaf kind, value 节点)。
-    pub(crate) fn map_parts_(&self) -> Option<(MapContainerKind, LeafKind, &Node)> {
+    /// 自由 map 的结构：(容器种类, key 节点, value 节点)。
+    pub(crate) fn map_parts_(&self) -> Option<(MapContainerKind, &Node, &Node)> {
         match &self.wire_ {
             Wire::Map {
                 container,
                 key,
                 value,
                 ..
-            } => Some((*container, key.leaf_kind_()?, value)),
+            } => Some((*container, key, value)),
             _ => None,
         }
     }
@@ -464,20 +467,20 @@ impl Node {
     }
 
     /// 该节点是否是自由 map 且 value 为一层内联序列（`BTreeMap<K, Vec<T>>`）。
-    pub(crate) fn map_nested_parts_(&self) -> Option<(MapContainerKind, LeafKind, &Node)> {
+    pub(crate) fn map_nested_parts_(&self) -> Option<(MapContainerKind, &Node, &Node)> {
         let (container, key, value) = self.map_parts_()?;
         value.seq_parts_()?;
         Some((container, key, value))
     }
 
-    /// 该节点是否是 map 且 value 是已派生用户类型：`(容器种类, key leaf kind)`。
-    pub(crate) fn map_user_parts_(&self) -> Option<(MapContainerKind, LeafKind)> {
+    /// 该节点是否是 map 且 value 是已派生用户类型：`(容器种类, key 节点)`。
+    pub(crate) fn map_user_parts_(&self) -> Option<(MapContainerKind, &Node)> {
         let (container, key, value) = self.map_parts_()?;
         value.is_user_().then_some((container, key))
     }
 
-    /// 该节点是否是 map 且 value 是普通 leaf：`(容器种类, key kind, value kind)`。
-    pub(crate) fn map_leaf_parts_(&self) -> Option<(MapContainerKind, LeafKind, LeafKind)> {
+    /// 该节点是否是 map 且 value 是普通 leaf：`(容器种类, key 节点, value kind)`。
+    pub(crate) fn map_leaf_parts_(&self) -> Option<(MapContainerKind, &Node, LeafKind)> {
         let (container, key, value) = self.map_parts_()?;
         let value_kind = match value.wire_ {
             Wire::Leaf(kind) => kind,
@@ -538,21 +541,24 @@ impl Node {
         self.first_user_position_().map(ElemPosition::description_)
     }
 
-    /// 子树中是否存在已派生用户类型节点（[`Wire::User`]，任意深度）。
+    /// 子树中是否存在**需要父机显式配对子机**的已派生用户类型（任意深度）。
     ///
     /// 生成器用它检查「该形态的用户类型元素是否有父机泛型 / 工厂接线」：
     /// 未接线的深层用户类型组合会在宏期给出明确错误，而不是生成无法编译的
     /// 机器（S4 放开任意深度后新增的组合）。
-    pub(crate) fn contains_user_(&self) -> bool {
+    ///
+    /// 自由 map 的 key 不算：key 的叶子形状由 `TrMapKey` 声明、由 map 子机内部
+    /// 解码 / 编码，父机不需要为它生成泛型对或工厂槽。
+    pub(crate) fn contains_paired_user_(&self) -> bool {
         match &self.wire_ {
             Wire::User => true,
             Wire::Seq { elem, .. } | Wire::Set { elem, .. } | Wire::Array { elem, .. } => {
-                elem.contains_user_()
+                elem.contains_paired_user_()
             }
-            Wire::Slice { elem, .. } => elem.contains_user_(),
-            Wire::Map { key, value, .. } => key.contains_user_() || value.contains_user_(),
-            Wire::Wrapper { inner, .. } => inner.contains_user_(),
-            Wire::OwnedSlice { elem, .. } => elem.contains_user_(),
+            Wire::Slice { elem, .. } => elem.contains_paired_user_(),
+            Wire::Map { value, .. } => value.contains_paired_user_(),
+            Wire::Wrapper { inner, .. } => inner.contains_paired_user_(),
+            Wire::OwnedSlice { elem, .. } => elem.contains_paired_user_(),
             Wire::Leaf(_) | Wire::Bytes { .. } | Wire::Str | Wire::Delegate => false,
         }
     }
@@ -670,7 +676,7 @@ mod tests_ {
             ElemPosition::ArrayElem
         );
         assert_eq!(
-            map_key_node_(LeafKind::String).site_.position_,
+            map_key_node_(Wire::Leaf(LeafKind::String)).site_.position_,
             ElemPosition::MapKey
         );
         assert_eq!(
@@ -896,7 +902,7 @@ mod tests_ {
             },
             wire_: Wire::Map {
                 container: MapContainerKind::BTreeMap,
-                key: Box::new(map_key_node_(LeafKind::String)),
+                key: Box::new(map_key_node_(Wire::Leaf(LeafKind::String))),
                 value: Box::new(owned_elem_(
                     leaf_wire_(LeafKind::U64),
                     ElemPosition::MapValue,
@@ -905,8 +911,16 @@ mod tests_ {
             },
         };
         assert_eq!(
-            map.map_leaf_parts_(),
-            Some((MapContainerKind::BTreeMap, LeafKind::String, LeafKind::U64))
+            map.map_leaf_parts_().map(|(container, key, value)| (
+                container,
+                key.leaf_kind_(),
+                value
+            )),
+            Some((
+                MapContainerKind::BTreeMap,
+                Some(LeafKind::String),
+                LeafKind::U64,
+            ))
         );
         let wrapper = Node {
             site_: ElemSite {
