@@ -4,6 +4,14 @@
 //! 本模块是 **additive** 提升：既有 `de` / `en` 基础层 API 不受影响。格式差异
 //! 只允许出现在 token 层与 format 产品机；复合层只处理语义 token 与动作。
 //!
+//! # 用户类型入口
+//!
+//! [`TrMessageDecoder`] / [`TrMessageEncoder`] 是机器 trait；用户类型上的
+//! “T 可编码 / 可解码”约束由 [`TrEncode`] / [`TrDecode`] 表达。二者只统一
+//! 构造入口：`encoder_with_ctx` / `decoder_with_ctx`，不进入生成的状态机。
+//! 上下文由 [`TrEncodeCtx`] / [`TrDecodeCtx`] 描述；[`DecodeCtx`] 是同时覆盖
+//! `Default` / `Clone` allocator 的标准实现。
+//!
 //! # 生命周期契约
 //!
 //! [`TokenEvent`] / [`FieldKey`] / [`ValueRef`] 里的借用只在本次
@@ -52,6 +60,7 @@
 //! 分配输出。
 
 mod arena_;
+mod codec_;
 mod config_;
 mod decoder_;
 mod encoder_;
@@ -61,6 +70,11 @@ mod primitives_;
 #[doc(hidden)]
 pub mod __alloc;
 
+// allocator provider 的稳定公开路径：`abs_denco::message::AllocProvider` 等。
+// `__alloc` 继续保留给 derive 生成物兼容；两者指向同一组类型。
+pub use __alloc::{AllocProvider, DefaultProvider, ValueProvider};
+
+pub use codec_::{DecodeCtx, TrDecode, TrDecodeCtx, TrEncode, TrEncodeCtx};
 pub use config_::{DuplicatePolicy, MessageConfig, OptionRepr, OrderPolicy, UnknownPolicy};
 pub use decoder_::TrMessageDecoder;
 pub use encoder_::TrMessageEncoder;

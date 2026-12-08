@@ -13,6 +13,19 @@
 //!   `abs_denco::message::TrMessageEncoder`）与
 //!   `pub fn denco_encoder(&MessageConfig) -> impl TrMessageEncoder<'_>`。
 //!
+//! 同时，`Decode` / `Encode` 会在用户类型上实现用户类型入口 trait
+//! `abs_denco::message::TrDecode` / `TrEncode`：
+//!
+//! - `TrDecode::decoder_with_ctx(ctx)`：0 个 allocator 参数用
+//!   `type Alloc = Global` + `denco_decoder`；1 个 allocator 参数用
+//!   `type Alloc = A` + 隐藏 provider 入口，由 `TrDecodeCtx::Provider` 决定
+//!   allocator 来源（`DefaultProvider` / `ValueProvider`）；≥2 个参数暂不生成；
+//! - `TrEncode::encoder_with_ctx(ctx)`：所有 allocator 数量都生成，内部调用
+//!   `denco_encoder`（或改名后的入口）。
+//!
+//! 这两个 trait 只统一“构造 parser / generator”，不改变生成的状态机、wire
+//! 字节或子机 wiring。需要 `T: TrEncode + TrDecode` 泛型约束时用它们。
+//!
 //! 生成物不 `pub`：它只通过 RPIT 出现在入口方法的返回位置，因此用户不需要、
 //! 也无法命名生成物；跨 crate 时同样只暴露 trait。
 //!
@@ -186,6 +199,25 @@
 //! - `#[denco(skip)]`：字段不出现在 wire 上，值取 `Default::default()`；
 //!   `#[denco(skip)] _alloc: PhantomData<A>` 是借用输出类型的 allocator 参数
 //!   witness（`PhantomData` 特判为无 wire 字段，不参与编解码）。
+//!
+//! # 用户类型 codec trait
+//!
+//! `#[derive(Encode, Decode)]` 同时生成 `TrEncode` / `TrDecode` 实现：
+//!
+//! ```ignore
+//! use abs_denco::message::{DecodeCtx, TrDecode, TrEncode};
+//!
+//! // 0 allocator：T::Alloc = Global
+//! let ctx = DecodeCtx::value(format_config.message, core::alloc::Global);
+//! let parser = Sample::decoder_with_ctx(ctx);
+//!
+//! // 1 allocator：A = &'a Arena，ctx 用 ValueProvider
+//! let ctx = DecodeCtx::value(format_config.message, &arena);
+//! let parser = ArenaOwned::<&Bump>::decoder_with_ctx(ctx);
+//!
+//! // 编码：ctx 只需要 MessageConfig
+//! let generator = sample.encoder_with_ctx(format_config.message);
+//! ```
 //!
 //! # Examples
 //!

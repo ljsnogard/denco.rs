@@ -467,6 +467,78 @@ fn old_entry_doc_tokens_(schema: &TypeSchema) -> TokenStream2 {
     }
 }
 
+/// 生成用户类型上的 `TrDecode` impl（0 / 1 allocator）。
+///
+/// 0 个 allocator：`type Alloc = Global`，走旧入口 `denco_decoder`；
+/// 1 个 allocator：`type Alloc = A`，走隐藏 provider 入口
+/// `__denco_decoder_in_`，由 `TrDecodeCtx::Provider` 决定 allocator 来源
+/// （`DefaultProvider` / `ValueProvider`），因此 impl 本身不要求
+/// `A: Default` 或 `A: Clone`；
+/// ≥2 个 allocator：本次不生成（一个 `Alloc` / 一个 `Provider` 无法表达两个
+/// 独立 arena），`TrEncode` 不受影响。
+///
+/// 生成物只追加 trait impl，不触碰 parser 状态机。
+fn build_tr_decode_impl_(schema: &TypeSchema) -> TokenStream2 {
+    let self_ty = schema.self_ty_tokens_();
+    let impl_params = schema.decode_entry_impl_params_();
+    let generics = if impl_params.is_empty() {
+        quote! {}
+    } else {
+        quote! { <#(#impl_params),*> }
+    };
+    let decoder_name = &schema.decoder_name;
+    let allocators = schema.allocator_params_();
+    match allocators.as_slice() {
+        [] => quote! {
+            #[automatically_derived]
+            impl #generics ::abs_denco::message::TrDecode for #self_ty {
+                type Alloc = ::abs_denco::allocator::Global;
+
+                fn decoder_with_ctx<__C>(
+                    ctx: __C,
+                ) -> impl ::abs_denco::message::TrMessageDecoder<Output = Self>
+                where
+                    __C: ::abs_denco::message::TrDecodeCtx<Alloc = Self::Alloc>,
+                {
+                    let __config =
+                        ::abs_denco::message::TrDecodeCtx::message_config(&ctx);
+                    Self::#decoder_name(&__config)
+                }
+            }
+        },
+        [allocator] => {
+            let outlives_bounds = schema.allocator_outlives_bounds_();
+            let where_clause = if outlives_bounds.is_empty() {
+                quote! {}
+            } else {
+                quote! { where #(#outlives_bounds),* }
+            };
+            quote! {
+                #[automatically_derived]
+                impl #generics ::abs_denco::message::TrDecode for #self_ty
+                #where_clause
+                {
+                    type Alloc = #allocator;
+
+                    fn decoder_with_ctx<__C>(
+                        ctx: __C,
+                    ) -> impl ::abs_denco::message::TrMessageDecoder<Output = Self>
+                    where
+                        __C: ::abs_denco::message::TrDecodeCtx<Alloc = Self::Alloc>,
+                    {
+                        let __provider =
+                            ::abs_denco::message::TrDecodeCtx::provider(&ctx);
+                        let __config =
+                            ::abs_denco::message::TrDecodeCtx::message_config(&ctx);
+                        Self::__denco_decoder_in_(__provider, &__config)
+                    }
+                }
+            }
+        }
+        _ => quote! {},
+    }
+}
+
 /// 生成「单值子机」的构造实参。
 ///
 /// 子类型没有 allocator 实参（`Inner`）时继续走旧入口 `denco_decoder`；有
@@ -2301,6 +2373,7 @@ fn expand_struct_decode_(
         &all_child_ctor_args,
         &borrowed_elem_bounds,
     );
+    let tr_decode_impl = build_tr_decode_impl_(schema);
     let old_entry_where = &entry_tokens.old_where;
     let old_entry_body = &entry_tokens.old_body;
     let public_in_entry = &entry_tokens.public_in_entry;
@@ -2739,6 +2812,8 @@ fn expand_struct_decode_(
             #public_in_entry
             #hidden_entry
         }
+
+        #tr_decode_impl
     })
 }
 
@@ -5292,6 +5367,7 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
         &all_child_ctor_args,
         &payload_borrowed_bounds,
     );
+    let tr_decode_impl = build_tr_decode_impl_(schema);
     let old_entry_where = &entry_tokens.old_where;
     let old_entry_body = &entry_tokens.old_body;
     let public_in_entry = &entry_tokens.public_in_entry;
@@ -5561,6 +5637,8 @@ fn expand_enum_decode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
             #public_in_entry
             #hidden_entry
         }
+
+        #tr_decode_impl
 
         #(#struct_field_fns)*
     })

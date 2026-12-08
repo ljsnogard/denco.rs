@@ -55,9 +55,13 @@
     [`2026-12-08-auto-untagged-derive.md`](2026-12-08-auto-untagged-derive.md)
   - [#14](https://github.com/ljsnogard/denco.rs/issues/14) 用户类型 codec trait：
     表达「T 可编码/可解码」的约束。决定走方案 B：`TrEncode` / `TrDecode` +
-    `TrEncodeCtx` / `TrDecodeCtx`，只统一入口构造，不改生成的状态机与 wire。
-    **状态：设计定稿，待实现（2026-12-08）**；下一会话提示词见
-    [`2026-12-08-next-session-tr-encode-decode-traits.md`](2026-12-08-next-session-tr-encode-decode-traits.md)
+    `TrEncodeCtx` / `TrDecodeCtx`，只统一入口构造，不改生成的状态机与 wire；
+    provider ctx 同时覆盖 `Default` / `Clone` allocator，方法名为
+    `encoder_with_ctx` / `decoder_with_ctx`。
+    **状态：已实现（2026-12-08）**；技术摘要见
+    [`2026-12-08-tr-codec-traits.md`](2026-12-08-tr-codec-traits.md)，交接提示词
+    归档在
+    [`v0.2-archived/2026-12-08-next-session-tr-encode-decode-traits.md`](v0.2-archived/2026-12-08-next-session-tr-encode-decode-traits.md)。
   - [#8](https://github.com/ljsnogard/denco.rs/issues/8) 恢复 v0.1 的 type-id
     （结构化类型指纹）到 v0.2：公开 API 名称沿用 v0.1，规范输入升级到 v2
     （新增 `BYTES`），`tag`/`tag_width` 不入指纹，`abs_str::String<A>` 由
