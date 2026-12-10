@@ -1,210 +1,193 @@
 # denco
 
-> **同一台 sans-io 状态机，同步与异步共用；新增一种 wire，只需要实现它的 token 层。**
+> **把序列化从 IO 里解放出来：一个类型只生成一台 sans-io 状态机，同步、异步、内存与任何 wire 格式共用它。**
 
-denco 是生成状态机的序列化框架。它把「解析状态」从 IO 里剥出来：
-derive 给你的类型生成一台**与 IO 无关的状态机**，再由驱动层把它接到阻塞 `std::io`、
-内存切片、tokio、smol 或 compio 上——**状态机不换，只换驱动**。同一台状态机由一份
-`MessageConfig` 描述 wire：JSON 还是 MessagePack、MapName 还是 Array、enum 用哪种
-标签、`None` 写 `null` 还是省略，全部是配置，不是新类型、也不是新实现。
+传统序列化框架通常沿着「格式 × 运行时」把代码焊死：同步读 `std::io::Read` 写一套，tokio 异步流写一套，完成式 IO（io_uring / compio）又得重写一套；每加一种格式或换一个执行器，解析状态和缓冲逻辑都要跟着复制。
 
-仓库里的 [`denco_demo/`](denco_demo/) 把它跑成了可复现的证据：七种语言的协议对端
-× 四种驱动 × 四个 case，112 条 UDS 互操作全部 PASS；加上 stdio 对照与自检共
-**116 PASS / 0 FAIL / 3 SKIP**（3 个 SKIP 是 sync / tokio / compio 三个无令牌驱动
-的取消自检；token 取消只由 buffex 演示，见 [`MATRIX.md`](denco_demo/docs/MATRIX.md)）。
-
-开发中（crate 版本 `0.1.0`，未发布）。核心 `no_std`；仓库默认工具链是 nightly
-（根 `rust-toolchain.toml`，测试与 driver 需要），stable 构建用
-`cargo +stable build --workspace`（默认 feature，不含 driver）。
+`denco` 的做法相反——**它不是给你的类型实现“读写函数”，而是给你的类型生成一台与 IO、缓冲区和 wire 格式完全解耦的纯状态机**。
 
 ---
 
-## 1. SANS-IO
+## 一眼看懂：三层正交解耦
 
-四种同步 / 异步环境，驱动相同的状态机。
-
-```rust
-let mut win = [0u8; 8192];
-let wire: &[u8] = br#"{"id":42}"#;
-
-// 四个设备：类型互不兼容，分别来自 std / abs_buff / tokio / compio。
-// ① 同步驱动：std::io，窗口由调用方给
-let mut file = std::fs::File::open("record.json")?;
-let got: Record = file.decode(decoder_for(cfg), &mut win)?;
-
-// ② buffex 驱动：no_std 内存设备，无窗口参数
-let mut slices = buffex::SliceBuffRead::new(wire);
-let got: Record = slices.decode_async(decoder_for(cfg)).await?;
-
-// ③ tokio 驱动：异步，窗口由调用方给
-let mut read: tokio::net::unix::OwnedReadHalf = todo!(); // UnixStream::into_split().0
-let got: Record = read.decode_async(decoder_for(cfg), &mut win).await?;
-
-// ④ compio 驱动：完成式 IO，窗口按值传入（IoBufMut）
-let mut read: compio::net::UnixStream = todo!(); // UnixListener::accept().0
-let got: Record = read.decode_async(decoder_for(cfg), vec![0u8; 8192]).await?;
+```text
+  你的类型 (Struct / Enum / 内置叶子)
+      │  TrEncode / TrDecode          ── 统一入口，编译期锁定源值类型 T
+      ▼
+  消息层状态机 (TrMessageEncoder / TrMessageDecoder)
+      │  只说语义：StructBegin / FieldKey / Value / NeedValueOneOf …
+      │  不碰字节、不碰窗口、不碰 IO、不知道自己跑在同步还是异步里
+      ▼
+  格式产品机 (mp_denco / json_denco / 你扩展的 CBOR, BSON, …)
+      │  把语义动作翻译成具体 wire 字节；用 wrapper 打包为 TrEncoder<T> / TrDecoder<T>
+      │  只依赖 feed(&[u8]) / feed(&mut [u8])，即使 1 字节窗口也能流式推进
+      ▼
+  驱动层 (driver::{sync, buffex, tokio, smol, compio})
+      │  只负责「向设备借缓冲 → feed 状态机 → 按精确字节提交」
+      ▼
+  任意设备 (File / TcpStream / UnixStream / RingBuffer / &[u8])
 ```
 
-状态机从哪来？derive 生成 parser，格式 wrapper 把它包成驱动可用的 `TrDecoder`：
+这种分层带来三个直接的结果：
+
+1. **同一台状态机，换设备不换代码**：`std::io`、`abs_buff`（`no_std` + 可取消）、`tokio`、`smol`、`compio` 五种驱动共用完全相同的状态机与格式层，甚至 1 字节的流式窗口也能无损跑通。
+2. **同一台状态机，换 wire 只换配置**：JSON 还是 MessagePack、struct 用 `MapName` / `MapTag` / `Array`、enum 用外部标签还是数组包裹、`Option::None` 写 `null` 还是省略，全是配置，不是新类型也不是新 derive。
+3. **新增一种格式，只需写最薄的那一层**：不需要碰 derive、不需要碰五种驱动、不需要改用户类型；只要写一个 token 层和一对产品机，新格式就能立刻运行在全部运行时之上。
+
+---
+
+## 1. SANS-IO：一台状态机，五种驱动
+
+先看解码侧。只要你的类型派生了 `Encode` / `Decode`（或者本身就是内置叶子类型 `u8..=u128`、`&str`、`String`、`Vec<u8, A>`、`abs_str::String<A>` 等），就拥有统一入口 `TrEncode` / `TrDecode`：
 
 ```rust
+use alloc::alloc::Global;
+use abs_denco::{TrDecode, TrEncode, message::DecodeCtx};
+use denco_macro::{Decode, Encode};
+use json_denco::message::{JsonDecoder, JsonEncoder, JsonFormatConfig};
+
 #[derive(Encode, Decode)]
 struct Record {
     id: u64,
     name: String,
-    // …其余字段见 denco_demo/src/model.rs
     note: Option<String>,
 }
 
-fn decoder_for(cfg: JsonFormatConfig) -> impl TrDecoder<Record, Output = Record> {
+fn decoder_for(cfg: JsonFormatConfig) -> impl abs_denco::de::TrDecoder<Record, Output = Record> {
     let parser = Record::decoder_with_ctx(DecodeCtx::<Global, _>::default_alloc(cfg.message));
-    JsonDecoder::new(parser, cfg) // wrapper 持有解码状态与配置
+    JsonDecoder::new(parser, cfg)
 }
 ```
 
-看点：
-
-- **没有 per-runtime 的 parser**。`tokio` 版本没有一份「tokio 专用 JSON 解析器」，
-  `compio` 也没有；四段共享的 `decoder_for(cfg)` 是同一台状态机。换 runtime 时，
-  模型、derive、配置一行不改。
-- **设备侧才是差异**。`std::io::Read`、`abs_buff`、`tokio::io::AsyncRead`、
-  `compio::io::AsyncRead` 互不兼容，驱动层用四个扩展 trait 把它们各自接到同一台
-  状态机上；窗口缓冲属于设备侧契约（`sync`/`tokio` 传 `&mut [u8]`，`buffex`
-  由设备借出，`compio` 按值传 `IoBufMut`）。
-- **parser 不知道 IO，也不知道窗口**。驱动只做「借窗口 → `feed` → 按
-  `Status { read, sum }` 提交/继续」；错误偏移由驱动累计，parser 只处理语义 token。
-- **没有 `Clone`、没有隐藏状态**。每处理一条消息重建一次 decoder（按值 move），
-  错误偏移不会残留到下一条消息。
-
-| 驱动 | 设备 | runtime | 取消 | 收尾 |
-| --- | --- | --- | --- | --- |
-| `driver::sync` | `std::io::Read` / `Write` | 无 | 无令牌（靠设备超时/信号） | `flush`，不 close |
-| `driver::buffex` | `abs_buff::TrBuffRead` / `TrBuffWrite`（no_std） | 任意执行器 | `.may_cancel_with(token)` | 用户对 `TrBuffFlush` 决定 |
-| `driver::tokio` | `tokio::io::AsyncRead` / `AsyncWrite` | tokio | 无令牌（drop future） | `encode_close_async` = flush + shutdown |
-| `driver::smol` | `futures_lite::io::AsyncRead` / `AsyncWrite` | 任意执行器 | 无令牌（drop future） | 同上（`close`） |
-| `driver::compio` | `compio::io::AsyncRead` / `AsyncWrite` | compio | 无令牌（drop future） | 同上（`shutdown`） |
-
-如果没有驱动层，同样一条消息通常要写三套东西：同步的 `from_reader`、某个异步
-runtime 的流式解码、以及切片/内存设备上的手写解析——三套错误类型、三套偏移语义。
-denco 把「状态」抽出来，只留下「设备适配」这一件真正与 runtime 相关的事。
-
----
-
-## 2. 通过配置获得灵活性
-
-换一种线上格式，不需要换类型、derive、换驱动，只换一份配置：
+然后把**这同一台状态机**交给任意同步或异步设备：
 
 ```rust
-// denco_demo/src/config.rs：case → wire 的唯一映射，编码/解码共用同一份
-fn config_for_(case: Case) -> DencoConfig {
-    match case {
-        Case::JsonNull => DencoConfig::Json(JsonFormatConfig::new(MessageConfig {
-            order: OrderPolicy::Any,
-            unknown: UnknownPolicy::Error,
-            duplicate: DuplicatePolicy::Error,
-            option_repr: OptionRepr::Null,
-        })),
-        Case::MpMapName => DencoConfig::Mp(
-            MpFormatConfig::map_name_default().with_option_repr(OptionRepr::Null),
-        ),
-        Case::MpArray => DencoConfig::Mp(MpFormatConfig::array_default()),
-        Case::MpEnumH => DencoConfig::Mp(
-            MpFormatConfig::map_name_default()
-                .with_option_repr(OptionRepr::Null)
-                .with_enum_repr(MpEnumRepr::external_name()),
-        ),
-    }
+let mut win = [0u8; 8192];
+let wire: &[u8] = br#"{"id":42,"name":"denco"}"#;
+
+// ① 同步阻塞 IO（std::io）
+let mut file = std::fs::File::open("record.json")?;
+let got: Record = file.decode(decoder_for(cfg), &mut win)?;
+
+// ② no_std 内存/环形缓冲区（buffex，支持逐 await 点取消）
+let mut slices = buffex::SliceBuffRead::new(wire);
+let got: Record = slices.decode_async(decoder_for(cfg)).await?;
+
+// ③ tokio 异步流
+let got: Record = tokio_reader.decode_async(decoder_for(cfg), &mut win).await?;
+
+// ④ smol / futures-lite 异步流
+let got: Record = smol_reader.decode_async(decoder_for(cfg), &mut win).await?;
+
+// ⑤ compio 完成式 IO（窗口按值移交 IoBufMut）
+let got: Record = compio_reader.decode_async(decoder_for(cfg), vec![0u8; 8192]).await?;
+```
+
+编码侧同样简洁且**编译期类型安全**——`TrMessageEncoder<'v>` 通过关联类型 `type Value: ?Sized` 携带源值类型，`JsonEncoder<G>` / `MpEncoder<G>` 只实现 `TrEncoder<G::Value>`：
+
+```rust
+fn encode_any<T: TrEncode>(value: &T, cfg: JsonFormatConfig, writer: &mut impl std::io::Write) {
+    let generator = value.encoder_with_ctx(cfg.message); // impl TrMessageEncoder<'_, Value = T>
+    let mut encoder = JsonEncoder::new(generator, cfg);  // 只实现 TrEncoder<T>
+    let mut win = [0u8; 8192];
+    // 无需 turbofish；若显式标错目标类型（例如当成 TrEncoder<()>），编译期直接报 E0277
+    let _written = writer.encode(&mut encoder, &mut win).unwrap();
 }
 ```
 
-| case | wire 形态 |
-| --- | --- |
-| `json-null` | JSON object；未知字段/重复 key 报错，`None → null` |
-| `mp-mapname` | MP struct = str-key map（对齐 `rmp_serde::to_vec_named`） |
-| `mp-array` | MP struct = 位置数组（对齐 `rmp_serde::to_vec`） |
-| `mp-enum-h` | MP enum = 外部标签 H（unit 裸名 / payload 单 entry map） |
+内置叶子与派生类型共用同一条 `TrEncode` / `TrDecode` 入口，手写自定义协议前缀或混合线格式时，不再需要手写 `U16Gen` / `StrParser` 之类的重复状态机，也不必担心手选机器与源值类型漂移。
 
-四个分支、同一种用户类型、同一台状态机。`denco_demo` 用七种语言的对端验证了这四
-种 wire 的互通性（每种语言只承诺语义，只有 Rust `rmp-serde` 承诺字节一致），
-详见 [`MATRIX.md`](denco_demo/docs/MATRIX.md)。
+### 五种驱动一览
 
----
+| 驱动 | 设备契约 | 运行时 | 取消方式 | 收尾语义 |
+| --- | --- | --- | --- | --- |
+| `driver::sync` | `std::io::{Read, Write}` | 无 | 设备超时 / 信号 | `flush`，不 close |
+| `driver::buffex` | `abs_buff::{TrBuffRead, TrBuffWrite}`（`no_std`） | 任意 | `.may_cancel_with(token)` | 由调用方对 `TrBuffFlush` 决定 |
+| `driver::tokio` | `tokio::io::{AsyncRead, AsyncWrite}` | tokio | drop future | `encode_close_async` = flush + shutdown |
+| `driver::smol` | `futures_lite::io::{AsyncRead, AsyncWrite}` | 任意 | drop future | 同上（`close`） |
+| `driver::compio` | `compio::io::{AsyncRead, AsyncWrite}` | compio | drop future | 同上（`shutdown`） |
 
-## 3. 扩展：新增 CBOR / TOML
-
-新增一种 wire 的成本是**一个 token 层 + 两个产品机 + 一层配置**：derive 生成的
-parser / generator、五种驱动、demo 的协议与判据都不需要改。完整的实现指南
-（CBOR 的 major type 映射与产品机骨架、TOML 的能力约束与编码顺序摩擦）见：
-
-- [新增一种格式：以 CBOR 与 TOML 为例](docs/adding-a-format.md)
+> **为什么没有隐藏状态？** 每次编解码按值消费一次状态机，驱动按 `feed` 返回的精确字节数推进窗口并累计绝对偏移；错误不会残留到下一条消息。
 
 ---
 
-## 4. 快速开始
+## 2. 一份类型，多种 Wire：配置即协议
+
+无需修改数据结构、不需要写第二份 derive，只换一份格式配置即可在多种线格式间切换：
+
+```rust
+// 同一份 Record，四种 wire 形态：
+let json_null  = JsonFormatConfig::compact_default(); // JSON 对象，None → null
+let mp_named   = MpFormatConfig::map_name_default().with_option_repr(OptionRepr::Null);
+let mp_array   = MpFormatConfig::array_default();     // 位置数组（对齐 rmp_serde::to_vec）
+let mp_enum_h  = MpFormatConfig::map_name_default()
+    .with_option_repr(OptionRepr::Null)
+    .with_enum_repr(MpEnumRepr::external_name());     // 外部标签 enum
+```
+
+仓库自带的 [`denco_demo/`](denco_demo/) 用七种语言（Rust / Python / Go / Java / C++ / TypeScript / C#）× 四种驱动 × 四种 wire case 跑通了跨语言 UDS 互操作矩阵：**116 PASS / 0 FAIL / 3 SKIP**（3 个 SKIP 为无取消令牌驱动的取消自检），详见 [`MATRIX.md`](denco_demo/docs/MATRIX.md)。
+
+---
+
+## 3. 扩展新格式：给开发者与 AI 的邀请
+
+在 `denco` 的世界里，**格式 crate 是一件边界极其清晰的组件**：
+
+- `abs_denco::message` 已经定义好封闭且穷尽的语义原语（17 种 `TokenKind`、`TokenEvent`、`DecodeAction`、`EncodeAction`、`EncodeAck`）；
+- 你的格式 crate 只需要把「字节流 ↔ 语义事件/动作」翻译清楚，再用 ~30 行 wrapper 包装成 `TrDecoder<P::Output>` / `TrEncoder<G::Value>`；
+- 完成后，所有已有的 `#[derive(Encode, Decode)]` 类型、内置叶子类型、arena 分配策略、以及 5 种同步/异步驱动都会**自动支持你的新格式**。
+
+无论你是人类开发者，还是准备为 `denco` 实现 CBOR / BSON / TOML / Postcard / FlexBuffers 的 AI 助手，请阅读完整的扩展指南：
+
+- **[打造一种新格式：denco 扩展指南（含 CBOR / TOML 实例与 AI 实现清单）](docs/adding-a-format.md)**
+
+---
+
+## 4. 能力版图与当前边界
+
+### 核心能力
+
+- **状态机派生（`denco_macro`）**：具名 struct、enum（unit / newtype / tuple / struct variant）、任意深度嵌套容器（`Vec` / `VecDeque` / `LinkedList` / `BinaryHeap` / `BTreeSet` / `HashSet` / `BTreeMap` / `HashMap` / `[T; N]` / `Box` / `Rc` / `Arc`）、`where` 子句与泛型委托字段、`PhantomData` 自动跳过；
+- **叶子级无 tag 联合**：eligible 的叶子 enum 默认自动 untagged（`TokenKindMask` + `NeedValueOneOf`），整数重叠按值收敛、零回溯、零缓冲，且可作为自由 map 的自定义 key（`TrMapKey`）；
+- **内置叶子全覆盖**：15 种原始标量、`&str`、`&[u8]`、`alloc::string::String`、`Vec<u8, A>` 与 `abs_str::String<A>`（`str_alloc` feature）均直接实现 `TrEncode` / `TrDecode`；
+- **Allocator 与 Arena 友好**：核心 `no_std` + `alloc`，支持 `DefaultProvider` / `ValueProvider(&Arena)` 与 `&'a str` / `&'a [T]` arena 借用输出，也支持零拷贝借用解码（`TrBorrowingDecoder`）；
+- **结构化类型指纹（`type-id` feature）**：可选的 32/64/128 位稳定线格式指纹（FNV-1a / Murmur3）。
+
+### 当前边界
+
+- **工具链**：仓库默认工具链为 nightly（[`rust-toolchain.toml`](rust-toolchain.toml)，测试与 `driver-buffex` 等异步特性需要）；默认 feature 的库构建支持 stable（`cargo +stable build --workspace`）。
+- **跨语言边界**：128 位整数、JSON bytes、时间/ext、NaN/Inf 不承诺跨语言互操作；非 Rust 对端承诺语义等价（详见 [`MATRIX.md`](denco_demo/docs/MATRIX.md)）。
+- **尚未发布到 crates.io**：当前版本 `0.1.0`，驱动层使用 git 依赖（`abs_buff` / `cancel_rs`）。
+
+---
+
+## 5. 快速开始
 
 ```bash
-# 默认工具链 nightly（rust-toolchain.toml）：构建 + 测试
+# 默认工具链（nightly）：全量构建与测试
 cargo build --workspace
 cargo test --workspace
 
-# stable 门禁（默认 feature，不含 driver）
+# stable 构建校验（默认 feature，不含 driver）
 cargo +stable build --workspace
 
-# 跑 demo 的完整互操作矩阵（需要 nightly；先构建 driver feature 与各语言 peer）
+# 运行跨语言互操作矩阵（需先构建各语言 peer）
 denco_demo/scripts/run-all.sh --all-peers
 ```
 
-单个 Rust 进程调试：
-
-```bash
-# 在 denco 仓库根执行
-T=$(mktemp -d /tmp/denco-demo-XXXXXX)
-.tmp/target-demo/debug/demo_tokio --role server --transport uds \
-    --path "$T/uds.sock" --case mp-array
-.tmp/target-demo/debug/peer_rmp_serde --role client --transport uds \
-    --path "$T/uds.sock" --case mp-array --evidence "$T"
-rm -rf "$T"
-```
-
 ---
 
-## 5. 能力与边界
+## 6. 延伸阅读
 
-**能做的**
-
-- JSON 与 MessagePack 的 struct / 容器 / enum；`MapName`、`Array`、`MapTag`、
-  `NameArray`、`IndexMin`、H 等布局与表示；
-- 未知字段 / 重复 key / 字段顺序 / `Option` 表示全部可配置；
-- 同一份用户类型同时产出 JSON 与 MP 的编解码状态机；
-- 同步、内存设备、tokio、smol、compio 五种驱动；buffex 的异步路径逐 await 点可取消，
-  tokio / smol / compio 是普通 `async fn`（取消靠 drop future）；
-- 解码可借用输入（零拷贝字符串）或按 allocator 分配（`Global` / arena）。
-
-**边界与限制**
-
-- 128 位整数、JSON bytes、时间 / ext、NaN / Inf：跨语言不承诺（见 MATRIX §4）；
-- 非 Rust 对端只承诺语义（SEMANTIC），不承诺字节一致；
-- nightly 配置：根 `rust-toolchain.toml` 默认 nightly；`abs_denco` 的四个异步 /
-  内存 driver feature（`driver-buffex` / `driver-tokio` / `driver-smol` /
-  `driver-compio`）都隐含 `nightly` feature（`impl_trait_in_assoc_type` +
-  `gen_mcf2`，并拉入 `abs_buff` / `abs_sync` 等），`driver-std` 不需要；
-  测试依赖链（`abs_sync`、`abs_mm` 经 `mm_ptr` / `buffex_*_adapt`）同样需要
-  nightly。`cargo +stable build --workspace`（默认 feature）已实测通过；
-- `MapTag`（FNV 整数 key 的 denco 私有布局）没有库的默认对应，跨语言矩阵未覆盖；
-- git 依赖（`abs_buff` / `cancel_rs`）意味着驱动 feature 暂不能发布到 crates.io。
-
----
-
-## 6. 文档
-
-- [`denco_demo/README.md`](denco_demo/README.md)：demo 的构建、驱动与验收；
-- [`denco_demo/docs/PEER_PROTOCOL.md`](denco_demo/docs/PEER_PROTOCOL.md)：对端 CLI、
-  UDS 时序、EOF 边界与证据约定；
-- [`denco_demo/docs/MATRIX.md`](denco_demo/docs/MATRIX.md)：case × 对端 × 驱动的
-  判据矩阵与不兼容项；
-- [`docs/adding-a-format.md`](docs/adding-a-format.md)：新增 CBOR / TOML 格式的
-  扩展指南（扩展点、token 层映射、产品机骨架与验收路径）。
+| 文档 | 内容 |
+| --- | --- |
+| [`docs/adding-a-format.md`](docs/adding-a-format.md) | 为 `denco` 实现新格式的架构导览、协议契约与实现清单 |
+| [`abs_denco/README.md`](abs_denco/README.md) | 抽象层 trait、驱动层与 `type-id` 详解 |
+| [`denco_macro/README.md`](denco_macro/README.md) | derive 宏属性、泛型与 allocator 规则 |
+| [`denco_demo/README.md`](denco_demo/README.md) | 多语言互操作 demo 构建与运行指南 |
+| [`denco_demo/docs/MATRIX.md`](denco_demo/docs/MATRIX.md) | case × 对端 × 驱动互操作判据矩阵 |
+| [`dev-notes/README.md`](dev-notes/README.md) | 架构决策摘要与 GitHub Issue 索引 |
 
 ## License
 
-AGPL-3.0-or-later，见 [`LICENSE`](LICENSE)。
+AGPL-3.0-or-later，详见 [`LICENSE`](LICENSE)。
