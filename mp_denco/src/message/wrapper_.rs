@@ -106,8 +106,10 @@ impl<P: TrMessageDecoder> TrDecoder<P::Output> for MpDecoder<P> {
 
 /// MP 用户入口编码器：持有 generator、编码状态与格式配置。
 ///
-/// `impl<G, T> TrEncoder<T>` 只把 `T` 放在 trait 引用里，因此 wrapper 不需要
-/// `PhantomData<T>`；使用侧在 driver 调用点给出一次 `T`（通常是用户自己的类型）。
+/// `TrMessageEncoder` 当前不携带源值类型，因此 `impl<'v, G, T> TrEncoder<T>`
+/// 对任意 `T` 成立；推荐通过 [`TrEncode::encoder_with_ctx`](abs_denco::TrEncode::encoder_with_ctx)
+/// 从源值 `T` 构造 generator，并在封装入口处把实参类型 `T` 传给 driver，
+/// 避免手写叶子机器与 `T` 漂移。
 ///
 /// # Examples
 ///

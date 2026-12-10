@@ -4,13 +4,20 @@
 //! 本模块是 **additive** 提升：既有 `de` / `en` 基础层 API 不受影响。格式差异
 //! 只允许出现在 token 层与 format 产品机；复合层只处理语义 token 与动作。
 //!
-//! # 用户类型入口
+//! # 用户类型与内置叶子入口
 //!
-//! [`TrMessageDecoder`] / [`TrMessageEncoder`] 是机器 trait；用户类型上的
+//! [`TrMessageDecoder`] / [`TrMessageEncoder`] 是机器 trait；类型上的
 //! “T 可编码 / 可解码”约束由 [`TrEncode`] / [`TrDecode`] 表达。二者只统一
 //! 构造入口：`encoder_with_ctx` / `decoder_with_ctx`，不进入生成的状态机。
 //! 上下文由 [`TrEncodeCtx`] / [`TrDecodeCtx`] 描述；[`DecodeCtx`] 是同时覆盖
 //! `Default` / `Clone` allocator 的标准实现。
+//!
+//! 除 `#[derive(Encode/Decode)]` 生成的用户类型外，本模块也为内置叶子类型
+//! （`u8..=u128`、`i8..=i128`、`f32`/`f64`、`bool`、`char`、`()`、`&str`、
+//! `&[u8]`、`alloc::string::String`、`Vec<u8, A>` 以及 `str_alloc` feature 下的
+//! `abs_str::String<A>`）直接实现 [`TrEncode`] / [`TrDecode`]（借用切片仅实现
+//! 编码），映射规则与规范 [`TokenKind`] 一致。手写自定义 wire 时可直接复用，
+//! 无需自行定义标量 generator / parser。
 //!
 //! # 生命周期契约
 //!
