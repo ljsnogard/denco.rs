@@ -535,6 +535,7 @@ impl<'v> KindGen<'v> {
 }
 
 impl<'v> TrMessageEncoder<'v> for KindGen<'v> {
+    type Value = Kind;
     const TAG_WIDTH: TagWidth = JSON_TAG_WIDTH;
 
     fn next(&mut self) -> EncodeAction<'v> {
@@ -633,6 +634,7 @@ impl<'v> MessageGen<'v> {
 }
 
 impl<'v> TrMessageEncoder<'v> for MessageGen<'v> {
+    type Value = Message;
     const TAG_WIDTH: TagWidth = JSON_TAG_WIDTH;
 
     fn next(&mut self) -> EncodeAction<'v> {
@@ -1931,6 +1933,7 @@ impl<'v> ByteGen<'v> {
 }
 
 impl<'v> TrMessageEncoder<'v> for ByteGen<'v> {
+    type Value = [u8];
     const TAG_WIDTH: TagWidth = JSON_TAG_WIDTH;
 
     fn next(&mut self) -> EncodeAction<'v> {
@@ -2322,6 +2325,7 @@ impl<'v> InnerGen<'v> {
 }
 
 impl<'v> TrMessageEncoder<'v> for InnerGen<'v> {
+    type Value = ();
     const TAG_WIDTH: TagWidth = JSON_TAG_WIDTH;
 
     fn next(&mut self) -> EncodeAction<'v> {
@@ -2398,6 +2402,7 @@ impl<'v> OuterGen<'v> {
 }
 
 impl<'v> TrMessageEncoder<'v> for OuterGen<'v> {
+    type Value = ();
     const TAG_WIDTH: TagWidth = JSON_TAG_WIDTH;
 
     fn next(&mut self) -> EncodeAction<'v> {
@@ -2615,7 +2620,7 @@ impl Message {
     }
 
     /// 模拟 derive 输出：构造编码器。
-    fn denco_encoder(&self, _config: &MessageConfig) -> impl TrMessageEncoder<'_> {
+    fn denco_encoder(&self, _config: &MessageConfig) -> impl TrMessageEncoder<'_, Value = Self> {
         MessageGen::new_(self)
     }
 }
@@ -3258,6 +3263,7 @@ impl<'v> ContainerInnerGen<'v> {
 }
 
 impl<'v> TrMessageEncoder<'v> for ContainerInnerGen<'v> {
+    type Value = ();
     const TAG_WIDTH: TagWidth = JSON_TAG_WIDTH;
 
     fn next(&mut self) -> EncodeAction<'v> {
@@ -3354,6 +3360,7 @@ impl<'v> ContainerMsgGen<'v> {
 }
 
 impl<'v> TrMessageEncoder<'v> for ContainerMsgGen<'v> {
+    type Value = ();
     const TAG_WIDTH: TagWidth = JSON_TAG_WIDTH;
 
     fn next(&mut self) -> EncodeAction<'v> {
@@ -3904,6 +3911,7 @@ impl<'v> OptElemsGen<'v> {
 }
 
 impl<'v> TrMessageEncoder<'v> for OptElemsGen<'v> {
+    type Value = ();
     const TAG_WIDTH: TagWidth = JSON_TAG_WIDTH;
 
     fn next(&mut self) -> EncodeAction<'v> {
@@ -4253,6 +4261,7 @@ impl<'v> MapU64U64Gen<'v> {
 }
 
 impl<'v> TrMessageEncoder<'v> for MapU64U64Gen<'v> {
+    type Value = ();
     const TAG_WIDTH: TagWidth = TagWidth::U16;
 
     fn next(&mut self) -> EncodeAction<'v> {
@@ -4391,6 +4400,7 @@ impl<'v> MapStrU64Gen<'v> {
 }
 
 impl<'v> TrMessageEncoder<'v> for MapStrU64Gen<'v> {
+    type Value = ();
     const TAG_WIDTH: TagWidth = TagWidth::U16;
 
     fn next(&mut self) -> EncodeAction<'v> {
@@ -4591,6 +4601,7 @@ impl<'v> MapU64VecGen<'v> {
 }
 
 impl<'v> TrMessageEncoder<'v> for MapU64VecGen<'v> {
+    type Value = ();
     const TAG_WIDTH: TagWidth = TagWidth::U16;
 
     fn next(&mut self) -> EncodeAction<'v> {
@@ -4834,6 +4845,7 @@ impl<'v> NestedMapGen<'v> {
 }
 
 impl<'v> TrMessageEncoder<'v> for NestedMapGen<'v> {
+    type Value = ();
     const TAG_WIDTH: TagWidth = TagWidth::U16;
 
     fn next(&mut self) -> EncodeAction<'v> {
@@ -5035,6 +5047,7 @@ impl<'v> SingleEntryGen<'v> {
 }
 
 impl<'v> TrMessageEncoder<'v> for SingleEntryGen<'v> {
+    type Value = ();
     const TAG_WIDTH: TagWidth = TagWidth::U16;
 
     fn next(&mut self) -> EncodeAction<'v> {

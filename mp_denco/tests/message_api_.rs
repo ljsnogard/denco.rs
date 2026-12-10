@@ -391,6 +391,7 @@ impl<'v> KindGen<'v> {
 }
 
 impl<'v> TrMessageEncoder<'v> for KindGen<'v> {
+    type Value = Kind;
     const TAG_WIDTH: TagWidth = TagWidth::U32;
 
     fn next(&mut self) -> EncodeAction<'v> {
@@ -482,6 +483,7 @@ impl<'v> SampleGen<'v> {
 }
 
 impl<'v> TrMessageEncoder<'v> for SampleGen<'v> {
+    type Value = Sample;
     const TAG_WIDTH: TagWidth = TagWidth::U16;
 
     fn next(&mut self) -> EncodeAction<'v> {

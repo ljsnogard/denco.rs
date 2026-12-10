@@ -223,6 +223,7 @@ impl<'v> ScalarGen<'v> {
 }
 
 impl<'v> TrMessageEncoder<'v> for ScalarGen<'v> {
+    type Value = Scalar;
     const TAG_WIDTH: TagWidth = JSON_TAG_WIDTH;
 
     fn next(&mut self) -> EncodeAction<'v> {

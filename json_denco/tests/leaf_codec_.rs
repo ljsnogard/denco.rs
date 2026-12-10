@@ -16,12 +16,12 @@ use abs_str::String as AbsString;
 use denco_macro::{Decode, Encode};
 use json_denco::message::{JsonDecoder, JsonEncoder, JsonFormatConfig};
 
-/// 用 1 字节窗口把任意 `T: TrEncode` 编码为 JSON 字节。
+/// 用 1 字节窗口把任意 `T: TrEncode` 编码为 JSON 字节（无需指定 turbofish）。
 fn encode_json_leaf_<T: TrEncode>(value: &T) -> Vec<u8> {
     let config = JsonFormatConfig::compact_default();
     let generator = value.encoder_with_ctx(config.message);
     let mut encoder = JsonEncoder::new(generator, config);
-    let mut machine = <JsonEncoder<'_, _> as TrEncoder<T>>::machine(&mut encoder);
+    let mut machine = encoder.machine();
     let mut out = Vec::new();
     let mut window = [0u8; 1usize];
     loop {
