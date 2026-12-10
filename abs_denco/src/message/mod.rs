@@ -70,6 +70,7 @@ mod config_;
 mod decoder_;
 mod encoder_;
 mod error_;
+mod leaf_;
 mod primitives_;
 
 #[doc(hidden)]

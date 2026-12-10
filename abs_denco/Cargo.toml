@@ -25,15 +25,15 @@ cow = []
 # 并隐含 `alloc-collections`（与 serde 的 `std => alloc` 一致）。
 std = ["alloc-collections"]
 
-# 旧 feature 名保留以兼容下游 `features = [...]` 写法；v0.2 的 message 层不
-# 依赖这些 feature（`abs_denco` 只依赖 core + alloc），因此它们都是空集。
-str_alloc = []
+# 为 `abs_str::String<A>` 提供内置叶子 `TrEncode` / `TrDecode`（allocator-aware String）。
+# 关闭默认 feature（`default-features = false`）时可去掉 `abs_str` 依赖，保留 `core` + `alloc`。
+str_alloc = ["dep:abs_str"]
 
 # 可选的结构化类型指纹（type-id）。默认关闭；开启时必须同时开启
 # `denco_macro/type-id`，否则派生类型不会生成 `TrHasTypeId`。
 #
 # 依赖 `abs_str` 是为了给 `abs_str::String<A>` 提供 `TrHasTypeId` 实现
-# （`mp_denco`/`json_denco` 已直接依赖同一个 crate）；默认构建不拉该依赖。
+# （`mp_denco`/`json_denco` 已直接依赖同一个 crate）。
 type-id = ["dep:abs_str"]
 
 # 把默认的 FNV-1a 32/64/128 切换为 Murmur3 x86_32 / MurmurHash64A / x64_128；
@@ -77,7 +77,8 @@ driver = ["driver-std", "driver-tokio", "driver-smol", "driver-compio", "driver-
 
 [dependencies]
 abs_buff = { git = "https://gitee.com/lino_snsalias/buffex.rs.git", optional = true }
-# 仅 `type-id` feature 使用：为 `abs_str::String<A>` 提供 `TrHasTypeId`。
+# 供 `str_alloc` 与 `type-id` feature 使用：为 `abs_str::String<A>` 提供
+# 内置叶子 `TrEncode`/`TrDecode` 与 `TrHasTypeId`。
 abs_str = { git = "https://gitee.com/lino_snsalias/abs_str-rs.git", default-features = false, features = ["str_alloc"], optional = true }
 abs_cancel = { git = "https://gitee.com/lino_snsalias/cancel_rs.git", optional = true, default-features = false }
 gen_mcf2 = { git = "https://gitee.com/lino_snsalias/cancel_rs.git", optional = true }
