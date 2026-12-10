@@ -272,6 +272,8 @@ fn emit_enc_leaf_machine_(
         where
             #out_ty: 'v,
         {
+            type Value = #out_ty;
+
             const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
 
             fn next(&mut self) -> ::abs_denco::message::EncodeAction<'v> {
@@ -519,6 +521,8 @@ fn emit_enc_seq_machine_(
             #decl_ty: 'v
             #allocator_where,
         {
+            type Value = #decl_ty;
+
             const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
 
             fn next(&mut self) -> ::abs_denco::message::EncodeAction<'v> {
@@ -759,6 +763,8 @@ fn emit_enc_slice_machine_(
         where
             #decl_ty: 'v,
         {
+            type Value = #decl_ty;
+
             const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
 
             fn next(&mut self) -> ::abs_denco::message::EncodeAction<'v> {
@@ -1012,6 +1018,8 @@ fn emit_enc_slice_like_machine_(
         where
             #elem_decl_ty: 'v,
         {
+            type Value = [#elem_decl_ty];
+
             const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
 
             fn next(&mut self) -> ::abs_denco::message::EncodeAction<'v> {
@@ -1151,6 +1159,8 @@ fn emit_enc_wrapper_machine_(
         }
 
         impl<#(#generics),*> ::abs_denco::message::TrMessageEncoder<'v> for #name<#(#args),*> {
+            type Value = #child_ident::Value;
+
             const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
 
             fn next(&mut self) -> ::abs_denco::message::EncodeAction<'v> {
@@ -1425,6 +1435,8 @@ fn emit_enc_map_machine_(
             #decl_ty: 'v
             #allocator_where,
         {
+            type Value = #decl_ty;
+
             const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
 
             fn next(&mut self) -> ::abs_denco::message::EncodeAction<'v> {
