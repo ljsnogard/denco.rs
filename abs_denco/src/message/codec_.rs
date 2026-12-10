@@ -90,11 +90,13 @@ impl TrEncodeCtx for MessageConfig {
     }
 }
 
-/// 用户类型的编码入口。
+/// 类型的编码入口（用户类型与内置叶子共用）。
 ///
-/// derive 为每个 `#[derive(Encode)]` 类型实现本 trait；实现内部调用同类型的
-/// inherent `denco_encoder`（或 `#[denco(encoder = "...")]` 指定的改名入口），
-/// 不改变 generator 状态机。
+/// derive 为每个 `#[derive(Encode)]` 类型实现本 trait（内部调用同类型的
+/// inherent `denco_encoder` 或改名入口）；本 crate 也为内置叶子类型
+/// （`u8..=u128`、`i8..=i128`、`f32`/`f64`、`bool`、`char`、`()`、`&str`、
+/// `&[u8]`、`alloc::string::String`、`Vec<u8, A>` 及 `str_alloc` 下的
+/// `abs_str::String<A>`）提供对应规范 [`TokenKind`] 的内置实现。
 ///
 /// # Examples
 ///
@@ -299,11 +301,14 @@ impl<A: Allocator, P: AllocProvider<A> + Clone> TrEncodeCtx for DecodeCtx<A, P> 
     }
 }
 
-/// 用户类型的解码入口。
+/// 类型的解码入口（用户类型与内置叶子共用）。
 ///
-/// derive 为每个 `#[derive(Decode)]` 类型实现本 trait；实现内部调用同类型的
-/// inherent 入口（0 allocator 用 `denco_decoder`，1 allocator 用隐藏 provider
-/// 入口），不改变 parser 状态机。
+/// derive 为每个 `#[derive(Decode)]` 类型实现本 trait（内部调用同类型的
+/// inherent 入口：0 allocator 用 `denco_decoder`，1 allocator 用隐藏 provider
+/// 入口）；本 crate 也为内置叶子类型（15 种原始标量与 `alloc::string::String`
+/// 取 `Alloc = Global`，`Vec<u8, A>` 与 `str_alloc` 下的 `abs_str::String<A>`
+/// 取 `Alloc = A`）提供对应规范 [`TokenKind`] 的内置实现。借用切片解码涉及
+/// arena 生命周期语义，暂不在内置实现范围内。
 ///
 /// 1 个 allocator 参数的类型在本 trait 上**不要求** `A: Default` 或 `A: Clone`；
 /// 由 [`TrDecodeCtx::Provider`] 决定 allocator 来源。≥2 个 allocator 参数的类型

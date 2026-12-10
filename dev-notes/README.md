@@ -111,6 +111,14 @@
     自动跳过已合并（PR [#25](https://github.com/ljsnogard/denco.rs/pull/25)，
     merge commit `94e9061`，`#[denco(skip)]` 语义不变）；`Headers.alloc_: A`
     的 provider 注入设计**暂时搁置**。
+  - [#26](https://github.com/ljsnogard/denco.rs/issues/26) `abs_denco`：
+    内置叶子类型缺少 `T → 消息层机器` 的类型级映射（自定义 codec 无法复用/校验
+    叶子机器）。**状态：open（2026-12-09 提出）。** 方案 A 已在 `feat/leaf-codec`
+    实施：`abs_denco::message` 为 15 种原始标量、`&str`/`&[u8]`、
+    `alloc::string::String`、`Vec<u8, A>` 及 `str_alloc` feature 下的
+    `abs_str::String<A>` 实现 `TrEncode`/`TrDecode`（借用切片仅编码），并在
+    MP/JSON 两侧补齐 wire 与往返集成测试；方案 B（让 `TrMessageEncoder` 携带
+    `type Value`）另行决策。
 
 ## 命名规则
 
