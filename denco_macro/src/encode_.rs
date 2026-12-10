@@ -126,6 +126,8 @@ fn expand_untagged_encode_(schema: &TypeSchema, untagged: &UntaggedSchema) -> Re
             for #encoder_ident<'v, #(#user_generic_args),*>
         #machine_where
         {
+            type Value = #self_ty;
+
             const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
 
             fn next(&mut self) -> ::abs_denco::message::EncodeAction<'v> {
@@ -155,7 +157,7 @@ fn expand_untagged_encode_(schema: &TypeSchema, untagged: &UntaggedSchema) -> Re
             pub fn #encoder_name<'v>(
                 &'v self,
                 config: &::abs_denco::message::MessageConfig,
-            ) -> impl ::abs_denco::message::TrMessageEncoder<'v> + use<#use_tokens> {
+            ) -> impl ::abs_denco::message::TrMessageEncoder<'v, Value = Self> + use<#use_tokens> {
                 #encoder_ident::new_(self, *config)
             }
         }
@@ -1698,6 +1700,8 @@ fn expand_struct_encode_(
             for #encoder_ident<'v, #(#encode_generic_args),*>
         #machine_where
         {
+            type Value = #value_ty;
+
             const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
 
             fn next(&mut self) -> ::abs_denco::message::EncodeAction<'v> {
@@ -1811,7 +1815,7 @@ fn expand_struct_encode_(
             pub fn #encoder_name<'v>(
                 &'v self,
                 config: &::abs_denco::message::MessageConfig,
-            ) -> impl ::abs_denco::message::TrMessageEncoder<'v> + use<#use_tokens> {
+            ) -> impl ::abs_denco::message::TrMessageEncoder<'v, Value = Self> + use<#use_tokens> {
                 #encoder_ident::new_(self, *config, #(#all_child_ctor_args),*)
             }
         }
@@ -1846,7 +1850,7 @@ fn build_tr_encode_impl_(schema: &TypeSchema) -> TokenStream2 {
             fn encoder_with_ctx<'__v, __C>(
                 &'__v self,
                 ctx: __C,
-            ) -> impl ::abs_denco::message::TrMessageEncoder<'__v>
+            ) -> impl ::abs_denco::message::TrMessageEncoder<'__v, Value = Self>
             where
                 __C: ::abs_denco::message::TrEncodeCtx,
                 Self: '__v,
@@ -3711,6 +3715,8 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
             for #encoder_ident<'v, #(#encode_generic_args),*>
         #machine_where
         {
+            type Value = #self_ty;
+
             const TAG_WIDTH: ::abs_denco::message::TagWidth = #tag_width;
 
             fn next(&mut self) -> ::abs_denco::message::EncodeAction<'v> {
@@ -3835,7 +3841,7 @@ fn expand_enum_encode_(schema: &TypeSchema, enum_schema: &EnumSchema) -> Result<
             pub fn #encoder_name<'v>(
                 &'v self,
                 config: &::abs_denco::message::MessageConfig,
-            ) -> impl ::abs_denco::message::TrMessageEncoder<'v> + use<#use_tokens> {
+            ) -> impl ::abs_denco::message::TrMessageEncoder<'v, Value = Self> + use<#use_tokens> {
                 #encoder_ident::new_(self, *config, #(#all_child_ctor_args),*)
             }
         }

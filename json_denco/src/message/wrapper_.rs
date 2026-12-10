@@ -106,10 +106,10 @@ impl<P: TrMessageDecoder> TrDecoder<P::Output> for JsonDecoder<P> {
 
 /// JSON 用户入口编码器：持有 generator、编码状态与格式配置。
 ///
-/// `TrMessageEncoder` 当前不携带源值类型，因此 `impl<'v, G, T> TrEncoder<T>`
-/// 对任意 `T` 成立；推荐通过 [`TrEncode::encoder_with_ctx`](abs_denco::TrEncode::encoder_with_ctx)
-/// 从源值 `T` 构造 generator，并在封装入口处把实参类型 `T` 传给 driver，
-/// 避免手写叶子机器与 `T` 漂移。
+/// 实现 [`TrEncoder<G::Value>`]：源值类型 `T` 由 generator 的
+/// [`TrMessageEncoder::Value`] 唯一决定，与 [`JsonDecoder`] 的
+/// `TrDecoder<P::Output>` 对称；调用 driver 时不再需要 turbofish，
+/// 传入错误的类型参数会在编译期失败。
 ///
 /// # Examples
 ///
@@ -121,6 +121,7 @@ impl<P: TrMessageDecoder> TrDecoder<P::Output> for JsonDecoder<P> {
 /// struct DoneGen;
 ///
 /// impl<'v> TrMessageEncoder<'v> for DoneGen {
+///     type Value = ();
 ///     const TAG_WIDTH: TagWidth = TagWidth::U16;
 ///
 ///     fn next(&mut self) -> EncodeAction<'v> {
@@ -152,7 +153,7 @@ impl<'v, G: TrMessageEncoder<'v>> JsonEncoder<'v, G> {
     }
 }
 
-impl<'v, G, T> TrEncoder<T> for JsonEncoder<'v, G>
+impl<'v, G> TrEncoder<G::Value> for JsonEncoder<'v, G>
 where
     G: TrMessageEncoder<'v>,
 {

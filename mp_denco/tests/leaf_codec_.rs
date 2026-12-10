@@ -16,12 +16,12 @@ use abs_str::String as AbsString;
 use denco_macro::{Decode, Encode};
 use mp_denco::message::{MpDecoder, MpEncoder, MpFormatConfig};
 
-/// 用 1 字节窗口把任意 `T: TrEncode` 编码为 MessagePack 字节。
+/// 用 1 字节窗口把任意 `T: TrEncode` 编码为 MessagePack 字节（无需指定 turbofish）。
 fn encode_mp_leaf_<T: TrEncode>(value: &T) -> Vec<u8> {
     let config = MpFormatConfig::array_compat();
     let generator = value.encoder_with_ctx(config.message);
     let mut encoder = MpEncoder::new(generator, config);
-    let mut machine = <MpEncoder<'_, _> as TrEncoder<T>>::machine(&mut encoder);
+    let mut machine = encoder.machine();
     let mut out = Vec::new();
     let mut window = [0u8; 1usize];
     loop {

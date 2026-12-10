@@ -163,6 +163,7 @@ impl<'v> LeafGen<'v> {
 }
 
 impl<'v> TrMessageEncoder<'v> for LeafGen<'v> {
+    type Value = ();
     const TAG_WIDTH: TagWidth = TagWidth::U16;
 
     fn next(&mut self) -> EncodeAction<'v> {
@@ -281,6 +282,7 @@ impl<'v> SeqGen<'v> {
 }
 
 impl<'v> TrMessageEncoder<'v> for SeqGen<'v> {
+    type Value = ();
     const TAG_WIDTH: TagWidth = TagWidth::U16;
 
     fn next(&mut self) -> EncodeAction<'v> {
