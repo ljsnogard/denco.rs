@@ -15,7 +15,7 @@
 //! 覆盖范围内；`Option<T>` 属于字段/容器 null 语义，也不在此实现。
 
 use alloc::{alloc::Global, string::String as AllocString, vec::Vec};
-use core::alloc::Allocator;
+use core::{alloc::Allocator, marker::PhantomData};
 
 use super::{
     AllocProvider, DecodeAction, EncodeAck, EncodeAction, TagWidth, TokenEvent, TokenKind,
@@ -28,17 +28,23 @@ use super::{
 //== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
 /// 发出单个 [`TokenKind`] / [`ValueRef`] 的叶子编码状态机。
-struct LeafEncoder_<T> {
+///
+/// `V` 标记逻辑源值类型（用于 `TrMessageEncoder::Value`），默认为载荷类型 `T`；
+/// `String` / `abs_str::String<A>` / `Vec<u8, A>` 与 `&str` / `&[u8]` 共享
+/// 同一借用载荷实现，同时各自携带精确的 `Value = Self`。
+struct LeafEncoder_<T, V: ?Sized = T> {
     value_: T,
     done_: bool,
+    marker_: PhantomData<fn() -> *const V>,
 }
 
-impl<T> LeafEncoder_<T> {
+impl<T, V: ?Sized> LeafEncoder_<T, V> {
     /// 构造未完成的叶子编码器。
     const fn new_(value: T) -> Self {
         LeafEncoder_ {
             value_: value,
             done_: false,
+            marker_: PhantomData,
         }
     }
 }
@@ -48,6 +54,8 @@ macro_rules! impl_scalar_leaf_encode_ {
     ($(($ty:ty, $kind:ident, $val:ident)),* $(,)?) => {
         $(
             impl<'v> TrMessageEncoder<'v> for LeafEncoder_<$ty> {
+                type Value = $ty;
+
                 const TAG_WIDTH: TagWidth = TagWidth::U16;
 
                 fn next(&mut self) -> EncodeAction<'v> {
@@ -69,12 +77,15 @@ macro_rules! impl_scalar_leaf_encode_ {
             }
 
             impl TrEncode for $ty {
-                fn encoder_with_ctx<'v, C>(&'v self, _ctx: C) -> impl TrMessageEncoder<'v>
+                fn encoder_with_ctx<'v, C>(
+                    &'v self,
+                    _ctx: C,
+                ) -> impl TrMessageEncoder<'v, Value = Self>
                 where
                     C: TrEncodeCtx,
                     Self: 'v,
                 {
-                    LeafEncoder_::new_(*self)
+                    LeafEncoder_::<$ty>::new_(*self)
                 }
             }
         )*
@@ -99,6 +110,8 @@ impl_scalar_leaf_encode_!(
 );
 
 impl<'v> TrMessageEncoder<'v> for LeafEncoder_<()> {
+    type Value = ();
+
     const TAG_WIDTH: TagWidth = TagWidth::U16;
 
     fn next(&mut self) -> EncodeAction<'v> {
@@ -120,16 +133,18 @@ impl<'v> TrMessageEncoder<'v> for LeafEncoder_<()> {
 }
 
 impl TrEncode for () {
-    fn encoder_with_ctx<'v, C>(&'v self, _ctx: C) -> impl TrMessageEncoder<'v>
+    fn encoder_with_ctx<'v, C>(&'v self, _ctx: C) -> impl TrMessageEncoder<'v, Value = Self>
     where
         C: TrEncodeCtx,
         Self: 'v,
     {
-        LeafEncoder_::new_(())
+        LeafEncoder_::<()>::new_(())
     }
 }
 
-impl<'v> TrMessageEncoder<'v> for LeafEncoder_<&'v str> {
+impl<'v, V: ?Sized> TrMessageEncoder<'v> for LeafEncoder_<&'v str, V> {
+    type Value = V;
+
     const TAG_WIDTH: TagWidth = TagWidth::U16;
 
     fn next(&mut self) -> EncodeAction<'v> {
@@ -150,23 +165,23 @@ impl<'v> TrMessageEncoder<'v> for LeafEncoder_<&'v str> {
     }
 }
 
-impl TrEncode for &str {
-    fn encoder_with_ctx<'v, C>(&'v self, _ctx: C) -> impl TrMessageEncoder<'v>
+impl<'a> TrEncode for &'a str {
+    fn encoder_with_ctx<'v, C>(&'v self, _ctx: C) -> impl TrMessageEncoder<'v, Value = Self>
     where
         C: TrEncodeCtx,
         Self: 'v,
     {
-        LeafEncoder_::new_(*self)
+        LeafEncoder_::<&'v str, &'a str>::new_(*self)
     }
 }
 
 impl TrEncode for AllocString {
-    fn encoder_with_ctx<'v, C>(&'v self, _ctx: C) -> impl TrMessageEncoder<'v>
+    fn encoder_with_ctx<'v, C>(&'v self, _ctx: C) -> impl TrMessageEncoder<'v, Value = Self>
     where
         C: TrEncodeCtx,
         Self: 'v,
     {
-        LeafEncoder_::new_(self.as_str())
+        LeafEncoder_::<&'v str, AllocString>::new_(self.as_str())
     }
 }
 
@@ -175,16 +190,18 @@ impl<A> TrEncode for abs_str::String<A>
 where
     A: Allocator,
 {
-    fn encoder_with_ctx<'v, C>(&'v self, _ctx: C) -> impl TrMessageEncoder<'v>
+    fn encoder_with_ctx<'v, C>(&'v self, _ctx: C) -> impl TrMessageEncoder<'v, Value = Self>
     where
         C: TrEncodeCtx,
         Self: 'v,
     {
-        LeafEncoder_::new_(self.as_str())
+        LeafEncoder_::<&'v str, abs_str::String<A>>::new_(self.as_str())
     }
 }
 
-impl<'v> TrMessageEncoder<'v> for LeafEncoder_<&'v [u8]> {
+impl<'v, V: ?Sized> TrMessageEncoder<'v> for LeafEncoder_<&'v [u8], V> {
+    type Value = V;
+
     const TAG_WIDTH: TagWidth = TagWidth::U16;
 
     fn next(&mut self) -> EncodeAction<'v> {
@@ -205,13 +222,13 @@ impl<'v> TrMessageEncoder<'v> for LeafEncoder_<&'v [u8]> {
     }
 }
 
-impl TrEncode for &[u8] {
-    fn encoder_with_ctx<'v, C>(&'v self, _ctx: C) -> impl TrMessageEncoder<'v>
+impl<'a> TrEncode for &'a [u8] {
+    fn encoder_with_ctx<'v, C>(&'v self, _ctx: C) -> impl TrMessageEncoder<'v, Value = Self>
     where
         C: TrEncodeCtx,
         Self: 'v,
     {
-        LeafEncoder_::new_(*self)
+        LeafEncoder_::<&'v [u8], &'a [u8]>::new_(*self)
     }
 }
 
@@ -219,12 +236,12 @@ impl<A> TrEncode for Vec<u8, A>
 where
     A: Allocator,
 {
-    fn encoder_with_ctx<'v, C>(&'v self, _ctx: C) -> impl TrMessageEncoder<'v>
+    fn encoder_with_ctx<'v, C>(&'v self, _ctx: C) -> impl TrMessageEncoder<'v, Value = Self>
     where
         C: TrEncodeCtx,
         Self: 'v,
     {
-        LeafEncoder_::new_(self.as_slice())
+        LeafEncoder_::<&'v [u8], Vec<u8, A>>::new_(self.as_slice())
     }
 }
 

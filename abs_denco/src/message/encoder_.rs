@@ -20,6 +20,12 @@ use super::{EncodeAck, EncodeAction, TagWidth};
 /// 父机静态持有 `Option<子机>`；子机返回 [`EncodeAction::Done`] 时父机拦截并切换
 /// 自己的收尾动作（例如发 `WriteFieldEnd`），`Done` 不上抛给产品机。
 pub trait TrMessageEncoder<'v> {
+    /// 本状态机编码的源值类型（与 [`TrMessageDecoder::Output`](super::TrMessageDecoder::Output) 对称）。
+    ///
+    /// format wrapper（如 `MpEncoder` / `JsonEncoder`）仅实现 `TrEncoder<G::Value>`，
+    /// 从而让驱动层自动从 generator 推断源类型并在编译期拦截错配。
+    type Value: ?Sized;
+
     /// 该类型字段 key 的固定宽度。
     const TAG_WIDTH: TagWidth;
 

@@ -107,7 +107,7 @@ impl TrEncodeCtx for MessageConfig {
 /// # struct Value;
 /// # impl TrEncode for Value {
 /// #     fn encoder_with_ctx<'v, C>(&'v self, ctx: C)
-/// #         -> impl TrMessageEncoder<'v>
+/// #         -> impl TrMessageEncoder<'v, Value = Self>
 /// #     where
 /// #         C: TrEncodeCtx,
 /// #         Self: 'v,
@@ -118,6 +118,7 @@ impl TrEncodeCtx for MessageConfig {
 /// # }
 /// # struct Done;
 /// # impl<'v> TrMessageEncoder<'v> for Done {
+/// #     type Value = Value;
 /// #     const TAG_WIDTH: TagWidth = TagWidth::U16;
 /// #     fn next(&mut self) -> EncodeAction<'v> { EncodeAction::Done }
 /// #     fn ack(&mut self, _ack: abs_denco::message::EncodeAck) {}
@@ -131,8 +132,8 @@ impl TrEncodeCtx for MessageConfig {
 /// let _ = Value.encoder_with_ctx(config);
 /// ```
 pub trait TrEncode: Sized {
-    /// 用 `ctx` 构造借用 `self` 的格式无关 generator。
-    fn encoder_with_ctx<'v, C>(&'v self, ctx: C) -> impl TrMessageEncoder<'v>
+    /// 用 `ctx` 构造借用 `self` 的格式无关 generator（其 `Value = Self`）。
+    fn encoder_with_ctx<'v, C>(&'v self, ctx: C) -> impl TrMessageEncoder<'v, Value = Self>
     where
         C: TrEncodeCtx,
         Self: 'v;
