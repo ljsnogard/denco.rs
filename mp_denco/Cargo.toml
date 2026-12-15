@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 abs_denco = { path = "../abs_denco" }
-abs_str = { git = "https://gitee.com/lino_snsalias/abs_str-rs.git", default-features = false, features = ["str_alloc"] }
+abs_str = { git = "https://gitee.com/lino_snsalias/str_util_rs.git", default-features = false, features = ["str_alloc"] }
 
 [features]
 # 仅供测试：启用后运行 `tests/serde_interop_.rs` 中与 `rmp-serde`（rmp） 的 wire

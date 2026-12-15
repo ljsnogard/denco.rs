@@ -79,7 +79,7 @@ driver = ["driver-std", "driver-tokio", "driver-smol", "driver-compio", "driver-
 abs_buff = { git = "https://gitee.com/lino_snsalias/buffex.rs.git", optional = true }
 # 供 `str_alloc` 与 `type-id` feature 使用：为 `abs_str::String<A>` 提供
 # 内置叶子 `TrEncode`/`TrDecode` 与 `TrHasTypeId`。
-abs_str = { git = "https://gitee.com/lino_snsalias/abs_str-rs.git", default-features = false, features = ["str_alloc"], optional = true }
+abs_str = { git = "https://gitee.com/lino_snsalias/str_util_rs.git", default-features = false, features = ["str_alloc"], optional = true }
 abs_cancel = { git = "https://gitee.com/lino_snsalias/cancel_rs.git", optional = true, default-features = false }
 gen_mcf2 = { git = "https://gitee.com/lino_snsalias/cancel_rs.git", optional = true }
 # 驱动自身只用到 tokio::io::{AsyncRead, AsyncWrite} trait；运行时/设备由用户 crate 提供。
