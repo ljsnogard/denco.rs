@@ -6,20 +6,20 @@ description = "A streaming JSON format built on abs_denco and abs_buff."
 license.workspace = true
 
 [dependencies]
-abs_buff = { git = "https://github.com/ljsnogard/buffex.rs.git", rev = "eb908224ac14b16baae5bac3d048908f1c257fcc" }
-abs_cancel = { git = "https://github.com/ljsnogard/cancel_rs.git" }
+abs_buff = { git = "https://github.com/ljsnogard/buffex.rs.git", branch = "chore/github-deps-bc22a12d" }
+abs_cancel = { git = "https://github.com/ljsnogard/cancel_rs.git", branch = "chore/github-deps-42f472ac" }
 abs_denco = { path = "../abs_denco" }
-gen_mcf2 = { git = "https://github.com/ljsnogard/cancel_rs.git" }
+gen_mcf2 = { git = "https://github.com/ljsnogard/cancel_rs.git", branch = "chore/github-deps-42f472ac" }
 
 [dev-dependencies]
 abs_denco = { path = "../abs_denco" }
 async-net = "2.0.*"
-buffex_compio_adapt = { git = "https://github.com/ljsnogard/buffex.rs.git", rev = "eb908224ac14b16baae5bac3d048908f1c257fcc" }
-buffex_smol_adapt = { git = "https://github.com/ljsnogard/buffex.rs.git", rev = "eb908224ac14b16baae5bac3d048908f1c257fcc" }
-buffex_tokio_adapt = { git = "https://github.com/ljsnogard/buffex.rs.git", rev = "eb908224ac14b16baae5bac3d048908f1c257fcc" }
-cantok_rs = { git = "https://github.com/ljsnogard/cancel_rs.git" }
+buffex_compio_adapt = { git = "https://github.com/ljsnogard/buffex.rs.git", branch = "chore/github-deps-bc22a12d" }
+buffex_smol_adapt = { git = "https://github.com/ljsnogard/buffex.rs.git", branch = "chore/github-deps-bc22a12d" }
+buffex_tokio_adapt = { git = "https://github.com/ljsnogard/buffex.rs.git", branch = "chore/github-deps-bc22a12d" }
+cantok_rs = { git = "https://github.com/ljsnogard/cancel_rs.git", branch = "chore/github-deps-42f472ac" }
 denco_macro = { path = "../denco_macro" }
-gen_mcf2 = { git = "https://github.com/ljsnogard/cancel_rs.git" }
+gen_mcf2 = { git = "https://github.com/ljsnogard/cancel_rs.git", branch = "chore/github-deps-42f472ac" }
 
 compio = { version = "0.19.*", features = ["macros", "net", "runtime", "time"] }
 futures-lite = "2.6.*"

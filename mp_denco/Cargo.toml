@@ -6,25 +6,25 @@ description = "A minimal MessagePack format built on abs_denco."
 license.workspace = true
 
 [dependencies]
-abs_buff = { git = "https://github.com/ljsnogard/buffex.rs.git", rev = "eb908224ac14b16baae5bac3d048908f1c257fcc" }
-abs_cancel = { git = "https://github.com/ljsnogard/cancel_rs.git" }
+abs_buff = { git = "https://github.com/ljsnogard/buffex.rs.git", branch = "chore/github-deps-bc22a12d" }
+abs_cancel = { git = "https://github.com/ljsnogard/cancel_rs.git", branch = "chore/github-deps-42f472ac" }
 abs_denco = { path = "../abs_denco" }
-gen_mcf2 = { git = "https://github.com/ljsnogard/cancel_rs.git" }
+gen_mcf2 = { git = "https://github.com/ljsnogard/cancel_rs.git", branch = "chore/github-deps-42f472ac" }
 
 [dev-dependencies]
 anylr = { git = "https://github.com/ljsnogard/anylr.rs.git", branch = "dev/0.2.0" }
-abs_cancel = { git = "https://github.com/ljsnogard/cancel_rs.git" }
+abs_cancel = { git = "https://github.com/ljsnogard/cancel_rs.git", branch = "chore/github-deps-42f472ac" }
 abs_denco = { path = "../abs_denco", features = [
     "alloc-collections",
     "rc",
     "cow",
     "std",
 ] }
-buffex = { git = "https://github.com/ljsnogard/buffex.rs.git", rev = "eb908224ac14b16baae5bac3d048908f1c257fcc" }
-buffex_tokio_adapt = { git = "https://github.com/ljsnogard/buffex.rs.git", rev = "eb908224ac14b16baae5bac3d048908f1c257fcc" }
-cantok_rs = { git = "https://github.com/ljsnogard/cancel_rs.git" }
+buffex = { git = "https://github.com/ljsnogard/buffex.rs.git", branch = "chore/github-deps-bc22a12d" }
+buffex_tokio_adapt = { git = "https://github.com/ljsnogard/buffex.rs.git", branch = "chore/github-deps-bc22a12d" }
+cantok_rs = { git = "https://github.com/ljsnogard/cancel_rs.git", branch = "chore/github-deps-42f472ac" }
 denco_macro = { path = "../denco_macro" }
-gen_mcf2 = { git = "https://github.com/ljsnogard/cancel_rs.git" }
+gen_mcf2 = { git = "https://github.com/ljsnogard/cancel_rs.git", branch = "chore/github-deps-42f472ac" }
 rmp-serde = "1.3.1"
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_bytes = "0.11.19"
