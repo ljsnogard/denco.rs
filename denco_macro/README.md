@@ -22,7 +22,7 @@
 ```toml
 [dependencies]
 abs_denco = { path = "../abs_denco" }
-abs_str = { git = "https://gitee.com/lino_snsalias/abs_str-rs.git", default-features = false, features = ["str_alloc"] }
+abs_str = { git = "https://github.com/ljsnogard/abs_str-rs.git", default-features = false, features = ["str_alloc"] }
 denco_macro = { path = "../denco_macro" }
 json_denco = { path = "../json_denco" }   # 或 mp_denco
 ```

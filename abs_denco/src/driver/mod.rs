@@ -77,7 +77,7 @@
 //!   `impl_trait_in_assoc_type`）；
 //! * `driver` **不加入 default**：它会把多个 runtime 同时拉进依赖图，库用户应只开
 //!   自己需要的细粒度 feature；
-//! * 依赖来源是 gitee 的 `buffex.rs` / `cancel_rs` 仓库（与仓库其它 dev-deps 同源）；
+//! * 依赖来源是 GitHub 的 `buffex.rs` / `cancel_rs` 仓库（与仓库其它 dev-deps 同源）；
 //!   git 依赖**不能发布到 crates.io**，`abs_denco` 若计划发布，D0 驱动 feature 只能在
 //!   源仓库内使用，或等这些 crate 发布后切换为 registry 源（见
 //!   `dev-notes/2026-12-06-abs-denco-driver-layer.md`）。

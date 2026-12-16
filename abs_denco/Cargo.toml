@@ -76,12 +76,12 @@ driver-smol = ["std", "dep:futures-lite"]
 driver = ["driver-std", "driver-tokio", "driver-smol", "driver-compio", "driver-buffex"]
 
 [dependencies]
-abs_buff = { git = "https://gitee.com/lino_snsalias/buffex.rs.git", optional = true }
+abs_buff = { git = "https://github.com/ljsnogard/buffex.rs.git", optional = true }
 # 供 `str_alloc` 与 `type-id` feature 使用：为 `abs_str::String<A>` 提供
 # 内置叶子 `TrEncode`/`TrDecode` 与 `TrHasTypeId`。
-abs_str = { git = "https://gitee.com/lino_snsalias/str_util_rs.git", default-features = false, features = ["str_alloc"], optional = true }
-abs_cancel = { git = "https://gitee.com/lino_snsalias/cancel_rs.git", optional = true, default-features = false }
-gen_mcf2 = { git = "https://gitee.com/lino_snsalias/cancel_rs.git", optional = true }
+abs_str = { git = "https://github.com/ljsnogard/str_util_rs.git", default-features = false, features = ["str_alloc"], optional = true }
+abs_cancel = { git = "https://github.com/ljsnogard/cancel_rs.git", optional = true, default-features = false }
+gen_mcf2 = { git = "https://github.com/ljsnogard/cancel_rs.git", optional = true }
 # 驱动自身只用到 tokio::io::{AsyncRead, AsyncWrite} trait；运行时/设备由用户 crate 提供。
 tokio = { version = "1", default-features = false, features = ["io-util"], optional = true }
 # 驱动自身只用到 compio::io::{AsyncRead, AsyncWrite} trait。
@@ -91,7 +91,7 @@ futures-lite = { version = "2.6.*", optional = true }
 
 [dev-dependencies]
 # D0 驱动集成测试用（S3+）：tokio 测试运行时与 duplex、取消源。
-cantok_rs = { git = "https://gitee.com/lino_snsalias/cancel_rs.git" }
+cantok_rs = { git = "https://github.com/ljsnogard/cancel_rs.git" }
 tokio = { version = "1", features = ["macros", "rt", "io-util", "time"] }
 # S4 测试：compio 运行时/测试宏 + UnixStream（compio 无内存 duplex，UDS 作设备）。
 compio = { version = "0.19.*", features = ["macros", "runtime", "io", "net", "time"] }

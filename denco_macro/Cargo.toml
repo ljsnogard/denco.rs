@@ -19,10 +19,10 @@ zyn = "0.5.4"
 [dev-dependencies]
 abs_buff = { path = "../../buffex.rs/abs_buff" }
 bumpalo = { version = "3.20", features = ["allocator_api"] }
-abs_cancel = { git = "https://gitee.com/lino_snsalias/cancel_rs.git" }
+abs_cancel = { git = "https://github.com/ljsnogard/cancel_rs.git" }
 abs_denco = { path = "../abs_denco", features = ["type-id"] }
-abs_str = { git = "https://gitee.com/lino_snsalias/str_util_rs.git", default-features = false, features = ["str_alloc"] }
-gen_mcf2 = { git = "https://gitee.com/lino_snsalias/cancel_rs.git" }
+abs_str = { git = "https://github.com/ljsnogard/str_util_rs.git", default-features = false, features = ["str_alloc"] }
+gen_mcf2 = { git = "https://github.com/ljsnogard/cancel_rs.git" }
 json_denco = { path = "../json_denco" }
 mp_denco = { path = "../mp_denco" }
 rmp-serde = "1.3.1"

@@ -7,7 +7,7 @@ license.workspace = true
 
 [dependencies]
 abs_denco = { path = "../abs_denco" }
-abs_str = { git = "https://gitee.com/lino_snsalias/str_util_rs.git", default-features = false, features = ["str_alloc"] }
+abs_str = { git = "https://github.com/ljsnogard/str_util_rs.git", default-features = false, features = ["str_alloc"] }
 
 [features]
 # 仅供测试：启用后运行 `tests/serde_interop_.rs` 中与 `serde_json` 的 wire
@@ -16,16 +16,16 @@ abs_str = { git = "https://gitee.com/lino_snsalias/str_util_rs.git", default-fea
 serde-interop = []
 
 [dev-dependencies]
-abs_buff = { git = "https://gitee.com/lino_snsalias/buffex.rs.git" }
-abs_cancel = { git = "https://gitee.com/lino_snsalias/cancel_rs.git" }
+abs_buff = { git = "https://github.com/ljsnogard/buffex.rs.git" }
+abs_cancel = { git = "https://github.com/ljsnogard/cancel_rs.git" }
 abs_denco = { path = "../abs_denco" }
 async-net = "2.0.*"
-buffex_compio_adapt = { git = "https://gitee.com/lino_snsalias/buffex.rs.git" }
-buffex_smol_adapt = { git = "https://gitee.com/lino_snsalias/buffex.rs.git" }
-buffex_tokio_adapt = { git = "https://gitee.com/lino_snsalias/buffex.rs.git" }
-cantok_rs = { git = "https://gitee.com/lino_snsalias/cancel_rs.git" }
+buffex_compio_adapt = { git = "https://github.com/ljsnogard/buffex.rs.git" }
+buffex_smol_adapt = { git = "https://github.com/ljsnogard/buffex.rs.git" }
+buffex_tokio_adapt = { git = "https://github.com/ljsnogard/buffex.rs.git" }
+cantok_rs = { git = "https://github.com/ljsnogard/cancel_rs.git" }
 denco_macro = { path = "../denco_macro" }
-gen_mcf2 = { git = "https://gitee.com/lino_snsalias/cancel_rs.git" }
+gen_mcf2 = { git = "https://github.com/ljsnogard/cancel_rs.git" }
 
 compio = { version = "0.19.*", features = ["macros", "net", "runtime", "time"] }
 futures-lite = "2.6.*"
