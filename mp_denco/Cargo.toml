@@ -6,7 +6,7 @@ description = "A minimal MessagePack format built on abs_denco."
 license.workspace = true
 
 [dependencies]
-abs_buff = { git = "https://github.com/ljsnogard/buffex.rs.git" }
+abs_buff = { git = "https://github.com/ljsnogard/buffex.rs.git", rev = "eb908224ac14b16baae5bac3d048908f1c257fcc" }
 abs_cancel = { git = "https://github.com/ljsnogard/cancel_rs.git" }
 abs_denco = { path = "../abs_denco" }
 gen_mcf2 = { git = "https://github.com/ljsnogard/cancel_rs.git" }
@@ -20,8 +20,8 @@ abs_denco = { path = "../abs_denco", features = [
     "cow",
     "std",
 ] }
-buffex = { git = "https://github.com/ljsnogard/buffex.rs.git" }
-buffex_tokio_adapt = { git = "https://github.com/ljsnogard/buffex.rs.git" }
+buffex = { git = "https://github.com/ljsnogard/buffex.rs.git", rev = "eb908224ac14b16baae5bac3d048908f1c257fcc" }
+buffex_tokio_adapt = { git = "https://github.com/ljsnogard/buffex.rs.git", rev = "eb908224ac14b16baae5bac3d048908f1c257fcc" }
 cantok_rs = { git = "https://github.com/ljsnogard/cancel_rs.git" }
 denco_macro = { path = "../denco_macro" }
 gen_mcf2 = { git = "https://github.com/ljsnogard/cancel_rs.git" }
