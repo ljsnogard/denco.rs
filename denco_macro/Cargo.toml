@@ -13,9 +13,9 @@ zyn = "0.5.4"
 
 [dev-dependencies]
 abs_buff = { path = "../../buffex.rs/abs_buff" }
-abs_cancel = { git = "https://gitee.com/lino_snsalias/cancel_rs.git" }
+abs_cancel = { git = "https://github.com/ljsnogard/cancel_rs.git" }
 abs_denco = { path = "../abs_denco" }
-gen_mcf2 = { git = "https://gitee.com/lino_snsalias/cancel_rs.git" }
+gen_mcf2 = { git = "https://github.com/ljsnogard/cancel_rs.git" }
 mp_denco = { path = "../mp_denco" }
 rmp-serde = "1.3.1"
 serde = { version = "1", features = ["derive"] }

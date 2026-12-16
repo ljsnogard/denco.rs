@@ -31,11 +31,11 @@ std = ["alloc-collections"]
 str_alloc = ["dep:abs_str"]
 
 [dependencies]
-abs_cancel = { git = "https://gitee.com/lino_snsalias/cancel_rs.git" }
-abs_mm = { git = "https://gitee.com/lino_snsalias/abs_mm.git", branch = "dev/0.3.0" }
-gen_mcf2 = { git = "https://gitee.com/lino_snsalias/cancel_rs.git" }
+abs_cancel = { git = "https://github.com/ljsnogard/cancel_rs.git" }
+abs_mm = { git = "https://github.com/ljsnogard/abs_mm.git", branch = "dev/0.3.0" }
+gen_mcf2 = { git = "https://github.com/ljsnogard/cancel_rs.git" }
 
-abs_str = { git = "https://gitee.com/lino_snsalias/abs_str-rs.git", default-features = false, features = ["str_alloc"], optional = true }
+abs_str = { git = "https://github.com/ljsnogard/abs_str-rs.git", default-features = false, features = ["str_alloc"], optional = true }
 
 [package.metadata.docs.rs]
 all-features = true
