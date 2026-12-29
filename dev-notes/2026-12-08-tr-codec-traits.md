@@ -41,11 +41,11 @@
 
 ## 验证
 
-- `denco_macro/tests/tr_codec_.rs`：0/1 allocator、`ValueProvider(&Bump)`、
+- `crates/denco_macro/tests/tr_codec_.rs`：0/1 allocator、`ValueProvider(&Bump)`、
   `DefaultProvider(DefaultOnlyAlloc)`、`&'a str` 借用、改名入口、enum、2 allocator
   编码、trait vs inherent wire 字节一致。
-- `abs_denco/src/message/codec_.rs` 单元测试与 doctest 覆盖 ctx 构造器。
+- `crates/abs_denco/src/message/codec_.rs` 单元测试与 doctest 覆盖 ctx 构造器。
 - 既有 `cargo test --workspace` / clippy / doc 保持全绿。
 
 相关：issue [#14](https://github.com/ljsnogard/denco.rs/issues/14)、PR [#15](https://github.com/ljsnogard/denco.rs/pull/15)；
-实现见 `abs_denco/src/message/codec_.rs` 与 `denco_macro/src/{decode_,encode_}.rs`。
+实现见 `crates/abs_denco/src/message/codec_.rs` 与 `crates/denco_macro/src/{decode_,encode_}.rs`。

@@ -48,7 +48,7 @@
 - 剩余语义未定项**保持拒绝**（未随重构放开）：map value 借用、enum payload
   `Option<容器>` / 借用容器 / 嵌套序列、`Option<Option<T>>`、包装内部嵌套容器、
   三层以上容器里的用户类型元素（接线属后续阶段）——完整清单与理由见
-  [`denco_macro/src/lib.rs`](../../denco_macro/src/lib.rs) 的 crate 文档
+  [`crates/denco_macro/src/lib.rs`](../crates/denco_macro/src/lib.rs) 的 crate 文档
   「暂不支持」段与 #1 的 S4 收口评论。
 
 **代价与后续优化**：每节点一份子机定义使同一 derive 的生成代码比扁平内联路径大
@@ -62,22 +62,22 @@
 
 格式/语义协议没有「深度」概念，只有「当前请求读什么」与「读完发什么事件」：
 
-- [`TokenEvent`](../../abs_denco/src/message/primitives_.rs)（约 226–292 行）：
+- [`TokenEvent`](../crates/abs_denco/src/message/primitives_.rs)（约 226–292 行）：
   `StructBegin` / `StructEnd`、`SeqBegin` / `SeqEnd`、`MapBegin` / `MapEnd`、
   `EnumBegin` / `EnumEnd`、`Value` / `Null` / 字段名 / variant 标识等；
-- [`DecodeAction`](../../abs_denco/src/message/primitives_.rs)（约 336 行起）：
+- [`DecodeAction`](../crates/abs_denco/src/message/primitives_.rs)（约 336 行起）：
   `NeedStructBegin` / `NeedSeqBegin` / `NeedMapBegin` / `NeedEnumHead` /
   `NeedElemOrEnd` / `NeedValue` / `NeedFieldOrEnd` / `NeedEntryOrEnd` …；
-- [`ElemKind`](../../abs_denco/src/message/primitives_.rs)（约 295–330 行）：
+- [`ElemKind`](../crates/abs_denco/src/message/primitives_.rs)（约 295–330 行）：
   `Value(TokenKind)` / `Struct{key_width}` / `Seq` / `Map` / `Enum`——
   元素位置的下一个 token 形状**可以再是容器**；
 - [`DecodeAction::elem_kind()`]（`primitives_.rs:492`）把任意子机的 `start()` 动作投影
   成 `ElemKind`；[`DecodeAction::or_null()`]（约 502 行）把「容器开始」改写成
   「容器头或 null」析取——这两个 helper 已经是**对子机类型无关**的组合原语；
 - 格式产品机内部用**容器帧栈**推进：JSON 是
-  [`JsonDecodeState.stack_: Vec<ContainerFrame>`](../../json_denco/src/message/decode_.rs)
+  [`JsonDecodeState.stack_: Vec<ContainerFrame>`](../crates/json_denco/src/message/decode_.rs)
   （约 458 行；push 点在 921/939 行附近），MP 同构
-  （[`mp_denco/src/message/decode_.rs`](../../mp_denco/src/message/decode_.rs) 约 611 行）；
+  （[`crates/mp_denco/src/message/decode_.rs`](../crates/mp_denco/src/message/decode_.rs) 约 611 行）；
 - JSON / MessagePack 都是自定界 wire：嵌套序列/映射/struct 的边界由格式自身表达，
   不需要 schema 提供深度信息。
 
@@ -86,7 +86,7 @@
 
 ### 1.2 derive 层是扁平的（限制真正的来源；S1–S3 已删除该表示，本节为历史）
 
-[`denco_macro/src/schema_.rs`](../../denco_macro/src/schema_.rs) 的类型分析结果
+[`crates/denco_macro/src/schema_.rs`](../crates/denco_macro/src/schema_.rs) 的类型分析结果
 `WireShape` 是**封闭扁平枚举**：每一种嵌套形态是一个专门变体，而不是递归结构：
 
 - `NestedSeq { container, elem_optional, inner_container, inner_elem_optional, inner, … }`
@@ -94,7 +94,7 @@
 - `MapNestedSeq`（约 769 行）、`VecMap`（约 641 行）同理，各自只表达固定层数；
 - 文档与门禁明确写「三层及以上嵌套暂不支持」（约 623、1840、1958 行的报错）。
 
-生成物侧（[`denco_macro/src/decode_.rs`](../../denco_macro/src/decode_.rs)）为每种
+生成物侧（[`crates/denco_macro/src/decode_.rs`](../crates/denco_macro/src/decode_.rs)）为每种
 形态准备了专用结构与分支，例如 `StructNestedChildDec`（约 646 行）、
 `StructMapNestedChildDec`、`build_nested_*` 系列 arm；父 parser 是一个**按字段下标
 扁平索引**的单一状态 enum（`SeqOwned(usize)` / `SeqUser(usize)` /
@@ -231,7 +231,7 @@ ElemSite {
 
 ### 3.3 统一子机代数（A 方案的核心）
 
-`TrMessageDecoder`（[`abs_denco/src/message/decoder_.rs`](../../abs_denco/src/message/decoder_.rs)）
+`TrMessageDecoder`（[`crates/abs_denco/src/message/decoder_.rs`](../crates/abs_denco/src/message/decoder_.rs)）
 的 `start()/on_event()/finish()` 与 `Output` 关联类型**足以表达容器子机**：
 
 ```rust
@@ -254,7 +254,7 @@ impl<E, A, P> TrMessageDecoder for SeqDecoder<E, A, P> {
 
 编码侧同构：`TrMessageEncoder<'v>` 的 `next()/ack()` 足以让 `SeqEncoder` 产出
 `WriteSeqBegin`/`WriteSeqEnd`，元素由子 generator 产出（`WriteSeqElem` /
-`WriteValue` 等既有动作，见 `abs_denco/src/message/primitives_.rs:557` 起的
+`WriteValue` 等既有动作，见 `crates/abs_denco/src/message/primitives_.rs:557` 起的
 `EncodeAction`）。容器的长度可先求得（编码侧已知切片/容器长度，无需探测）。
 
 叶子同样可子机化：一个 `LeafDecoder<TokenKind>` 实现 `TrMessageDecoder<Output = T>`，
@@ -298,7 +298,7 @@ impl<E, A, P> TrMessageDecoder for SeqDecoder<E, A, P> {
 | **S1 递归 schema（内部替换，行为不变）** | 新增递归 `Wire` 与 `ElemSite`；把现有 `analyze_type_` 的产物**归一化映射**成递归树；生成器暂时仍走旧扁平路径（用「递归树→旧形态」的兼容投影） | ✅ `f30b781`；全量零回归 |
 | **S2 子机并存 + 逐类切换** | 实现叶子机/序列机/包装机/map 机；按「leaf 序列 → 用户类型序列 → 一层嵌套 → map → enum payload」逐类切换到递归路径，每类双路径对照（wire、1 字节、异步） | ✅ 7 批全切（`42f8534`…`12a89cd`）；每批全量绿 + 旧/新对照 |
 | **S3 删除扁平嵌套实现** | 删除 `NestedSeq`/`VecMap`/`MapNestedSeq`/`StructNestedChildDec` 等专用变体、状态与 arm；递归路径唯一 | ✅ `4766d69`/`da212a0`/`7113e51`；`WireShape`/`GEN_FLAGS` 归零、ui 零 diff |
-| **S4 放开与收口** | 放开任意深度与位置组合；逐项评估 `[Inner;N]`、`Vec<&'a [T]>`、map value 借用（能力已具备，语义边界单独决策）；bench 对比编译时间/生成代码体积；文档承诺面（`denco_macro/src/lib.rs`、allocator §8.7、p2 §4）更新 | ✅ ①–⑥ 放开、语义未定项保持拒绝；`861033b` + CP2；全量 440 passed、条件互操作/clippy/doc 全绿 |
+| **S4 放开与收口** | 放开任意深度与位置组合；逐项评估 `[Inner;N]`、`Vec<&'a [T]>`、map value 借用（能力已具备，语义边界单独决策）；bench 对比编译时间/生成代码体积；文档承诺面（`crates/denco_macro/src/lib.rs`、allocator §8.7、p2 §4）更新 | ✅ ①–⑥ 放开、语义未定项保持拒绝；`861033b` + CP2；全量 440 passed、条件互操作/clippy/doc 全绿 |
 
 **回退策略**：S1–S2 期间保留旧扁平生成路径作为内部开关（不必是公开 feature，
 可用宏内部 cfg/双入口）；任一形态切换出现回归，回退该形态到旧路径，不影响已切换部分。
@@ -337,16 +337,16 @@ S3 之后回退需 revert 提交。
 
 ## 7. 参考索引
 
-- 原语/动作：`abs_denco/src/message/primitives_.rs`（`TokenEvent` ~226、`ElemKind`
+- 原语/动作：`crates/abs_denco/src/message/primitives_.rs`（`TokenEvent` ~226、`ElemKind`
   ~295、`DecodeAction` ~336、`elem_kind()` ~492、`or_null()` ~502、
   `EncodeAction` ~557）
 - 用户类型子机组合：`dev-notes/2026-12-05-derive-user-entry.md` §6.1–§6.2
-- 递归 schema 与子机（现行）：`denco_macro/src/wire_.rs`（`Wire`/`Node`/`ElemSite`）、
+- 递归 schema 与子机（现行）：`crates/denco_macro/src/wire_.rs`（`Wire`/`Node`/`ElemSite`）、
   `schema_.rs`（`analyze_node_`）、`dec_machine_.rs` / `enc_machine_.rs`（可组合容器
   子机）。历史扁平实现的 `NestedSeq`/`VecMap`/`MapNestedSeq`/`StructNestedChildDec`
   等已在 S3 删除（行号引用仅对基线 `2677359` 有效）
-- 格式产品机容器栈：`json_denco/src/message/decode_.rs` ~458/921/939、
-  `mp_denco/src/message/decode_.rs` ~611
+- 格式产品机容器栈：`crates/json_denco/src/message/decode_.rs` ~458/921/939、
+  `crates/mp_denco/src/message/decode_.rs` ~611
 - allocator 上下文与内层 allocator：`dev-notes/2026-12-01-v0.2-sans-io-and-allocator.md`
   §8.7
 - 容器支持历史与语义边界：`dev-notes/2026-12-05-p2-containers-and-allocator.md`

@@ -65,15 +65,15 @@
    - `EncodeAction::WriteStructEnd` / `WriteFieldEnd` / `WriteEntryEnd` / `WriteMapEnd` 在某些二进制格式（如 MessagePack、CBOR 定长容器）上**不写出任何字节**，只需立刻 `generator.ack(...)` 并继续循环拉取下一个动作；
    - 解码侧同理：长度前缀型格式没有显式结束符，当容器帧的 `remaining == 0` 时，产品机无需读字节，直接合成 `StructEnd` / `SeqEnd` / `MapEnd` 喂给 `parser.on_event`。
 5. **17 种封闭 `TokenKind` 与无回溯 `NeedValueOneOf`**
-   - 全部叶子类型已收敛在 [`abs_denco::message::TokenKind`](../abs_denco/src/message/primitives_.rs)：`U8..=U128`、`I8..=I128`、`F32`、`F64`、`Bool`、`Char`、`Unit`、`String`、`Bytes`；
+   - 全部叶子类型已收敛在 [`abs_denco::message::TokenKind`](../crates/abs_denco/src/message/primitives_.rs)：`U8..=U128`、`I8..=I128`、`F32`、`F64`、`Bool`、`Char`、`Unit`、`String`、`Bytes`；
    - 编码侧尽量写最小表示（如 MP/CBOR 最小整数），解码侧应接受同类更宽的 wire 表示并做目标类型范围检查；
-   - `NeedValueOneOf { kinds: TokenKindMask }` 不做回溯、不缓冲整值：只 **peek 首字节/首字符**，在 `kinds` 中求交；整数族多候选采用「一次宽解码 + 按 `TokenKind` 声明顺序的值域 first-fit」收敛（直接参考 `mp_denco/src/message/one_of_.rs` 或 `json_denco/src/message/one_of_.rs`）。
+   - `NeedValueOneOf { kinds: TokenKindMask }` 不做回溯、不缓冲整值：只 **peek 首字节/首字符**，在 `kinds` 中求交；整数族多候选采用「一次宽解码 + 按 `TokenKind` 声明顺序的值域 first-fit」收敛（直接参考 `crates/mp_denco/src/message/one_of_.rs` 或 `crates/json_denco/src/message/one_of_.rs`）。
 
 ---
 
 ## 3. 你的新格式 Crate 长什么样（标准蓝图）
 
-以新建 `cbor_denco` 为例，直接对照 `mp_denco/src/` 的目录布局，一切都井然有序：
+以新建 `cbor_denco` 为例，直接对照 `crates/mp_denco/src/` 的目录布局，一切都井然有序：
 
 ```text
 cbor_denco/
@@ -92,9 +92,9 @@ cbor_denco/
 ```
 
 > **给 AI 实现者的阅读捷径**：
-> - 做**二进制/长度前缀格式**（CBOR、BSON、Postcard、Protobuf-like、ASN.1 DER）：以 [`mp_denco/src/message/`](../mp_denco/src/message/) 为母本；
-> - 做**文本/分隔符格式**（TOML、YAML 子集、S-Expr、CSV）：以 [`json_denco/src/message/`](../json_denco/src/message/) 为母本；
-> - 先完整读一遍 [`abs_denco/src/message/primitives_.rs`](../abs_denco/src/message/primitives_.rs) 里的 `DecodeAction`、`EncodeAction`、`EncodeAck`、`TokenEvent`，它们都是**封闭枚举**，Rust 编译器的穷尽 `match` 会帮你检查是否遗漏任何语义分支。
+> - 做**二进制/长度前缀格式**（CBOR、BSON、Postcard、Protobuf-like、ASN.1 DER）：以 [`crates/mp_denco/src/message/`](../crates/mp_denco/src/message/) 为母本；
+> - 做**文本/分隔符格式**（TOML、YAML 子集、S-Expr、CSV）：以 [`crates/json_denco/src/message/`](../crates/json_denco/src/message/) 为母本；
+> - 先完整读一遍 [`crates/abs_denco/src/message/primitives_.rs`](../crates/abs_denco/src/message/primitives_.rs) 里的 `DecodeAction`、`EncodeAction`、`EncodeAck`、`TokenEvent`，它们都是**封闭枚举**，Rust 编译器的穷尽 `match` 会帮你检查是否遗漏任何语义分支。
 
 ---
 
@@ -281,7 +281,7 @@ impl<'v, G: TrMessageEncoder<'v>> TrEncoder<G::Value> for CborEncoder<'v, G> {
 - [ ] 创建 `xxx_denco` crate（`#![no_std]` + `extern crate alloc`），声明错误类型并实现 `TrDecodeError` / `TrEncodeError`；
 - [ ] 定义 `XxxFormatConfig`（内含 `pub message: MessageConfig`）；
 - [ ] 实现 `XxxMessageDecoder` 与 `XxxMessageEncoder` 的基础标量路径（17 种 `TokenKind`）及 `XxxDecoder` / `XxxEncoder` wrapper；
-- [ ] 参照 [`mp_denco/tests/leaf_codec_.rs`](../mp_denco/tests/leaf_codec_.rs) 跑通**全部内置叶子**在 **1 字节窗口** 下的编码、解码与往返测试。
+- [ ] 参照 [`crates/mp_denco/tests/leaf_codec_.rs`](../crates/mp_denco/tests/leaf_codec_.rs) 跑通**全部内置叶子**在 **1 字节窗口** 下的编码、解码与往返测试。
 
 ### 阶段 2：完整语义原语覆盖
 - [ ] 容器：`Struct` / `Seq` / `Map` 的嵌套与 `*OrNull` 析取；
@@ -293,7 +293,7 @@ impl<'v, G: TrMessageEncoder<'v>> TrEncoder<G::Value> for CborEncoder<'v, G> {
 ### 阶段 3：无缝接入现有生态验证
 - [ ] **1 字节窗口铁律**：每组核心往返测试都用 1 字节输入/输出窗口跑一遍，这是检验 sans-io 状态机没有隐式缓冲假设的最佳试金石；
 - [ ] **同步 vs 异步一致性**：用 `abs_denco::driver::buffex` / `tokio` 驱动同一个 `XxxDecoder`/`XxxEncoder`，断言产出字节与同步完全一致；
-- [ ] **跨语言互操作（可选）**：在 [`denco_demo/src/config.rs`](../denco_demo/src/config.rs) 注册新 case，用现成语言（例如 Python `cbor2` / `tomllib`）写一个遵循 [`PEER_PROTOCOL.md`](../denco_demo/docs/PEER_PROTOCOL.md) 的对端，直接用 `denco_demo/scripts/run-all.sh` 跑通全自动互操作验收。
+- [ ] **跨语言互操作（可选）**：在 [`crates/denco_demo/src/config.rs`](../crates/denco_demo/src/config.rs) 注册新 case，用现成语言（例如 Python `cbor2` / `tomllib`）写一个遵循 [`PEER_PROTOCOL.md`](../crates/denco_demo/docs/PEER_PROTOCOL.md) 的对端，直接用 `crates/denco_demo/scripts/run-all.sh` 跑通全自动互操作验收。
 
 ---
 

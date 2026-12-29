@@ -159,7 +159,7 @@ pub enum ValueRef<'k> {
    `UnexpectedToken`/`InvalidTag` 或显式 `unimplemented` 路径要避免 panic，
    建议先只加变体与 match 分支，codec 未实现时返回已有的 `InvalidTag`/
    `InvalidSyntax`，测试暂不覆盖）。
-2. **MP 叶子 codec**（`b4ad587`，私有 `mp_denco/src/message/leaf_.rs`）：
+2. **MP 叶子 codec**（`b4ad587`，私有 `crates/mp_denco/src/message/leaf_.rs`）：
    - unsigned：`u8/u16/u32` 复用现有 `U64Decoder` 的扫描逻辑 + 目标范围检查；
      编码侧做最小表示；
    - signed：新增 `I8/I16/I32/I64` codec（fixint + int tag 解析，范围检查；
@@ -168,7 +168,7 @@ pub enum ValueRef<'k> {
      16，i128 补码转换）；
    - `f32`（0xca）/`f64`（0xcb）；`bool`（c2/c3）；`char`（str decoder + 标量
      校验）；`unit`（nil，可复用现有产品机路径）。
-3. **JSON 叶子 codec**（`5a93a6b`，私有 `json_denco/src/message/leaf_.rs`）：
+3. **JSON 叶子 codec**（`5a93a6b`，私有 `crates/json_denco/src/message/leaf_.rs`）：
    - 整数解析泛化为「符号 + 十进制幅度」：幅度先按 `u128` 累积并检查
      `NumberOverflow`，再按目标类型（u8..u64/u128/i8..i128）做范围检查；
      `i128::MIN` 的幅度 2^127 需单独处理（幅度恰好 2^127 只允许 i128 负号）。
@@ -216,10 +216,10 @@ pub enum ValueRef<'k> {
 
 - `TokenKind` 新增 13 个变体、`ValueRef` 新增 13 个变体：所有**穷尽 match**
   必须补分支。生产代码现有 4 个叶子分派点会 breaking：
-  - `mp_denco/src/message/decode_.rs::LeafDecoder::new_for_`（按 kind 分派）；
-  - `mp_denco/src/message/encode_.rs::LeafEncoder::new_`（按 `ValueRef` 分派）；
-  - `json_denco/src/message/decode_.rs::LeafDecoder::new_for_`；
-  - `json_denco/src/message/encode_.rs::LeafEncoder::new_`；
+  - `crates/mp_denco/src/message/decode_.rs::LeafDecoder::new_for_`（按 kind 分派）；
+  - `crates/mp_denco/src/message/encode_.rs::LeafEncoder::new_`（按 `ValueRef` 分派）；
+  - `crates/json_denco/src/message/decode_.rs::LeafDecoder::new_for_`；
+  - `crates/json_denco/src/message/encode_.rs::LeafEncoder::new_`；
   以及两者的 `LeafDecoder`/`LeafEncoder` 枚举变体与 `feed_` match。
 - `ValueRef` 去 `Eq`：任何对 `ValueRef` 使用 `Eq` 约束/派生 `Eq` 的代码会
   breaking（仓库内目前无此类用法；测试主要用模式匹配）。
@@ -236,11 +236,11 @@ pub enum ValueRef<'k> {
 
 实现落点：
 
-- 原语：`abs_denco/src/message/primitives_.rs`；`TokenKind` 新增 13 个变体，
+- 原语：`crates/abs_denco/src/message/primitives_.rs`；`TokenKind` 新增 13 个变体，
   `ValueRef` 对应新增 13 个载荷变体并移除 `Eq`（`TokenEvent`/`EncodeAction`
   同步降为 `PartialEq`）。
-- leaf codec 放在**各 format crate 的 message 层私有模块**（`mp_denco/src/
-  message/leaf_.rs`、`json_denco/src/message/leaf_.rs`），不扩展旧
+- leaf codec 放在**各 format crate 的 message 层私有模块**（`crates/mp_denco/src/
+  message/leaf_.rs`、`crates/json_denco/src/message/leaf_.rs`），不扩展旧
   `de`/`en` 公共 codec 面；产品机的 `LeafDecoder`/`LeafEncoder` 只做分派。
 - 新增公开错误 kind：`MpDecodeKind::{OutOfRange, InvalidChar}`、
   `JsonDecodeKind::{OutOfRange, InvalidChar}`、`JsonEncodeKind::
@@ -282,4 +282,4 @@ derive 的 Rust 类型 → `TokenKind` 映射直接使用本表：`u8`..`u128`/`
 `f32`/`f64`/`bool`/`char`/`()`/`String`/`Vec<u8>` 各对应一个 kind；
 `Vec<u8>` 固定映射 `Bytes`（JSON 数字数组、MP bin），其它 `Vec<leaf>` 走
 `NeedElemOrEnd`；`Option<leaf>` 走 `Value{kind,Null}`。端到端覆盖见
-`denco_macro/tests/derive_sansio_.rs::derive_scalar_field_mapping_`。
+`crates/denco_macro/tests/derive_sansio_.rs::derive_scalar_field_mapping_`。

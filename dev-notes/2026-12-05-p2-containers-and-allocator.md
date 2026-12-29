@@ -293,10 +293,10 @@ message 层的 derive 生成物统一通过 `abs_denco::allocator` re-export 引
 
 实现位置与提交：
 
-- `abs_denco/src/message/primitives_.rs`：动作/事件/ack 原语；
-- `mp_denco/src/message/{decode_,encode_,error_}.rs`：MP token 层与错误种类；
-- `json_denco/src/message/{decode_,encode_,error_}.rs`：JSON token 层与错误种类；
-- 测试：`mp_denco/tests/message_mp_.rs`、`json_denco/tests/message_json_.rs`
+- `crates/abs_denco/src/message/primitives_.rs`：动作/事件/ack 原语；
+- `crates/mp_denco/src/message/{decode_,encode_,error_}.rs`：MP token 层与错误种类；
+- `crates/json_denco/src/message/{decode_,encode_,error_}.rs`：JSON token 层与错误种类；
+- 测试：`crates/mp_denco/tests/message_mp_.rs`、`crates/json_denco/tests/message_json_.rs`
   （手写 parser/generator，不依赖 derive）；
 - 落地提交：`e477a60`（原语 + MP 产品机 + MP 测试）、`74db788`（JSON 产品机 +
   JSON 测试）。
@@ -331,7 +331,7 @@ P2 收尾会话（基线 `a211ed9` 起）已经落地：
   tuple payload 的 `SeqEnd` 被 `UnionEnd` 误消费而报 `UnexpectedToken`（顶层
   解码不校验残留事件掩盖了问题）；已新增 `TupleEnd` 状态先消费 payload 的
   `SeqEnd` 再请求 union `SeqEnd`，并补嵌套回归测试
-  （`denco_macro/tests/nested_enum_payload_.rs`）。
+  （`crates/denco_macro/tests/nested_enum_payload_.rs`）。
 - **map 作为序列元素**（协议层 P2-⑭ `82e64fe`，derive P2-⑯ `ef70014`）：
   `ElemKind::Map` 让 token 层读元素 map 头，parser 内枚举 entry 并累积
   插入；支持 `Vec<BTreeMap/HashMap<K, V>>`（leaf / 用户类型 value）、
@@ -544,7 +544,7 @@ P3-2 `a823430`、P3-3/4 `9cd7dc7`）：`denco_decoder_in(alloc, config)` 仅对
   `FieldSchema.inner_allocator` 透传；`Option` 包装层必须透传（否则内层退化为
   `Global`）；内层累积槽声明带 allocator 类型实参、初始化/取走用
   `new_in`/`replace`（`Vec<T, A>` 无 `Default`，不能用 `mem::take`）。测试见
-  `denco_macro/tests/nested_alloc_.rs`。仍拒绝：`Vec<map>` 的 map allocator、
+  `crates/denco_macro/tests/nested_alloc_.rs`。仍拒绝：`Vec<map>` 的 map allocator、
   集合容器的 allocator 参数。
 - **2026-12-06 S4 回填**：三层及以上嵌套容器、数组元素容器、`Vec<&'a [T]>` /
   `Vec<&'a [Inner]>`（每元素一份借用切片）、map value 多层嵌套、包装内部借用
@@ -552,7 +552,7 @@ P3-2 `a823430`、P3-3/4 `9cd7dc7`）：`denco_decoder_in(alloc, config)` 仅对
   `GEN_FLAGS` 已删除）；`Rc`/`Arc` 与 `BTree*` 的自定义 allocator 依赖 nightly
   `allocator_ext`/`btreemap_alloc`，仍属 P3 后续；`HashMap`/`HashSet` 的 no_std
   等价物不新增（见 `2026-12-05-enum-quality-and-tooling.md` 的 C3 讨论与
-  `denco_macro/src/lib.rs` 的 crate 文档）。
+  `crates/denco_macro/src/lib.rs` 的 crate 文档）。
 
 ## 5. 落地顺序（已完成/待做）
 
@@ -591,6 +591,6 @@ P2 的顺序与状态：
   深度 / 位置组合在 S4 放开），原理与迁移记录见
   [`2026-12-06-recursive-container-schema.md`](2026-12-06-recursive-container-schema.md)；
 - map value 位置的借用、enum payload 的 `Option<容器>` / 借用容器 / 嵌套序列等
-  语义未定项仍拒绝（清单见 `denco_macro/src/lib.rs` crate 文档与 #1）；
+  语义未定项仍拒绝（清单见 `crates/denco_macro/src/lib.rs` crate 文档与 #1）；
 - 泛型用户类型除 allocator 外的参数（P5）。
 

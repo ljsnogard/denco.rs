@@ -36,37 +36,37 @@
 
 - struct 布局由 `MpFormatConfig.layout` 选择：`MapTag`（默认，固定宽度整数 key）/
   `MapName`（str key）/ `Array`（位置）。
-  （`mp_denco/src/message/config_.rs:14-21,49-62`）
+  （`crates/mp_denco/src/message/config_.rs:14-21,49-62`）
 - enum 恒为 2 元数组：`[variant_tag, payload]`；`variant_tag` 是**固定宽度**
   整数（默认 u16，`#[denco(tag_width)]` 控制），值默认
   `FNV-1a32(variant_name) & mask`，可用 `#[denco(tag = N)]` 覆盖。
-  （`mp_denco/src/message/encode_.rs:355-362`、`denco_macro/src/encode_.rs:2633-2645`）
+  （`crates/mp_denco/src/message/encode_.rs:355-362`、`crates/denco_macro/src/encode_.rs:2633-2645`）
 - JSON enum 是 2 元数组 `["VariantName", payload]`，unit payload 为 `null`。
-  （`json_denco/src/message/encode_.rs` 的 `WriteVariantTag` 分支与
-  `denco_macro/src/encode_.rs` 的 `WriteValue{Unit, Null}`）
+  （`crates/json_denco/src/message/encode_.rs` 的 `WriteVariantTag` 分支与
+  `crates/denco_macro/src/encode_.rs` 的 `WriteValue{Unit, Null}`）
 
 ### 2.2 原语与 derive 的现成能力（关键）
 
 - `EncodeAction::WriteVariantTag { tag, width, name }` **同时**携带整数 tag 与
-  variant 名（`abs_denco/src/message/primitives_.rs:438-451`）；MP 产品机当前只使用
+  variant 名（`crates/abs_denco/src/message/primitives_.rs:438-451`）；MP 产品机当前只使用
   `tag`/`width` 并注释「`name` 供 JSON 等文本格式使用」
-  （`mp_denco/src/message/encode_.rs:355-356`）。
+  （`crates/mp_denco/src/message/encode_.rs:355-356`）。
 - `DecodeAction::NeedVariantTag { tag_width }` 是 parser 请求「读 variant 标识」的
-  动作（`abs_denco/src/message/primitives_.rs:309-314`）；产品机负责把它翻译成
+  动作（`crates/abs_denco/src/message/primitives_.rs:309-314`）；产品机负责把它翻译成
   具体 wire 读取并发出 `TokenEvent`。JSON 产品机在该动作下读 str 并发
   `TokenEvent::VariantName(&str)`，MP 产品机读固定宽度整数并发
   `TokenEvent::VariantTag(u32)`。
 - derive 生成的 enum parser **同时**匹配两种事件：
   `(Variant, TokenEvent::VariantName(name))` 与
   `(Variant, TokenEvent::VariantTag(tag))`
-  （`denco_macro/src/decode_.rs:4650-4682`）；encoder 生成
+  （`crates/denco_macro/src/decode_.rs:4650-4682`）；encoder 生成
   `SeqBegin{count:2}` → `WriteVariantTag{tag,width,name}` → payload → `SeqEnd`
-  （`denco_macro/src/encode_.rs:3613-3614,2638-2645`）。
+  （`crates/denco_macro/src/encode_.rs:3613-3614,2638-2645`）。
 - MP 产品机的编码/解码状态都持有完整 `&MpFormatConfig`
-  （`mp_denco/src/message/encode_.rs:425-429`、`decode_.rs:591`），足以按新配置
+  （`crates/mp_denco/src/message/encode_.rs:425-429`、`decode_.rs:591`），足以按新配置
   切换 variant 表示。
 - `TAG_WIDTH` 是机器 trait 常量，derive 已按属性生成
-  （`denco_macro/src/decode_.rs:1781` 等）；它只是「固定宽度整数 tag/字段 key」的
+  （`crates/denco_macro/src/decode_.rs:1781` 等）；它只是「固定宽度整数 tag/字段 key」的
   宽度声明，名字型表示下可以忽略。
 
 **推论**：名字型 variant 的编码只需在 MP 产品机的 `WriteVariantTag` 分支写 MP
@@ -251,9 +251,9 @@ variant 上特殊化，则同一 enum 内表示不统一，解析方需要靠 wi
 2. MP 产品机：编码 `WriteVariantTag` 三分支（定宽 tag / MP str / 最小整数）；
    解码 `NeedVariantTag` 三分支（`TagDec` / `StrDecoder`+`VariantName` /
    `LeafDecoder`+`VariantTag`），新增私有 `NameTarget` 区分字段名与 variant 名；
-3. 测试：`mp_denco/tests/variant_repr_.rs` 8 用例（四 variant 形态 × 两表示 ×
+3. 测试：`crates/mp_denco/tests/variant_repr_.rs` 8 用例（四 variant 形态 × 两表示 ×
    Array/MapName、1 字节窗口、sync/async、默认 wire 不变、错误路径）；
-   `mp_denco/tests/serde_interop_.rs` 新增 3 个条件用例，实测 `NameArray` 的
+   `crates/mp_denco/tests/serde_interop_.rs` 新增 3 个条件用例，实测 `NameArray` 的
    enum wire 与 rmp 元组 `(String, payload)` **逐字节一致**、`map_name_compat`
    与 `rmp to_vec_named` 元组逐字节一致、`IndexMin` 与 `(index, payload)` 元组
    逐字节一致（语义互解的最低成本路径有实测证据）；

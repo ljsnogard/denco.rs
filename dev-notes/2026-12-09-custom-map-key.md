@@ -54,7 +54,7 @@ key 恒为字符串，无 tag 联合在两侧都报 `UnsupportedMapKey`。
 
 ## 验证
 
-- `denco_macro/tests/map_key_.rs`：MP 往返（`BTreeMap` / `HashMap` /
+- `crates/denco_macro/tests/map_key_.rs`：MP 往返（`BTreeMap` / `HashMap` /
   allocator key）、JSON 两侧 `UnsupportedMapKey`、内置 key 回归；
 - `cargo test --workspace`、`cargo test -p denco_macro --features type-id`、
   `cargo clippy --workspace --all-targets -- -D warnings`；

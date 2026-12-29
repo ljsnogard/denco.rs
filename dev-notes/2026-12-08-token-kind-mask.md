@@ -62,7 +62,7 @@ denco 的落地不需要 serde 的整值缓冲：整数 token 的值域在解码
 1. **bitmask 只覆盖 `TokenKind`**：17 个变体占 bit 0..=16，`u32` 足够；
    bit 17..=31 保留。bit 常量显式赋值（不用 enum discriminant），新增 kind 只
    追加 bit、不改旧 bit；`from_kind` 用穷尽 `match` 强制补位
-   （`abs_denco/src/message/primitives_.rs`）。
+   （`crates/abs_denco/src/message/primitives_.rs`）。
 2. **additive 动作**：保留 `NeedValue { kind }`，新增
    `DecodeAction::NeedValueOneOf { kinds }` 与 `ElemKind::ValueOneOf(mask)`。
    公共枚举新增变体对穷尽 `match` 是 breaking（0.x 接受），既有 wire 字节与
@@ -99,14 +99,14 @@ denco 的落地不需要 serde 的整值缓冲：整数 token 的值域在解码
 
 ## 验证
 
-- `mp_denco/tests/message_one_of_.rs`：`U16OrStr` 整段 + 1 字节窗口、
+- `crates/mp_denco/tests/message_one_of_.rs`：`U16OrStr` 整段 + 1 字节窗口、
   `Vec<U16OrStr>`、非候选 kind、整数族重叠（`U16|U32`、`I16|I32`、`U16|I32`、
   非规范宽度、无解）、`Vec<U16OrU32>`、`Unit`/`allow_null`、既有 `NeedValue`
   路径不变。
-- `json_denco/tests/message_one_of_.rs`：同上；数字带尾部空格作为 token 边界，
+- `crates/json_denco/tests/message_one_of_.rs`：同上；数字带尾部空格作为 token 边界，
   `-0`、整数/浮点混合仍报 `UnexpectedToken`。
 - `TokenKindMask` 的 17 bit / `from_kind` 穷尽 / `ALL` / `contains`/`union`
-  单测在 `abs_denco/src/message/primitives_.rs`；整数收敛单测在
-  `mp_denco/src/message/one_of_.rs` 与 `json_denco/src/message/one_of_.rs`。
+  单测在 `crates/abs_denco/src/message/primitives_.rs`；整数收敛单测在
+  `crates/mp_denco/src/message/one_of_.rs` 与 `crates/json_denco/src/message/one_of_.rs`。
 - 全量：`cargo test --workspace`、`--all-features`、`clippy -D warnings`、
   `cargo doc`、`format_use_imports.py --check`（见 PR 验证记录）。

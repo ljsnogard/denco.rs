@@ -215,7 +215,7 @@ spike（独立 worktree，未入库）实测：
   enum-in-enum、两层嵌套、1 字节窗口、同步/异步全部通过；
 - 既有测试零回归：spike worktree `cargo test --offline --workspace` **28 target /
   304 通过**；JSON/derive 既有测试一行未改，默认 MP `Tagged` wire 不变；唯一机械
-  改动是 `mp_denco/tests/message_api_.rs` 手写协议机补 2 条 ack arm。
+  改动是 `crates/mp_denco/tests/message_api_.rs` 手写协议机补 2 条 ack arm。
 - 代价：生产代码 `+953/-167`（纯逻辑约 680 行）；MP 解码产品机 +328 为主要成本，
   新增 2 个私有状态字段 + 1 个 `ContainerFrame` 变体；derive 生成器净 -73 行。
   证据与实验 patch 见 `.tmp/enum-orthogonal/`（临时目录，不入库）。
@@ -249,7 +249,7 @@ spike（独立 worktree，未入库）实测：
    `enum_repr` 取代阶段 1 临时的 `variant`）+ `Map1`/`Bare`/`Auto` 实现 + unit 四
    形状 + `MpVariantRepr` preset 映射 + Auto 编码报错
    （`MpEncodeKind::UnsupportedEnumAuto`）+ rmp H preset 与互操作测试 +
-   `mp_denco/tests/enum_orthogonal_.rs`（12 用例）；JSON 行为不变。
+   `crates/mp_denco/tests/enum_orthogonal_.rs`（12 用例）；JSON 行为不变。
 3. **阶段 3（文档与收尾）——本文档会话内完成**：回填 §4 实测/实现结论、更新
    `2026-12-05-mp-no-tag-compat.md`、`2026-12-05-cross-language-json-msgpack-interop.md`
    推荐配置与 `2026-12-05-next-session-p3-5-mp-namemap.md` 交接；全量验收。

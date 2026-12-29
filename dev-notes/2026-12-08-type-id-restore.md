@@ -41,13 +41,13 @@ x86_32 / MurmurHash64A / x64_128）。
 
 ## 实现位置
 
-- `abs_denco/src/type_id/`
+- `crates/abs_denco/src/type_id/`
   - `type_id_.rs`：trait、`TrTypeId`、registry、`path_id_*`、`TYPE_ID_VERSION = 2`；
   - `impls_.rs`：标量 / 字符串 / Bytes / 容器 / 指针包装的等价类；
   - `hasher/`：FNV-1a 与 Murmur3 的 const 流式实现（原生 32/64/128）。
-- `denco_macro/src/type_id_.rs`：复用 `schema_::parse_schema_` 的 `TypeSchema`，
+- `crates/denco_macro/src/type_id_.rs`：复用 `schema_::parse_schema_` 的 `TypeSchema`，
   为具名 struct / enum 生成三宽度 impl；无方向位、无 transparent、无 tag。
-- 测试：`abs_denco/tests/type_id_.rs`、`denco_macro/tests/type_id_.rs`；
+- 测试：`crates/abs_denco/tests/type_id_.rs`、`crates/denco_macro/tests/type_id_.rs`；
   golden 由独立 Python 参考实现按 #8 §4 算出（FNV 与 Murmur 各一套）。
 
 ## 验证

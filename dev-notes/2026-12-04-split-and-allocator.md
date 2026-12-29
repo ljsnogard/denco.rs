@@ -10,10 +10,10 @@ encoder/decoder/machine 不带格式前缀；需要分配输出的 decoder 使�
 ## 1. 模块与命名
 
 ```text
-json_denco/src/en/{mod,u64_,str_,bytes_,vec_u64_}.rs
-json_denco/src/de/{mod,u64_,str_,borrowing_str_,bytes_,vec_u64_}.rs
-mp_denco/src/en/{mod,u64_,str_,bytes_,vec_u64_}.rs
-mp_denco/src/de/{mod,u64_,str_,borrowing_str_,bytes_,vec_u64_}.rs
+crates/json_denco/src/en/{mod,u64_,str_,bytes_,vec_u64_}.rs
+crates/json_denco/src/de/{mod,u64_,str_,borrowing_str_,bytes_,vec_u64_}.rs
+crates/mp_denco/src/en/{mod,u64_,str_,bytes_,vec_u64_}.rs
+crates/mp_denco/src/de/{mod,u64_,str_,borrowing_str_,bytes_,vec_u64_}.rs
 ```
 
 约定：

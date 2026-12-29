@@ -23,7 +23,7 @@
 >    `driver-buffex` 写侧改为「直接手动提交设备可写段」，省掉那次额外拷贝，安全性由
 >    库内部的不变量论证（`// SAFETY:` 注释）承担。
 >
-> 实现细节见 `abs_denco/src/driver/`；本轮定稿提交 `02108c7`。
+> 实现细节见 `crates/abs_denco/src/driver/`；本轮定稿提交 `02108c7`。
 
 ---
 
@@ -33,7 +33,7 @@ denco v0.2 的核心取舍是 **sans-io**：状态机不接触 IO，只暴露
 `TrDecoder`/`TrDecodeMachine` 与 `TrEncoder`/`TrEncodeMachine`；格式层
 （JSON/MessagePack）只负责把 token 写进 `feed` 的输入、或从 `feed` 的输出缓冲里
 读出字节。真正「借缓冲 → `feed` → 按状态提交/继续 → 收尾」的循环此前只存在于
-测试 support（`json_denco/tests/support/mod.rs` 等），没有公共实现。
+测试 support（`crates/json_denco/tests/support/mod.rs` 等），没有公共实现。
 
 这带来两个后果：
 
@@ -99,7 +99,7 @@ abs_buff 命中数：1（对照组：只有显式 driver-buffex 才拉入 abs_bu
   `abs_cancel`（no_std）；它**不提供执行器**，`block_on` 已删除。
 - **`driver-std` 不需要 nightly**；其余四个需要 nightly，来源是 `abs_buff` 的
   nightly features 与 `gen_mcf2` 生成物本身（`impl_trait_in_assoc_type`）。因此
-  `abs_denco/src/lib.rs` 的 `#![cfg_attr(...)]` 门控覆盖四个异步后端。
+  `crates/abs_denco/src/lib.rs` 的 `#![cfg_attr(...)]` 门控覆盖四个异步后端。
 - **umbrella `driver` 不入 default**：它会把 tokio、futures-lite、compio 同时拉进
   依赖图；demo/集成测试图方便才全开，库用户应按需。
 - **依赖源用 gitee git**（`buffex.rs` / `cancel_rs`，与仓库其它 dev-deps 同源）：
@@ -196,10 +196,10 @@ future 释放（buffex 的令牌取消也如此）。
    写进 `// SAFETY:` 注释（AGENTS #7 要求的正是「论证」而不是「禁止」）；
 2. 多出来的 memcpy 是**每次调用都发生的硬代价**：消息越大越明显，且它不带来任何
    语义收益——只是为了少写一处可论证的 unsafe 就让所有用户为它付费，属于因噎废食；
-3. 测试 support（`json_denco/tests/support/mod.rs` 等）早已证明该写法可行，公共
+3. 测试 support（`crates/json_denco/tests/support/mod.rs` 等）早已证明该写法可行，公共
    驱动只是把它「带论证地」提升。
 
-**返工后的落点（`abs_denco/src/driver/buffex_.rs` 写侧）**：直接把
+**返工后的落点（`crates/abs_denco/src/driver/buffex_.rs` 写侧）**：直接把
 `TrSegmMut::first_segm_mut()` 借出的设备可写段（`&mut [MaybeUninit<u8>]`）按布局
 等价转成 `&mut [u8]` 交给 `TrEncodeMachine::feed`，再按状态机报告的 `written`
 用 `ManualCommitSegmMut::commit_unchecked(written)` 手动提交。正常路径**没有**

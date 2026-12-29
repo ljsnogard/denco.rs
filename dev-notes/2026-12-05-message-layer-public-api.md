@@ -28,7 +28,7 @@
 ## 2. 模块与导出
 
 ```text
-abs_denco/src/message/
+crates/abs_denco/src/message/
 ├── mod.rs          // 只导出、不写逻辑（逐项 pub use）
 ├── primitives_.rs  // TagWidth / TokenKind / FieldKey / FieldRef / ValueRef /
 │                   // TokenEvent / DecodeAction / EncodeAction / EncodeAck
@@ -380,8 +380,8 @@ token 事件只给 `ValueRef<'k>`，因此 token 层必须在「借输入」与�
   为用户类型实现 `TrMessageDecodable` / `TrMessageEncodable`。
 - 旧单层 API 删除：`TrDecodable` / `TrDecodeCtx` / `TrDecodeValue`、
   `TrEncodable` / `TrEncodeCtx` / `TrEncodeValue` 及旧宏生成物；分两步：
-  1. additive 提升 `abs_denco::message` + 探针测试迁入 `mp_denco/tests`、
-     `json_denco/tests`（已完成）；
+  1. additive 提升 `abs_denco::message` + 探针测试迁入 `crates/mp_denco/tests`、
+     `crates/json_denco/tests`（已完成）；
   2. 删除旧 API 与 `denco_macro` 旧生成路径。**已完成**（迁移提交
      `78e3388`）：
      - `denco_macro` 旧生成路径已随 derive 重写删除（`138b1b2` 起）；

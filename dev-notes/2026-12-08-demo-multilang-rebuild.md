@@ -13,7 +13,7 @@
 
 ## 1. 现状与问题
 
-当前 `denco_demo` 的能力（见 `denco_demo/README.md`、`docs/MATRIX.md`）：
+当前 `denco_demo` 的能力（见 `crates/denco_demo/README.md`、`docs/MATRIX.md`）：
 
 - Rust 侧有四种驱动（sync / buffex / tokio / compio）和两个 Rust serde 对端；
 - 非 Rust 对端由 `scripts/gen-peers.sh` 用 heredoc 生成到 `denco/.tmp/demo-peers/`，
@@ -64,7 +64,7 @@
 ## 3. 目标目录布局
 
 ```text
-denco_demo/
+crates/denco_demo/
 ├── Cargo.toml                 # 保持 driver 非默认 feature；Rust peers 仍是 crate bin
 ├── peers/                     # 新增：入库的多语言工程（无 heredoc、无生成物）
 │   ├── README.md              # 各语言构建/运行/证据约定
@@ -187,7 +187,7 @@ pub struct LangProfile {
 }
 ```
 
-实际文件：`denco_demo/src/compat.rs`。核心函数：
+实际文件：`crates/denco_demo/src/compat.rs`。核心函数：
 
 ```rust
 pub fn byte_equal_required_(case: Case, lang: PeerLang) -> bool {
@@ -341,7 +341,7 @@ fn mp_batch_encoder_(value: &Batch, config: MpFormatConfig) -> impl abs_denco::m
 - `--peers` 支持 `rust,go,cpp,csharp,java,ts,python`；
   - 默认 `rust,go,python`（Python 通常可用，作为新默认第二/第三语言）；
   - `--all-peers` 为全部七种；
-- `PEERS_DIR` 语义改为“构建输出目录”；源码路径固定 `denco_demo/peers/<lang>`；
+- `PEERS_DIR` 语义改为“构建输出目录”；源码路径固定 `crates/denco_demo/peers/<lang>`；
 - `peer_cmd_for_` 增加 C#/Java/Python；TS 改为 `node peers/typescript/dist/peer.js`；
 - `byte_equal_required_` 改由 `compat.rs` 的 id/判据驱动（bash 不再手写）；
 - **删除** `--matrix interop-lab`、`prepare-interop.py`、`demo_interop` 与
@@ -384,7 +384,7 @@ fn mp_batch_encoder_(value: &Batch, config: MpFormatConfig) -> impl abs_denco::m
 
 ## 9. 验收标准
 
-- `denco_demo/peers/<lang>/` 每个工程可独立构建（不依赖 `.tmp` 或其它语言）；
+- `crates/denco_demo/peers/<lang>/` 每个工程可独立构建（不依赖 `.tmp` 或其它语言）；
 - `run-all.sh --all-peers` 对可用工具链跑通 Rust + Go + C++ + C# + Java + TS +
   Python 的全部 case；不可用工具链 SKIP 并在 `report.txt` 列明；
 - 没有源码 heredoc、没有 `prepare-interop.py`、没有 `.tmp/interop-lab` 依赖；
@@ -414,30 +414,30 @@ fn mp_batch_encoder_(value: &Batch, config: MpFormatConfig) -> impl abs_denco::m
 
 ### P0
 
-- `denco_demo/src/compat.rs`：`PeerLang` / `LangProfile` / `PeerBuild` / `IntPolicy`
+- `crates/denco_demo/src/compat.rs`：`PeerLang` / `LangProfile` / `PeerBuild` / `IntPolicy`
   + 七种语言的档案 + `byte_equal_required_` / `profile_for_` / `supports_case_`；
-- `denco_demo/src/bin/demo_peer_matrix.rs`：把档案打印成稳定 TSV，供
+- `crates/denco_demo/src/bin/demo_peer_matrix.rs`：把档案打印成稳定 TSV，供
   `run-all.sh` / CI / 文档生成读取（不依赖 `driver` feature）；
-- `denco_demo/src/lib.rs`：逐项 re-export（无 `*`）。
+- `crates/denco_demo/src/lib.rs`：逐项 re-export（无 `*`）。
 
 ### P1
 
-- `denco_demo/src/protocol.rs`：新增 `record_parser_` / `batch_parser_`，用
+- `crates/denco_demo/src/protocol.rs`：新增 `record_parser_` / `batch_parser_`，用
   `DecodeCtx::<Global, _>::default_alloc` + `decoder_with_ctx` 构造 parser；
   编码改为 `encoder_with_ctx`；
-- `denco_demo/src/interop.rs` / `checks.rs` 同步迁移；
-- `denco_demo/src/config.rs` 的 `byte_equal_required_` 委托 `compat.rs` 的 Rust
+- `crates/denco_demo/src/interop.rs` / `checks.rs` 同步迁移；
+- `crates/denco_demo/src/config.rs` 的 `byte_equal_required_` 委托 `compat.rs` 的 Rust
   profile；
 - 旧入口 `denco_encoder` / `denco_decoder` 在 demo 源码中已清零。
 
 ### P2
 
-- `denco_demo/peers/python/{peer.py,requirements.txt,README.md}`：stdlib `json` +
+- `crates/denco_demo/peers/python/{peer.py,requirements.txt,README.md}`：stdlib `json` +
   `msgpack`，实现四 case 与统一 CLI/证据/OK 行；
-- `denco_demo/peers/README.md`：入库 peer 约定与语言状态；
-- `denco_demo/scripts/build-peers.sh`：构建入库 peer；venv 不可用时回退系统
+- `crates/denco_demo/peers/README.md`：入库 peer 约定与语言状态；
+- `crates/denco_demo/scripts/build-peers.sh`：构建入库 peer；venv 不可用时回退系统
   `python3`（需已装 msgpack），输出 `READY peer=python`；
-- `denco_demo/scripts/run-all.sh`：`--peers` 增加 `python`，默认
+- `crates/denco_demo/scripts/run-all.sh`：`--peers` 增加 `python`，默认
   `rust,go,python`；`--all-peers` 为 `rust,go,python,cpp,ts`；构建/命令/ready/报告接入；
 - `gen-peers.sh` 的 Go 构建增加可写 `GOCACHE`（`.tmp/go-cache`），避免只读 HOME 下
   trim cache 失败；Go 迁移仍属 P3。
@@ -488,8 +488,8 @@ cargo run -p denco_demo --bin demo_peer_matrix
 
 相关文件：
 
-- [`denco_demo/src/config.rs`](../denco_demo/src/config.rs)
-- [`denco_demo/src/model.rs`](../denco_demo/src/model.rs)
-- [`denco_demo/src/protocol.rs`](../denco_demo/src/protocol.rs)
-- [`denco_demo/docs/PEER_PROTOCOL.md`](../denco_demo/docs/PEER_PROTOCOL.md)
-- [`denco_demo/docs/MATRIX.md`](../denco_demo/docs/MATRIX.md)
+- [`crates/denco_demo/src/config.rs`](../crates/denco_demo/src/config.rs)
+- [`crates/denco_demo/src/model.rs`](../crates/denco_demo/src/model.rs)
+- [`crates/denco_demo/src/protocol.rs`](../crates/denco_demo/src/protocol.rs)
+- [`crates/denco_demo/docs/PEER_PROTOCOL.md`](../crates/denco_demo/docs/PEER_PROTOCOL.md)
+- [`crates/denco_demo/docs/MATRIX.md`](../crates/denco_demo/docs/MATRIX.md)

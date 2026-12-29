@@ -59,10 +59,10 @@ eligible：
 
 ## 验证
 
-- `mp_denco/tests/untagged_derive_.rs`、`json_denco/tests/untagged_derive_.rs`：
+- `crates/mp_denco/tests/untagged_derive_.rs`、`crates/json_denco/tests/untagged_derive_.rs`：
   默认无 tag 字节、整数重叠、`#[denco(tagged)]`、不可行退回 tagged、
   `#[denco(untagged)]`、allocator `_in`、`Vec<untagged enum>`、1 字节窗口。
-- `denco_macro/tests/ui/untagged_*_.rs`：重复 kind / 非叶子 payload /
+- `crates/denco_macro/tests/ui/untagged_*_.rs`：重复 kind / 非叶子 payload /
   variant tag 冲突的编译错误快照。
 
 ## 下游
