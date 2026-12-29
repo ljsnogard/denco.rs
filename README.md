@@ -43,7 +43,7 @@
 ```rust
 use alloc::alloc::Global;
 use abs_denco::{TrDecode, TrEncode, message::DecodeCtx};
-use denco_macro::{Decode, Encode};
+use denco_derive::{Decode, Encode};
 use json_denco::message::{JsonDecoder, JsonEncoder, JsonFormatConfig};
 
 #[derive(Encode, Decode)]
@@ -86,6 +86,8 @@ let got: Record = compio_reader.decode_async(decoder_for(cfg), vec![0u8; 8192]).
 编码侧同样简洁且**编译期类型安全**——`TrMessageEncoder<'v>` 通过关联类型 `type Value: ?Sized` 携带源值类型，`JsonEncoder<G>` / `MpEncoder<G>` 只实现 `TrEncoder<G::Value>`：
 
 ```rust
+use abs_denco::message::TrEncodeExt;
+
 fn encode_any<T: TrEncode>(value: &T, cfg: JsonFormatConfig, writer: &mut impl std::io::Write) {
     let generator = value.encoder_with_ctx(cfg.message); // impl TrMessageEncoder<'_, Value = T>
     let mut encoder = JsonEncoder::new(generator, cfg);  // 只实现 TrEncoder<T>
@@ -147,17 +149,28 @@ let mp_enum_h  = MpFormatConfig::map_name_default()
 
 ### 核心能力
 
-- **状态机派生（`denco_macro`）**：具名 struct、enum（unit / newtype / tuple / struct variant）、任意深度嵌套容器（`Vec` / `VecDeque` / `LinkedList` / `BinaryHeap` / `BTreeSet` / `HashSet` / `BTreeMap` / `HashMap` / `[T; N]` / `Box` / `Rc` / `Arc`）、`where` 子句与泛型委托字段、`PhantomData` 自动跳过；
+- **状态机派生（`denco-derive`）**：具名 struct、enum（unit / newtype / tuple / struct variant）、任意深度嵌套容器（`Vec` / `VecDeque` / `LinkedList` / `BinaryHeap` / `BTreeSet` / `HashSet` / `BTreeMap` / `HashMap` / `[T; N]` / `Box` / `Rc` / `Arc`）、`where` 子句与泛型委托字段、`PhantomData` 自动跳过；
 - **叶子级无 tag 联合**：eligible 的叶子 enum 默认自动 untagged（`TokenKindMask` + `NeedValueOneOf`），整数重叠按值收敛、零回溯、零缓冲，且可作为自由 map 的自定义 key（`TrMapKey`）；
 - **内置叶子全覆盖**：15 种原始标量、`&str`、`&[u8]`、`alloc::string::String`、`Vec<u8, A>` 与 `abs_str::String<A>`（`str_alloc` feature）均直接实现 `TrEncode` / `TrDecode`；
 - **Allocator 与 Arena 友好**：核心 `no_std` + `alloc`，支持 `DefaultProvider` / `ValueProvider(&Arena)` 与 `&'a str` / `&'a [T]` arena 借用输出，也支持零拷贝借用解码（`TrBorrowingDecoder`）；
 - **结构化类型指纹（`type-id` feature）**：可选的 32/64/128 位稳定线格式指纹（FNV-1a / Murmur3）。
+- **v0.3 目标类型 codec 与适配器**：`TrEncode<T>` / `TrDecode<T>`（默认 `T = Self`）；
+  `#[denco(as / encode_as / decode_as = ...)]`（`_` = `Same`）统一 trait 工厂；
+  `DisplayFromStr` / `FromInto` / `TryFromInto` / `Hex` / `Base64` / `Check` 与
+  `Option` / `Vec` / `BTreeMap` / `BTreeSet` / 数组 / tuple 组合器；`initial_value` 与
+  `#[denco(default)]` 缺省优先级；owned 编码值（`EncodeValue`）支持临时字符串/字节串；
+- **动态层（`dynamic` feature，默认关闭）**：`Value<A>`、`DecodeAny`、`Recording<A>`
+  捕获/重放、`Extension` 原子（编码降级 fallback）、`Layer`/`Limits`、错误路径/位置
+  附件，以及 `PickFirst` / `OneOrMany` / `DefaultOnError` / `VecSkipError` 回溯适配器。
 
 ### 当前边界
 
 - **工具链**：仓库默认工具链为 nightly（[`rust-toolchain.toml`](rust-toolchain.toml)，测试与 `driver-buffex` 等异步特性需要）；默认 feature 的库构建支持 stable（`cargo +stable build --workspace`）。
 - **跨语言边界**：128 位整数、JSON bytes、时间/ext、NaN/Inf 不承诺跨语言互操作；非 Rust 对端承诺语义等价（详见 [`MATRIX.md`](crates/denco_demo/docs/MATRIX.md)）。
 - **尚未发布到 crates.io**：当前版本 `0.1.0`，驱动层使用 git 依赖（`abs_buff` / `cancel_rs`）。
+- **v0.3 迁移与边界**：`crates/denco_macro` 冻结为 v0.2 legacy 并移出 v0.3 workspace；
+  第一方 v0.3 crates 使用 `crates/denco-derive`（导入名 `denco_derive`）。迁移要点、
+  `dynamic` feature 与已知边界见 [`docs/migration-v0.3.md`](docs/migration-v0.3.md)。
 
 ---
 
@@ -187,7 +200,9 @@ crates/denco_demo/scripts/run-all.sh --all-peers
 | --- | --- |
 | [`docs/adding-a-format.md`](docs/adding-a-format.md) | 为 `denco` 实现新格式的架构导览、协议契约与实现清单 |
 | [`crates/abs_denco/README.md`](crates/abs_denco/README.md) | 抽象层 trait、驱动层与 `type-id` 详解 |
-| [`crates/denco_macro/README.md`](crates/denco_macro/README.md) | derive 宏属性、泛型与 allocator 规则 |
+| [`crates/denco-derive/src/lib.rs`](crates/denco-derive/src/lib.rs) | v0.3 derive 宏属性（`as`/`encode_as`/`decode_as`、泛型与 allocator 规则）；v0.2 `crates/denco_macro/` 已冻结为 legacy |
+| [`docs/migration-v0.3.md`](docs/migration-v0.3.md) | v0.2 → v0.3 迁移指南、`dynamic` feature 与已知边界 |
+| [`scripts/verify-v0.3.sh`](scripts/verify-v0.3.sh) | v0.3 验证矩阵（测试/clippy/doc/stable/no_std/五驱动/dynamic/demo） |
 | [`crates/denco_demo/README.md`](crates/denco_demo/README.md) | 多语言互操作 demo 构建与运行指南 |
 | [`crates/denco_demo/docs/MATRIX.md`](crates/denco_demo/docs/MATRIX.md) | case × 对端 × 驱动互操作判据矩阵 |
 | [`dev-notes/experiments/README.md`](dev-notes/experiments/README.md) | 可复现设计实验与运行方式（不参与 workspace） |

@@ -114,6 +114,17 @@
     自动跳过已合并（PR [#25](https://github.com/ljsnogard/denco.rs/pull/25)，
     merge commit `94e9061`，`#[denco(skip)]` 语义不变）；`Headers.alloc_: A`
     的 provider 注入设计**暂时搁置**。
+  - [#28](https://github.com/ljsnogard/denco.rs/issues/28) denco v0.3：`TrEncode<T>` /
+    `TrDecode<T>` 目标参数化 trait、`AdapterDecode` 适配器协议、`EncodeValue` owned
+    编码输出、`initial_value` 与错误附件定稿。**状态：已实现（2026-12-30，`dev/v0.3.0`；待在 issue/PR 复核后合入）**；
+    摘要见 [`2026-12-30-v0.3-implementation-decisions.md`](2026-12-30-v0.3-implementation-decisions.md)。
+  - [#29](https://github.com/ljsnogard/denco.rs/issues/29) denco v0.3：动态协议
+    （`NeedAny*`/`SourceSpan`）、`Value`/`DecodeAny`/`Recording`/`Extension`/`Layer`
+    与回溯适配器、`dynamic` feature 门控定稿。**状态：已实现（2026-12-30，`dev/v0.3.0`；待在 issue/PR 复核后合入）**；
+    摘要同上。
+  - [#30](https://github.com/ljsnogard/denco.rs/issues/30) denco v0.3：独立
+    `denco-derive` crate、`as`/`encode_as`/`decode_as` 属性与旧 `denco_macro`
+    冻结/迁移定稿。**状态：已实现（2026-12-30，`dev/v0.3.0`；待在 issue/PR 复核后合入）**；摘要同上。
   - [#26](https://github.com/ljsnogard/denco.rs/issues/26) `abs_denco`：
     内置叶子类型缺少 `T → 消息层机器` 的类型级映射（自定义 codec 无法复用/校验
     叶子机器）。**状态：open（2026-12-09 提出）。** 方案 A 已合入 `dev/v0.2.0`
@@ -132,9 +143,10 @@
 ## 归档目录
 
 - `v0.1-archived/`：v0.1 阶段的历史设计文档（已过时，仅作追溯）。
-- `v0.2-archived/`：v0.2 阶段**已消费的会话交接提示词**与过时设计稿；当前
-  （下一会话）的交接提示词仍放在本目录根，文件名形如
-  `YYYY-MM-DD-next-session-<topic>.md`，会话开始后即移入归档。
+- `v0.2-archived/`：v0.2 阶段**已消费的会话交接提示词**与过时设计稿。
+- `v0.3-archived/`：v0.3 阶段已消费的会话交接提示词。
+- 当前（下一会话）的交接提示词仍放在本目录根，文件名形如
+  `YYYY-MM-DD-next-session-<topic>.md`，会话开始后即移入对应版本归档。
 
 ## 内容要求
 

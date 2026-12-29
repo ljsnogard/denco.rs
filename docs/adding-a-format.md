@@ -19,7 +19,7 @@
 
 ```text
   ┌─────────────────────────────────────────────────────────────────────┐
-  │  用户类型 + denco_macro derive + 内置叶子 TrEncode / TrDecode       │  ← 一行不用改
+  │  用户类型 + denco-derive derive + 内置叶子 TrEncode / TrDecode       │  ← 一行不用改
   └──────────────────────────────┬──────────────────────────────────────┘
                                  │  TrMessageDecoder (Output)
                                  │  TrMessageEncoder<'v> (Value)
@@ -58,8 +58,13 @@
    - `TrDecodeError` 要求报告本次 `feed` 内消费的 `read()` 与累计绝对偏移 `sum()`；
    - `TrEncodeError` 要求报告出错前已写入的有效前缀 `written()`；
    - parser 抛出的 `TrMessageError` 不携带偏移，由你的产品机在包装错误时附加上当前累计偏移。
-3. **`TokenEvent` / `ValueRef` 的短生命周期契约**
+3. **`TokenEvent` / `ValueRef` / `EncodeValue` 的生命周期契约**
    - `TokenEvent<'k>` 与 `ValueRef<'k>` 借用的字符串/字节切片只在单次 `parser.on_event(event)` 调用期间有效；
+   - 编码动作里的叶子值用 `EncodeValue<'v>`：除借用标量/`&str`/`&[u8]`/`Null` 外还有
+     `OwnedString(String)` / `OwnedBytes(Vec<u8>)`；format 产品机必须把 owned 数据持有到
+     写入完成（可跨 `feed`），不能假设它只活到本次 `next()` 返回；
+   - `EncodeAction::Fail(TrMessageError)` 是 generator 侧错误通道，产品机需转换成自己的
+     编码错误并保留附件；`EncodeAction` 不再 `Copy`；
    - 因此，解码器只需在自己的 `State` 里保留一份可复用的 scratch 缓冲（处理跨窗口字符串/字节串或转义），调用完 `on_event` 即可清空复用。
 4. **动作循环的“零字节状态跃迁”**
    - `EncodeAction::WriteStructEnd` / `WriteFieldEnd` / `WriteEntryEnd` / `WriteMapEnd` 在某些二进制格式（如 MessagePack、CBOR 定长容器）上**不写出任何字节**，只需立刻 `generator.ack(...)` 并继续循环拉取下一个动作；
@@ -95,6 +100,8 @@ cbor_denco/
 > - 做**二进制/长度前缀格式**（CBOR、BSON、Postcard、Protobuf-like、ASN.1 DER）：以 [`crates/mp_denco/src/message/`](../crates/mp_denco/src/message/) 为母本；
 > - 做**文本/分隔符格式**（TOML、YAML 子集、S-Expr、CSV）：以 [`crates/json_denco/src/message/`](../crates/json_denco/src/message/) 为母本；
 > - 先完整读一遍 [`crates/abs_denco/src/message/primitives_.rs`](../crates/abs_denco/src/message/primitives_.rs) 里的 `DecodeAction`、`EncodeAction`、`EncodeAck`、`TokenEvent`，它们都是**封闭枚举**，Rust 编译器的穷尽 `match` 会帮你检查是否遗漏任何语义分支。
+> - v0.3 起还需处理动态协议：`DecodeAction::{NeedAny, NeedAnyElemOrEnd, NeedAnyEntryOrEnd}` 与动态动作下发出的 `TokenEvent::SourceSpan`（仅动态动作发出；typed 路径不发）。动态层 API（`Value`/`Recording`/回溯适配器）由 `abs_denco/dynamic` feature 门控，但协议分支应在格式产品机中无条件实现；不支持动态能力的非自描述格式可用 `TrMessageError::unsupported(...)` 明确拒绝。
+> - 语义错误可带 `ErrorAttachment`：产品机包装 `TrMessageError` 时保留其附件，并通过错误类型 `attachment()` 访问器透传。
 
 ---
 
@@ -265,7 +272,7 @@ impl<'v, G: TrMessageEncoder<'v>> TrEncoder<G::Value> for CborEncoder<'v, G> {
 
 | TOML 语言事实 | 在 `denco` 中的正确表达方式 |
 | --- | --- |
-| 没有 `null` 字面量 | `TomlFormatConfig` 固定或校验 `OptionRepr::Absent`；收到 `ValueRef::Null` / `Null` 时报格式不支持错误 |
+| 没有 `null` 字面量 | `TomlFormatConfig` 固定或校验 `OptionRepr::Absent`；收到 `ValueRef::Null` / `Null` 时报格式不支持错误；动态动作可返回 `TrMessageError::unsupported` |
 | 文档根必须是 Table | 顶层仅接受 `NeedStructBegin` / `NeedMapBegin`；顶层标量或数组直接报 `UnsupportedRoot` |
 | 没有原生 `Bytes` | 编码/解码可提供配置（如 Base64 字符串适配），或显式返回 `UnsupportedKind` |
 | `[a.b]` 表头与嵌套路径 | token 层维护当前表路径栈，按段展开为 `StructBegin` / `FieldKey::Name` |
@@ -288,6 +295,9 @@ impl<'v, G: TrMessageEncoder<'v>> TrEncoder<G::Value> for CborEncoder<'v, G> {
 - [ ] 枚举：`EnumBegin` / `EnumEnd`、`WriteEnumHead` / `WriteEnumEnd` 与本格式的 enum 表达策略；
 - [ ] 策略：`OrderPolicy`、`UnknownPolicy::Skip`（含跨窗口跳过任意自定界嵌套值）、`DuplicatePolicy`、`OptionRepr`；
 - [ ] 无 tag 叶子联合：`NeedValueOneOf`、`ElemKind::ValueOneOf`、`WriteEntryBeginOneOf`（自由 map 自定义 key）；
+- [ ] 动态动作：`NeedAny` / `NeedAnyElemOrEnd` / `NeedAnyEntryOrEnd` + `SourceSpan`（或对非自描述格式返回 `Unsupported`）；
+- [ ] owned 编码值：`EncodeValue::OwnedString` / `OwnedBytes` 跨 `feed` 持有；`EncodeAction::Fail` 映射到格式编码错误；
+- [ ] 错误附件：`Message(TrMessageError)` 透传 `attachment()`（路径/源位置/候选错误）；
 - [ ] 负向测试：范围溢出（`OutOfRange`）、非法 tag/语法、截断输入（EOF）、精确错误偏移断言。
 
 ### 阶段 3：无缝接入现有生态验证
