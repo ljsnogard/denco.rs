@@ -1,7 +1,7 @@
 [workspace]
 members = [
     "crates/abs_denco",
-    "crates/denco_macro",
+    "crates/denco-derive",
     "crates/mp_denco",
     "crates/json_denco",
     # 跨语言 JSON / MessagePack 互操作 demo（publish = false；全部 target 关闭
@@ -9,6 +9,8 @@ members = [
     "crates/denco_demo",
 ]
 resolver = "3"
+# v0.2 legacy：停止维护的旧 derive crate，冻结为 v0.2 语义，不参与 v0.3 workspace 构建。
+exclude = ["crates/denco_macro"]
 
 [workspace.package]
 license = "AGPL-3.0-or-later"

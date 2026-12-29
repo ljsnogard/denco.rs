@@ -17,6 +17,13 @@
 //! 里跨 `feed` 保留。enum 统一写成 2 元数组 `["VariantName", payload]`，
 //! `Unit` 的 payload 为 `null`。
 //!
+//! 动态协议（[`abs_denco::message::DecodeAction::NeedAny`] /
+//! `NeedAnyElemOrEnd` / `NeedAnyEntryOrEnd`）与 `TokenEvent::SourceSpan` 由产品机
+//! 无条件支持：动态动作下在值事件前发累计字节偏移 span（容器 begin/end 与动态
+//! map key 均带 span），typed 动作不发；编码侧接受 `EncodeValue` 的借用与 owned
+//! 变体（owned 数据由编码状态跨 `feed` 持有），并把 `EncodeAction::Fail` 映射为
+//! [`crate::JsonEncodeKind::Message`]。
+//!
 //! 用户入口（derive 方案 A）由 [`JsonDecoder`] / [`JsonEncoder`] 提供：它们把
 //! parser/generator、产品机状态与格式配置打包成 `TrDecoder`/`TrEncoder`；
 //! raw 机器 [`JsonMessageDecoder`] / [`JsonMessageEncoder`] 保留给驱动、测试与

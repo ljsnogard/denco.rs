@@ -1,3 +1,5 @@
+use alloc::borrow::Cow;
+
 use abs_denco::en::{EncodeMachineStatus, TrEncodeMachine, TrEncoder};
 
 use crate::{error_::JsonEncodeError, format_::EncodeFormat};
@@ -12,7 +14,9 @@ enum StrStage {
 
 /// `str` JSON 编码的持久状态。
 struct StrEncodeState<'v> {
-    value_: &'v [u8],
+    /// 待编码的 UTF-8 字节：可以是借用的 `&'v str`，也可以是适配器合成的
+    /// owned 字符串（跨 `feed` 持有到写入完成）。
+    value_: Cow<'v, [u8]>,
     pos_: usize,
     stage_: StrStage,
     total_: usize,
@@ -29,10 +33,40 @@ pub struct StrEncoder<'v> {
 
 impl<'v> StrEncoder<'v> {
     /// 构造一个字符串编码器。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use abs_denco::en::{TrEncodeMachine, TrEncoder};
+    /// use json_denco::en::StrEncoder;
+    ///
+    /// let mut encoder = StrEncoder::new("hi");
+    /// let mut out = [0u8; 8usize];
+    /// let mut machine = encoder.machine();
+    /// let status = machine.feed(&mut out).unwrap();
+    /// assert_eq!(status.written_count(), 4usize);
+    /// assert_eq!(&out[..4usize], b"\"hi\"");
+    /// ```
     pub fn new(value: &'v str) -> Self {
         StrEncoder {
             state_: StrEncodeState {
-                value_: value.as_bytes(),
+                value_: Cow::Borrowed(value.as_bytes()),
+                pos_: 0,
+                stage_: StrStage::Open,
+                total_: 0,
+            },
+            format_: EncodeFormat::new_(),
+        }
+    }
+
+    /// 用 owned 字符串构造编码器（消息层 `OwnedString` 动作用）。
+    ///
+    /// owned 数据保存在编码器状态里，因此可以跨 `feed` 持有到写入完成；
+    /// `OwnedString` 编码动作（`DisplayFromStr` 等适配器合成）走此入口。
+    pub(crate) fn new_owned(value: alloc::string::String) -> Self {
+        StrEncoder {
+            state_: StrEncodeState {
+                value_: Cow::Owned(value.into_bytes()),
                 pos_: 0,
                 stage_: StrStage::Open,
                 total_: 0,

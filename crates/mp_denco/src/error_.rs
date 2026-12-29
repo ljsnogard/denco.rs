@@ -2,7 +2,11 @@
 
 use core::fmt;
 
-use abs_denco::{de::TrDecodeError, en::TrEncodeError};
+use abs_denco::{
+    de::TrDecodeError,
+    en::TrEncodeError,
+    message::{ErrorAttachment, TrMessageError},
+};
 
 /// MessagePack 编码错误种类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +26,13 @@ pub enum MpEncodeKind {
     /// 编码侧没有足够信息选择具体 wire，必须显式给出具体维度。该错误在 enum 头
     /// 写出前报出（尚未写出任何字节），避免静默退化成默认表示。
     UnsupportedEnumAuto,
+    /// 复合层编码错误：generator 通过
+    /// [`EncodeAction::Fail`](abs_denco::message::EncodeAction::Fail) 上报的适配器
+    /// 转换失败、校验失败或格式能力不支持等错误。
+    ///
+    /// 错误附件（路径、校验消息、候选错误等）保留在 [`TrMessageError`] 中，可经
+    /// [`MpEncodeError::attachment`] 取得；`Display` 文案为现有前缀加上语义错误。
+    Message(TrMessageError),
 }
 
 /// MessagePack 编码错误：携带失败前已写出的字节数。
@@ -46,6 +57,21 @@ impl MpEncodeError {
         self.kind_
     }
 
+    /// 错误附件：错误来自 [`MpEncodeKind::Message`] 时透传
+    /// [`TrMessageError::attachment`]，其余种类返回 `None`。
+    ///
+    /// 该访问器用于读取 generator 经
+    /// [`EncodeAction::Fail`](abs_denco::message::EncodeAction::Fail) 上报的路径 /
+    /// 校验 / 候选错误附件。
+    pub const fn attachment(&self) -> Option<&'static ErrorAttachment> {
+        match self.kind_ {
+            MpEncodeKind::Message(error) => error.attachment(),
+            MpEncodeKind::LengthOverflow
+            | MpEncodeKind::UnsupportedMapKey
+            | MpEncodeKind::UnsupportedEnumAuto => None,
+        }
+    }
+
     /// 父状态机接住子状态机错误时，把它重定位到父的输出坐标。
     ///
     /// 子错误的 `written_` 是本次 `feed` 写入子 `tx` 的字节数；父已经处理过的
@@ -60,11 +86,18 @@ impl MpEncodeError {
 
 impl fmt::Display for MpEncodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "MessagePack 编码失败（{:?}），本次写入 {}，累计 {} 字节",
-            self.kind_, self.written_, self.sum_
-        )
+        match self.kind_ {
+            MpEncodeKind::Message(error) => write!(
+                f,
+                "MessagePack 编码失败（{error}），本次写入 {}，累计 {} 字节",
+                self.written_, self.sum_
+            ),
+            kind => write!(
+                f,
+                "MessagePack 编码失败（{kind:?}），本次写入 {}，累计 {} 字节",
+                self.written_, self.sum_
+            ),
+        }
     }
 }
 

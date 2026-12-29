@@ -1,0 +1,5 @@
+error: `PhantomData` 字段自动跳过，不能与 `#[denco(default)]` 同用
+ --> tests/ui/phantom_data_default_.rs:9:14
+  |
+9 |     _marker: PhantomData<u8>,
+  |              ^^^^^^^^^^^^^^^

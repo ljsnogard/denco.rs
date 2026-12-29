@@ -66,6 +66,23 @@
 //! （无符号 tag → `u64`、有符号 tag → `i64`），再按 `TokenKind` 声明顺序做值域
 //! first-fit（`U16|U32`：300 → `U16`、70000 → `U32`）；非整数族的 wire 歧义与
 //! 非法 tag 报 `UnexpectedToken`。1 字节窗口无需预喂首字节。
+//!
+//! # 动态动作与 owned 编码（v0.3）
+//!
+//! 动态动作（`DecodeAction::NeedAny` / `NeedAnyElemOrEnd` / `NeedAnyEntryOrEnd`）
+//! 与 `TokenEvent::SourceSpan` 由手写动态状态机（`Value` / `Recording` / 回溯
+//! 适配器）使用，**协议支持无条件存在**（不依赖 `dynamic` feature）：
+//!
+//! * `NeedAny` 按首字节读取任意标量（发 concrete [`TokenKind`](abs_denco::message::TokenKind)：
+//!   MP 整数按 wire tag 宽度）/ 显式 null（发 `TokenEvent::Null`）/ array
+//!   （`SeqBegin`）/ map（`MapBegin`）；typed parser 不构造这些动作；
+//! * 动态动作下在值事件前发 `TokenEvent::SourceSpan`（绝对累计字节偏移）：标量 /
+//!   nil 发完整 `[start, end)`，容器 begin 发 `{start, start}`，容器结束前发
+//!   `{end_offset, end_offset}`；typed 动作不发；
+//! * 动态 map 的 key 接受任意标量，复合 key 报
+//!   [`MpMessageDecodeKind::UnsupportedMapKey`]；
+//! * 编码侧 `EncodeAction::Fail` 转成 [`MpEncodeKind::Message`](crate::MpEncodeKind::Message)，
+//!   `EncodeValue::OwnedString` / `OwnedBytes` 由编码状态持有直到跨 feed 写完。
 
 mod config_;
 mod decode_;

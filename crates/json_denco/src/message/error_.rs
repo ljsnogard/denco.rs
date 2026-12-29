@@ -6,7 +6,10 @@
 
 use core::fmt;
 
-use abs_denco::{de::TrDecodeError, message::TrMessageError};
+use abs_denco::{
+    de::TrDecodeError,
+    message::{ErrorAttachment, TrMessageError},
+};
 
 use crate::JsonDecodeKind;
 
@@ -72,6 +75,32 @@ impl JsonMessageDecodeError {
     /// 错误种类。
     pub const fn kind(&self) -> JsonMessageDecodeKind {
         self.kind_
+    }
+
+    /// 返回复合层语义错误携带的附件（若有）。
+    ///
+    /// 仅 [`JsonMessageDecodeKind::Message`] 变体可能带附件（路径 / 源位置 /
+    /// 校验消息 / 候选错误）；token 层错误（`Token`）与 `UnsupportedMapKey`
+    /// 返回 `None`。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use abs_denco::message::TrMessageError;
+    /// use json_denco::message::{JsonMessageDecodeError, JsonMessageDecodeKind};
+    ///
+    /// let error = JsonMessageDecodeError::new(
+    ///     JsonMessageDecodeKind::Message(TrMessageError::MissingField),
+    ///     0usize,
+    ///     0usize,
+    /// );
+    /// let _ = error.attachment();
+    /// ```
+    pub const fn attachment(&self) -> Option<&'static ErrorAttachment> {
+        match self.kind_ {
+            JsonMessageDecodeKind::Message(error) => error.attachment(),
+            _ => None,
+        }
     }
 
     /// 父状态机接住子状态机错误时，把它重定位到父的输入坐标。

@@ -485,6 +485,14 @@ impl MpFormatConfig {
     }
 }
 
+/// 动态能力标记：MP 是自描述格式，`MpFormatConfig` 支持动态动作与
+/// `Value` / `Recording` 解码。
+///
+/// 仅在 `dynamic` feature 下提供；产品机对 `NeedAny*` / `SourceSpan` 的支持
+/// 无条件存在（不依赖本实现）。
+#[cfg(feature = "dynamic")]
+impl abs_denco::dynamic::DecodeAny for MpFormatConfig {}
+
 /// 兼容 preset 的标识轴 → 三维表示映射（包裹恒 `Array2`、unit 恒 `Null`）。
 const fn enum_repr_for_variant_(variant: MpVariantRepr) -> MpEnumRepr {
     match variant {

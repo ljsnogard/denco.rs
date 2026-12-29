@@ -30,8 +30,8 @@ use abs_denco::{
     de::{DecodeMachineStatus, TrDecodeError, TrDecodeMachine},
     en::{EncodeMachineStatus, TrEncodeError, TrEncodeMachine},
     message::{
-        DecodeAction, ElemKind, EncodeAck, EncodeAction, OptionRepr, TagWidth, TokenEvent,
-        TokenKind, TrMessageDecoder, TrMessageEncoder, TrMessageError, ValueRef,
+        DecodeAction, ElemKind, EncodeAck, EncodeAction, EncodeValue, OptionRepr, TagWidth,
+        TokenEvent, TokenKind, TrMessageDecoder, TrMessageEncoder, TrMessageError, ValueRef,
     },
 };
 use mp_denco::{
@@ -148,12 +148,12 @@ impl TrMessageDecoder for LeafParser {
 /// 最小单叶子编码 generator：只写一个 `WriteValue`。
 struct LeafGen<'v> {
     kind_: TokenKind,
-    value_: ValueRef<'v>,
+    value_: EncodeValue<'v>,
     done_: bool,
 }
 
 impl<'v> LeafGen<'v> {
-    fn new_(kind: TokenKind, value: ValueRef<'v>) -> Self {
+    fn new_(kind: TokenKind, value: EncodeValue<'v>) -> Self {
         LeafGen {
             kind_: kind,
             value_: value,
@@ -172,7 +172,7 @@ impl<'v> TrMessageEncoder<'v> for LeafGen<'v> {
         } else {
             EncodeAction::WriteValue {
                 kind: self.kind_,
-                value: self.value_,
+                value: self.value_.clone(),
             }
         }
     }
@@ -265,13 +265,13 @@ impl SeqParser {
 /// 最小序列编码 generator：`WriteSeqBegin` + 若干 `WriteValue` + `WriteSeqEnd`。
 struct SeqGen<'v> {
     kind_: TokenKind,
-    values_: Vec<ValueRef<'v>>,
+    values_: Vec<EncodeValue<'v>>,
     index_: usize,
     phase_: SeqPhase,
 }
 
 impl<'v> SeqGen<'v> {
-    fn new_(kind: TokenKind, values: Vec<ValueRef<'v>>) -> Self {
+    fn new_(kind: TokenKind, values: Vec<EncodeValue<'v>>) -> Self {
         SeqGen {
             kind_: kind,
             values_: values,
@@ -292,7 +292,7 @@ impl<'v> TrMessageEncoder<'v> for SeqGen<'v> {
             },
             SeqPhase::Elements if self.index_ < self.values_.len() => EncodeAction::WriteValue {
                 kind: self.kind_,
-                value: self.values_[self.index_],
+                value: self.values_[self.index_].clone(),
             },
             SeqPhase::Elements => EncodeAction::WriteSeqEnd,
             SeqPhase::Done => EncodeAction::Done,
@@ -402,7 +402,7 @@ fn decode_sync_generic_<P: TrMessageDecoder>(
 }
 
 /// 同步编码一个标量叶子，返回 MP 字节（1 字节输出窗口）。
-fn encode_scalar_(kind: TokenKind, value: ValueRef<'static>) -> Result<Vec<u8>, MpEncodeError> {
+fn encode_scalar_(kind: TokenKind, value: EncodeValue<'static>) -> Result<Vec<u8>, MpEncodeError> {
     let mut generator = LeafGen::new_(kind, value);
     encode_sync_generic_(&mut generator, &MpFormatConfig::map_tag_default())
 }
@@ -582,7 +582,7 @@ where
 }
 
 /// 真实异步编码（1 字节 demand，输出到 512 字节缓冲）。
-fn encode_async_scalar_(kind: TokenKind, value: ValueRef<'static>) -> Result<Vec<u8>, String> {
+fn encode_async_scalar_(kind: TokenKind, value: EncodeValue<'static>) -> Result<Vec<u8>, String> {
     let mut generator = LeafGen::new_(kind, value);
     let mut buf = [0u8; 512usize];
     let mut writer = SliceBuffWrite::new(&mut buf[..]);
@@ -631,181 +631,233 @@ fn i128_wire_(value: i128) -> Vec<u8> {
 }
 
 /// 全部标量类型的同步往返样本：`(kind, 编码值, 解码后的 owned 值)`。
-fn roundtrip_cases_() -> Vec<(TokenKind, ValueRef<'static>, Scalar)> {
+fn roundtrip_cases_() -> Vec<(TokenKind, EncodeValue<'static>, Scalar)> {
     vec![
-        (TokenKind::U8, ValueRef::U8(0u8), Scalar::U8(0u8)),
-        (TokenKind::U8, ValueRef::U8(127u8), Scalar::U8(127u8)),
-        (TokenKind::U8, ValueRef::U8(128u8), Scalar::U8(128u8)),
-        (TokenKind::U8, ValueRef::U8(200u8), Scalar::U8(200u8)),
-        (TokenKind::U8, ValueRef::U8(255u8), Scalar::U8(255u8)),
-        (TokenKind::U16, ValueRef::U16(0u16), Scalar::U16(0u16)),
-        (TokenKind::U16, ValueRef::U16(255u16), Scalar::U16(255u16)),
-        (TokenKind::U16, ValueRef::U16(256u16), Scalar::U16(256u16)),
+        (TokenKind::U8, EncodeValue::U8(0u8), Scalar::U8(0u8)),
+        (TokenKind::U8, EncodeValue::U8(127u8), Scalar::U8(127u8)),
+        (TokenKind::U8, EncodeValue::U8(128u8), Scalar::U8(128u8)),
+        (TokenKind::U8, EncodeValue::U8(200u8), Scalar::U8(200u8)),
+        (TokenKind::U8, EncodeValue::U8(255u8), Scalar::U8(255u8)),
+        (TokenKind::U16, EncodeValue::U16(0u16), Scalar::U16(0u16)),
         (
             TokenKind::U16,
-            ValueRef::U16(u16::MAX),
+            EncodeValue::U16(255u16),
+            Scalar::U16(255u16),
+        ),
+        (
+            TokenKind::U16,
+            EncodeValue::U16(256u16),
+            Scalar::U16(256u16),
+        ),
+        (
+            TokenKind::U16,
+            EncodeValue::U16(u16::MAX),
             Scalar::U16(u16::MAX),
         ),
-        (TokenKind::U32, ValueRef::U32(0u32), Scalar::U32(0u32)),
+        (TokenKind::U32, EncodeValue::U32(0u32), Scalar::U32(0u32)),
         (
             TokenKind::U32,
-            ValueRef::U32(65_536u32),
+            EncodeValue::U32(65_536u32),
             Scalar::U32(65_536u32),
         ),
         (
             TokenKind::U32,
-            ValueRef::U32(u32::MAX),
+            EncodeValue::U32(u32::MAX),
             Scalar::U32(u32::MAX),
         ),
-        (TokenKind::U64, ValueRef::U64(0u64), Scalar::U64(0u64)),
+        (TokenKind::U64, EncodeValue::U64(0u64), Scalar::U64(0u64)),
         (
             TokenKind::U64,
-            ValueRef::U64(0x0123_4567_89ab_cdefu64),
+            EncodeValue::U64(0x0123_4567_89ab_cdefu64),
             Scalar::U64(0x0123_4567_89ab_cdefu64),
         ),
         (
             TokenKind::U64,
-            ValueRef::U64(u64::MAX),
+            EncodeValue::U64(u64::MAX),
             Scalar::U64(u64::MAX),
         ),
-        (TokenKind::U128, ValueRef::U128(0u128), Scalar::U128(0u128)),
-        (TokenKind::U128, ValueRef::U128(1u128), Scalar::U128(1u128)),
         (
             TokenKind::U128,
-            ValueRef::U128(1u128 << 127usize),
+            EncodeValue::U128(0u128),
+            Scalar::U128(0u128),
+        ),
+        (
+            TokenKind::U128,
+            EncodeValue::U128(1u128),
+            Scalar::U128(1u128),
+        ),
+        (
+            TokenKind::U128,
+            EncodeValue::U128(1u128 << 127usize),
             Scalar::U128(1u128 << 127usize),
         ),
         (
             TokenKind::U128,
-            ValueRef::U128(u128::MAX),
+            EncodeValue::U128(u128::MAX),
             Scalar::U128(u128::MAX),
         ),
-        (TokenKind::I8, ValueRef::I8(-128i8), Scalar::I8(-128i8)),
-        (TokenKind::I8, ValueRef::I8(-33i8), Scalar::I8(-33i8)),
-        (TokenKind::I8, ValueRef::I8(-32i8), Scalar::I8(-32i8)),
-        (TokenKind::I8, ValueRef::I8(-1i8), Scalar::I8(-1i8)),
-        (TokenKind::I8, ValueRef::I8(0i8), Scalar::I8(0i8)),
-        (TokenKind::I8, ValueRef::I8(127i8), Scalar::I8(127i8)),
+        (TokenKind::I8, EncodeValue::I8(-128i8), Scalar::I8(-128i8)),
+        (TokenKind::I8, EncodeValue::I8(-33i8), Scalar::I8(-33i8)),
+        (TokenKind::I8, EncodeValue::I8(-32i8), Scalar::I8(-32i8)),
+        (TokenKind::I8, EncodeValue::I8(-1i8), Scalar::I8(-1i8)),
+        (TokenKind::I8, EncodeValue::I8(0i8), Scalar::I8(0i8)),
+        (TokenKind::I8, EncodeValue::I8(127i8), Scalar::I8(127i8)),
         (
             TokenKind::I16,
-            ValueRef::I16(i16::MIN),
+            EncodeValue::I16(i16::MIN),
             Scalar::I16(i16::MIN),
         ),
-        (TokenKind::I16, ValueRef::I16(-129i16), Scalar::I16(-129i16)),
-        (TokenKind::I16, ValueRef::I16(128i16), Scalar::I16(128i16)),
         (
             TokenKind::I16,
-            ValueRef::I16(i16::MAX),
+            EncodeValue::I16(-129i16),
+            Scalar::I16(-129i16),
+        ),
+        (
+            TokenKind::I16,
+            EncodeValue::I16(128i16),
+            Scalar::I16(128i16),
+        ),
+        (
+            TokenKind::I16,
+            EncodeValue::I16(i16::MAX),
             Scalar::I16(i16::MAX),
         ),
         (
             TokenKind::I32,
-            ValueRef::I32(i32::MIN),
+            EncodeValue::I32(i32::MIN),
             Scalar::I32(i32::MIN),
         ),
         (
             TokenKind::I32,
-            ValueRef::I32(32_768i32),
+            EncodeValue::I32(32_768i32),
             Scalar::I32(32_768i32),
         ),
         (
             TokenKind::I32,
-            ValueRef::I32(i32::MAX),
+            EncodeValue::I32(i32::MAX),
             Scalar::I32(i32::MAX),
         ),
         (
             TokenKind::I64,
-            ValueRef::I64(i64::MIN),
+            EncodeValue::I64(i64::MIN),
             Scalar::I64(i64::MIN),
         ),
         (
             TokenKind::I64,
-            ValueRef::I64(2_147_483_648i64),
+            EncodeValue::I64(2_147_483_648i64),
             Scalar::I64(2_147_483_648i64),
         ),
         (
             TokenKind::I64,
-            ValueRef::I64(i64::MAX),
+            EncodeValue::I64(i64::MAX),
             Scalar::I64(i64::MAX),
         ),
         (
             TokenKind::I128,
-            ValueRef::I128(i128::MIN),
+            EncodeValue::I128(i128::MIN),
             Scalar::I128(i128::MIN),
         ),
         (
             TokenKind::I128,
-            ValueRef::I128(i128::MAX),
+            EncodeValue::I128(i128::MAX),
             Scalar::I128(i128::MAX),
         ),
         (
             TokenKind::I128,
-            ValueRef::I128(-1i128),
+            EncodeValue::I128(-1i128),
             Scalar::I128(-1i128),
         ),
-        (TokenKind::I128, ValueRef::I128(0i128), Scalar::I128(0i128)),
-        (TokenKind::I128, ValueRef::I128(1i128), Scalar::I128(1i128)),
-        (TokenKind::F32, ValueRef::F32(1.5f32), Scalar::F32(1.5f32)),
-        (TokenKind::F32, ValueRef::F32(-0.0f32), Scalar::F32(-0.0f32)),
+        (
+            TokenKind::I128,
+            EncodeValue::I128(0i128),
+            Scalar::I128(0i128),
+        ),
+        (
+            TokenKind::I128,
+            EncodeValue::I128(1i128),
+            Scalar::I128(1i128),
+        ),
         (
             TokenKind::F32,
-            ValueRef::F32(f32::MIN),
+            EncodeValue::F32(1.5f32),
+            Scalar::F32(1.5f32),
+        ),
+        (
+            TokenKind::F32,
+            EncodeValue::F32(-0.0f32),
+            Scalar::F32(-0.0f32),
+        ),
+        (
+            TokenKind::F32,
+            EncodeValue::F32(f32::MIN),
             Scalar::F32(f32::MIN),
         ),
         (
             TokenKind::F32,
-            ValueRef::F32(f32::MAX),
+            EncodeValue::F32(f32::MAX),
             Scalar::F32(f32::MAX),
         ),
         (
             TokenKind::F32,
-            ValueRef::F32(f32::INFINITY),
+            EncodeValue::F32(f32::INFINITY),
             Scalar::F32(f32::INFINITY),
         ),
         (
             TokenKind::F32,
-            ValueRef::F32(f32::NEG_INFINITY),
+            EncodeValue::F32(f32::NEG_INFINITY),
             Scalar::F32(f32::NEG_INFINITY),
         ),
         (
             TokenKind::F32,
-            ValueRef::F32(f32::from_bits(0x0000_0001u32)),
+            EncodeValue::F32(f32::from_bits(0x0000_0001u32)),
             Scalar::F32(f32::from_bits(0x0000_0001u32)),
         ),
         (
             TokenKind::F32,
-            ValueRef::F32(f32::from_bits(0x7fc0_1234u32)),
+            EncodeValue::F32(f32::from_bits(0x7fc0_1234u32)),
             Scalar::F32(f32::from_bits(0x7fc0_1234u32)),
         ),
-        (TokenKind::F64, ValueRef::F64(1.5f64), Scalar::F64(1.5f64)),
-        (TokenKind::F64, ValueRef::F64(-0.0f64), Scalar::F64(-0.0f64)),
         (
             TokenKind::F64,
-            ValueRef::F64(f64::MAX),
+            EncodeValue::F64(1.5f64),
+            Scalar::F64(1.5f64),
+        ),
+        (
+            TokenKind::F64,
+            EncodeValue::F64(-0.0f64),
+            Scalar::F64(-0.0f64),
+        ),
+        (
+            TokenKind::F64,
+            EncodeValue::F64(f64::MAX),
             Scalar::F64(f64::MAX),
         ),
         (
             TokenKind::F64,
-            ValueRef::F64(f64::INFINITY),
+            EncodeValue::F64(f64::INFINITY),
             Scalar::F64(f64::INFINITY),
         ),
         (
             TokenKind::F64,
-            ValueRef::F64(f64::from_bits(0x0000_0000_0000_0001u64)),
+            EncodeValue::F64(f64::from_bits(0x0000_0000_0000_0001u64)),
             Scalar::F64(f64::from_bits(0x0000_0000_0000_0001u64)),
         ),
         (
             TokenKind::F64,
-            ValueRef::F64(f64::from_bits(0x7ff8_0000_0000_0001u64)),
+            EncodeValue::F64(f64::from_bits(0x7ff8_0000_0000_0001u64)),
             Scalar::F64(f64::from_bits(0x7ff8_0000_0000_0001u64)),
         ),
-        (TokenKind::Bool, ValueRef::Bool(true), Scalar::Bool(true)),
-        (TokenKind::Bool, ValueRef::Bool(false), Scalar::Bool(false)),
-        (TokenKind::Char, ValueRef::Char('a'), Scalar::Char('a')),
-        (TokenKind::Char, ValueRef::Char('é'), Scalar::Char('é')),
-        (TokenKind::Char, ValueRef::Char('中'), Scalar::Char('中')),
-        (TokenKind::Char, ValueRef::Char('😀'), Scalar::Char('😀')),
-        (TokenKind::Unit, ValueRef::Null, Scalar::Unit),
+        (TokenKind::Bool, EncodeValue::Bool(true), Scalar::Bool(true)),
+        (
+            TokenKind::Bool,
+            EncodeValue::Bool(false),
+            Scalar::Bool(false),
+        ),
+        (TokenKind::Char, EncodeValue::Char('a'), Scalar::Char('a')),
+        (TokenKind::Char, EncodeValue::Char('é'), Scalar::Char('é')),
+        (TokenKind::Char, EncodeValue::Char('中'), Scalar::Char('中')),
+        (TokenKind::Char, EncodeValue::Char('😀'), Scalar::Char('😀')),
+        (TokenKind::Unit, EncodeValue::Null, Scalar::Unit),
     ]
 }
 
@@ -863,70 +915,74 @@ fn wire_exact_bytes_() {
     i128_max.extend_from_slice(&[0xffu8; 15usize]);
     let i64_max = vec![0xd3u8, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
     let i64_min = vec![0xd3u8, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-    let cases: Vec<(TokenKind, ValueRef<'_>, Vec<u8>)> = vec![
-        (TokenKind::U8, ValueRef::U8(0u8), vec![0x00u8]),
-        (TokenKind::U8, ValueRef::U8(127u8), vec![0x7fu8]),
-        (TokenKind::U8, ValueRef::U8(200u8), vec![0xccu8, 0xc8u8]),
+    let cases: Vec<(TokenKind, EncodeValue<'_>, Vec<u8>)> = vec![
+        (TokenKind::U8, EncodeValue::U8(0u8), vec![0x00u8]),
+        (TokenKind::U8, EncodeValue::U8(127u8), vec![0x7fu8]),
+        (TokenKind::U8, EncodeValue::U8(200u8), vec![0xccu8, 0xc8u8]),
         (
             TokenKind::U16,
-            ValueRef::U16(256u16),
+            EncodeValue::U16(256u16),
             vec![0xcdu8, 0x01u8, 0x00u8],
         ),
         (
             TokenKind::U32,
-            ValueRef::U32(65_536u32),
+            EncodeValue::U32(65_536u32),
             vec![0xceu8, 0x00u8, 0x01u8, 0x00u8, 0x00u8],
         ),
         (
             TokenKind::U64,
-            ValueRef::U64(300u64),
+            EncodeValue::U64(300u64),
             vec![0xcdu8, 0x01u8, 0x2cu8],
         ),
-        (TokenKind::U128, ValueRef::U128(u128::MAX), u128_max),
-        (TokenKind::I8, ValueRef::I8(127i8), vec![0x7fu8]),
-        (TokenKind::I8, ValueRef::I8(-1i8), vec![0xffu8]),
-        (TokenKind::I8, ValueRef::I8(-32i8), vec![0xe0u8]),
-        (TokenKind::I8, ValueRef::I8(-33i8), vec![0xd0u8, 0xdfu8]),
+        (TokenKind::U128, EncodeValue::U128(u128::MAX), u128_max),
+        (TokenKind::I8, EncodeValue::I8(127i8), vec![0x7fu8]),
+        (TokenKind::I8, EncodeValue::I8(-1i8), vec![0xffu8]),
+        (TokenKind::I8, EncodeValue::I8(-32i8), vec![0xe0u8]),
+        (TokenKind::I8, EncodeValue::I8(-33i8), vec![0xd0u8, 0xdfu8]),
         (
             TokenKind::I16,
-            ValueRef::I16(-129i16),
+            EncodeValue::I16(-129i16),
             vec![0xd1u8, 0xffu8, 0x7fu8],
         ),
         (
             TokenKind::I64,
-            ValueRef::I64(128i64),
+            EncodeValue::I64(128i64),
             vec![0xd1u8, 0x00u8, 0x80u8],
         ),
-        (TokenKind::I64, ValueRef::I64(i64::MAX), i64_max),
-        (TokenKind::I64, ValueRef::I64(i64::MIN), i64_min),
-        (TokenKind::I128, ValueRef::I128(i128::MIN), i128_min),
-        (TokenKind::I128, ValueRef::I128(i128::MAX), i128_max),
+        (TokenKind::I64, EncodeValue::I64(i64::MAX), i64_max),
+        (TokenKind::I64, EncodeValue::I64(i64::MIN), i64_min),
+        (TokenKind::I128, EncodeValue::I128(i128::MIN), i128_min),
+        (TokenKind::I128, EncodeValue::I128(i128::MAX), i128_max),
         (
             TokenKind::F32,
-            ValueRef::F32(1.5f32),
+            EncodeValue::F32(1.5f32),
             vec![0xcau8, 0x3fu8, 0xc0u8, 0x00u8, 0x00u8],
         ),
         (
             TokenKind::F64,
-            ValueRef::F64(1.5f64),
+            EncodeValue::F64(1.5f64),
             vec![
                 0xcbu8, 0x3fu8, 0xf8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
             ],
         ),
-        (TokenKind::Bool, ValueRef::Bool(true), vec![0xc3u8]),
-        (TokenKind::Bool, ValueRef::Bool(false), vec![0xc2u8]),
-        (TokenKind::Char, ValueRef::Char('a'), vec![0xa1u8, 0x61u8]),
+        (TokenKind::Bool, EncodeValue::Bool(true), vec![0xc3u8]),
+        (TokenKind::Bool, EncodeValue::Bool(false), vec![0xc2u8]),
         (
             TokenKind::Char,
-            ValueRef::Char('é'),
+            EncodeValue::Char('a'),
+            vec![0xa1u8, 0x61u8],
+        ),
+        (
+            TokenKind::Char,
+            EncodeValue::Char('é'),
             vec![0xa2u8, 0xc3u8, 0xa9u8],
         ),
         (
             TokenKind::Char,
-            ValueRef::Char('😀'),
+            EncodeValue::Char('😀'),
             vec![0xa4u8, 0xf0u8, 0x9fu8, 0x98u8, 0x80u8],
         ),
-        (TokenKind::Unit, ValueRef::Null, vec![0xc0u8]),
+        (TokenKind::Unit, EncodeValue::Null, vec![0xc0u8]),
     ];
     for (kind, value, expected) in cases {
         let bytes = encode_scalar_(kind, value).expect("同步编码不应失败");
@@ -1331,7 +1387,7 @@ fn vec_option_elements_new_kinds_() {
 
     let mut generator = SeqGen::new_(
         TokenKind::U16,
-        vec![ValueRef::Null, ValueRef::U16(0x1234u16)],
+        vec![EncodeValue::Null, EncodeValue::U16(0x1234u16)],
     );
     let bytes = encode_sync_generic_(&mut generator, &config).expect("u16 元素编码不应失败");
     assert_eq!(bytes, vec![0x92u8, 0xc0u8, 0xcdu8, 0x12u8, 0x34u8]);
@@ -1339,7 +1395,10 @@ fn vec_option_elements_new_kinds_() {
         .expect("u16 元素解码不应失败");
     assert_eq!(decoded, vec![Scalar::Null, Scalar::U16(0x1234u16)]);
 
-    let mut generator = SeqGen::new_(TokenKind::F64, vec![ValueRef::Null, ValueRef::F64(1.5f64)]);
+    let mut generator = SeqGen::new_(
+        TokenKind::F64,
+        vec![EncodeValue::Null, EncodeValue::F64(1.5f64)],
+    );
     let bytes = encode_sync_generic_(&mut generator, &config).expect("f64 元素编码不应失败");
     assert_eq!(
         bytes,
@@ -1371,40 +1430,44 @@ fn vec_option_elements_new_kinds_() {
 ///   / Async bytes equal sync bytes; async decode equals sync decode.
 #[test]
 fn async_matches_sync_representative_() {
-    let cases: Vec<(TokenKind, ValueRef<'static>, Scalar)> = vec![
-        (TokenKind::U8, ValueRef::U8(200u8), Scalar::U8(200u8)),
+    let cases: Vec<(TokenKind, EncodeValue<'static>, Scalar)> = vec![
+        (TokenKind::U8, EncodeValue::U8(200u8), Scalar::U8(200u8)),
         (
             TokenKind::U64,
-            ValueRef::U64(u64::MAX),
+            EncodeValue::U64(u64::MAX),
             Scalar::U64(u64::MAX),
         ),
         (
             TokenKind::I64,
-            ValueRef::I64(i64::MIN),
+            EncodeValue::I64(i64::MIN),
             Scalar::I64(i64::MIN),
         ),
         (
             TokenKind::U128,
-            ValueRef::U128(u128::MAX),
+            EncodeValue::U128(u128::MAX),
             Scalar::U128(u128::MAX),
         ),
         (
             TokenKind::I128,
-            ValueRef::I128(i128::MIN),
+            EncodeValue::I128(i128::MIN),
             Scalar::I128(i128::MIN),
         ),
-        (TokenKind::F32, ValueRef::F32(1.5f32), Scalar::F32(1.5f32)),
+        (
+            TokenKind::F32,
+            EncodeValue::F32(1.5f32),
+            Scalar::F32(1.5f32),
+        ),
         (
             TokenKind::F64,
-            ValueRef::F64(f64::MAX),
+            EncodeValue::F64(f64::MAX),
             Scalar::F64(f64::MAX),
         ),
-        (TokenKind::Bool, ValueRef::Bool(true), Scalar::Bool(true)),
-        (TokenKind::Char, ValueRef::Char('中'), Scalar::Char('中')),
-        (TokenKind::Unit, ValueRef::Null, Scalar::Unit),
+        (TokenKind::Bool, EncodeValue::Bool(true), Scalar::Bool(true)),
+        (TokenKind::Char, EncodeValue::Char('中'), Scalar::Char('中')),
+        (TokenKind::Unit, EncodeValue::Null, Scalar::Unit),
     ];
     for (kind, value, expected) in cases {
-        let sync_bytes = encode_scalar_(kind, value).expect("同步编码不应失败");
+        let sync_bytes = encode_scalar_(kind, value.clone()).expect("同步编码不应失败");
         let async_bytes = encode_async_scalar_(kind, value).expect("异步编码不应失败");
         assert_eq!(async_bytes, sync_bytes, "{kind:?} 异步编码字节与同步不一致");
         let sync_decoded = decode_scalar_(kind, &sync_bytes).expect("同步解码不应失败");

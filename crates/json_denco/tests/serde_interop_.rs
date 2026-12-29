@@ -36,7 +36,7 @@ use abs_denco::{
     en::{EncodeMachineStatus, TrEncodeMachine, TrEncoder},
     message::{DuplicatePolicy, MessageConfig, OptionRepr, OrderPolicy, UnknownPolicy},
 };
-use denco_macro::{Decode, Encode};
+use denco_derive::{Decode, Encode};
 use json_denco::message::{JsonDecoder, JsonEncoder, JsonFormatConfig};
 use serde::{Deserialize, Serialize};
 

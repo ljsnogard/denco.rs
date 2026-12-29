@@ -1,0 +1,152 @@
+error[E0277]: the trait bound `NotAnAdapter: TrEncode<u16>` is not satisfied
+  --> tests/ui/as_missing_adapter_impl_field_.rs:10:18
+   |
+10 |     #[denco(as = NotAnAdapter)]
+   |                  ^^^^^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `TrEncode<u16>` is not implemented for `NotAnAdapter`
+  --> tests/ui/as_missing_adapter_impl_field_.rs:6:1
+   |
+ 6 | struct NotAnAdapter;
+   | ^^^^^^^^^^^^^^^^^^^
+help: the trait `TrEncode` is implemented for `u16`
+  --> $WORKSPACE/crates/abs_denco/src/message/leaf_.rs
+   |
+   |               impl TrEncode for $ty {
+   |               ^^^^^^^^^^^^^^^^^^^^^
+...
+   | / impl_scalar_leaf_encode_!(
+   | |     (u8, U8, U8),
+   | |     (u16, U16, U16),
+   | |     (u32, U32, U32),
+...  |
+   | |     (char, Char, Char),
+   | | );
+   | |_- in this macro invocation
+   = note: this error originates in the macro `impl_scalar_leaf_encode_` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `NotAnAdapter: TrEncode<u16>` is not satisfied
+ --> tests/ui/as_missing_adapter_impl_field_.rs:8:10
+  |
+8 | #[derive(Encode, Decode)]
+  |          ^^^^^^ unsatisfied trait bound
+  |
+help: the trait `TrEncode<u16>` is not implemented for `NotAnAdapter`
+ --> tests/ui/as_missing_adapter_impl_field_.rs:6:1
+  |
+6 | struct NotAnAdapter;
+  | ^^^^^^^^^^^^^^^^^^^
+help: the trait `TrEncode` is implemented for `u16`
+ --> $WORKSPACE/crates/abs_denco/src/message/leaf_.rs
+  |
+  |               impl TrEncode for $ty {
+  |               ^^^^^^^^^^^^^^^^^^^^^
+...
+  | / impl_scalar_leaf_encode_!(
+  | |     (u8, U8, U8),
+  | |     (u16, U16, U16),
+  | |     (u32, U32, U32),
+... |
+  | |     (char, Char, Char),
+  | | );
+  | |_- in this macro invocation
+  = note: this error originates in the derive macro `Encode` which comes from the expansion of the macro `impl_scalar_leaf_encode_` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `NotAnAdapter: TrDecode<u16>` is not satisfied
+  --> tests/ui/as_missing_adapter_impl_field_.rs:10:18
+   |
+10 |     #[denco(as = NotAnAdapter)]
+   |                  ^^^^^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `TrDecode<u16>` is not implemented for `NotAnAdapter`
+  --> tests/ui/as_missing_adapter_impl_field_.rs:6:1
+   |
+ 6 | struct NotAnAdapter;
+   | ^^^^^^^^^^^^^^^^^^^
+help: the trait `TrDecode` is implemented for `u16`
+  --> $WORKSPACE/crates/abs_denco/src/message/leaf_.rs
+   |
+   |               impl TrDecode for $ty {
+   |               ^^^^^^^^^^^^^^^^^^^^^
+...
+   | / impl_scalar_leaf_decode_!(
+   | |     (u8, U8, U8),
+   | |     (u16, U16, U16),
+   | |     (u32, U32, U32),
+...  |
+   | |     (char, Char, Char),
+   | | );
+   | |_- in this macro invocation
+   = note: this error originates in the macro `impl_scalar_leaf_decode_` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `NotAnAdapter: TrDecode<u16>` is not satisfied
+ --> tests/ui/as_missing_adapter_impl_field_.rs:8:18
+  |
+8 | #[derive(Encode, Decode)]
+  |                  ^^^^^^ unsatisfied trait bound
+  |
+help: the trait `TrDecode<u16>` is not implemented for `NotAnAdapter`
+ --> tests/ui/as_missing_adapter_impl_field_.rs:6:1
+  |
+6 | struct NotAnAdapter;
+  | ^^^^^^^^^^^^^^^^^^^
+help: the trait `TrDecode` is implemented for `u16`
+ --> $WORKSPACE/crates/abs_denco/src/message/leaf_.rs
+  |
+  |               impl TrDecode for $ty {
+  |               ^^^^^^^^^^^^^^^^^^^^^
+...
+  | / impl_scalar_leaf_decode_!(
+  | |     (u8, U8, U8),
+  | |     (u16, U16, U16),
+  | |     (u32, U32, U32),
+... |
+  | |     (char, Char, Char),
+  | | );
+  | |_- in this macro invocation
+  = note: this error originates in the derive macro `Decode` which comes from the expansion of the macro `impl_scalar_leaf_decode_` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `NotAnAdapter: AdapterDecode<std::alloc::Global, u16>` is not satisfied
+  --> tests/ui/as_missing_adapter_impl_field_.rs:10:18
+   |
+10 |     #[denco(as = NotAnAdapter)]
+   |                  ^^^^^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `AdapterDecode<std::alloc::Global, u16>` is not implemented for `NotAnAdapter`
+  --> tests/ui/as_missing_adapter_impl_field_.rs:6:1
+   |
+ 6 | struct NotAnAdapter;
+   | ^^^^^^^^^^^^^^^^^^^
+   = help: the following other types implement trait `AdapterDecode<Outer, T>`:
+             `(A0, A1)` implements `AdapterDecode<Outer, (T0, T1)>`
+             `(A0, A1, A2)` implements `AdapterDecode<Outer, (T0, T1, T2)>`
+             `(A0, A1, A2, A3)` implements `AdapterDecode<Outer, (T0, T1, T2, T3)>`
+             `BTreeSet<A>` implements `AdapterDecode<Outer, BTreeSet<T>>`
+             `Base64` implements `AdapterDecode<Outer, [u8; N]>`
+             `Base64` implements `AdapterDecode<Outer, std::vec::Vec<u8, Outer>>`
+             `Base64Url` implements `AdapterDecode<Outer, [u8; N]>`
+             `Base64Url` implements `AdapterDecode<Outer, std::vec::Vec<u8, Outer>>`
+           and $N others
+
+error[E0277]: the trait bound `NotAnAdapter: AdapterDecode<std::alloc::Global, u16>` is not satisfied
+ --> tests/ui/as_missing_adapter_impl_field_.rs:8:18
+  |
+8 | #[derive(Encode, Decode)]
+  |                  ^^^^^^ unsatisfied trait bound
+  |
+help: the trait `AdapterDecode<std::alloc::Global, u16>` is not implemented for `NotAnAdapter`
+ --> tests/ui/as_missing_adapter_impl_field_.rs:6:1
+  |
+6 | struct NotAnAdapter;
+  | ^^^^^^^^^^^^^^^^^^^
+  = help: the following other types implement trait `AdapterDecode<Outer, T>`:
+            `(A0, A1)` implements `AdapterDecode<Outer, (T0, T1)>`
+            `(A0, A1, A2)` implements `AdapterDecode<Outer, (T0, T1, T2)>`
+            `(A0, A1, A2, A3)` implements `AdapterDecode<Outer, (T0, T1, T2, T3)>`
+            `BTreeSet<A>` implements `AdapterDecode<Outer, BTreeSet<T>>`
+            `Base64` implements `AdapterDecode<Outer, [u8; N]>`
+            `Base64` implements `AdapterDecode<Outer, std::vec::Vec<u8, Outer>>`
+            `Base64Url` implements `AdapterDecode<Outer, [u8; N]>`
+            `Base64Url` implements `AdapterDecode<Outer, std::vec::Vec<u8, Outer>>`
+          and $N others
+  = note: this error originates in the derive macro `Decode` (in Nightly builds, run with -Z macro-backtrace for more info)

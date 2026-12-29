@@ -1,0 +1,5 @@
+error: denco derive 暂不支持把泛型参数 `B` 作为用户类型的泛型实参：其 wire 结构在派生期不可知（类型状态机层泛型支持待定，见 issue #17 方案 B）
+  --> tests/ui/generic_user_arg_.rs:15:12
+   |
+15 |     inner: Inner<B>,
+   |            ^^^^^^^^

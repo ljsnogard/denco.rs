@@ -10,6 +10,10 @@ abs_denco = { path = "../abs_denco" }
 abs_str = { git = "https://github.com/ljsnogard/str_util_rs.git", default-features = false, features = ["str_alloc"] }
 
 [features]
+# 动态层（`Value` / `Recording` / 回溯适配器）：转发 `abs_denco/dynamic`。默认
+# 关闭；格式产品机对 `NeedAny*` / `SourceSpan` / `EncodeValue` 的处理无条件实现，
+# 开启本 feature 只是额外提供动态 API 与 `DecodeAny` 标记实现。
+dynamic = ["abs_denco/dynamic"]
 # 仅供测试：启用后运行 `tests/serde_interop_.rs` 中与 `serde_json` 的 wire
 # 互操作条件测试。默认关闭，避免把 serde 生态语义带入常规测试面；测试依赖仍
 # 放在 `[dev-dependencies]`。
@@ -24,7 +28,7 @@ buffex_compio_adapt = { git = "https://github.com/ljsnogard/buffex.rs.git" }
 buffex_smol_adapt = { git = "https://github.com/ljsnogard/buffex.rs.git" }
 buffex_tokio_adapt = { git = "https://github.com/ljsnogard/buffex.rs.git" }
 cantok_rs = { git = "https://github.com/ljsnogard/cancel_rs.git" }
-denco_macro = { path = "../denco_macro" }
+denco-derive = { path = "../denco-derive" }
 gen_mcf2 = { git = "https://github.com/ljsnogard/cancel_rs.git" }
 
 compio = { version = "0.19.*", features = ["macros", "net", "runtime", "time"] }
@@ -39,3 +43,10 @@ tokio = { version = "1", features = [
     "io-util",
     "time",
 ] }
+
+# 动态层端到端测试（`Value` / `Recording` 往返、重放、`SourceSpan`）；仅在
+# `--features dynamic` 下编译运行。
+[[test]]
+name = "dynamic_"
+path = "tests/dynamic_.rs"
+required-features = ["dynamic"]

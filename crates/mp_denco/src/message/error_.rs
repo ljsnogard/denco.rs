@@ -6,7 +6,10 @@
 
 use core::fmt;
 
-use abs_denco::{de::TrDecodeError, message::TrMessageError};
+use abs_denco::{
+    de::TrDecodeError,
+    message::{ErrorAttachment, TrMessageError},
+};
 
 use crate::MpDecodeKind;
 
@@ -24,6 +27,10 @@ pub enum MpMessageDecodeKind {
     /// 的 `String` / 整数 kind，或 `ElemKind::ValueOneOf` 的无 tag 联合（候选同样
     /// 只允许 `String` / 整数）。bool / char / float / unit / `Bytes` 候选与容器
     /// 形状都在 entry 位置报出。
+    ///
+    /// 动态 map 的 [`DecodeAction::NeedAnyEntryOrEnd`](abs_denco::message::DecodeAction::NeedAnyEntryOrEnd)
+    /// 接受任意标量 key；复合 key（array / map）同样报本错误（动态值模型不保存
+    /// 复合 key）。
     UnsupportedMapKey,
 }
 
@@ -72,6 +79,42 @@ impl MpMessageDecodeError {
     /// 错误种类。
     pub const fn kind(&self) -> MpMessageDecodeKind {
         self.kind_
+    }
+
+    /// 错误附件：错误来自 [`MpMessageDecodeKind::Message`] 时透传
+    /// [`TrMessageError::attachment`]，其余种类返回 `None`。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use abs_denco::message::{ErrorAttachment, ErrorPath, TrMessageError};
+    /// use mp_denco::message::{MpMessageDecodeError, MpMessageDecodeKind};
+    ///
+    /// let mut path = ErrorPath::new();
+    /// path.push_field("port");
+    /// let error = TrMessageError::validation_failed("must not be zero").with_attachment(
+    ///     ErrorAttachment::new().with_path(path).with_offset(5usize),
+    /// );
+    /// let wrapped = MpMessageDecodeError::new(
+    ///     MpMessageDecodeKind::Message(error),
+    ///     2usize,
+    ///     7usize,
+    /// );
+    /// assert_eq!(wrapped.attachment().and_then(|a| a.offset()), Some(5usize));
+    /// assert_eq!(wrapped.attachment().map(|a| a.path().to_string()), Some("$.port".into()));
+    ///
+    /// let token = MpMessageDecodeError::new(
+    ///     MpMessageDecodeKind::UnsupportedMapKey,
+    ///     0usize,
+    ///     0usize,
+    /// );
+    /// assert_eq!(token.attachment(), None);
+    /// ```
+    pub const fn attachment(&self) -> Option<&'static ErrorAttachment> {
+        match self.kind_ {
+            MpMessageDecodeKind::Message(error) => error.attachment(),
+            MpMessageDecodeKind::Token(_) | MpMessageDecodeKind::UnsupportedMapKey => None,
+        }
     }
 
     /// 父状态机接住子状态机错误时，把它重定位到父的输入坐标。

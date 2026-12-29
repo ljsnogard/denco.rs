@@ -8,6 +8,9 @@
 
 use abs_denco::message::{DuplicatePolicy, MessageConfig, OptionRepr, OrderPolicy, UnknownPolicy};
 
+#[cfg(feature = "dynamic")]
+use abs_denco::dynamic::DecodeAny;
+
 /// JSON 格式级配置。
 ///
 /// # Examples
@@ -43,6 +46,11 @@ impl JsonFormatConfig {
         })
     }
 }
+
+/// JSON 是自描述格式，支持动态协议（`NeedAny` / `NeedAnyElemOrEnd` /
+/// `NeedAnyEntryOrEnd` 与 `SourceSpan`），因此满足 [`DecodeAny`] 能力标记。
+#[cfg(feature = "dynamic")]
+impl DecodeAny for JsonFormatConfig {}
 
 #[cfg(test)]
 mod tests_ {

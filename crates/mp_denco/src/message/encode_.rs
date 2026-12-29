@@ -5,10 +5,12 @@
 //! 产品机把动作翻译成 MP 字节写入调用方窗口，并在动作完成后用 [`EncodeAck`]
 //! 回报，驱动 generator 推进。
 //!
-//! MP token 层按 [`ValueRef`] 变体选择叶子编码（P1 全标量集合：`u8`..`u128`、
+//! MP token 层按 [`EncodeValue`] 变体选择叶子编码（P1 全标量集合：`u8`..`u128`、
 //! `i8`..`i128`、`f32`/`f64`、`bool`、`char`、`()`，以及 `String`/`Bytes`），
 //! 因此 `EncodeAction` 里的 `kind` 仅作为协议声明，不影响 MP wire。标量编码统一
-//! 采用最小表示，具体 codec 在私有模块 `leaf_.rs`。
+//! 采用最小表示，具体 codec 在私有模块 `leaf_.rs`。`OwnedString` / `OwnedBytes`
+//! 由活跃 writer 自持有数据，跨 `feed` 写完；`EncodeAction::Fail` 转换成
+//! [`MpEncodeKind::Message`](crate::MpEncodeKind::Message)。
 //!
 //! struct 布局由 [`MpFormatConfig`] 选择：`MapTag`/`MapName` 写 map 头并分别写
 //! 固定宽度 tag / MP str 字段名 key，`Array` 写 array 头且不写 key 字节。
@@ -29,7 +31,9 @@
 
 use abs_denco::{
     en::{EncodeMachineStatus, TrEncodeError, TrEncodeMachine, TrEncoder},
-    message::{EncodeAck, EncodeAction, FieldRef, TagWidth, TokenKind, TrMessageEncoder, ValueRef},
+    message::{
+        EncodeAck, EncodeAction, EncodeValue, FieldRef, TagWidth, TokenKind, TrMessageEncoder,
+    },
 };
 
 use crate::{MpEncodeError, en::StrEncoder};
@@ -215,7 +219,7 @@ struct FieldWriter<'v> {
 }
 
 impl<'v> FieldWriter<'v> {
-    fn new_(head: FieldHead<'v>, value: ValueRef<'v>) -> Self {
+    fn new_(head: FieldHead<'v>, value: EncodeValue<'v>) -> Self {
         FieldWriter {
             head_: head,
             tail_: LeafEncoder::new_(value),
@@ -391,7 +395,7 @@ fn make_writer_<'v>(
                 MpEnumIdentity::Name => ActionWriter::Head(FieldHead::Name(StrEncoder::new(name))),
                 // 复用叶子整数编码的最小表示（fixint/uint8/16/32/64 选择）。
                 MpEnumIdentity::IndexMin => {
-                    ActionWriter::Leaf(LeafEncoder::new_(ValueRef::U32(tag)))
+                    ActionWriter::Leaf(LeafEncoder::new_(EncodeValue::U32(tag)))
                 }
             };
             Some((writer, EncodeAck::VariantTag))
@@ -477,6 +481,15 @@ fn make_writer_<'v>(
                 ActionWriter::Leaf(LeafEncoder::new_(value)),
                 EncodeAck::Value,
             ))
+        }
+        EncodeAction::Fail(error) => {
+            // generator 侧错误（适配器转换/校验/不支持）：转换成消息层编码错误，
+            // 由产品机按当前已写出量补齐偏移并透传 `TrMessageError` 附件。
+            return Err(MpEncodeError::new_(
+                crate::MpEncodeKind::Message(error),
+                0usize,
+                0usize,
+            ));
         }
         EncodeAction::Done => None,
     };

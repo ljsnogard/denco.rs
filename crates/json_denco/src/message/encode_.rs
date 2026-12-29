@@ -5,19 +5,23 @@
 //! 产品机把**当前一个**动作物化成字节序列并跨窗口/feed 续写，动作完成后用
 //! [`EncodeAck`] 回报，驱动 generator 推进。
 //!
-//! token 层按 [`ValueRef`] 变体选择叶子编码：`U64`（以及 `U8`..`U32`）十进制、
+//! token 层按 [`EncodeValue`] 变体选择叶子编码：`U64`（以及 `U8`..`U32`）十进制、
 //! `U128` / `I8`..`I128` 十进制预渲染（`i128::MIN` 正确）、`F32`/`F64` 最短往返
 //! 文本（NaN/±Inf 报 `UnsupportedFloat`）、`Bool` 写 `true`/`false`、`Char` 写
 //! JSON 字符串、`String` 带 JSON 转义、`Bytes` 编码为数字数组、`Null` 写 `null`；
-//! 因此 `EncodeAction` 里的 `kind` 仅作为协议声明，不影响 JSON wire。字段顺序/
-//! 未知/重复策略属于解码侧，编码由 generator 决定，故本模块不使用
-//! `JsonFormatConfig.message`。
+//! `OwnedString` / `OwnedBytes` 走同一套编码器，但数据由 [`LeafEncoder`] 自己持有，
+//! 因此适配器合成的 owned 数据可以跨 `feed` 持有到写入完成。因此 `EncodeAction`
+//! 里的 `kind` 仅作为协议声明，不影响 JSON wire。字段顺序/未知/重复策略属于解码
+//! 侧，编码由 generator 决定，故本模块不使用 `JsonFormatConfig.message`。
+//!
+//! generator 侧错误经 [`EncodeAction::Fail`] 上报，产品机把它转换成
+//! [`JsonEncodeKind::Message`]（附件保留在 [`abs_denco::message::TrMessageError`] 上）。
 
 use alloc::vec::Vec;
 
 use abs_denco::{
     en::{EncodeMachineStatus, TrEncodeError, TrEncodeMachine, TrEncoder},
-    message::{EncodeAck, EncodeAction, TokenKind, TrMessageEncoder, ValueRef},
+    message::{EncodeAck, EncodeAction, EncodeValue, TokenKind, TrMessageEncoder},
 };
 
 use crate::{
@@ -66,11 +70,13 @@ impl ByteWriter {
     }
 }
 
-/// 叶子编码器：按 `ValueRef` 变体选择 JSON 编码。
+/// 叶子编码器：按 [`EncodeValue`] 变体选择 JSON 编码。
 ///
 /// `u8`..=`u64` 交给既有 [`U64Encoder`]（提升到 `u64`）；`u128`、`i8`..=`i128`、
 /// `f32`/`f64`、`bool`、`char` 使用 [`TextWriter`] 预渲染文本（见
-/// [`super::leaf_`]）；`String` / `Bytes` / `Null` 沿用既有 codec。
+/// [`super::leaf_`]）；`String` / `Bytes` / `Null` 沿用既有 codec；`OwnedString` /
+/// `OwnedBytes` 同样走 [`StrEncoder`] / [`BytesEncoder`]，只是数据由编码器自己持有
+/// （跨 `feed` 有效）。
 enum LeafEncoder<'v> {
     U64(U64Encoder),
     /// 预渲染好的标量文本（十进制整数 / 最短往返浮点 / 布尔字面量 / JSON 字符串）。
@@ -85,42 +91,44 @@ enum LeafEncoder<'v> {
 }
 
 impl<'v> LeafEncoder<'v> {
-    fn new_(value: ValueRef<'v>) -> Self {
+    fn new_(value: EncodeValue<'v>) -> Self {
         match value {
-            ValueRef::U8(value) => LeafEncoder::U64(U64Encoder::new(u64::from(value))),
-            ValueRef::U16(value) => LeafEncoder::U64(U64Encoder::new(u64::from(value))),
-            ValueRef::U32(value) => LeafEncoder::U64(U64Encoder::new(u64::from(value))),
-            ValueRef::U64(value) => LeafEncoder::U64(U64Encoder::new(value)),
-            ValueRef::U128(value) => LeafEncoder::Text(TextWriter::new_(unsigned_text_(value))),
-            ValueRef::I8(value) => {
+            EncodeValue::U8(value) => LeafEncoder::U64(U64Encoder::new(u64::from(value))),
+            EncodeValue::U16(value) => LeafEncoder::U64(U64Encoder::new(u64::from(value))),
+            EncodeValue::U32(value) => LeafEncoder::U64(U64Encoder::new(u64::from(value))),
+            EncodeValue::U64(value) => LeafEncoder::U64(U64Encoder::new(value)),
+            EncodeValue::U128(value) => LeafEncoder::Text(TextWriter::new_(unsigned_text_(value))),
+            EncodeValue::I8(value) => {
                 LeafEncoder::Text(TextWriter::new_(signed_text_(i128::from(value))))
             }
-            ValueRef::I16(value) => {
+            EncodeValue::I16(value) => {
                 LeafEncoder::Text(TextWriter::new_(signed_text_(i128::from(value))))
             }
-            ValueRef::I32(value) => {
+            EncodeValue::I32(value) => {
                 LeafEncoder::Text(TextWriter::new_(signed_text_(i128::from(value))))
             }
-            ValueRef::I64(value) => {
+            EncodeValue::I64(value) => {
                 LeafEncoder::Text(TextWriter::new_(signed_text_(i128::from(value))))
             }
-            ValueRef::I128(value) => LeafEncoder::Text(TextWriter::new_(signed_text_(value))),
-            ValueRef::F32(value) => match float32_text_(value) {
+            EncodeValue::I128(value) => LeafEncoder::Text(TextWriter::new_(signed_text_(value))),
+            EncodeValue::F32(value) => match float32_text_(value) {
                 Ok(text) => LeafEncoder::Text(TextWriter::new_(text)),
                 Err(_) => LeafEncoder::UnsupportedFloat,
             },
-            ValueRef::F64(value) => match float64_text_(value) {
+            EncodeValue::F64(value) => match float64_text_(value) {
                 Ok(text) => LeafEncoder::Text(TextWriter::new_(text)),
                 Err(_) => LeafEncoder::UnsupportedFloat,
             },
-            ValueRef::Bool(value) => {
+            EncodeValue::Bool(value) => {
                 let literal_: &[u8] = if value { b"true" } else { b"false" };
                 LeafEncoder::Text(TextWriter::new_(literal_.to_vec()))
             }
-            ValueRef::Char(value) => LeafEncoder::Text(TextWriter::new_(char_text_(value))),
-            ValueRef::String(value) => LeafEncoder::Str(StrEncoder::new(value)),
-            ValueRef::Bytes(value) => LeafEncoder::Bytes(BytesEncoder::new(value)),
-            ValueRef::Null => LeafEncoder::Null { pos_: 0usize },
+            EncodeValue::Char(value) => LeafEncoder::Text(TextWriter::new_(char_text_(value))),
+            EncodeValue::String(value) => LeafEncoder::Str(StrEncoder::new(value)),
+            EncodeValue::Bytes(value) => LeafEncoder::Bytes(BytesEncoder::new(value)),
+            EncodeValue::OwnedString(value) => LeafEncoder::Str(StrEncoder::new_owned(value)),
+            EncodeValue::OwnedBytes(value) => LeafEncoder::Bytes(BytesEncoder::new_owned(value)),
+            EncodeValue::Null => LeafEncoder::Null { pos_: 0usize },
         }
     }
 
@@ -396,18 +404,18 @@ fn unsupported_map_key_() -> JsonEncodeError {
 }
 
 /// 整数 key 的十进制文本；`value` 不是整数变体时返回 `None`（防御路径）。
-fn integer_key_text_(value: ValueRef<'_>) -> Option<Vec<u8>> {
+fn integer_key_text_(value: &EncodeValue<'_>) -> Option<Vec<u8>> {
     match value {
-        ValueRef::U8(value) => Some(unsigned_text_(u128::from(value))),
-        ValueRef::U16(value) => Some(unsigned_text_(u128::from(value))),
-        ValueRef::U32(value) => Some(unsigned_text_(u128::from(value))),
-        ValueRef::U64(value) => Some(unsigned_text_(u128::from(value))),
-        ValueRef::U128(value) => Some(unsigned_text_(value)),
-        ValueRef::I8(value) => Some(signed_text_(i128::from(value))),
-        ValueRef::I16(value) => Some(signed_text_(i128::from(value))),
-        ValueRef::I32(value) => Some(signed_text_(i128::from(value))),
-        ValueRef::I64(value) => Some(signed_text_(i128::from(value))),
-        ValueRef::I128(value) => Some(signed_text_(value)),
+        EncodeValue::U8(value) => Some(unsigned_text_(u128::from(*value))),
+        EncodeValue::U16(value) => Some(unsigned_text_(u128::from(*value))),
+        EncodeValue::U32(value) => Some(unsigned_text_(u128::from(*value))),
+        EncodeValue::U64(value) => Some(unsigned_text_(u128::from(*value))),
+        EncodeValue::U128(value) => Some(unsigned_text_(*value)),
+        EncodeValue::I8(value) => Some(signed_text_(i128::from(*value))),
+        EncodeValue::I16(value) => Some(signed_text_(i128::from(*value))),
+        EncodeValue::I32(value) => Some(signed_text_(i128::from(*value))),
+        EncodeValue::I64(value) => Some(signed_text_(i128::from(*value))),
+        EncodeValue::I128(value) => Some(signed_text_(*value)),
         _ => None,
     }
 }
@@ -416,7 +424,7 @@ fn integer_key_text_(value: ValueRef<'_>) -> Option<Vec<u8>> {
 fn make_entry_head_<'v>(
     comma: bool,
     kind: TokenKind,
-    value: ValueRef<'v>,
+    value: EncodeValue<'v>,
 ) -> Result<[Option<Part<'v>>; CHAIN_PARTS], JsonEncodeError> {
     if !map_key_supported_(kind) {
         return Err(unsupported_map_key_());
@@ -424,15 +432,19 @@ fn make_entry_head_<'v>(
     let mut parts: [Option<Part<'v>>; CHAIN_PARTS] = [None, None, None, None, None, None];
     parts[0] = comma_part_(comma);
     match value {
-        ValueRef::String(text) => {
-            if kind != TokenKind::String {
-                return Err(unsupported_map_key_());
-            }
+        EncodeValue::String(text) if kind == TokenKind::String => {
             parts[1] = Some(Part::Str(StrEncoder::new(text)));
             parts[2] = Some(Part::Bytes(ByteWriter::new_(b':')));
         }
-        _ => {
-            let Some(text) = integer_key_text_(value) else {
+        EncodeValue::OwnedString(text) if kind == TokenKind::String => {
+            parts[1] = Some(Part::Str(StrEncoder::new_owned(text)));
+            parts[2] = Some(Part::Bytes(ByteWriter::new_(b':')));
+        }
+        EncodeValue::String(_) | EncodeValue::OwnedString(_) => {
+            return Err(unsupported_map_key_());
+        }
+        other => {
+            let Some(text) = integer_key_text_(&other) else {
                 return Err(unsupported_map_key_());
             };
             parts[1] = Some(Part::Bytes(ByteWriter::new_(b'"')));
@@ -667,6 +679,15 @@ fn make_writer_<'v>(
                 ]),
                 EncodeAck::Value,
             ))
+        }
+        // generator 侧错误通道：转成消息层编码错误（附件保留在 `TrMessageError`
+        // 上），错误位置由调用方按当前 feed 已写出量补齐。
+        EncodeAction::Fail(error) => {
+            return Err(JsonEncodeError::new_(
+                JsonEncodeKind::Message(error),
+                0usize,
+                0usize,
+            ));
         }
         EncodeAction::Done => None,
     };

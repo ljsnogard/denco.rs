@@ -9,7 +9,7 @@
 //! (the four MP enum shapes). The fields mirror the canonical fixture and every
 //! language peer exactly, so one semantic value is shared across all peers.
 
-use denco_macro::{Decode, Encode};
+use denco_derive::{Decode, Encode};
 
 /// canonical 嵌套结构：语言标识与权重。
 /// Canonical nested struct: language tag and weight.

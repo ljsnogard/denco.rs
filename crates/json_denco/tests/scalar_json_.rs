@@ -36,8 +36,8 @@ use abs_denco::{
     de::{DecodeMachineStatus, TrDecodeError, TrDecodeMachine},
     en::{EncodeMachineStatus, TrEncodeError, TrEncodeMachine},
     message::{
-        DecodeAction, ElemKind, EncodeAck, EncodeAction, OptionRepr, TagWidth, TokenEvent,
-        TokenKind, TrMessageDecoder, TrMessageEncoder, TrMessageError, ValueRef,
+        DecodeAction, ElemKind, EncodeAck, EncodeAction, EncodeValue, OptionRepr, TagWidth,
+        TokenEvent, TokenKind, TrMessageDecoder, TrMessageEncoder, TrMessageError, ValueRef,
     },
 };
 use json_denco::{
@@ -232,7 +232,7 @@ impl<'v> TrMessageEncoder<'v> for ScalarGen<'v> {
         } else {
             EncodeAction::WriteValue {
                 kind: self.value_.kind_(),
-                value: self.value_.value_ref_(),
+                value: EncodeValue::from(self.value_.value_ref_()),
             }
         }
     }

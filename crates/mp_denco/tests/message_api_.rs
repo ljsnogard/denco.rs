@@ -10,8 +10,8 @@
 //! machines will be covered by format-crate tests once they land.
 
 use abs_denco::message::{
-    DecodeAction, EncodeAck, EncodeAction, FieldKey, FieldRef, TagWidth, TokenEvent, TokenKind,
-    TrMessageDecoder, TrMessageEncoder, TrMessageError, ValueRef,
+    DecodeAction, EncodeAck, EncodeAction, EncodeValue, FieldKey, FieldRef, TagWidth, TokenEvent,
+    TokenKind, TrMessageDecoder, TrMessageEncoder, TrMessageError, ValueRef,
 };
 
 /// `Sample` 的 `id` 字段 tag（u16 值域）。
@@ -413,12 +413,12 @@ impl<'v> TrMessageEncoder<'v> for KindGen<'v> {
             },
             KindEncodeState::UnitValue => EncodeAction::WriteValue {
                 kind: TokenKind::Unit,
-                value: ValueRef::Null,
+                value: EncodeValue::Null,
             },
             KindEncodeState::NumValue => match self.value_ {
                 Kind::Num(value) => EncodeAction::WriteValue {
                     kind: TokenKind::U64,
-                    value: ValueRef::U64(*value),
+                    value: EncodeValue::U64(*value),
                 },
                 Kind::Unit => unreachable!("NumValue 状态只服务于 Num variant"),
             },
@@ -499,7 +499,7 @@ impl<'v> TrMessageEncoder<'v> for SampleGen<'v> {
                     field: sample_field_ref_(0usize),
                     key_width,
                     kind: TokenKind::U64,
-                    value: ValueRef::U64(value.id_),
+                    value: EncodeValue::U64(value.id_),
                 },
                 1usize => EncodeAction::WriteFieldBegin {
                     field: sample_field_ref_(1usize),
@@ -582,6 +582,8 @@ fn ack_for_(action: &EncodeAction<'_>) -> EncodeAck {
         EncodeAction::WriteFieldEnd => EncodeAck::FieldEnd,
         EncodeAction::WriteField { .. } => EncodeAck::Field,
         EncodeAction::WriteValue { .. } => EncodeAck::Value,
+        // generator 侧错误不参与本测试的 ack 序列（手写生成器不会产生）。
+        EncodeAction::Fail(_) => unreachable!("手写生成器不应产生 Fail 动作"),
         EncodeAction::Done => unreachable!("Done 不需要 ack"),
     }
 }
@@ -593,12 +595,14 @@ fn drive_encode_(sample: &Sample) -> Vec<EncodeAction<'_>> {
     loop {
         let action = generator.next();
         let done = matches!(action, EncodeAction::Done);
+        let ack = if done { None } else { Some(ack_for_(&action)) };
         actions.push(action);
         if done {
             return actions;
         }
-        let ack = ack_for_(&action);
-        generator.ack(ack);
+        if let Some(ack) = ack {
+            generator.ack(ack);
+        }
     }
 }
 
@@ -790,7 +794,7 @@ fn encode_unit_sequence_() {
             field: sample_field_ref_(0usize),
             key_width: TagWidth::U16,
             kind: TokenKind::U64,
-            value: ValueRef::U64(7u64),
+            value: EncodeValue::U64(7u64),
         },
         EncodeAction::WriteFieldBegin {
             field: sample_field_ref_(1usize),
@@ -806,7 +810,7 @@ fn encode_unit_sequence_() {
         },
         EncodeAction::WriteValue {
             kind: TokenKind::Unit,
-            value: ValueRef::Null,
+            value: EncodeValue::Null,
         },
         EncodeAction::WriteSeqEnd,
         EncodeAction::WriteFieldEnd,
@@ -842,7 +846,7 @@ fn encode_num_sequence_() {
             field: sample_field_ref_(0usize),
             key_width: TagWidth::U16,
             kind: TokenKind::U64,
-            value: ValueRef::U64(42u64),
+            value: EncodeValue::U64(42u64),
         },
         EncodeAction::WriteFieldBegin {
             field: sample_field_ref_(1usize),
@@ -858,7 +862,7 @@ fn encode_num_sequence_() {
         },
         EncodeAction::WriteValue {
             kind: TokenKind::U64,
-            value: ValueRef::U64(123u64),
+            value: EncodeValue::U64(123u64),
         },
         EncodeAction::WriteSeqEnd,
         EncodeAction::WriteFieldEnd,

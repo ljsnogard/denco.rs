@@ -22,7 +22,7 @@ use abs_denco::{
     de::{DecodeMachineStatus, TrDecodeMachine, TrDecoder},
     en::{EncodeMachineStatus, TrEncodeMachine, TrEncoder},
 };
-use denco_macro::{Decode, Encode};
+use denco_derive::{Decode, Encode};
 use mp_denco::message::{MpDecoder, MpEncoder, MpFormatConfig};
 
 /// 大对象：整数、数字序列、字符串与字符串序列。

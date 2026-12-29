@@ -8,7 +8,7 @@ use abs_denco::{
     en::{EncodeMachineStatus, TrEncodeMachine, TrEncoder},
     message::TrMessageDecoder,
 };
-use denco_macro::{Decode, Encode};
+use denco_derive::{Decode, Encode};
 use json_denco::message::{JsonDecoder, JsonEncoder, JsonFormatConfig};
 
 /// 可 untagged 的联合：整数重叠（u16/u32）+ String + Bytes + Unit。

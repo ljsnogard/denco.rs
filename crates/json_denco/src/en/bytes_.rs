@@ -1,3 +1,5 @@
+use alloc::{borrow::Cow, vec::Vec};
+
 use abs_denco::en::{EncodeMachineStatus, TrEncodeMachine, TrEncoder};
 
 use super::{array_prefix_::ArrayStage, u64_::U64Encoder};
@@ -5,7 +7,9 @@ use crate::{error_::JsonEncodeError, format_::EncodeFormat};
 
 /// `[u8]` JSON 数组编码的持久状态。
 struct BytesEncodeState<'v> {
-    values_: &'v [u8],
+    /// 待编码的字节：可以是借用的 `&'v [u8]`，也可以是适配器合成的 owned
+    /// 字节串（跨 `feed` 持有到写入完成）。
+    values_: Cow<'v, [u8]>,
     index_: usize,
     stage_: ArrayStage,
     child_: Option<U64Encoder>,
@@ -26,7 +30,24 @@ impl<'v> BytesEncoder<'v> {
     pub fn new(value: &'v [u8]) -> Self {
         BytesEncoder {
             state_: BytesEncodeState {
-                values_: value,
+                values_: Cow::Borrowed(value),
+                index_: 0,
+                stage_: ArrayStage::Open,
+                child_: None,
+                total_: 0,
+            },
+            format_: EncodeFormat::new_(),
+        }
+    }
+
+    /// 用 owned 字节串构造编码器（消息层 `OwnedBytes` 动作用）。
+    ///
+    /// owned 数据保存在编码器状态里，因此可以跨 `feed` 持有到写入完成；
+    /// `OwnedBytes` 编码动作（`FromInto` / `Hex` 等适配器合成）走此入口。
+    pub(crate) fn new_owned(value: Vec<u8>) -> Self {
+        BytesEncoder {
+            state_: BytesEncodeState {
+                values_: Cow::Owned(value),
                 index_: 0,
                 stage_: ArrayStage::Open,
                 child_: None,

@@ -18,7 +18,9 @@
 //! * [`de::U64Decoder`]、[`de::StrDecoder`]、[`de::BorrowingStrDecoder`]、
 //!   [`de::BytesDecoder`]、[`de::VecU64Decoder`]；
 //! * [`message`]：复合层（消息层）产品机，基于 `abs_denco::message` 的
-//!   parser/generator trait 与事件/动作原语。
+//!   parser/generator trait 与事件/动作原语。动态动作（`NeedAny*`）与
+//!   `SourceSpan` 无条件实现；`dynamic` feature 额外转发 `abs_denco/dynamic`
+//!   并为 [`message::JsonFormatConfig`] 实现 `abs_denco::dynamic::DecodeAny`。
 
 #![no_std]
 

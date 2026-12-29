@@ -40,6 +40,32 @@
 //! 「标识 + payload」两个 MP 值：父 struct 用 `unknown = Skip` 或
 //! `duplicate = First/Last` 跳过这类字段值时只会跳掉标识，随后错位报
 //! `Token(InvalidTag)`；`unit = Bare`（只写标识一个值）不受影响。
+//!
+//! # 动态动作（`NeedAny*`）与 `SourceSpan`
+//!
+//! 手写动态状态机（`Value` / `Recording` / 回溯适配器）使用以下动作；typed
+//! parser 不会构造它们（协议支持无条件存在，不依赖 `dynamic` feature）：
+//!
+//! * [`DecodeAction::NeedAny`]：按首字节读取任意标量 / 显式 null / array / map；
+//!   标量发 concrete [`TokenKind`]（整数按 wire tag 宽度），nil 发
+//!   [`TokenEvent::Null`]，array/map 发 [`TokenEvent::SeqBegin`] /
+//!   [`TokenEvent::MapBegin`]（不是 `StructBegin`，与 `MpStructLayout` 无关）；
+//! * [`DecodeAction::NeedAnyElemOrEnd`]：动态序列的元素或结束，复用 `Seq` 帧计数；
+//! * [`DecodeAction::NeedAnyEntryOrEnd`]：动态 map 的 entry 或结束；key 接受任意
+//!   标量（String / 整数 / bool / float / bin / nil），复合 key 报
+//!   [`MpMessageDecodeKind::UnsupportedMapKey`]；
+//! * 只有动态动作路径发 [`TokenEvent::SourceSpan`]（绝对累计输入字节偏移）：
+//!   标量 / nil 在值事件前发 `[start, end)`；容器 begin 前发 `{start, start}`；
+//!   容器结束事件（`SeqEnd` / `MapEnd`）前发 `{end_offset, end_offset}`。MP
+//!   没有容器结束字节，`end_offset` 是最后一个元素 / entry 之后的累计偏移（空
+//!   容器是头之后偏移）；跨 feed 与 1 字节窗口下偏移保持正确。
+//!
+//! 动态帧（`NeedAny` 创建的 `Seq` / `Map`）与 typed 帧共用容器栈，以 `dynamic_`
+//! 区分：只有动态帧在结束前发 `SourceSpan`，typed 帧的 `SeqEnd` / `StructEnd` /
+//! `MapEnd` / `EnumEnd` 不发。`Vec<Value>` 这类「typed Seq 帧 + 动态元素子机」
+//! 混用时，外层 typed Seq 帧按既有约定在「叶完成或容器开始」时计入元素；元素
+//! 子机在最后一个元素后再次返回 `NeedAny`（下一个元素子机的 `start()`）时，
+//! 产品机按 typed Seq 帧 `entries == count` 合成 `SeqEnd`。
 
 use alloc::{alloc::Global, vec::Vec};
 
@@ -237,6 +263,8 @@ enum ContainerFrame {
     Seq {
         count_: usize,
         entries_: usize,
+        /// 是否由动态动作（`NeedAny`）创建；只有动态帧在结束前发 `SourceSpan`。
+        dynamic_: bool,
     },
     Struct {
         count_: usize,
@@ -250,6 +278,8 @@ enum ContainerFrame {
         count_: usize,
         entries_: usize,
         pending_: bool,
+        /// 是否由动态动作（`NeedAny`）创建；只有动态帧在结束前发 `SourceSpan`。
+        dynamic_: bool,
     },
     /// enum union 帧：吸收 variant 标识与 payload 的元素计数，`NeedEnumEnd`
     /// 时按 `expected_` 结账。
@@ -281,6 +311,36 @@ fn is_str_marker_(tag: u8) -> bool {
 /// 首字节是否是 MP 非负整数头（fixint / uint8/16/32/64；不含负整数）。
 fn is_uint_marker_(tag: u8) -> bool {
     matches!(tag, 0x00u8..=0x7fu8 | 0xccu8..=0xcfu8)
+}
+
+/// 动态动作下 MP 标量 tag → concrete [`TokenKind`]。
+///
+/// nil（`0xc0`）不在本表内：`NeedAny` 对它发 [`TokenEvent::Null`]，
+/// `NeedAnyEntryOrEnd` 的 key 位置发 `Value { kind: Unit, value: Null }`。整数按
+/// wire tag 的宽度给出 concrete kind（fixint/uint8 → `U8`、uint16 → `U16` …，
+/// negative fixint/int8 → `I8` …）；float32/64 → `F32`/`F64`；str → `String`；
+/// bin → `Bytes`；bool → `Bool`。
+///
+/// ext（`0xd4`..`0xd8`、`0xc7`..`0xc9`）与永不合法的 `0xc1` 返回 `None`：v0.3
+/// 的 JSON/MP wire 没有原生扩展，动态产品机按非法 tag 报 `Token(InvalidTag)`。
+fn any_scalar_kind_(tag: u8) -> Option<TokenKind> {
+    let kind = match tag {
+        0x00u8..=0x7fu8 | 0xccu8 => TokenKind::U8,
+        0xcdu8 => TokenKind::U16,
+        0xceu8 => TokenKind::U32,
+        0xcfu8 => TokenKind::U64,
+        0xe0u8..=0xffu8 | 0xd0u8 => TokenKind::I8,
+        0xd1u8 => TokenKind::I16,
+        0xd2u8 => TokenKind::I32,
+        0xd3u8 => TokenKind::I64,
+        0xcau8 => TokenKind::F32,
+        0xcbu8 => TokenKind::F64,
+        0xc2u8 | 0xc3u8 => TokenKind::Bool,
+        0xa0u8..=0xbfu8 | 0xd9u8 | 0xdau8 | 0xdbu8 => TokenKind::String,
+        0xc4u8..=0xc6u8 => TokenKind::Bytes,
+        _ => return None,
+    };
+    Some(kind)
 }
 
 /// 当前 enum 帧（栈顶）的包裹形状。
@@ -622,6 +682,12 @@ pub struct MpDecodeState {
     active_one_of_: Option<TokenKindMask>,
     /// 活跃叶子是否是自由 map 的 key（完成时记 pending，而不是计入父序列）。
     active_value_is_key_: bool,
+    /// 动态动作（`NeedAny` / `NeedAnyEntryOrEnd`）正在启动/解码的值的起始累计
+    /// 输入偏移；在值事件（`Value` / `Null`）前借此发 `SourceSpan`。
+    ///
+    /// 容器头跨 feed 时也用它保存容器起始偏移（`end == start`）。typed 路径
+    /// 始终为 `None`，因此 typed 动作不会发 `SourceSpan`。
+    dynamic_span_start_: Option<usize>,
     /// 活跃叶子是否是 `IndexMin` variant 索引（完成时发 `VariantTag`，而不是
     /// `Value`）。
     active_value_is_variant_: bool,
@@ -654,6 +720,7 @@ impl MpDecodeState {
             active_one_of_: None,
             active_value_is_key_: false,
             active_value_is_variant_: false,
+            dynamic_span_start_: None,
             active_key_: None,
             name_target_: NameTarget::Field,
             scratch_: ScratchValue::Empty,
@@ -1061,6 +1128,7 @@ fn feed_impl_<P: TrMessageDecoder>(
                     let one_of_mask = state_.active_one_of_.take();
                     let is_variant = state_.active_value_is_variant_;
                     state_.active_value_is_variant_ = false;
+                    let dynamic_span = state_.dynamic_span_start_.take();
                     consume_value_(state_);
                     let total_before = state_.total_;
                     if is_variant {
@@ -1075,6 +1143,16 @@ fn feed_impl_<P: TrMessageDecoder>(
                         };
                         emit_(parser_, state_, TokenEvent::VariantTag(tag), read)?;
                         continue;
+                    }
+                    if let Some(start) = dynamic_span {
+                        // 动态动作：值事件前发 `SourceSpan [start, end)`（绝对累计偏移）。
+                        let end_ = total_before + read;
+                        emit_(
+                            parser_,
+                            state_,
+                            TokenEvent::SourceSpan { start, end: end_ },
+                            read,
+                        )?;
                     }
                     let event = if let Some(mask) = one_of_mask {
                         let probe = match output {
@@ -1401,6 +1479,7 @@ fn feed_impl_<P: TrMessageDecoder>(
                         state_.stack_.push(ContainerFrame::Seq {
                             count_: count,
                             entries_: 0usize,
+                            dynamic_: false,
                         });
                         emit_(
                             parser_,
@@ -1594,6 +1673,7 @@ fn feed_impl_<P: TrMessageDecoder>(
                             count_: count,
                             entries_: 0usize,
                             pending_: false,
+                            dynamic_: false,
                         });
                         emit_(
                             parser_,
@@ -1614,6 +1694,7 @@ fn feed_impl_<P: TrMessageDecoder>(
                         count_,
                         entries_,
                         pending_,
+                        ..
                     }) => {
                         if *pending_ {
                             *pending_ = false;
@@ -1809,7 +1890,9 @@ fn feed_impl_<P: TrMessageDecoder>(
             DecodeAction::NeedElemOrEnd { elem, allow_null } => {
                 // MP 有 count 头：Seq 帧 entries < count 时读元素，用尽时合成 SeqEnd。
                 let (count, entries) = match state_.stack_.last() {
-                    Some(ContainerFrame::Seq { count_, entries_ }) => (*count_, *entries_),
+                    Some(ContainerFrame::Seq {
+                        count_, entries_, ..
+                    }) => (*count_, *entries_),
                     _ => {
                         return Err(message_error_(
                             state_,
@@ -1826,7 +1909,10 @@ fn feed_impl_<P: TrMessageDecoder>(
                             read,
                         ));
                     };
-                    let ContainerFrame::Seq { count_, entries_ } = frame else {
+                    let ContainerFrame::Seq {
+                        count_, entries_, ..
+                    } = frame
+                    else {
                         return Err(message_error_(
                             state_,
                             TrMessageError::UnexpectedToken,
@@ -2000,6 +2086,7 @@ fn feed_impl_<P: TrMessageDecoder>(
                                 state_.stack_.push(ContainerFrame::Seq {
                                     count_: inner_count,
                                     entries_: 0usize,
+                                    dynamic_: false,
                                 });
                                 emit_(
                                     parser_,
@@ -2043,6 +2130,7 @@ fn feed_impl_<P: TrMessageDecoder>(
                                     count_: inner_count,
                                     entries_: 0usize,
                                     pending_: false,
+                                    dynamic_: false,
                                 });
                                 emit_(
                                     parser_,
@@ -2188,7 +2276,10 @@ fn feed_impl_<P: TrMessageDecoder>(
                         read,
                     ));
                 };
-                let ContainerFrame::Seq { count_, entries_ } = frame else {
+                let ContainerFrame::Seq {
+                    count_, entries_, ..
+                } = frame
+                else {
                     return Err(message_error_(
                         state_,
                         TrMessageError::UnexpectedToken,
@@ -2206,6 +2297,326 @@ fn feed_impl_<P: TrMessageDecoder>(
                 if state_.skip_.is_none() {
                     state_.skip_ = Some(SkipState::new_());
                 }
+            }
+            DecodeAction::NeedAny => {
+                // typed Seq 帧的「完整」判定：`Vec<Value>` / `Vec<Recording>` 等
+                // 派生子机在最后一个动态元素完成后会再次返回 `NeedAny`（下一个
+                // 元素子机的 `start()`），此时由产品机按 typed Seq 帧计数合成
+                // `SeqEnd`（typed 帧不发 `SourceSpan`）。空 `Vec<Value>` 同样走这里。
+                //
+                // 动态 Seq 帧不会走到这里：`NeedAnyElemOrEnd` 在满额时自己发结束
+                // Span 与 `SeqEnd`，只在未满时把动作换成 `NeedAny`。
+                if let Some(ContainerFrame::Seq {
+                    count_,
+                    entries_,
+                    dynamic_: false,
+                }) = state_.stack_.last()
+                    && *entries_ >= *count_
+                {
+                    let (count_, entries_) = (*count_, *entries_);
+                    let Some(frame) = state_.stack_.pop() else {
+                        return Err(message_error_(
+                            state_,
+                            TrMessageError::UnexpectedToken,
+                            read,
+                        ));
+                    };
+                    let ContainerFrame::Seq { .. } = frame else {
+                        return Err(message_error_(
+                            state_,
+                            TrMessageError::UnexpectedToken,
+                            read,
+                        ));
+                    };
+                    if count_ != entries_ {
+                        return Err(message_error_(state_, TrMessageError::CountMismatch, read));
+                    }
+                    emit_(parser_, state_, TokenEvent::SeqEnd, read)?;
+                    continue;
+                }
+                // 容器头跨 feed 续读：起始累计偏移已记在 `dynamic_span_start_`。
+                if let Some(header) = state_.active_header_.take() {
+                    let kind_ = header.kind_;
+                    let start = state_.dynamic_span_start_.unwrap_or(state_.total_ + read);
+                    let mut decoder = header;
+                    match decoder.feed_(&rx[read..]) {
+                        Ok(HeaderStatus::Progress {
+                            read_: header_read,
+                            needed_: needed,
+                        }) => {
+                            state_.active_header_ = Some(decoder);
+                            read += header_read;
+                            return Ok(progress_(state_, read, needed));
+                        }
+                        Ok(HeaderStatus::Done {
+                            read_: header_read,
+                            count_: count,
+                        }) => {
+                            read += header_read;
+                            state_.dynamic_span_start_ = None;
+                            if parent_is_seq_(state_) {
+                                consume_element_(state_);
+                            }
+                            match kind_ {
+                                ContainerKind::Array => {
+                                    state_.stack_.push(ContainerFrame::Seq {
+                                        count_: count,
+                                        entries_: 0usize,
+                                        dynamic_: true,
+                                    });
+                                    // 容器 begin：`end == start`。
+                                    emit_(
+                                        parser_,
+                                        state_,
+                                        TokenEvent::SourceSpan { start, end: start },
+                                        read,
+                                    )?;
+                                    emit_(
+                                        parser_,
+                                        state_,
+                                        TokenEvent::SeqBegin { count: Some(count) },
+                                        read,
+                                    )?;
+                                }
+                                ContainerKind::Map => {
+                                    state_.stack_.push(ContainerFrame::Map {
+                                        count_: count,
+                                        entries_: 0usize,
+                                        pending_: false,
+                                        dynamic_: true,
+                                    });
+                                    // 容器 begin：`end == start`。
+                                    emit_(
+                                        parser_,
+                                        state_,
+                                        TokenEvent::SourceSpan { start, end: start },
+                                        read,
+                                    )?;
+                                    emit_(
+                                        parser_,
+                                        state_,
+                                        TokenEvent::MapBegin { count: Some(count) },
+                                        read,
+                                    )?;
+                                }
+                            }
+                        }
+                        Err(error) => return Err(token_error_(state_, error, read)),
+                    }
+                    continue;
+                }
+                // 新值：按首字节探测标量 / nil / array / map。
+                let Some(&tag) = rx.get(read) else {
+                    return Ok(progress_(state_, read, 1usize));
+                };
+                let start = state_.total_ + read;
+                if let Some(kind) = any_scalar_kind_(tag) {
+                    state_.dynamic_span_start_ = Some(start);
+                    start_leaf_(state_, kind, read)?;
+                    continue;
+                }
+                if tag == 0xc0u8 {
+                    // 显式 null：动态机发 `TokenEvent::Null`（不是 Value Unit）。
+                    read += 1usize;
+                    consume_value_(state_);
+                    emit_(
+                        parser_,
+                        state_,
+                        TokenEvent::SourceSpan {
+                            start,
+                            end: state_.total_ + read,
+                        },
+                        read,
+                    )?;
+                    emit_(parser_, state_, TokenEvent::Null, read)?;
+                    continue;
+                }
+                let container_kind = if is_array_marker_(tag) {
+                    ContainerKind::Array
+                } else if is_map_marker_(tag) {
+                    ContainerKind::Map
+                } else {
+                    // ext 与 0xc1：动态值模型没有原生扩展，按非法 tag 报错。
+                    return Err(synthetic_token_error_(
+                        state_,
+                        MpDecodeKind::InvalidTag,
+                        read,
+                    ));
+                };
+                state_.dynamic_span_start_ = Some(start);
+                state_.active_header_ = Some(ContainerHeaderDec::new_(container_kind));
+                // 下一轮循环进入上面的续读分支。
+                continue;
+            }
+            DecodeAction::NeedAnyElemOrEnd => {
+                // 动态序列：复用 Seq 帧的 count/entries，只有 `dynamic_` 帧会发结束
+                // 前的 `SourceSpan`。
+                let (count_, entries_) = match state_.stack_.last() {
+                    Some(ContainerFrame::Seq {
+                        count_,
+                        entries_,
+                        dynamic_,
+                    }) if *dynamic_ => (*count_, *entries_),
+                    _ => {
+                        return Err(message_error_(
+                            state_,
+                            TrMessageError::UnexpectedToken,
+                            read,
+                        ));
+                    }
+                };
+                if entries_ >= count_ {
+                    let Some(frame) = state_.stack_.pop() else {
+                        return Err(message_error_(
+                            state_,
+                            TrMessageError::UnexpectedToken,
+                            read,
+                        ));
+                    };
+                    let ContainerFrame::Seq {
+                        count_,
+                        entries_,
+                        dynamic_,
+                    } = frame
+                    else {
+                        return Err(message_error_(
+                            state_,
+                            TrMessageError::UnexpectedToken,
+                            read,
+                        ));
+                    };
+                    if count_ != entries_ {
+                        return Err(message_error_(state_, TrMessageError::CountMismatch, read));
+                    }
+                    if dynamic_ {
+                        // 动态容器结束：MP 无结束字节，结束偏移 = 当前累计偏移。
+                        let end_ = state_.total_ + read;
+                        emit_(
+                            parser_,
+                            state_,
+                            TokenEvent::SourceSpan {
+                                start: end_,
+                                end: end_,
+                            },
+                            read,
+                        )?;
+                    }
+                    emit_(parser_, state_, TokenEvent::SeqEnd, read)?;
+                    continue;
+                }
+                // 元素位置：下一个 token 是任意值，交给 `NeedAny` 读取（含 Span）。
+                state_.action_ = Some(DecodeAction::NeedAny);
+                continue;
+            }
+            DecodeAction::NeedAnyEntryOrEnd => {
+                // 动态 map：复用 Map 帧；value 完成后在这里把 entry 计入。
+                let (count_, entries_) = match state_.stack_.last_mut() {
+                    Some(ContainerFrame::Map {
+                        count_,
+                        entries_,
+                        pending_,
+                        dynamic_,
+                    }) if *dynamic_ => {
+                        if *pending_ {
+                            *pending_ = false;
+                            *entries_ += 1usize;
+                        }
+                        (*count_, *entries_)
+                    }
+                    _ => {
+                        return Err(message_error_(
+                            state_,
+                            TrMessageError::UnexpectedToken,
+                            read,
+                        ));
+                    }
+                };
+                if entries_ >= count_ {
+                    let Some(frame) = state_.stack_.pop() else {
+                        return Err(message_error_(
+                            state_,
+                            TrMessageError::UnexpectedToken,
+                            read,
+                        ));
+                    };
+                    let ContainerFrame::Map {
+                        count_,
+                        entries_,
+                        dynamic_,
+                        ..
+                    } = frame
+                    else {
+                        return Err(message_error_(
+                            state_,
+                            TrMessageError::UnexpectedToken,
+                            read,
+                        ));
+                    };
+                    if count_ != entries_ {
+                        return Err(message_error_(state_, TrMessageError::CountMismatch, read));
+                    }
+                    if dynamic_ {
+                        let end_ = state_.total_ + read;
+                        emit_(
+                            parser_,
+                            state_,
+                            TokenEvent::SourceSpan {
+                                start: end_,
+                                end: end_,
+                            },
+                            read,
+                        )?;
+                    }
+                    emit_(parser_, state_, TokenEvent::MapEnd, read)?;
+                    continue;
+                }
+                // entry 的 key：动态 map 接受任意标量（String / 整数 / bool / float /
+                // bin / nil）；复合 key（array / map）不受动态值模型支持。
+                let Some(&tag) = rx.get(read) else {
+                    return Ok(progress_(state_, read, 1usize));
+                };
+                let key_start = state_.total_ + read;
+                if tag == 0xc0u8 {
+                    // nil key：按 `Value { kind: Unit, value: Null }` 发（带 key span）。
+                    read += 1usize;
+                    if let Some(ContainerFrame::Map { pending_, .. }) = state_.stack_.last_mut() {
+                        *pending_ = true;
+                    }
+                    emit_(
+                        parser_,
+                        state_,
+                        TokenEvent::SourceSpan {
+                            start: key_start,
+                            end: state_.total_ + read,
+                        },
+                        read,
+                    )?;
+                    emit_(
+                        parser_,
+                        state_,
+                        TokenEvent::Value {
+                            kind: TokenKind::Unit,
+                            value: ValueRef::Null,
+                        },
+                        read,
+                    )?;
+                    continue;
+                }
+                let Some(kind) = any_scalar_kind_(tag) else {
+                    if is_array_marker_(tag) || is_map_marker_(tag) {
+                        // 复合 key：动态值模型不保存复合 key。
+                        return Err(unsupported_map_key_error_(state_, read));
+                    }
+                    return Err(synthetic_token_error_(
+                        state_,
+                        MpDecodeKind::InvalidTag,
+                        read,
+                    ));
+                };
+                state_.active_value_is_key_ = true;
+                state_.dynamic_span_start_ = Some(key_start);
+                start_leaf_(state_, kind, read)?;
+                continue;
             }
             DecodeAction::Done => {
                 state_.total_ += read;

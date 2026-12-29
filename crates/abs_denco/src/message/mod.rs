@@ -9,8 +9,36 @@
 //! [`TrMessageDecoder`] / [`TrMessageEncoder`] 是机器 trait；类型上的
 //! “T 可编码 / 可解码”约束由 [`TrEncode`] / [`TrDecode`] 表达。二者只统一
 //! 构造入口：`encoder_with_ctx` / `decoder_with_ctx`，不进入生成的状态机。
-//! 上下文由 [`TrEncodeCtx`] / [`TrDecodeCtx`] 描述；[`DecodeCtx`] 是同时覆盖
-//! `Default` / `Clone` allocator 的标准实现。
+//! 两者都带目标类型参数（`TrEncode<T = Self>` / `TrDecode<T = Self>`），适配器
+//! 写作 `impl TrEncode<Target> for Adapter`；上下文由 [`TrEncodeCtx`] /
+//! [`TrDecodeCtx`] 描述，[`DecodeCtx`] 是同时覆盖 `Default` / `Clone` allocator
+//! 的标准实现。`value.encoder_with_ctx(config)` 的便捷方法调用由 [`TrEncodeExt`]
+//! 提供。
+//!
+//! # 适配器与 owned 编码值
+//!
+//! 字段/payload 的适配器（`#[denco(as/encode_as/decode_as = ...)]`）统一走
+//! trait 工厂；[`AdapterDecode`] 描述适配器如何从父上下文投影子上下文（Global
+//! 或同 allocator）。`abs_denco::adapters` 提供 `Same`、叶子适配器、容器组合器
+//! 与 `dynamic` feature 下的回溯适配器。
+//!
+//! 编码动作里的叶子值用 [`EncodeValue`]：借用标量/`&str`/`&[u8]`/`Null` 之外
+//! 还有 `OwnedString` / `OwnedBytes`，使适配器可以把临时合成数据交给 format
+//! 产品机跨 `feed` 持有。generator 侧错误经 [`EncodeAction::Fail`] 上报。
+//!
+//! # 错误附件
+//!
+//! [`TrMessageError`] 是 `Copy` 的轻量错误载体（语义种类 + 可选
+//! [`ErrorAttachment`]）。附件承载 [`ErrorPath`]（字段/下标/map key 路径）、源
+//! 位置、校验消息与回溯候选错误，由 `Layer`、`Check` 与记录值重放驱动填充；
+//! 格式错误类型通过 `attachment()` 透传。
+//!
+//! # 动态协议
+//!
+//! `DecodeAction::{NeedAny, NeedAnyElemOrEnd, NeedAnyEntryOrEnd}` 与
+//! [`TokenEvent::SourceSpan`] 供手写动态状态机（`Value` / `Recording` / 回溯
+//! 适配器）使用；typed parser 不构造这些动作，只在子机转发路径机械转发。
+//! 用户可见动态 API 位于 `abs_denco::dynamic`（`dynamic` feature，默认关闭）。
 //!
 //! 除 `#[derive(Encode/Decode)]` 生成的用户类型外，本模块也为内置叶子类型
 //! （`u8..=u128`、`i8..=i128`、`f32`/`f64`、`bool`、`char`、`()`、`&str`、
@@ -68,8 +96,11 @@
 //!
 //! # no_std
 //!
-//! 本模块只依赖 `core`，不依赖 `alloc`：事件只借出 [`ValueRef`]，消息层负责
-//! 分配输出。
+//! `abs_denco` 本身是 `no_std` + `alloc`（`extern crate alloc`）；本模块不解码
+//! 输出容器，只在错误附件（仅错误路径）、`EncodeValue` owned 变体与
+//! `ErrorPath` 上使用分配。事件只借出 [`ValueRef`]，消息层负责分配输出。
+
+pub mod adapters;
 
 mod arena_;
 mod codec_;
@@ -78,6 +109,7 @@ mod decoder_;
 mod encoder_;
 mod error_;
 mod leaf_;
+mod map_key_;
 mod primitives_;
 
 #[doc(hidden)]
@@ -87,14 +119,18 @@ pub mod __alloc;
 // `__alloc` 继续保留给 derive 生成物兼容；两者指向同一组类型。
 pub use __alloc::{AllocProvider, DefaultProvider, ValueProvider};
 
-pub use codec_::{DecodeCtx, TrDecode, TrDecodeCtx, TrEncode, TrEncodeCtx, TrMapKey};
-pub use config_::{DuplicatePolicy, MessageConfig, OptionRepr, OrderPolicy, UnknownPolicy};
+pub use codec_::{
+    AdapterDecode, DecodeCtx, TrDecode, TrDecodeCtx, TrEncode, TrEncodeCtx, TrEncodeExt, TrMapKey,
+};
+pub use config_::{
+    DuplicatePolicy, DynamicBudget, MessageConfig, OptionRepr, OrderPolicy, UnknownPolicy,
+};
 pub use decoder_::TrMessageDecoder;
 pub use encoder_::TrMessageEncoder;
-pub use error_::TrMessageError;
+pub use error_::{ErrorAttachment, ErrorPath, PathSegment, TrMessageError, TrMessageErrorKind};
 pub use primitives_::{
-    DecodeAction, ElemKind, EncodeAck, EncodeAction, EnumWrap, FieldKey, FieldRef, TagWidth,
-    TokenEvent, TokenKind, TokenKindMask, ValueRef,
+    DecodeAction, ElemKind, EncodeAck, EncodeAction, EncodeValue, EnumWrap, FieldKey, FieldRef,
+    TagWidth, TokenEvent, TokenKind, TokenKindMask, ValueRef,
 };
 
 #[doc(hidden)]

@@ -42,10 +42,7 @@ impl<'buf> TrBorrowingDecodeMachine<'buf> for BorrowingStrDecodeMachine<'_, 'buf
         let (text, read) = self.decoder_.format_.read_str_span(rx, 0)?;
         self.decoder_.value_ = Some(text);
         self.decoder_.done_ = true;
-        Ok(DecodeMachineStatus::Success {
-            read,
-            sum: read,
-        })
+        Ok(DecodeMachineStatus::Success { read, sum: read })
     }
 }
 

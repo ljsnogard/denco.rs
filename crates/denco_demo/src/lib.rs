@@ -4,7 +4,7 @@
 //!
 //! * **驱动**：只调用 D0 在 `abs_denco::driver` 提供的现成 API（`sync` / `buffex` /
 //!   `tokio` / `compio`），demo 内不复制驱动循环、不手写 `feed`、不使用 `unsafe`；
-//! * **入口**：`T::decoder_with_ctx` / `value.encoder_with_ctx` + `JsonDecoder`/`JsonEncoder`、
+//! * **入口**：`T::decoder_with_ctx` / `value.encoder_with_ctx`（`TrEncodeExt`） + `JsonDecoder`/`JsonEncoder`、
 //!   `MpDecoder`/`MpEncoder` 的格式 wrapper，不绕过 token 层；
 //! * **协议**：UDS（或 stdio 对照）上「每连接一条消息 × 双向各一条」，JSON/MP 都是
 //!   自定界格式，因此没有长度前缀，响应以 EOF 结束；`buffex` 的字节传输仍是 UDS，

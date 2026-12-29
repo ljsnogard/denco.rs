@@ -4,6 +4,10 @@
 //! token 层在本次调用内解析出的临时值，生命周期契约见各类型文档；消息层必须
 //! 在 `on_event` 内把需要保留的值拷贝到自己的槽里。
 
+use alloc::{string::String, vec::Vec};
+
+use super::TrMessageError;
+
 /// tag / key 的固定宽度。
 ///
 /// 宽度是类型 schema 的属性（`TrMessageDecoder::TAG_WIDTH` /
@@ -362,6 +366,160 @@ pub enum ValueRef<'k> {
     Null,
 }
 
+/// 编码动作里携带的叶子值。
+///
+/// 与解码事件里的 [`ValueRef`] 对称，但多出**owned** 变体：适配器（如
+/// `DisplayFromStr` / `FromInto`）合成的临时字符串或字节串可以放进动作，由
+/// format 产品机持有到写入完成，因此不受 `'v` 源值借用限制。
+///
+/// 标量、显式 null 与可借用切片仍是借用 / 值语义；`Clone` 但非 `Copy`（owned
+/// 变体持有分配）。
+///
+/// # Examples
+///
+/// ```
+/// use abs_denco::message::{EncodeValue, TokenKind, ValueRef};
+///
+/// let borrowed = EncodeValue::from(ValueRef::String("hi"));
+/// assert_eq!(borrowed.kind(), TokenKind::String);
+/// let owned = EncodeValue::OwnedString(std::string::String::from("hi"));
+/// assert_eq!(borrowed.into_owned(), owned);
+/// ```
+#[derive(Clone, Debug, PartialEq)]
+pub enum EncodeValue<'v> {
+    /// 无符号 8 位整数。
+    U8(u8),
+    /// 无符号 16 位整数。
+    U16(u16),
+    /// 无符号 32 位整数。
+    U32(u32),
+    /// 无符号 64 位整数。
+    U64(u64),
+    /// 无符号 128 位整数。
+    U128(u128),
+    /// 有符号 8 位整数。
+    I8(i8),
+    /// 有符号 16 位整数。
+    I16(i16),
+    /// 有符号 32 位整数。
+    I32(i32),
+    /// 有符号 64 位整数。
+    I64(i64),
+    /// 有符号 128 位整数。
+    I128(i128),
+    /// 32 位浮点数。
+    F32(f32),
+    /// 64 位浮点数。
+    F64(f64),
+    /// 布尔值。
+    Bool(bool),
+    /// 单个 Unicode 标量。
+    Char(char),
+    /// 借用的 UTF-8 字符串。
+    String(&'v str),
+    /// 借用的字节串。
+    Bytes(&'v [u8]),
+    /// owned UTF-8 字符串（适配器合成）。
+    OwnedString(String),
+    /// owned 字节串（适配器合成）。
+    OwnedBytes(Vec<u8>),
+    /// 空值（`()` 或 leaf `Option<T>` 的显式 null）。
+    Null,
+}
+
+impl<'v> EncodeValue<'v> {
+    /// 返回值的语义种类。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use abs_denco::message::{EncodeValue, TokenKind};
+    ///
+    /// assert_eq!(EncodeValue::Null.kind(), TokenKind::Unit);
+    /// assert_eq!(EncodeValue::OwnedBytes(vec![1u8]).kind(), TokenKind::Bytes);
+    /// ```
+    pub fn kind(&self) -> TokenKind {
+        match self {
+            EncodeValue::U8(_) => TokenKind::U8,
+            EncodeValue::U16(_) => TokenKind::U16,
+            EncodeValue::U32(_) => TokenKind::U32,
+            EncodeValue::U64(_) => TokenKind::U64,
+            EncodeValue::U128(_) => TokenKind::U128,
+            EncodeValue::I8(_) => TokenKind::I8,
+            EncodeValue::I16(_) => TokenKind::I16,
+            EncodeValue::I32(_) => TokenKind::I32,
+            EncodeValue::I64(_) => TokenKind::I64,
+            EncodeValue::I128(_) => TokenKind::I128,
+            EncodeValue::F32(_) => TokenKind::F32,
+            EncodeValue::F64(_) => TokenKind::F64,
+            EncodeValue::Bool(_) => TokenKind::Bool,
+            EncodeValue::Char(_) => TokenKind::Char,
+            EncodeValue::String(_) | EncodeValue::OwnedString(_) => TokenKind::String,
+            EncodeValue::Bytes(_) | EncodeValue::OwnedBytes(_) => TokenKind::Bytes,
+            EncodeValue::Null => TokenKind::Unit,
+        }
+    }
+
+    /// 把所有借用数据转成 owned，得到 `'static` 动作值（用于 owned 动作缓冲/重放）。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use abs_denco::message::EncodeValue;
+    ///
+    /// let text = std::string::String::from("borrowed");
+    /// let value = EncodeValue::String(text.as_str());
+    /// assert_eq!(value.into_owned(), EncodeValue::OwnedString("borrowed".into()));
+    /// ```
+    pub fn into_owned(self) -> EncodeValue<'static> {
+        match self {
+            EncodeValue::U8(value) => EncodeValue::U8(value),
+            EncodeValue::U16(value) => EncodeValue::U16(value),
+            EncodeValue::U32(value) => EncodeValue::U32(value),
+            EncodeValue::U64(value) => EncodeValue::U64(value),
+            EncodeValue::U128(value) => EncodeValue::U128(value),
+            EncodeValue::I8(value) => EncodeValue::I8(value),
+            EncodeValue::I16(value) => EncodeValue::I16(value),
+            EncodeValue::I32(value) => EncodeValue::I32(value),
+            EncodeValue::I64(value) => EncodeValue::I64(value),
+            EncodeValue::I128(value) => EncodeValue::I128(value),
+            EncodeValue::F32(value) => EncodeValue::F32(value),
+            EncodeValue::F64(value) => EncodeValue::F64(value),
+            EncodeValue::Bool(value) => EncodeValue::Bool(value),
+            EncodeValue::Char(value) => EncodeValue::Char(value),
+            EncodeValue::String(value) => EncodeValue::OwnedString(String::from(value)),
+            EncodeValue::Bytes(value) => EncodeValue::OwnedBytes(Vec::from(value)),
+            EncodeValue::OwnedString(value) => EncodeValue::OwnedString(value),
+            EncodeValue::OwnedBytes(value) => EncodeValue::OwnedBytes(value),
+            EncodeValue::Null => EncodeValue::Null,
+        }
+    }
+}
+
+impl<'v> From<ValueRef<'v>> for EncodeValue<'v> {
+    fn from(value: ValueRef<'v>) -> Self {
+        match value {
+            ValueRef::U8(value) => EncodeValue::U8(value),
+            ValueRef::U16(value) => EncodeValue::U16(value),
+            ValueRef::U32(value) => EncodeValue::U32(value),
+            ValueRef::U64(value) => EncodeValue::U64(value),
+            ValueRef::U128(value) => EncodeValue::U128(value),
+            ValueRef::I8(value) => EncodeValue::I8(value),
+            ValueRef::I16(value) => EncodeValue::I16(value),
+            ValueRef::I32(value) => EncodeValue::I32(value),
+            ValueRef::I64(value) => EncodeValue::I64(value),
+            ValueRef::I128(value) => EncodeValue::I128(value),
+            ValueRef::F32(value) => EncodeValue::F32(value),
+            ValueRef::F64(value) => EncodeValue::F64(value),
+            ValueRef::Bool(value) => EncodeValue::Bool(value),
+            ValueRef::Char(value) => EncodeValue::Char(value),
+            ValueRef::String(value) => EncodeValue::String(value),
+            ValueRef::Bytes(value) => EncodeValue::Bytes(value),
+            ValueRef::Null => EncodeValue::Null,
+        }
+    }
+}
+
 /// 字节层 → 复合层：一个语义 token。
 ///
 /// # 生命周期契约
@@ -444,6 +602,23 @@ pub enum TokenEvent<'k> {
     /// 则由 [`DecodeAction::NeedElemOrEnd`] 的 `allow_null` + 容器型
     /// [`ElemKind`]（`Struct` / `Seq` / `Map`）决定。
     Null,
+    /// 格式源位置元数据（**仅动态动作**下发出）。
+    ///
+    /// 出现在它描述的值事件（[`TokenEvent::Value`] / [`TokenEvent::Null`] /
+    /// [`TokenEvent::SeqBegin`] / [`TokenEvent::MapBegin`]）之前：`start` 是该值
+    /// 在输入中的起始累计字节偏移；容器开始时结束偏移未知，`end == start`。
+    /// 容器结束事件（[`TokenEvent::SeqEnd`] / [`TokenEvent::MapEnd`]）之前会再
+    /// 发一次 `SourceSpan { start: end_offset, end: end_offset }`，动态记录器据此
+    /// 更新容器节点的结束位置。
+    ///
+    /// typed parser 不会请求动态动作，因此不会收到本事件；生成物只需在子机转发
+    /// 路径上机械转发。
+    SourceSpan {
+        /// 值在输入中的起始累计字节偏移。
+        start: usize,
+        /// 值的结束累计字节偏移（容器 begin 时等于 `start`）。
+        end: usize,
+    },
 }
 
 /// 未知长度序列的元素形态。
@@ -646,6 +821,35 @@ pub enum DecodeAction {
         /// key 的元素形状（单叶子或叶子级无 tag 联合）。
         key: ElemKind,
     },
+    /// 动态协议：读任意一个值。
+    ///
+    /// 由手写动态状态机（`Value` / `Recording` / 回溯适配器）使用；**typed
+    /// parser 不构造本动作**。token 层 peek 下一个 token：
+    ///
+    /// - 标量 → [`TokenEvent::Value`]（kind 为该标量的 concrete kind）；
+    /// - 显式 null → [`TokenEvent::Null`]；
+    /// - 数组/序列 → [`TokenEvent::SeqBegin`]；
+    /// - 对象/map → [`TokenEvent::MapBegin`]。
+    ///
+    /// 在动态动作下，token 层会在上述事件前发出 [`TokenEvent::SourceSpan`]。
+    /// 非自描述格式（如 Postcard）应报 [`TrMessageError::unsupported`]。
+    ///
+    /// [`TrMessageError::unsupported`]: crate::message::TrMessageError::unsupported
+    NeedAny,
+    /// 动态协议：动态序列的元素位置——下一 token 可能是任意元素，也可能是
+    /// [`TokenEvent::SeqEnd`]。
+    ///
+    /// 任意元素按 [`DecodeAction::NeedAny`] 的规则开始；元素完成后 parser 再次
+    /// 返回本动作。typed parser 不构造本动作。
+    NeedAnyElemOrEnd,
+    /// 动态协议：动态 map 的 entry 位置——下一 token 可能是标量 key，也可能是
+    /// [`TokenEvent::MapEnd`]。
+    ///
+    /// key 必须是标量（String 或整数等单个叶子；JSON 对象 key 恒为字符串）：
+    /// token 层发 [`TokenEvent::Value`]；复合 key（struct/seq/map）报格式错误。
+    /// parser 收到 key 后返回读取 value 的动作（通常再次 [`DecodeAction::NeedAny`]），
+    /// value 完成后 parser 再次返回本动作。typed parser 不构造本动作。
+    NeedAnyEntryOrEnd,
     /// 解码完成。
     Done,
     /// 跳过当前位置的值。
@@ -773,9 +977,13 @@ impl DecodeAction {
 /// `count` 用 `usize`：写出方永远知道实际数量；解码事件才用
 /// `Option<usize>`（格式可能没有长度头）。
 ///
+/// 叶子值统一用 [`EncodeValue`] 携带借用或 owned 数据；因此本枚举 `Clone` 但
+/// **不再 `Copy`**。generator 侧错误（适配器转换失败、校验失败等）通过
+/// [`EncodeAction::Fail`] 上报。
+///
 /// 公共枚举封闭：新增变体视为 breaking（generator 生成物与手写协议机可以穷尽
 /// `match`）。
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum EncodeAction<'v> {
     /// 写一个 struct / map 头。
     WriteStructBegin {
@@ -813,7 +1021,7 @@ pub enum EncodeAction<'v> {
         /// key 的叶子语义种类。
         kind: TokenKind,
         /// 借出的 key 值。
-        value: ValueRef<'v>,
+        value: EncodeValue<'v>,
     },
     /// 写 entry 的 key（叶子级无 tag 联合形状）。
     ///
@@ -830,7 +1038,7 @@ pub enum EncodeAction<'v> {
         /// 本次 key 的 concrete kind（必须属于 `keys`）。
         kind: TokenKind,
         /// 借出的 key 值。
-        value: ValueRef<'v>,
+        value: EncodeValue<'v>,
     },
     /// 结束一个 `WriteEntryBegin` 开始的 entry。
     ///
@@ -846,11 +1054,11 @@ pub enum EncodeAction<'v> {
         /// key 的叶子语义种类。
         key_kind: TokenKind,
         /// 借出的 key 值。
-        key: ValueRef<'v>,
+        key: EncodeValue<'v>,
         /// leaf value 的语义种类。
         value_kind: TokenKind,
         /// 借出的 leaf value。
-        value: ValueRef<'v>,
+        value: EncodeValue<'v>,
     },
     /// 写 union 的 variant 标识。
     ///
@@ -896,17 +1104,112 @@ pub enum EncodeAction<'v> {
         /// 叶子值的语义种类。
         kind: TokenKind,
         /// 借出的叶子值。
-        value: ValueRef<'v>,
+        value: EncodeValue<'v>,
     },
     /// 写一个叶子值（容器元素 / union payload）。
     WriteValue {
         /// 叶子值的语义种类。
         kind: TokenKind,
         /// 借出的叶子值。
-        value: ValueRef<'v>,
+        value: EncodeValue<'v>,
     },
+    /// 编码失败：适配器转换失败、校验失败、格式能力不支持等。
+    ///
+    /// generator 的 `next()` 不能返回 `Result`，因此错误经本动作上报；format
+    /// 产品机把它转换成自己的编码错误（并保留附件/路径）。
+    Fail(TrMessageError),
     /// 编码完成。
     Done,
+}
+
+impl EncodeAction<'_> {
+    /// 把所有借用数据转成 owned，得到 `'static` 动作（用于 owned 动作缓冲与重放）。
+    ///
+    /// `FromInto` / `TryFromInto` 等适配器先驱动临时表示的子 generator 到
+    /// `Done`，把动作全部 `into_owned()` 缓冲后再重放。
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use abs_denco::message::{EncodeAction, EncodeValue};
+    ///
+    /// let text = std::string::String::from("owned");
+    /// let action = EncodeAction::WriteValue {
+    ///     kind: abs_denco::message::TokenKind::String,
+    ///     value: EncodeValue::String(text.as_str()),
+    /// };
+    /// let owned = action.into_owned();
+    /// assert_eq!(
+    ///     owned,
+    ///     EncodeAction::WriteValue {
+    ///         kind: abs_denco::message::TokenKind::String,
+    ///         value: EncodeValue::OwnedString("owned".into()),
+    ///     }
+    /// );
+    /// ```
+    pub fn into_owned(self) -> EncodeAction<'static> {
+        match self {
+            EncodeAction::WriteStructBegin { count, key_width } => {
+                EncodeAction::WriteStructBegin { count, key_width }
+            }
+            EncodeAction::WriteStructEnd => EncodeAction::WriteStructEnd,
+            EncodeAction::WriteSeqBegin { count } => EncodeAction::WriteSeqBegin { count },
+            EncodeAction::WriteSeqEnd => EncodeAction::WriteSeqEnd,
+            EncodeAction::WriteMapBegin { count } => EncodeAction::WriteMapBegin { count },
+            EncodeAction::WriteMapEnd => EncodeAction::WriteMapEnd,
+            EncodeAction::WriteEntryBegin { kind, value } => EncodeAction::WriteEntryBegin {
+                kind,
+                value: value.into_owned(),
+            },
+            EncodeAction::WriteEntryBeginOneOf { keys, kind, value } => {
+                EncodeAction::WriteEntryBeginOneOf {
+                    keys,
+                    kind,
+                    value: value.into_owned(),
+                }
+            }
+            EncodeAction::WriteEntryEnd => EncodeAction::WriteEntryEnd,
+            EncodeAction::WriteEntry {
+                key_kind,
+                key,
+                value_kind,
+                value,
+            } => EncodeAction::WriteEntry {
+                key_kind,
+                key: key.into_owned(),
+                value_kind,
+                value: value.into_owned(),
+            },
+            EncodeAction::WriteVariantTag { tag, width, name } => {
+                EncodeAction::WriteVariantTag { tag, width, name }
+            }
+            EncodeAction::WriteEnumHead { has_payload } => {
+                EncodeAction::WriteEnumHead { has_payload }
+            }
+            EncodeAction::WriteEnumEnd => EncodeAction::WriteEnumEnd,
+            EncodeAction::WriteFieldBegin { field, key_width } => {
+                EncodeAction::WriteFieldBegin { field, key_width }
+            }
+            EncodeAction::WriteFieldEnd => EncodeAction::WriteFieldEnd,
+            EncodeAction::WriteField {
+                field,
+                key_width,
+                kind,
+                value,
+            } => EncodeAction::WriteField {
+                field,
+                key_width,
+                kind,
+                value: value.into_owned(),
+            },
+            EncodeAction::WriteValue { kind, value } => EncodeAction::WriteValue {
+                kind,
+                value: value.into_owned(),
+            },
+            EncodeAction::Fail(error) => EncodeAction::Fail(error),
+            EncodeAction::Done => EncodeAction::Done,
+        }
+    }
 }
 
 /// 字节层 → 复合层：上一个写动作已经完成。
@@ -954,8 +1257,8 @@ pub enum EncodeAck {
 #[cfg(test)]
 mod tests_ {
     use super::{
-        DecodeAction, ElemKind, EncodeAck, EncodeAction, EnumWrap, TagWidth, TokenEvent, TokenKind,
-        TokenKindMask, ValueRef,
+        DecodeAction, ElemKind, EncodeAck, EncodeAction, EncodeValue, EnumWrap, TagWidth,
+        TokenEvent, TokenKind, TokenKindMask,
     };
 
     /// 验证 `TagWidth` 的 wire 字节数与掩码。
@@ -1168,9 +1471,9 @@ mod tests_ {
 
         let value = EncodeAction::WriteValue {
             kind: TokenKind::Unit,
-            value: ValueRef::Null,
+            value: EncodeValue::Null,
         };
-        let value_copy = value;
+        let value_copy = value.clone();
         assert_eq!(value_copy, value);
     }
 

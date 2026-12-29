@@ -29,7 +29,7 @@ use abs_denco::driver::{
     sync::{XtReadDecode as _, XtWriteEncode as _},
     tokio::{XtReadDecode as _, XtWriteEncode as _},
 };
-use abs_denco::message::{DecodeCtx, MessageConfig, TrDecode, TrEncode, TrMessageDecoder};
+use abs_denco::message::{DecodeCtx, MessageConfig, TrDecode, TrEncodeExt, TrMessageDecoder};
 use compio::{
     buf::BufResult,
     io::{AsyncReadExt as _, AsyncWrite as _, AsyncWriteExt as _},

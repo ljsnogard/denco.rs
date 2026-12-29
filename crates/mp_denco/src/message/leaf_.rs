@@ -1,22 +1,23 @@
 //! MP 复合层叶子 codec：标量 / 字符串 / 字节串的跨 feed 解码器与编码器。
 //!
 //! 本模块是产品机的私有实现，不对外导出：解码器把 MP token 字节流推进到目标
-//! Rust 类型（含目标类型范围检查与形态校验），编码器把 [`ValueRef`] 写成
-//! MessagePack 的**最小表示**。
+//! Rust 类型（含目标类型范围检查与形态校验），编码器把 [`EncodeValue`] 写成
+//! MessagePack 的**最小表示**（owned 字符串 / 字节串由编码器状态持有直到跨 feed
+//! 写完）。
 //!
 //! 所有解码器都把「已读 tag / 已读长度前缀 / 已读 payload 数」保存在状态里，
 //! 因此 1 字节窗口下可以安全跨 `feed`。错误偏移沿用 token 层契约：
 //! `read` 是本次 `feed` 已消费的字节数（相对本次输入），`sum` 是自叶子开始累计
 //! 消费的字节数；产品机接住后按 `MpDecodeError::rebase_` 重定位到绝对坐标。
 //!
-//! [`ValueRef`]: abs_denco::message::ValueRef
+//! [`EncodeValue`]: abs_denco::message::EncodeValue
 
-use alloc::{alloc::Global, vec::Vec};
+use alloc::{alloc::Global, string::String as AllocString, vec::Vec};
 
 use abs_denco::{
     de::{DecodeMachineStatus, TrDecodeMachine, TrDecoder},
     en::{EncodeMachineStatus, TrEncodeMachine, TrEncoder},
-    message::{TokenKind, ValueRef},
+    message::{EncodeValue, TokenKind},
 };
 use abs_str::String;
 
@@ -24,6 +25,7 @@ use crate::{
     de::{BytesDecoder, StrDecoder, U64Decoder},
     en::{BytesEncoder, StrEncoder, U64Encoder},
     error_::{MpDecodeError, MpDecodeKind, MpEncodeError},
+    format_::EncodeFormat,
     tag_::{
         BITS_PER_BYTE, FIXINT_MAX, NEG_FIXINT_MIN, TAG_BIN8, TAG_BIN16, TAG_BIN32, TAG_FALSE,
         TAG_FIXSTR_MIN, TAG_FLOAT32, TAG_FLOAT64, TAG_INT8, TAG_INT16, TAG_INT32, TAG_INT64,
@@ -838,7 +840,139 @@ impl FixedEncoder {
     }
 }
 
-/// 叶子编码器：按 [`ValueRef`] 变体选择 MP 最小表示。
+/// owned 叶子数据（适配器合成的 wire 文本 / 字节串）。
+enum OwnedData {
+    /// owned UTF-8 字符串（`EncodeValue::OwnedString`）。
+    Str(AllocString),
+    /// owned 字节串（`EncodeValue::OwnedBytes`）。
+    Bytes(Vec<u8>),
+}
+
+/// owned 字符串 / 字节串的跨 feed 编码器。
+///
+/// 适配器（如 `DisplayFromStr`）可以把临时字符串 / 字节串放进
+/// [`EncodeValue::OwnedString`] / [`EncodeValue::OwnedBytes`]；本编码器把 owned
+/// 数据保存在自身状态里，直到跨 feed 的长度头与 payload 全部写完，因此不需要
+/// 自引用或 `unsafe`。
+pub(super) struct OwnedLeafEncoder {
+    data_: OwnedData,
+    format_: EncodeFormat,
+    body_pos_: usize,
+    total_: usize,
+}
+
+impl OwnedLeafEncoder {
+    fn new_(data: OwnedData) -> Self {
+        let mut format = EncodeFormat::new_();
+        match &data {
+            OwnedData::Str(value) => {
+                let _ = format.begin_str(value.len());
+            }
+            OwnedData::Bytes(value) => {
+                let _ = format.begin_bin(value.len());
+            }
+        }
+        OwnedLeafEncoder {
+            data_: data,
+            format_: format,
+            body_pos_: 0usize,
+            total_: 0usize,
+        }
+    }
+
+    fn feed_(&mut self, tx: &mut [u8]) -> Result<EncodeMachineStatus, MpEncodeError> {
+        let OwnedLeafEncoder {
+            data_,
+            format_,
+            body_pos_,
+            total_,
+        } = self;
+        let (bytes, is_str) = match data_ {
+            OwnedData::Str(value) => (value.as_bytes(), true),
+            OwnedData::Bytes(value) => (value.as_slice(), false),
+        };
+        feed_owned_(bytes, format_, is_str, body_pos_, total_, tx)
+    }
+}
+
+/// 按「长度头（可能跨 feed）+ 载荷分片」推进 owned 字符串 / 字节串的编码。
+///
+/// 与 `en::StrEncoder` / `en::BytesEncoder` 的 wire 行为一致：长度头由
+/// [`EncodeFormat`] 写，超 32 位长度在写出任何字节前报
+/// [`MpEncodeKind::LengthOverflow`](crate::MpEncodeKind::LengthOverflow)。
+fn feed_owned_(
+    bytes: &[u8],
+    format: &mut EncodeFormat,
+    is_str: bool,
+    body_pos_: &mut usize,
+    total_: &mut usize,
+    tx: &mut [u8],
+) -> Result<EncodeMachineStatus, MpEncodeError> {
+    if let Some(kind) = if is_str {
+        format.error_()
+    } else {
+        format.bin_error_()
+    } {
+        return Err(MpEncodeError::new_(kind, 0, 0));
+    }
+    let mut written = 0usize;
+    loop {
+        let header_done = if is_str {
+            format.header_done_()
+        } else {
+            format.bin_header_done_()
+        };
+        if !header_done {
+            written += if is_str {
+                format.write_header(&mut tx[written..])
+            } else {
+                format.write_bin_header(&mut tx[written..])
+            };
+            let header_done = if is_str {
+                format.header_done_()
+            } else {
+                format.bin_header_done_()
+            };
+            if !header_done {
+                break;
+            }
+            continue;
+        }
+        let remaining = bytes.len() - *body_pos_;
+        if remaining == 0usize {
+            *total_ += written;
+            return Ok(EncodeMachineStatus::Success {
+                written,
+                sum: *total_,
+            });
+        }
+        if written == tx.len() {
+            break;
+        }
+        let take = core::cmp::min(remaining, tx.len() - written);
+        tx[written..written + take].copy_from_slice(&bytes[*body_pos_..*body_pos_ + take]);
+        written += take;
+        *body_pos_ += take;
+    }
+    *total_ += written;
+    let needed = if is_str {
+        if format.header_done_() {
+            bytes.len() - *body_pos_
+        } else {
+            format.header_needed_()
+        }
+    } else if format.bin_header_done_() {
+        bytes.len() - *body_pos_
+    } else {
+        format.bin_header_needed_()
+    };
+    Ok(EncodeMachineStatus::Progress { written, needed })
+}
+
+/// 叶子编码器：按 [`EncodeValue`] 变体选择 MP 最小表示。
+///
+/// 借用字符串 / 字节串直接引用源值；owned 数据交给 [`OwnedLeafEncoder`] 跨 feed
+/// 持有，因此 `EncodeAction` 生命周期结束后仍可安全写完。
 pub(super) enum LeafEncoder<'v> {
     /// 无符号整数（`u8`/`u16`/`u32`/`u64`）：值提升为 `u64` 走既有最小表示。
     UInt(U64Encoder),
@@ -848,58 +982,66 @@ pub(super) enum LeafEncoder<'v> {
     Str(StrEncoder<'v>),
     /// 字节串。
     Bytes(BytesEncoder<'v>),
+    /// owned 字符串 / 字节串（适配器合成，状态自持有数据）。
+    Owned(OwnedLeafEncoder),
 }
 
 impl<'v> LeafEncoder<'v> {
-    pub(super) fn new_(value: ValueRef<'v>) -> Self {
+    pub(super) fn new_(value: EncodeValue<'v>) -> Self {
         match value {
-            ValueRef::U8(value) => LeafEncoder::UInt(U64Encoder::new(u64::from(value))),
-            ValueRef::U16(value) => LeafEncoder::UInt(U64Encoder::new(u64::from(value))),
-            ValueRef::U32(value) => LeafEncoder::UInt(U64Encoder::new(u64::from(value))),
-            ValueRef::U64(value) => LeafEncoder::UInt(U64Encoder::new(value)),
-            ValueRef::U128(value) => {
+            EncodeValue::U8(value) => LeafEncoder::UInt(U64Encoder::new(u64::from(value))),
+            EncodeValue::U16(value) => LeafEncoder::UInt(U64Encoder::new(u64::from(value))),
+            EncodeValue::U32(value) => LeafEncoder::UInt(U64Encoder::new(u64::from(value))),
+            EncodeValue::U64(value) => LeafEncoder::UInt(U64Encoder::new(value)),
+            EncodeValue::U128(value) => {
                 let (bytes, len) = u128_bytes_(value);
                 LeafEncoder::Fixed(FixedEncoder::new_(&bytes[..len]))
             }
-            ValueRef::I8(value) => {
+            EncodeValue::I8(value) => {
                 let (bytes, len) = signed_bytes_(i64::from(value));
                 LeafEncoder::Fixed(FixedEncoder::new_(&bytes[..len]))
             }
-            ValueRef::I16(value) => {
+            EncodeValue::I16(value) => {
                 let (bytes, len) = signed_bytes_(i64::from(value));
                 LeafEncoder::Fixed(FixedEncoder::new_(&bytes[..len]))
             }
-            ValueRef::I32(value) => {
+            EncodeValue::I32(value) => {
                 let (bytes, len) = signed_bytes_(i64::from(value));
                 LeafEncoder::Fixed(FixedEncoder::new_(&bytes[..len]))
             }
-            ValueRef::I64(value) => {
+            EncodeValue::I64(value) => {
                 let (bytes, len) = signed_bytes_(value);
                 LeafEncoder::Fixed(FixedEncoder::new_(&bytes[..len]))
             }
-            ValueRef::I128(value) => {
+            EncodeValue::I128(value) => {
                 let (bytes, len) = i128_bytes_(value);
                 LeafEncoder::Fixed(FixedEncoder::new_(&bytes[..len]))
             }
-            ValueRef::F32(value) => {
+            EncodeValue::F32(value) => {
                 let (bytes, len) = f32_bytes_(value);
                 LeafEncoder::Fixed(FixedEncoder::new_(&bytes[..len]))
             }
-            ValueRef::F64(value) => {
+            EncodeValue::F64(value) => {
                 let (bytes, len) = f64_bytes_(value);
                 LeafEncoder::Fixed(FixedEncoder::new_(&bytes[..len]))
             }
-            ValueRef::Bool(value) => {
+            EncodeValue::Bool(value) => {
                 let tag = if value { TAG_TRUE } else { TAG_FALSE };
                 LeafEncoder::Fixed(FixedEncoder::new_(&[tag]))
             }
-            ValueRef::Char(value) => {
+            EncodeValue::Char(value) => {
                 let (bytes, len) = char_bytes_(value);
                 LeafEncoder::Fixed(FixedEncoder::new_(&bytes[..len]))
             }
-            ValueRef::String(value) => LeafEncoder::Str(StrEncoder::new(value)),
-            ValueRef::Bytes(value) => LeafEncoder::Bytes(BytesEncoder::new(value)),
-            ValueRef::Null => LeafEncoder::Fixed(FixedEncoder::new_(&[TAG_NIL])),
+            EncodeValue::String(value) => LeafEncoder::Str(StrEncoder::new(value)),
+            EncodeValue::OwnedString(value) => {
+                LeafEncoder::Owned(OwnedLeafEncoder::new_(OwnedData::Str(value)))
+            }
+            EncodeValue::Bytes(value) => LeafEncoder::Bytes(BytesEncoder::new(value)),
+            EncodeValue::OwnedBytes(value) => {
+                LeafEncoder::Owned(OwnedLeafEncoder::new_(OwnedData::Bytes(value)))
+            }
+            EncodeValue::Null => LeafEncoder::Fixed(FixedEncoder::new_(&[TAG_NIL])),
         }
     }
 
@@ -909,6 +1051,7 @@ impl<'v> LeafEncoder<'v> {
             LeafEncoder::Fixed(encoder) => encoder.feed_(tx),
             LeafEncoder::Str(encoder) => encoder.machine().feed(tx),
             LeafEncoder::Bytes(encoder) => encoder.machine().feed(tx),
+            LeafEncoder::Owned(encoder) => encoder.feed_(tx),
         }
     }
 }

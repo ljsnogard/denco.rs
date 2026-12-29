@@ -20,6 +20,21 @@
 //! `JsonSkipState` 实现：先跳空白，再按 `null`/`true`/`false` 字面量、数字、
 //! 字符串、对象/数组（括号深度 + in_string + escape 扫描）跳过恰好一个完整
 //! JSON 值；扫描是**宽松**的，不校验键/逗号/冒号等内部语法。
+//!
+//! # 动态动作与源位置
+//!
+//! [`DecodeAction::NeedAny`] / [`DecodeAction::NeedAnyElemOrEnd`] /
+//! [`DecodeAction::NeedAnyEntryOrEnd`] 由手写动态状态机（`Value` / `Recording` /
+//! 回溯适配器）使用；typed parser 不构造它们。动态路径下 token 层在值事件前发
+//! [`TokenEvent::SourceSpan`]：标量/值的 `[start, end)` 用累计字节偏移，容器
+//! begin 前发 `{start, end: start}`，容器 end 事件前再发
+//! `{start: end_offset, end: end_offset}`（`end_offset` 为消费 `]`/`}` 之后的
+//! 累计偏移）；动态 map 的字符串 key 也带 `[key_start, key_end)` span。typed 动作
+//! 不发 span，typed 与动态帧可以混用（帧本身共用同一套逗号状态）。
+//!
+//! 动态数值按 canonical kind 输出：非负整数优先 `U64`（装不下再 `U128`）、负整数
+//! 优先 `I64`（装不下再 `I128`）、小数/指数为 `F64`；显式 `null` 发
+//! [`TokenEvent::Null`]（不是 `Value { kind: Unit, value: Null }`）。
 
 use alloc::{alloc::Global, vec::Vec};
 
@@ -128,6 +143,11 @@ impl LeafDecoder {
         }
     }
 
+    /// 动态协议（`NeedAny`）的任意数字解码器：按 canonical kind 输出。
+    fn new_any_() -> Self {
+        LeafDecoder::Number(NumberDecoder::new_any_())
+    }
+
     fn feed_(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, JsonDecodeError> {
         match self {
             LeafDecoder::Number(decoder) => decoder.feed_(rx),
@@ -184,6 +204,9 @@ enum KeyTarget {
     VariantName,
     /// 自由 map 的 key：按该整数/String kind 解析并发出 `Value` 事件。
     MapKey(TokenKind),
+    /// 动态 map 的 key：JSON 对象 key 恒为 String，带 `SourceSpan` 发出
+    /// `Value { kind: String, .. }`。
+    DynamicMapKey,
 }
 
 /// 字段名 / map key 之后待消费冒号的语义目标。
@@ -202,12 +225,16 @@ enum NullTarget {
     Leaf(TokenKind),
     /// 容器型 `Option`：发 [`TokenEvent::Null`]（无 kind）。
     Container,
+    /// 动态协议（`NeedAny`）：先发 `SourceSpan`，再发 [`TokenEvent::Null`]。
+    Dynamic,
 }
 
 /// `null` 字面量的跨 feed 匹配进度。
 struct NullMatcher {
     pos_: usize,
     target_: NullTarget,
+    /// 动态路径的起始累计字节偏移（typed 路径为 `None`）。
+    span_start_: Option<usize>,
 }
 
 /// `SkipValue` 的推进结果（`read_` 相对本次 `feed`）。
@@ -461,8 +488,12 @@ pub struct JsonDecodeState {
     active_value_: Option<LeafDecoder>,
     /// 活跃叶子是 OneOf 整数族的宽探测：完成时按该 mask 做值收敛。
     active_one_of_: Option<TokenKindMask>,
+    /// 动态路径活跃叶子的起始累计字节偏移；完成时据此发 `SourceSpan`。
+    active_span_: Option<usize>,
     /// 活跃字段名/variant 名解码器（JSON 字符串）。
     active_key_: Option<StrDecoder<Global>>,
+    /// 动态 map 字符串 key 的起始累计字节偏移。
+    key_span_start_: Option<usize>,
     /// 活跃字符串 token 的派发目标。
     key_target_: KeyTarget,
     /// `ValueRef`/字段名借用的临时槽（owned 输出；只在本次 `on_event` 内借出）。
@@ -486,7 +517,9 @@ impl JsonDecodeState {
             stack_: Vec::new(),
             active_value_: None,
             active_one_of_: None,
+            active_span_: None,
             active_key_: None,
+            key_span_start_: None,
             key_target_: KeyTarget::FieldName,
             scratch_: ScratchValue::Empty,
             null_: None,
@@ -692,6 +725,7 @@ fn start_null_(state_: &mut JsonDecodeState, kind: TokenKind) {
     state_.null_ = Some(NullMatcher {
         pos_: 0usize,
         target_: NullTarget::Leaf(kind),
+        span_start_: None,
     });
 }
 
@@ -700,7 +734,85 @@ fn start_container_null_(state_: &mut JsonDecodeState) {
     state_.null_ = Some(NullMatcher {
         pos_: 0usize,
         target_: NullTarget::Container,
+        span_start_: None,
     });
+}
+
+/// 发出 `SourceSpan`（动态动作专用）；parser 返回的 action 由随后的真实事件覆盖。
+fn emit_span_<P: TrMessageDecoder>(
+    parser_: &mut P,
+    state_: &mut JsonDecodeState,
+    start: usize,
+    end: usize,
+    read: usize,
+) -> Result<(), JsonMessageDecodeError> {
+    emit_(parser_, state_, TokenEvent::SourceSpan { start, end }, read)
+}
+
+/// 启动动态 map 的字符串 key 解码；记录 key 起始累计偏移用于 `SourceSpan`。
+fn start_dynamic_map_key_(state_: &mut JsonDecodeState, read: usize) {
+    state_.key_target_ = KeyTarget::DynamicMapKey;
+    state_.key_span_start_ = Some(state_.total_ + read);
+    state_.active_key_ = Some(StrDecoder::new());
+}
+
+/// 动态协议（`NeedAny*`）下读取任意一个值。
+///
+/// 调用方已完成必要的逗号（若父帧是 seq）与空白跳过，且 `*read < rx.len()`。
+/// 容器开始前立即发 `SourceSpan { start, end: start }`；标量与显式 `null` 的
+/// `SourceSpan { start, end }` 在值事件前由其完成分支补发。动态动作下的
+/// `Value`/`Null`/`SeqBegin`/`MapBegin` 之前都会先发对应的 `SourceSpan`。
+fn dispatch_any_<P: TrMessageDecoder>(
+    parser_: &mut P,
+    state_: &mut JsonDecodeState,
+    rx: &[u8],
+    read: &mut usize,
+) -> Result<(), JsonMessageDecodeError> {
+    let start = state_.total_ + *read;
+    match rx[*read] {
+        b'{' => {
+            *read += 1usize;
+            consume_element_(state_);
+            state_.stack_.push(ContainerFrame::Map {
+                entries_: 0usize,
+                comma_: CommaState::Start,
+                pending_: false,
+            });
+            emit_span_(parser_, state_, start, start, *read)?;
+            emit_(parser_, state_, TokenEvent::MapBegin { count: None }, *read)?;
+        }
+        b'[' => {
+            *read += 1usize;
+            consume_element_(state_);
+            state_.stack_.push(ContainerFrame::Seq {
+                entries_: 0usize,
+                comma_: CommaState::Start,
+            });
+            emit_span_(parser_, state_, start, start, *read)?;
+            emit_(parser_, state_, TokenEvent::SeqBegin { count: None }, *read)?;
+        }
+        b'n' => {
+            state_.null_ = Some(NullMatcher {
+                pos_: 0usize,
+                target_: NullTarget::Dynamic,
+                span_start_: Some(start),
+            });
+        }
+        b't' | b'f' => {
+            state_.active_span_ = Some(start);
+            state_.active_value_ = Some(LeafDecoder::Bool(BoolDecoder::new_()));
+        }
+        b'"' => {
+            state_.active_span_ = Some(start);
+            state_.active_value_ = Some(LeafDecoder::Str(StrDecoder::new()));
+        }
+        b'-' | b'0'..=b'9' => {
+            state_.active_span_ = Some(start);
+            state_.active_value_ = Some(LeafDecoder::new_any_());
+        }
+        _ => return Err(syntax_error_(state_, *read)),
+    }
+    Ok(())
 }
 
 /// 按语义种类启动叶子解码；`Unit` 走 `null` 匹配。
@@ -1098,12 +1210,12 @@ fn feed_impl_<P: TrMessageDecoder>(
                     matcher.pos_ += 1usize;
                 }
                 if matcher.pos_ == literal.len() {
-                    done_target = Some(matcher.target_);
+                    done_target = Some((matcher.target_, matcher.span_start_));
                 }
             }
             read += matched;
             match done_target {
-                Some(NullTarget::Leaf(kind)) => {
+                Some((NullTarget::Leaf(kind), _)) => {
                     state_.null_ = None;
                     consume_element_(state_);
                     emit_(
@@ -1117,9 +1229,19 @@ fn feed_impl_<P: TrMessageDecoder>(
                     )?;
                     continue;
                 }
-                Some(NullTarget::Container) => {
+                Some((NullTarget::Container, _)) => {
                     state_.null_ = None;
                     consume_element_(state_);
+                    emit_(parser_, state_, TokenEvent::Null, read)?;
+                    continue;
+                }
+                Some((NullTarget::Dynamic, span_start)) => {
+                    state_.null_ = None;
+                    consume_element_(state_);
+                    if let Some(start) = span_start {
+                        let end = state_.total_ + read;
+                        emit_span_(parser_, state_, start, end, read)?;
+                    }
                     emit_(parser_, state_, TokenEvent::Null, read)?;
                     continue;
                 }
@@ -1153,8 +1275,12 @@ fn feed_impl_<P: TrMessageDecoder>(
                         Err(error) => return Err(token_error_(state_, error, read)),
                     };
                     let one_of_mask = state_.active_one_of_.take();
+                    let span_start = state_.active_span_.take();
                     consume_element_(state_);
                     let total_before = state_.total_;
+                    if let Some(start) = span_start {
+                        emit_span_(parser_, state_, start, total_before + read, read)?;
+                    }
                     let event = if let Some(mask) = one_of_mask {
                         let probe = match output {
                             LeafOutput::Scalar(ScalarOutput::U128(value)) => {
@@ -1281,6 +1407,40 @@ fn feed_impl_<P: TrMessageDecoder>(
                             };
                             let total_before = state_.total_;
                             let outcome = parser_.on_event(event);
+                            let action = match outcome {
+                                Ok(action) => action,
+                                Err(error) => {
+                                    return Err(JsonMessageDecodeError::new(
+                                        JsonMessageDecodeKind::Message(error),
+                                        read,
+                                        total_before + read,
+                                    ));
+                                }
+                            };
+                            state_.action_ = Some(action);
+                        }
+                        KeyTarget::DynamicMapKey => {
+                            // 动态 map：key 是 String 叶子并带 `[key_start, key_end)`
+                            // span；冒号仍由 `colon_pending_` 消费，value 动作由
+                            // key 事件返回。
+                            if let Some(ContainerFrame::Map { pending_, .. }) =
+                                state_.stack_.last_mut()
+                            {
+                                *pending_ = true;
+                            }
+                            state_.colon_pending_ = Some(ColonTarget::MapEntry);
+                            if let Some(start) = state_.key_span_start_.take() {
+                                let end = state_.total_ + read;
+                                emit_span_(parser_, state_, start, end, read)?;
+                            }
+                            let total_before = state_.total_;
+                            let outcome = match &state_.scratch_ {
+                                ScratchValue::Str(text) => parser_.on_event(TokenEvent::Value {
+                                    kind: TokenKind::String,
+                                    value: ValueRef::String(text),
+                                }),
+                                _ => return Err(syntax_error_(state_, read)),
+                            };
                             let action = match outcome {
                                 Ok(action) => action,
                                 Err(error) => {
@@ -1773,6 +1933,167 @@ fn feed_impl_<P: TrMessageDecoder>(
                 // 把动作设为 `NeedFieldOrEnd`。
                 if state_.skip_.is_none() {
                     state_.skip_ = Some(JsonSkipState::new_());
+                }
+            }
+            DecodeAction::NeedAny => {
+                // 动态协议：任意值。标量/null 的完成分支会补发 `SourceSpan`，容器由
+                // `dispatch_any_` 立即发 begin span。
+                //
+                // typed `Seq` 帧上的动态子机（如 `Vec<Value>`）：元素循环由父机
+                // 返回 `NeedAny` 表达「下一个元素」；耗尽时（`]`）由 token 层合成
+                // `SeqEnd`，且因为帧是 typed 的，不发结束 `SourceSpan`。
+                if matches!(state_.stack_.last(), Some(ContainerFrame::Seq { .. })) {
+                    if skip_ws_(rx, &mut read) {
+                        return Ok(progress_(state_, read, 1usize));
+                    }
+                    match current_seq_comma_(state_) {
+                        Some(CommaState::Start) => {
+                            if rx[read] == b']' {
+                                read += 1usize;
+                                close_seq_(parser_, state_, read)?;
+                                continue;
+                            }
+                            dispatch_any_(parser_, state_, rx, &mut read)?;
+                        }
+                        Some(CommaState::AfterValue) => match rx[read] {
+                            b']' => {
+                                read += 1usize;
+                                close_seq_(parser_, state_, read)?;
+                                continue;
+                            }
+                            b',' => {
+                                read += 1usize;
+                                set_seq_comma_(state_, CommaState::AfterComma);
+                                continue;
+                            }
+                            _ => return Err(syntax_error_(state_, read)),
+                        },
+                        Some(CommaState::AfterComma) => {
+                            // 尾逗号 `[1,]` 非法。
+                            if rx[read] == b']' {
+                                return Err(syntax_error_(state_, read));
+                            }
+                            dispatch_any_(parser_, state_, rx, &mut read)?;
+                        }
+                        None => {
+                            return Err(message_error_(
+                                state_,
+                                TrMessageError::UnexpectedToken,
+                                read,
+                            ));
+                        }
+                    }
+                } else {
+                    // 非 seq 父帧（根 / struct 字段 / map value）：无逗号状态；直接读值。
+                    if skip_ws_(rx, &mut read) {
+                        return Ok(progress_(state_, read, 1usize));
+                    }
+                    dispatch_any_(parser_, state_, rx, &mut read)?;
+                }
+            }
+            DecodeAction::NeedAnyElemOrEnd => {
+                // 动态序列的元素位置：任意元素开始，或 `]` 结束（结束前发结束 span）。
+                if skip_ws_(rx, &mut read) {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                match current_seq_comma_(state_) {
+                    Some(CommaState::Start) => match rx[read] {
+                        b']' => {
+                            read += 1usize;
+                            let end = state_.total_ + read;
+                            emit_span_(parser_, state_, end, end, read)?;
+                            close_seq_(parser_, state_, read)?;
+                        }
+                        _ => dispatch_any_(parser_, state_, rx, &mut read)?,
+                    },
+                    Some(CommaState::AfterValue) => match rx[read] {
+                        b']' => {
+                            read += 1usize;
+                            let end = state_.total_ + read;
+                            emit_span_(parser_, state_, end, end, read)?;
+                            close_seq_(parser_, state_, read)?;
+                        }
+                        b',' => {
+                            read += 1usize;
+                            set_seq_comma_(state_, CommaState::AfterComma);
+                        }
+                        _ => return Err(syntax_error_(state_, read)),
+                    },
+                    Some(CommaState::AfterComma) => match rx[read] {
+                        // 尾逗号 `[1,]` 非法。
+                        b']' => return Err(syntax_error_(state_, read)),
+                        _ => dispatch_any_(parser_, state_, rx, &mut read)?,
+                    },
+                    None => {
+                        return Err(message_error_(
+                            state_,
+                            TrMessageError::UnexpectedToken,
+                            read,
+                        ));
+                    }
+                }
+            }
+            DecodeAction::NeedAnyEntryOrEnd => {
+                // 动态 map 的 entry 位置：`}` 结束（结束前发结束 span），否则只能
+                // 是 JSON 对象字符串 key（复合/非字符串 key 均为 JSON 语法错误）。
+                let comma = match state_.stack_.last_mut() {
+                    Some(ContainerFrame::Map {
+                        entries_,
+                        comma_,
+                        pending_,
+                    }) => {
+                        // 上一个 entry 的 value 已完成：推进计数与逗号状态。
+                        if *pending_ {
+                            *pending_ = false;
+                            *entries_ += 1usize;
+                            *comma_ = CommaState::AfterValue;
+                        }
+                        *comma_
+                    }
+                    _ => {
+                        return Err(message_error_(
+                            state_,
+                            TrMessageError::UnexpectedToken,
+                            read,
+                        ));
+                    }
+                };
+                if skip_ws_(rx, &mut read) {
+                    return Ok(progress_(state_, read, 1usize));
+                }
+                match comma {
+                    CommaState::Start => match rx[read] {
+                        b'}' => {
+                            read += 1usize;
+                            let end = state_.total_ + read;
+                            emit_span_(parser_, state_, end, end, read)?;
+                            close_map_(parser_, state_, read)?;
+                        }
+                        b'"' => start_dynamic_map_key_(state_, read),
+                        _ => return Err(syntax_error_(state_, read)),
+                    },
+                    CommaState::AfterValue => match rx[read] {
+                        b'}' => {
+                            read += 1usize;
+                            let end = state_.total_ + read;
+                            emit_span_(parser_, state_, end, end, read)?;
+                            close_map_(parser_, state_, read)?;
+                        }
+                        b',' => {
+                            read += 1usize;
+                            if let Some(ContainerFrame::Map { comma_, .. }) =
+                                state_.stack_.last_mut()
+                            {
+                                *comma_ = CommaState::AfterComma;
+                            }
+                        }
+                        _ => return Err(syntax_error_(state_, read)),
+                    },
+                    CommaState::AfterComma => match rx[read] {
+                        b'"' => start_dynamic_map_key_(state_, read),
+                        // 尾逗号 `{"a":1,}` 或非法 key token 都是 JSON 语法错误。
+                        _ => return Err(syntax_error_(state_, read)),
+                    },
                 }
             }
             DecodeAction::Done => {

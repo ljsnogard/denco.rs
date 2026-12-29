@@ -38,7 +38,7 @@ use abs_denco::{
     en::{EncodeMachineStatus, TrEncodeMachine, TrEncoder},
     message::OptionRepr,
 };
-use denco_macro::{Decode, Encode};
+use denco_derive::{Decode, Encode};
 use mp_denco::message::{MpDecoder, MpEncoder, MpFormatConfig, MpMessageDecodeKind, MpVariantRepr};
 use serde::{Deserialize, Serialize};
 

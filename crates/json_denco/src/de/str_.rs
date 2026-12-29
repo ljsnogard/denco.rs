@@ -56,11 +56,7 @@ impl<A: Allocator> TrDecodeMachine for StrDecodeMachine<'_, A> {
     fn feed(&mut self, rx: &[u8]) -> Result<DecodeMachineStatus, Self::Error> {
         let outcome = {
             let Some(bytes) = self.bytes_.as_mut() else {
-                return Err(JsonDecodeError::new_(
-                    JsonDecodeKind::InvalidSyntax,
-                    0,
-                    0,
-                ));
+                return Err(JsonDecodeError::new_(JsonDecodeKind::InvalidSyntax, 0, 0));
             };
             self.format_.read_str_into(rx, bytes, 0)
         };

@@ -7,13 +7,13 @@
 use std::{alloc::Global, string::String as StdString, vec, vec::Vec};
 
 use abs_denco::{
-    TrDecode, TrEncode,
+    TrDecode, TrEncode, TrEncodeExt,
     de::{DecodeMachineStatus, TrDecodeMachine, TrDecoder},
     en::{EncodeMachineStatus, TrEncodeMachine, TrEncoder},
     message::{DecodeCtx, TrDecodeCtx},
 };
 use abs_str::String as AbsString;
-use denco_macro::{Decode, Encode};
+use denco_derive::{Decode, Encode};
 use json_denco::message::{JsonDecoder, JsonEncoder, JsonFormatConfig};
 
 /// 用 1 字节窗口把任意 `T: TrEncode` 编码为 JSON 字节（无需指定 turbofish）。

@@ -1,0 +1,5 @@
+error: denco derive 的 Box/Rc/Arc 元素只支持 leaf 或已派生用户类型（切片形式为 owned 切片容器）
+ --> tests/ui/wrapper_nested_container_.rs:5:11
+  |
+5 |     rows: Box<Vec<u64>>,
+  |           ^^^^^^^^^^^^^

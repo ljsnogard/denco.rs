@@ -15,11 +15,21 @@ pub mod driver;
 pub mod en;
 pub mod message;
 
+/// 动态层（`Value` / `Recording` / `Extension` / `Layer` / 回溯适配器）；由
+/// `dynamic` feature 门控（默认关闭）。
+#[cfg(feature = "dynamic")]
+pub mod dynamic;
+
+pub use message::adapters;
+
 /// 可选的类型指纹（结构化 TypeId）；由 `type-id` feature 控制。
 #[cfg(feature = "type-id")]
 pub mod type_id;
 
-pub use message::{TrDecode, TrDecodeCtx, TrEncode, TrEncodeCtx};
+pub use message::{
+    AdapterDecode, DynamicBudget, ErrorAttachment, ErrorPath, PathSegment, TrDecode, TrDecodeCtx,
+    TrEncode, TrEncodeCtx, TrEncodeExt, TrMessageError, TrMessageErrorKind,
+};
 
 /// 容器 allocator 相关的稳定路径（`no_std` + `alloc` 环境）。
 ///

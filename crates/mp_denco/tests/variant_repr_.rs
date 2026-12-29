@@ -29,7 +29,7 @@ use abs_denco::{
     en::{EncodeMachineStatus, TrEncodeMachine, TrEncoder},
     message::TrMessageError,
 };
-use denco_macro::{Decode, Encode};
+use denco_derive::{Decode, Encode};
 use mp_denco::{
     MpDecodeKind,
     message::{

@@ -23,7 +23,7 @@ use abs_denco::{
     de::{DecodeMachineStatus, TrDecodeMachine, TrDecoder},
     en::{EncodeMachineStatus, TrEncodeMachine, TrEncoder},
 };
-use denco_macro::{Decode, Encode};
+use denco_derive::{Decode, Encode};
 use mp_denco::message::{MpDecoder, MpEncoder, MpEnumRepr, MpFormatConfig};
 
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====

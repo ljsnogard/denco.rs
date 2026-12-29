@@ -2,7 +2,11 @@
 
 use core::fmt;
 
-use abs_denco::{de::TrDecodeError, en::TrEncodeError};
+use abs_denco::{
+    de::TrDecodeError,
+    en::TrEncodeError,
+    message::{ErrorAttachment, TrMessageError},
+};
 
 /// JSON 编码错误种类。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +23,12 @@ pub enum JsonEncodeKind {
     /// 无 tag 联合 key（自定义 key 类型）无法双向区分 `"42"` 与 `42`，也在此
     /// 报出。该错误在写出 key 前报出。
     UnsupportedMapKey,
+    /// 复合层 generator 通过 [`abs_denco::message::EncodeAction::Fail`] 上报的
+    /// 语义错误（适配器转换失败、校验失败、格式能力不支持等）。
+    ///
+    /// 错误附件（路径 / 校验消息 / 候选错误）保留在 `TrMessageError` 上，可通过
+    /// [`JsonEncodeError::attachment`] 读取。
+    Message(TrMessageError),
 }
 
 /// JSON 编码错误：携带失败前已写出的字节数。
@@ -46,6 +56,55 @@ impl JsonEncodeError {
         self.kind_
     }
 
+    /// 返回复合层语义错误携带的附件（若有）。
+    ///
+    /// 仅 [`JsonEncodeKind::Message`] 变体可能带附件；token 层错误（如
+    /// `UnsupportedFloat`）返回 `None`。
+    ///
+    /// # Examples
+    ///
+    /// 通过一个只返回 `EncodeAction::Fail` 的最小 generator 驱动产品机：
+    ///
+    /// ```
+    /// use abs_denco::en::TrEncodeMachine;
+    /// use abs_denco::message::{EncodeAck, EncodeAction, TagWidth, TrMessageEncoder, TrMessageError};
+    /// use json_denco::{
+    ///     JsonEncodeKind,
+    ///     message::{JsonEncodeState, JsonFormatConfig, JsonMessageEncoder},
+    /// };
+    ///
+    /// struct FailingGenerator;
+    ///
+    /// impl<'v> TrMessageEncoder<'v> for FailingGenerator {
+    ///     type Value = ();
+    ///     const TAG_WIDTH: TagWidth = TagWidth::U16;
+    ///
+    ///     fn next(&mut self) -> EncodeAction<'v> {
+    ///         EncodeAction::Fail(TrMessageError::validation_failed("bad"))
+    ///     }
+    ///
+    ///     fn ack(&mut self, _ack: EncodeAck) {}
+    /// }
+    ///
+    /// let config = JsonFormatConfig::compact_default();
+    /// let mut state = JsonEncodeState::new();
+    /// let mut generator = FailingGenerator;
+    /// let mut encoder = JsonMessageEncoder::new(&mut generator, &mut state, &config);
+    /// let mut out = [0u8; 8usize];
+    /// let error = encoder.feed(&mut out).unwrap_err();
+    /// assert_eq!(
+    ///     error.kind(),
+    ///     JsonEncodeKind::Message(TrMessageError::validation_failed("bad")),
+    /// );
+    /// assert_eq!(error.attachment(), None);
+    /// ```
+    pub const fn attachment(&self) -> Option<&'static ErrorAttachment> {
+        match self.kind_ {
+            JsonEncodeKind::Message(error) => error.attachment(),
+            _ => None,
+        }
+    }
+
     /// 父状态机接住子状态机错误时，把它重定位到父的输出坐标。
     ///
     /// 子错误的 `written_` 是本次 `feed` 写入子 `tx` 的字节数；父已经处理过的
@@ -60,11 +119,18 @@ impl JsonEncodeError {
 
 impl fmt::Display for JsonEncodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "JSON 编码失败（{:?}），本次写入 {}，累计 {} 字节",
-            self.kind_, self.written_, self.sum_
-        )
+        match self.kind_ {
+            JsonEncodeKind::Message(error) => write!(
+                f,
+                "JSON 编码失败（{error}），本次写入 {}，累计 {} 字节",
+                self.written_, self.sum_
+            ),
+            kind => write!(
+                f,
+                "JSON 编码失败（{kind:?}），本次写入 {}，累计 {} 字节",
+                self.written_, self.sum_
+            ),
+        }
     }
 }
 

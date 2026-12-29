@@ -11,7 +11,7 @@ use abs_denco::{
     en::{EncodeMachineStatus, TrEncodeMachine, TrEncoder},
     message::TrMessageDecoder,
 };
-use denco_macro::{Decode, Encode};
+use denco_derive::{Decode, Encode};
 use mp_denco::message::{MpDecoder, MpEncoder, MpFormatConfig};
 
 /// 可 untagged 的联合：整数重叠（u16/u32）+ String + Vec<u8> + Unit。

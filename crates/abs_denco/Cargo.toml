@@ -36,6 +36,11 @@ str_alloc = ["dep:abs_str"]
 # （`mp_denco`/`json_denco` 已直接依赖同一个 crate）。
 type-id = ["dep:abs_str"]
 
+# 动态层（`Value<A>` / `Recording<A>` / `Extension` / `Layer` / 回溯适配器）：
+# 默认关闭。开启后提供 `abs_denco::dynamic` 与 `adapters` 下的回溯适配器；
+# 格式 crate 通过各自同名 feature 转发本 feature。
+dynamic = ["dep:abs_str"]
+
 # 把默认的 FNV-1a 32/64/128 切换为 Murmur3 x86_32 / MurmurHash64A / x64_128；
 # 隐含 `type-id`。哈希算法是线上兼容性契约的一部分，同一 workspace 只能选一种。
 type-id-murmur3 = ["type-id"]
@@ -134,6 +139,13 @@ required-features = ["driver-compio"]
 name = "driver_smol_"
 path = "tests/driver_smol_.rs"
 required-features = ["driver-smol"]
+
+# v0.3 动态层集成测试（Value / Recording / replay / Layer / Limits / 回溯适配器）；
+# 仅在 `dynamic` feature 下编译运行。
+[[test]]
+name = "dynamic_"
+path = "tests/dynamic_.rs"
+required-features = ["dynamic"]
 
 [package.metadata.docs.rs]
 all-features = true

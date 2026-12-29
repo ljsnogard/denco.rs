@@ -30,7 +30,7 @@ use abs_denco::{
         TrMessageEncoder, UnknownPolicy,
     },
 };
-use denco_macro::{Decode, Encode};
+use denco_derive::{Decode, Encode};
 use mp_denco::{
     MpDecodeKind, MpEncodeKind,
     message::{
@@ -1419,12 +1419,14 @@ fn drive_enum_actions_<'v>(
     loop {
         let action = generator.next();
         let done = matches!(action, EncodeAction::Done);
+        let ack = if done { None } else { Some(ack_for_(&action)) };
         actions.push(action);
         if done {
             return actions;
         }
-        let ack = ack_for_(&action);
-        generator.ack(ack);
+        if let Some(ack) = ack {
+            generator.ack(ack);
+        }
     }
 }
 

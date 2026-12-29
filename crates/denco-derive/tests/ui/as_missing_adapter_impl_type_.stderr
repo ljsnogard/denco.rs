@@ -1,0 +1,82 @@
+error[E0271]: type mismatch resolving `<BadType as TrDecode>::Alloc == _`
+ --> tests/ui/as_missing_adapter_impl_type_.rs:8:18
+  |
+8 | #[derive(Encode, Decode)]
+  |                  ^^^^^^
+  |                  |
+  |                  types differ
+  |                  type mismatch resolving `<BadType as TrDecode>::Alloc == _`
+  |
+  = note: this error originates in the derive macro `Decode` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `NotAnAdapter: TrDecode<BadType>` is not satisfied
+ --> tests/ui/as_missing_adapter_impl_type_.rs:8:18
+  |
+8 | #[derive(Encode, Decode)]
+  |                  ^^^^^^ unsatisfied trait bound
+  |
+help: the trait `TrDecode<BadType>` is not implemented for `NotAnAdapter`
+ --> tests/ui/as_missing_adapter_impl_type_.rs:6:1
+  |
+6 | struct NotAnAdapter;
+  | ^^^^^^^^^^^^^^^^^^^
+help: the trait `TrDecode` is implemented for `BadType`
+ --> tests/ui/as_missing_adapter_impl_type_.rs:8:18
+  |
+8 | #[derive(Encode, Decode)]
+  |                  ^^^^^^
+  = note: this error originates in the derive macro `Decode` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `NotAnAdapter: TrEncode<BadType>` is not satisfied
+ --> tests/ui/as_missing_adapter_impl_type_.rs:9:14
+  |
+9 | #[denco(as = NotAnAdapter)]
+  |              ^^^^^^^^^^^^ unsatisfied trait bound
+  |
+help: the trait `TrEncode<BadType>` is not implemented for `NotAnAdapter`
+ --> tests/ui/as_missing_adapter_impl_type_.rs:6:1
+  |
+6 | struct NotAnAdapter;
+  | ^^^^^^^^^^^^^^^^^^^
+help: the trait `TrEncode` is implemented for `BadType`
+ --> tests/ui/as_missing_adapter_impl_type_.rs:8:10
+  |
+8 | #[derive(Encode, Decode)]
+  |          ^^^^^^
+  = note: this error originates in the derive macro `Encode` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `NotAnAdapter: TrEncode<BadType>` is not satisfied
+ --> tests/ui/as_missing_adapter_impl_type_.rs:8:10
+  |
+8 | #[derive(Encode, Decode)]
+  |          ^^^^^^ unsatisfied trait bound
+  |
+help: the trait `TrEncode<BadType>` is not implemented for `NotAnAdapter`
+ --> tests/ui/as_missing_adapter_impl_type_.rs:6:1
+  |
+6 | struct NotAnAdapter;
+  | ^^^^^^^^^^^^^^^^^^^
+help: the trait `TrEncode` is implemented for `BadType`
+ --> tests/ui/as_missing_adapter_impl_type_.rs:8:10
+  |
+8 | #[derive(Encode, Decode)]
+  |          ^^^^^^
+  = note: this error originates in the derive macro `Encode` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `NotAnAdapter: TrDecode<BadType>` is not satisfied
+ --> tests/ui/as_missing_adapter_impl_type_.rs:9:14
+  |
+9 | #[denco(as = NotAnAdapter)]
+  |              ^^^^^^^^^^^^ unsatisfied trait bound
+  |
+help: the trait `TrDecode<BadType>` is not implemented for `NotAnAdapter`
+ --> tests/ui/as_missing_adapter_impl_type_.rs:6:1
+  |
+6 | struct NotAnAdapter;
+  | ^^^^^^^^^^^^^^^^^^^
+help: the trait `TrDecode` is implemented for `BadType`
+ --> tests/ui/as_missing_adapter_impl_type_.rs:8:18
+  |
+8 | #[derive(Encode, Decode)]
+  |                  ^^^^^^
+  = note: this error originates in the derive macro `Decode` (in Nightly builds, run with -Z macro-backtrace for more info)

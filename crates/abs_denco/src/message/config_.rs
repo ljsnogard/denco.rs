@@ -69,6 +69,55 @@ pub struct MessageConfig {
     pub option_repr: OptionRepr,
 }
 
+/// 动态/回溯通道的缓冲预算（`dynamic` 能力使用，本身始终可用）。
+///
+/// 回溯适配器（`PickFirst` / `OneOrMany` / `DefaultOnError` / `VecSkipError`）与
+/// `Recording` 捕获会把一个完整值按值缓冲。`max_buffer_bytes` 限制单次捕获的
+/// 近似字节预算；超过时以 [`TrMessageError::limit_exceeded`] 报错。
+///
+/// 该预算不改变 typed 路径（typed 路径无整值缓冲）；默认值为 1 MiB，可通过
+/// [`DecodeCtx::with_dynamic_budget`](crate::message::DecodeCtx::with_dynamic_budget)
+/// 调整，`unlimited()` 表示不限制。
+///
+/// # Examples
+///
+/// ```
+/// use abs_denco::message::DynamicBudget;
+///
+/// let default = DynamicBudget::default();
+/// assert_eq!(default.max_buffer_bytes, 1usize << 20);
+/// assert_eq!(DynamicBudget::unlimited().max_buffer_bytes, usize::MAX);
+/// ```
+///
+/// [`TrMessageError::limit_exceeded`]: crate::message::TrMessageError::limit_exceeded
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DynamicBudget {
+    /// 单次动态捕获允许缓冲的最大近似字节数。
+    pub max_buffer_bytes: usize,
+}
+
+impl DynamicBudget {
+    /// 显式指定缓冲上限。
+    pub const fn new(max_buffer_bytes: usize) -> Self {
+        DynamicBudget { max_buffer_bytes }
+    }
+
+    /// 不限制缓冲大小（调用方自行承担内存风险）。
+    pub const fn unlimited() -> Self {
+        DynamicBudget {
+            max_buffer_bytes: usize::MAX,
+        }
+    }
+}
+
+impl Default for DynamicBudget {
+    fn default() -> Self {
+        DynamicBudget {
+            max_buffer_bytes: 1usize << 20,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests_ {
     use super::{DuplicatePolicy, MessageConfig, OptionRepr, OrderPolicy, UnknownPolicy};

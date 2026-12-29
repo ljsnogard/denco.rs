@@ -14,6 +14,10 @@ abs_str = { git = "https://github.com/ljsnogard/str_util_rs.git", default-featur
 # 互操作条件测试。默认关闭，避免把 serde 生态语义带入常规测试面；测试依赖仍
 # 放在 `[dev-dependencies]`。
 serde-interop = []
+# 动态层（`Value<A>` / `Recording<A>` / 回溯适配器）：转发 `abs_denco/dynamic`。
+# 默认关闭；`NeedAny*` / `SourceSpan` 的协议支持无条件存在，本 feature 只启用
+# 动态值类型与 `DecodeAny` 标记实现，以及 `tests/dynamic_.rs`。
+dynamic = ["abs_denco/dynamic"]
 
 [dev-dependencies]
 abs_buff = { git = "https://github.com/ljsnogard/buffex.rs.git" }
@@ -28,7 +32,7 @@ abs_denco = { path = "../abs_denco", features = [
 buffex = { git = "https://github.com/ljsnogard/buffex.rs.git" }
 buffex_tokio_adapt = { git = "https://github.com/ljsnogard/buffex.rs.git" }
 cantok_rs = { git = "https://github.com/ljsnogard/cancel_rs.git" }
-denco_macro = { path = "../denco_macro" }
+denco-derive = { path = "../denco-derive" }
 gen_mcf2 = { git = "https://github.com/ljsnogard/cancel_rs.git" }
 rmp-serde = "1.3.1"
 serde = { version = "1.0.229", features = ["derive", "rc"] }
@@ -54,3 +58,9 @@ harness = false
 [[bench]]
 name = "enum_auto_"
 harness = false
+
+# 动态层集成测试：仅在 `--features dynamic` 时收集与运行，避免默认测试面扩大。
+[[test]]
+name = "dynamic_"
+path = "tests/dynamic_.rs"
+required-features = ["dynamic"]

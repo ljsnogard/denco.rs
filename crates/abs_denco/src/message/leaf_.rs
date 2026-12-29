@@ -18,8 +18,8 @@ use alloc::{alloc::Global, string::String as AllocString, vec::Vec};
 use core::{alloc::Allocator, marker::PhantomData};
 
 use super::{
-    AllocProvider, DecodeAction, EncodeAck, EncodeAction, TagWidth, TokenEvent, TokenKind,
-    TrDecode, TrDecodeCtx, TrEncode, TrEncodeCtx, TrMessageDecoder, TrMessageEncoder,
+    AllocProvider, DecodeAction, EncodeAck, EncodeAction, EncodeValue, TagWidth, TokenEvent,
+    TokenKind, TrDecode, TrDecodeCtx, TrEncode, TrEncodeCtx, TrMessageDecoder, TrMessageEncoder,
     TrMessageError, ValueRef,
 };
 
@@ -64,7 +64,7 @@ macro_rules! impl_scalar_leaf_encode_ {
                     } else {
                         EncodeAction::WriteValue {
                             kind: TokenKind::$kind,
-                            value: ValueRef::$val(self.value_),
+                            value: EncodeValue::$val(self.value_),
                         }
                     }
                 }
@@ -78,14 +78,14 @@ macro_rules! impl_scalar_leaf_encode_ {
 
             impl TrEncode for $ty {
                 fn encoder_with_ctx<'v, C>(
-                    &'v self,
+                    value: &'v Self,
                     _ctx: C,
                 ) -> impl TrMessageEncoder<'v, Value = Self>
                 where
                     C: TrEncodeCtx,
                     Self: 'v,
                 {
-                    LeafEncoder_::<$ty>::new_(*self)
+                    LeafEncoder_::<$ty>::new_(*value)
                 }
             }
         )*
@@ -120,7 +120,7 @@ impl<'v> TrMessageEncoder<'v> for LeafEncoder_<()> {
         } else {
             EncodeAction::WriteValue {
                 kind: TokenKind::Unit,
-                value: ValueRef::Null,
+                value: EncodeValue::Null,
             }
         }
     }
@@ -133,11 +133,12 @@ impl<'v> TrMessageEncoder<'v> for LeafEncoder_<()> {
 }
 
 impl TrEncode for () {
-    fn encoder_with_ctx<'v, C>(&'v self, _ctx: C) -> impl TrMessageEncoder<'v, Value = Self>
+    fn encoder_with_ctx<'v, C>(value: &'v Self, _ctx: C) -> impl TrMessageEncoder<'v, Value = Self>
     where
         C: TrEncodeCtx,
         Self: 'v,
     {
+        let _ = value;
         LeafEncoder_::<()>::new_(())
     }
 }
@@ -153,7 +154,7 @@ impl<'v, V: ?Sized> TrMessageEncoder<'v> for LeafEncoder_<&'v str, V> {
         } else {
             EncodeAction::WriteValue {
                 kind: TokenKind::String,
-                value: ValueRef::String(self.value_),
+                value: EncodeValue::String(self.value_),
             }
         }
     }
@@ -166,22 +167,22 @@ impl<'v, V: ?Sized> TrMessageEncoder<'v> for LeafEncoder_<&'v str, V> {
 }
 
 impl<'a> TrEncode for &'a str {
-    fn encoder_with_ctx<'v, C>(&'v self, _ctx: C) -> impl TrMessageEncoder<'v, Value = Self>
+    fn encoder_with_ctx<'v, C>(value: &'v Self, _ctx: C) -> impl TrMessageEncoder<'v, Value = Self>
     where
         C: TrEncodeCtx,
         Self: 'v,
     {
-        LeafEncoder_::<&'v str, &'a str>::new_(*self)
+        LeafEncoder_::<&'v str, &'a str>::new_(*value)
     }
 }
 
 impl TrEncode for AllocString {
-    fn encoder_with_ctx<'v, C>(&'v self, _ctx: C) -> impl TrMessageEncoder<'v, Value = Self>
+    fn encoder_with_ctx<'v, C>(value: &'v Self, _ctx: C) -> impl TrMessageEncoder<'v, Value = Self>
     where
         C: TrEncodeCtx,
         Self: 'v,
     {
-        LeafEncoder_::<&'v str, AllocString>::new_(self.as_str())
+        LeafEncoder_::<&'v str, AllocString>::new_(value.as_str())
     }
 }
 
@@ -190,12 +191,12 @@ impl<A> TrEncode for abs_str::String<A>
 where
     A: Allocator,
 {
-    fn encoder_with_ctx<'v, C>(&'v self, _ctx: C) -> impl TrMessageEncoder<'v, Value = Self>
+    fn encoder_with_ctx<'v, C>(value: &'v Self, _ctx: C) -> impl TrMessageEncoder<'v, Value = Self>
     where
         C: TrEncodeCtx,
         Self: 'v,
     {
-        LeafEncoder_::<&'v str, abs_str::String<A>>::new_(self.as_str())
+        LeafEncoder_::<&'v str, abs_str::String<A>>::new_(value.as_str())
     }
 }
 
@@ -210,7 +211,7 @@ impl<'v, V: ?Sized> TrMessageEncoder<'v> for LeafEncoder_<&'v [u8], V> {
         } else {
             EncodeAction::WriteValue {
                 kind: TokenKind::Bytes,
-                value: ValueRef::Bytes(self.value_),
+                value: EncodeValue::Bytes(self.value_),
             }
         }
     }
@@ -223,12 +224,12 @@ impl<'v, V: ?Sized> TrMessageEncoder<'v> for LeafEncoder_<&'v [u8], V> {
 }
 
 impl<'a> TrEncode for &'a [u8] {
-    fn encoder_with_ctx<'v, C>(&'v self, _ctx: C) -> impl TrMessageEncoder<'v, Value = Self>
+    fn encoder_with_ctx<'v, C>(value: &'v Self, _ctx: C) -> impl TrMessageEncoder<'v, Value = Self>
     where
         C: TrEncodeCtx,
         Self: 'v,
     {
-        LeafEncoder_::<&'v [u8], &'a [u8]>::new_(*self)
+        LeafEncoder_::<&'v [u8], &'a [u8]>::new_(*value)
     }
 }
 
@@ -236,12 +237,12 @@ impl<A> TrEncode for Vec<u8, A>
 where
     A: Allocator,
 {
-    fn encoder_with_ctx<'v, C>(&'v self, _ctx: C) -> impl TrMessageEncoder<'v, Value = Self>
+    fn encoder_with_ctx<'v, C>(value: &'v Self, _ctx: C) -> impl TrMessageEncoder<'v, Value = Self>
     where
         C: TrEncodeCtx,
         Self: 'v,
     {
-        LeafEncoder_::<&'v [u8], Vec<u8, A>>::new_(self.as_slice())
+        LeafEncoder_::<&'v [u8], Vec<u8, A>>::new_(value.as_slice())
     }
 }
 
@@ -537,9 +538,9 @@ mod tests_ {
     use alloc::{alloc::Global, string::String as AllocString, vec, vec::Vec};
 
     use crate::message::{
-        DecodeAction, DecodeCtx, DuplicatePolicy, EncodeAck, EncodeAction, MessageConfig,
-        OptionRepr, OrderPolicy, TokenEvent, TokenKind, TrDecode, TrEncode, TrMessageDecoder,
-        TrMessageEncoder, TrMessageError, UnknownPolicy, ValueRef,
+        DecodeAction, DecodeCtx, DuplicatePolicy, EncodeAck, EncodeAction, EncodeValue,
+        MessageConfig, OptionRepr, OrderPolicy, TokenEvent, TokenKind, TrDecode, TrEncode,
+        TrEncodeExt, TrMessageDecoder, TrMessageEncoder, TrMessageError, UnknownPolicy, ValueRef,
     };
 
     /// 构造测试用消息配置。
@@ -555,13 +556,18 @@ mod tests_ {
 
     /// 驱动单个叶子编码器走完「写值 → ack → Done」全流程并断言发出的 `(kind, value)`。
     /// Drive a single leaf encoder through `WriteValue -> ack -> Done` and assert `(kind, value)`.
-    fn assert_leaf_encode_<T: TrEncode>(value: &T, expected_kind: TokenKind, expected: ValueRef<'_>) {
+    fn assert_leaf_encode_<'e, T: TrEncode>(
+        value: &T,
+        expected_kind: TokenKind,
+        expected: impl Into<EncodeValue<'e>>,
+    ) {
+        let expected: EncodeValue<'e> = expected.into();
         let mut generator = value.encoder_with_ctx(config_());
         assert_eq!(
             generator.next(),
             EncodeAction::WriteValue {
                 kind: expected_kind,
-                value: expected,
+                value: expected.clone(),
             }
         );
         // 未收到 ack 前重复调用 next 应保持幂等。
@@ -569,7 +575,7 @@ mod tests_ {
             generator.next(),
             EncodeAction::WriteValue {
                 kind: expected_kind,
-                value: expected,
+                value: expected.clone(),
             }
         );
         generator.ack(EncodeAck::Value);
@@ -616,7 +622,11 @@ mod tests_ {
         assert_leaf_encode_(&-7i8, TokenKind::I8, ValueRef::I8(-7));
         assert_leaf_encode_(&-300i16, TokenKind::I16, ValueRef::I16(-300));
         assert_leaf_encode_(&-70_000i32, TokenKind::I32, ValueRef::I32(-70_000));
-        assert_leaf_encode_(&-123_456_789i64, TokenKind::I64, ValueRef::I64(-123_456_789));
+        assert_leaf_encode_(
+            &-123_456_789i64,
+            TokenKind::I64,
+            ValueRef::I64(-123_456_789),
+        );
         assert_leaf_encode_(&i128::MIN, TokenKind::I128, ValueRef::I128(i128::MIN));
         assert_leaf_encode_(&1.5f32, TokenKind::F32, ValueRef::F32(1.5));
         assert_leaf_encode_(&-2.25f64, TokenKind::F64, ValueRef::F64(-2.25));
@@ -640,7 +650,10 @@ mod tests_ {
     ///   / All 15 decoded values equal inputs, and error paths return expected errors.
     #[test]
     fn primitive_scalars_decode_actions_() {
-        assert_eq!(decode_leaf_global_::<u8>(TokenKind::U8, ValueRef::U8(7)), 7u8);
+        assert_eq!(
+            decode_leaf_global_::<u8>(TokenKind::U8, ValueRef::U8(7)),
+            7u8
+        );
         assert_eq!(
             decode_leaf_global_::<u16>(TokenKind::U16, ValueRef::U16(300)),
             300u16
@@ -735,7 +748,11 @@ mod tests_ {
         );
 
         let slice: &[u8] = &[0x01, 0x02, 0xff];
-        assert_leaf_encode_(&slice, TokenKind::Bytes, ValueRef::Bytes(&[0x01, 0x02, 0xff]));
+        assert_leaf_encode_(
+            &slice,
+            TokenKind::Bytes,
+            ValueRef::Bytes(&[0x01, 0x02, 0xff]),
+        );
 
         let bytes_vec: Vec<u8, Global> = vec![0xde, 0xad, 0xbe, 0xef];
         assert_leaf_encode_(

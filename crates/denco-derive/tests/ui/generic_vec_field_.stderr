@@ -1,0 +1,5 @@
+error: denco derive 的泛型委托目前只支持直接字段 / enum payload 类型（`B`）；`Option<B>`、`Vec<B>`、`Box<B>`、map value 等位置留后续阶段
+ --> tests/ui/generic_vec_field_.rs:5:15
+  |
+5 |     data: Vec<B>,
+  |               ^

@@ -48,6 +48,9 @@ enum NumberGoal {
     Float32,
     /// `f64` 目标。
     Float64,
+    /// 动态协议（`NeedAny`）目标：整数按 `U64`/`U128`/`I64`/`I128` 收敛，
+    /// 小数/指数按 `F64` 解析。
+    Dynamic,
 }
 
 impl NumberGoal {
@@ -69,6 +72,21 @@ impl NumberGoal {
     /// 是否浮点目标（允许小数/指数，且按文本 `parse`）。
     fn is_float_(self) -> bool {
         matches!(self, NumberGoal::Float32 | NumberGoal::Float64)
+    }
+
+    /// 是否动态数值目标（`NeedAny` 的任意数字）。
+    fn is_dynamic_(self) -> bool {
+        matches!(self, NumberGoal::Dynamic)
+    }
+
+    /// 是否收集完整数字文本（浮点目标与动态目标需要，用于小数/指数文本解析）。
+    fn collects_text_(self) -> bool {
+        self.is_float_() || self.is_dynamic_()
+    }
+
+    /// 是否允许小数/指数部分（浮点目标与动态目标）。
+    fn allows_float_(self) -> bool {
+        self.is_float_() || self.is_dynamic_()
     }
 }
 
@@ -122,6 +140,11 @@ pub(super) struct NumberDecoder {
     stage_: NumberStage,
     negative_: bool,
     magnitude_: u128,
+    /// 动态目标下整数部分累积溢出 `u128`：若最终是浮点则忽略，若是整数则报
+    /// `NumberOverflow`。
+    integer_overflow_: bool,
+    /// 是否已进入小数/指数部分（动态目标据此决定整数还是 `F64`）。
+    saw_float_: bool,
     text_: Vec<u8>,
     /// 跨 feed 已消费的字节数（用于错误 `sum`）。
     consumed_: usize,
@@ -137,9 +160,30 @@ impl NumberDecoder {
             stage_: NumberStage::Start,
             negative_: false,
             magnitude_: 0u128,
+            integer_overflow_: false,
+            saw_float_: false,
             text_: Vec::new(),
             consumed_: 0usize,
         })
+    }
+
+    /// 为动态协议（`NeedAny`）构造任意数字扫描器。
+    ///
+    /// 结束时不保留原始文本，按 canonical kind 输出：负整数优先 `I64`（装不下
+    /// 再 `I128`）、非负整数优先 `U64`（装不下再 `U128`）、小数/指数 `F64`。
+    pub(super) fn new_any_() -> Self {
+        NumberDecoder {
+            // 动态目标不使用 `kind_`；占位值仅为满足字段初始化。
+            kind_: TokenKind::U64,
+            goal_: NumberGoal::Dynamic,
+            stage_: NumberStage::Start,
+            negative_: false,
+            magnitude_: 0u128,
+            integer_overflow_: false,
+            saw_float_: false,
+            text_: Vec::new(),
+            consumed_: 0usize,
+        }
     }
 
     /// 构造带当前位置的语法错误。
@@ -157,6 +201,11 @@ impl NumberDecoder {
         JsonDecodeError::new_(JsonDecodeKind::InvalidSyntax, 0usize, 0usize)
     }
 
+    /// 构造「整数文本超出 128 位」错误（位置在 token 末尾）。
+    fn number_overflow_() -> JsonDecodeError {
+        JsonDecodeError::new_(JsonDecodeKind::NumberOverflow, 0usize, 0usize)
+    }
+
     /// token 完成：记录已消费字节并返回 `Success`。
     fn success_(&mut self, read: usize) -> DecodeMachineStatus {
         self.consumed_ += read;
@@ -169,19 +218,22 @@ impl NumberDecoder {
 
     /// 累积整数部分的一个数字；浮点目标只收集文本。
     fn take_int_digit_(&mut self, byte: u8, read: usize) -> Result<(), JsonDecodeError> {
-        if self.goal_.is_float_() {
+        if self.goal_.collects_text_() {
             self.text_.push(byte);
+        }
+        if self.goal_.is_float_() {
             return Ok(());
         }
         let digit = u128::from(byte - b'0');
-        let Some(next) = self
+        let next = self
             .magnitude_
             .checked_mul(10u128)
-            .and_then(|current| current.checked_add(digit))
-        else {
-            return Err(self.error_(JsonDecodeKind::NumberOverflow, read));
-        };
-        self.magnitude_ = next;
+            .and_then(|current| current.checked_add(digit));
+        match next {
+            Some(next) => self.magnitude_ = next,
+            None if self.goal_.is_dynamic_() => self.integer_overflow_ = true,
+            None => return Err(self.error_(JsonDecodeKind::NumberOverflow, read)),
+        }
         Ok(())
     }
 
@@ -189,7 +241,7 @@ impl NumberDecoder {
     fn start_int_digit_(&mut self, byte: u8, read: usize) -> Result<(), JsonDecodeError> {
         if byte == b'0' {
             self.stage_ = NumberStage::ZeroInteger;
-            if self.goal_.is_float_() {
+            if self.goal_.collects_text_() {
                 self.text_.push(byte);
             }
             Ok(())
@@ -208,7 +260,7 @@ impl NumberDecoder {
                 NumberStage::Start => match rx.get(read) {
                     Some(&b'-') => {
                         self.negative_ = true;
-                        if self.goal_.is_float_() {
+                        if self.goal_.collects_text_() {
                             self.text_.push(b'-');
                         }
                         read += 1usize;
@@ -235,17 +287,19 @@ impl NumberDecoder {
                         return Err(self.error_(JsonDecodeKind::InvalidSyntax, read));
                     }
                     Some(&b'.') => {
-                        if !self.goal_.is_float_() {
+                        if !self.goal_.allows_float_() {
                             return Err(self.error_(JsonDecodeKind::InvalidSyntax, read));
                         }
+                        self.saw_float_ = true;
                         self.text_.push(b'.');
                         read += 1usize;
                         self.stage_ = NumberStage::FracStart;
                     }
                     Some(&byte) if byte == b'e' || byte == b'E' => {
-                        if !self.goal_.is_float_() {
+                        if !self.goal_.allows_float_() {
                             return Err(self.error_(JsonDecodeKind::InvalidSyntax, read));
                         }
+                        self.saw_float_ = true;
                         self.text_.push(byte);
                         read += 1usize;
                         self.stage_ = NumberStage::ExpStart;
@@ -259,17 +313,19 @@ impl NumberDecoder {
                         read += 1usize;
                     }
                     Some(&b'.') => {
-                        if !self.goal_.is_float_() {
+                        if !self.goal_.allows_float_() {
                             return Err(self.error_(JsonDecodeKind::InvalidSyntax, read));
                         }
+                        self.saw_float_ = true;
                         self.text_.push(b'.');
                         read += 1usize;
                         self.stage_ = NumberStage::FracStart;
                     }
                     Some(&byte) if byte == b'e' || byte == b'E' => {
-                        if !self.goal_.is_float_() {
+                        if !self.goal_.allows_float_() {
                             return Err(self.error_(JsonDecodeKind::InvalidSyntax, read));
                         }
+                        self.saw_float_ = true;
                         self.text_.push(byte);
                         read += 1usize;
                         self.stage_ = NumberStage::ExpStart;
@@ -346,6 +402,41 @@ impl NumberDecoder {
             NumberGoal::Signed => self.finish_signed_(),
             NumberGoal::Float32 => self.finish_float32_(),
             NumberGoal::Float64 => self.finish_float64_(),
+            NumberGoal::Dynamic => self.finish_dynamic_(),
+        }
+    }
+
+    /// 动态目标：按 canonical kind 输出任意 JSON 数字。
+    fn finish_dynamic_(self) -> Result<ScalarOutput, JsonDecodeError> {
+        if self.saw_float_ {
+            let text = core::str::from_utf8(&self.text_).map_err(|_| Self::invalid_syntax_())?;
+            let value = text.parse::<f64>().map_err(|_| Self::invalid_syntax_())?;
+            if !value.is_finite() {
+                return Err(Self::out_of_range_());
+            }
+            return Ok(ScalarOutput::F64(value));
+        }
+        if self.integer_overflow_ {
+            return Err(Self::number_overflow_());
+        }
+        let magnitude = self.magnitude_;
+        if self.negative_ {
+            if magnitude <= (i64::MAX as u128) + 1u128 {
+                let value = if magnitude == (i64::MAX as u128) + 1u128 {
+                    i64::MIN
+                } else {
+                    -(magnitude as i64)
+                };
+                Ok(ScalarOutput::I64(value))
+            } else if magnitude <= (i128::MAX as u128) + 1u128 {
+                Ok(ScalarOutput::I128(signed_from_parts_(true, magnitude)))
+            } else {
+                Err(Self::number_overflow_())
+            }
+        } else if magnitude <= u64::MAX as u128 {
+            Ok(ScalarOutput::U64(magnitude as u64))
+        } else {
+            Ok(ScalarOutput::U128(magnitude))
         }
     }
 

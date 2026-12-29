@@ -31,9 +31,9 @@ use abs_denco::{
     de::{DecodeMachineStatus, TrDecodeError, TrDecodeMachine, TrDecoder},
     en::{EncodeMachineStatus, TrEncodeError, TrEncodeMachine, TrEncoder},
     message::{
-        DecodeAction, DuplicatePolicy, ElemKind, EncodeAck, EncodeAction, FieldKey, FieldRef,
-        MessageConfig, OptionRepr, OrderPolicy, TagWidth, TokenEvent, TokenKind, TrMessageDecoder,
-        TrMessageEncoder, TrMessageError, UnknownPolicy, ValueRef,
+        DecodeAction, DuplicatePolicy, ElemKind, EncodeAck, EncodeAction, EncodeValue, FieldKey,
+        FieldRef, MessageConfig, OptionRepr, OrderPolicy, TagWidth, TokenEvent, TokenKind,
+        TrMessageDecoder, TrMessageEncoder, TrMessageError, UnknownPolicy, ValueRef,
     },
 };
 use abs_str::String as AbsString;
@@ -556,16 +556,16 @@ impl<'v> TrMessageEncoder<'v> for KindGen<'v> {
             }
             KindEncodeState::UnitValue => EncodeAction::WriteValue {
                 kind: TokenKind::Unit,
-                value: ValueRef::Null,
+                value: EncodeValue::Null,
             },
             KindEncodeState::NumValue => match self.value_ {
                 Kind::Num(value) => EncodeAction::WriteValue {
                     kind: TokenKind::U64,
-                    value: ValueRef::U64(*value),
+                    value: EncodeValue::U64(*value),
                 },
                 Kind::Unit => EncodeAction::WriteValue {
                     kind: TokenKind::Unit,
-                    value: ValueRef::Null,
+                    value: EncodeValue::Null,
                 },
             },
             KindEncodeState::UnionEnd => EncodeAction::WriteSeqEnd,
@@ -650,13 +650,13 @@ impl<'v> TrMessageEncoder<'v> for MessageGen<'v> {
                     field: message_field_ref_(0usize),
                     key_width: Self::TAG_WIDTH,
                     kind: TokenKind::U64,
-                    value: ValueRef::U64(value.id_),
+                    value: EncodeValue::U64(value.id_),
                 },
                 1usize => EncodeAction::WriteField {
                     field: message_field_ref_(1usize),
                     key_width: Self::TAG_WIDTH,
                     kind: TokenKind::String,
-                    value: ValueRef::String(&value.title_),
+                    value: EncodeValue::String(&value.title_),
                 },
                 2usize => EncodeAction::WriteFieldBegin {
                     field: message_field_ref_(2usize),
@@ -671,8 +671,8 @@ impl<'v> TrMessageEncoder<'v> for MessageGen<'v> {
                     key_width: Self::TAG_WIDTH,
                     kind: TokenKind::U64,
                     value: match value.opt_ {
-                        Some(Some(inner)) => ValueRef::U64(inner),
-                        Some(None) | None => ValueRef::Null,
+                        Some(Some(inner)) => EncodeValue::U64(inner),
+                        Some(None) | None => EncodeValue::Null,
                     },
                 },
                 _ => {
@@ -687,7 +687,7 @@ impl<'v> TrMessageEncoder<'v> for MessageGen<'v> {
                 if self.tags_index_ < value.tags_.len() {
                     EncodeAction::WriteValue {
                         kind: TokenKind::String,
-                        value: ValueRef::String(&value.tags_[self.tags_index_]),
+                        value: EncodeValue::String(&value.tags_[self.tags_index_]),
                     }
                 } else {
                     self.state_ = MessageEncodeState::TagsEnd;
@@ -1948,13 +1948,13 @@ impl<'v> TrMessageEncoder<'v> for ByteGen<'v> {
                     field: simple_field_ref_(0usize, "id"),
                     key_width: Self::TAG_WIDTH,
                     kind: TokenKind::U64,
-                    value: ValueRef::U64(value.id_),
+                    value: EncodeValue::U64(value.id_),
                 },
                 1usize => EncodeAction::WriteField {
                     field: simple_field_ref_(1usize, "data"),
                     key_width: Self::TAG_WIDTH,
                     kind: TokenKind::Bytes,
-                    value: ValueRef::Bytes(&value.data_),
+                    value: EncodeValue::Bytes(&value.data_),
                 },
                 _ => EncodeAction::WriteStructEnd,
             },
@@ -2340,13 +2340,13 @@ impl<'v> TrMessageEncoder<'v> for InnerGen<'v> {
                     field: simple_field_ref_(0usize, "code"),
                     key_width: Self::TAG_WIDTH,
                     kind: TokenKind::U64,
-                    value: ValueRef::U64(value.code_),
+                    value: EncodeValue::U64(value.code_),
                 },
                 1usize => EncodeAction::WriteField {
                     field: simple_field_ref_(1usize, "label"),
                     key_width: Self::TAG_WIDTH,
                     kind: TokenKind::String,
-                    value: ValueRef::String(&value.label_),
+                    value: EncodeValue::String(&value.label_),
                 },
                 _ => EncodeAction::WriteStructEnd,
             },
@@ -2417,7 +2417,7 @@ impl<'v> TrMessageEncoder<'v> for OuterGen<'v> {
                     field: simple_field_ref_(0usize, "id"),
                     key_width: Self::TAG_WIDTH,
                     kind: TokenKind::U64,
-                    value: ValueRef::U64(value.id_),
+                    value: EncodeValue::U64(value.id_),
                 },
                 1usize => EncodeAction::WriteFieldBegin {
                     field: simple_field_ref_(1usize, "inner"),
@@ -3282,7 +3282,7 @@ impl<'v> TrMessageEncoder<'v> for ContainerInnerGen<'v> {
                     },
                     key_width: Self::TAG_WIDTH,
                     kind: TokenKind::U64,
-                    value: ValueRef::U64(value.code_),
+                    value: EncodeValue::U64(value.code_),
                 },
                 1usize => EncodeAction::WriteField {
                     field: FieldRef {
@@ -3292,7 +3292,7 @@ impl<'v> TrMessageEncoder<'v> for ContainerInnerGen<'v> {
                     },
                     key_width: Self::TAG_WIDTH,
                     kind: TokenKind::String,
-                    value: ValueRef::String(&value.label_),
+                    value: EncodeValue::String(&value.label_),
                 },
                 _ => EncodeAction::WriteStructEnd,
             },
@@ -3384,7 +3384,7 @@ impl<'v> TrMessageEncoder<'v> for ContainerMsgGen<'v> {
                     },
                     key_width: Self::TAG_WIDTH,
                     kind: TokenKind::U64,
-                    value: ValueRef::U64(value.id_),
+                    value: EncodeValue::U64(value.id_),
                 },
                 1usize => match value.inner_.as_ref() {
                     Some(_) => EncodeAction::WriteFieldBegin {
@@ -3405,7 +3405,7 @@ impl<'v> TrMessageEncoder<'v> for ContainerMsgGen<'v> {
                                 },
                                 key_width: Self::TAG_WIDTH,
                                 kind: TokenKind::Unit,
-                                value: ValueRef::Null,
+                                value: EncodeValue::Null,
                             }
                         } else {
                             self.cursor_ = 2usize;
@@ -3432,7 +3432,7 @@ impl<'v> TrMessageEncoder<'v> for ContainerMsgGen<'v> {
                                 },
                                 key_width: Self::TAG_WIDTH,
                                 kind: TokenKind::Unit,
-                                value: ValueRef::Null,
+                                value: EncodeValue::Null,
                             }
                         } else {
                             self.cursor_ = 3usize;
@@ -3473,7 +3473,7 @@ impl<'v> TrMessageEncoder<'v> for ContainerMsgGen<'v> {
                 if self.nums_index_ < nums.len() {
                     EncodeAction::WriteValue {
                         kind: TokenKind::U64,
-                        value: ValueRef::U64(nums[self.nums_index_]),
+                        value: EncodeValue::U64(nums[self.nums_index_]),
                     }
                 } else {
                     self.state_ = ContainerMsgEncodeState::NumsEnd;
@@ -3930,7 +3930,7 @@ impl<'v> TrMessageEncoder<'v> for OptElemsGen<'v> {
                     },
                     key_width: Self::TAG_WIDTH,
                     kind: TokenKind::U64,
-                    value: ValueRef::U64(value.id_),
+                    value: EncodeValue::U64(value.id_),
                 },
                 1usize => EncodeAction::WriteFieldBegin {
                     field: FieldRef {
@@ -3961,8 +3961,8 @@ impl<'v> TrMessageEncoder<'v> for OptElemsGen<'v> {
                     EncodeAction::WriteValue {
                         kind: TokenKind::U64,
                         value: match value.nums_[self.index_] {
-                            Some(inner) => ValueRef::U64(inner),
-                            None => ValueRef::Null,
+                            Some(inner) => EncodeValue::U64(inner),
+                            None => EncodeValue::Null,
                         },
                     }
                 } else {
@@ -3979,8 +3979,8 @@ impl<'v> TrMessageEncoder<'v> for OptElemsGen<'v> {
                     EncodeAction::WriteValue {
                         kind: TokenKind::String,
                         value: match &value.names_[self.index_] {
-                            Some(inner) => ValueRef::String(inner),
-                            None => ValueRef::Null,
+                            Some(inner) => EncodeValue::String(inner),
+                            None => EncodeValue::Null,
                         },
                     }
                 } else {
@@ -4273,9 +4273,9 @@ impl<'v> TrMessageEncoder<'v> for MapU64U64Gen<'v> {
                 let (key, value) = self.entries_[self.index_];
                 EncodeAction::WriteEntry {
                     key_kind: TokenKind::U64,
-                    key: ValueRef::U64(key),
+                    key: EncodeValue::U64(key),
                     value_kind: TokenKind::U64,
-                    value: ValueRef::U64(value),
+                    value: EncodeValue::U64(value),
                 }
             }
             MapGenState::End => EncodeAction::WriteMapEnd,
@@ -4412,9 +4412,9 @@ impl<'v> TrMessageEncoder<'v> for MapStrU64Gen<'v> {
                 let (key, value) = self.entries_[self.index_];
                 EncodeAction::WriteEntry {
                     key_kind: TokenKind::String,
-                    key: ValueRef::String(key),
+                    key: EncodeValue::String(key),
                     value_kind: TokenKind::U64,
-                    value: ValueRef::U64(value),
+                    value: EncodeValue::U64(value),
                 }
             }
             MapGenState::End => EncodeAction::WriteMapEnd,
@@ -4611,14 +4611,14 @@ impl<'v> TrMessageEncoder<'v> for MapU64VecGen<'v> {
             },
             MapVecGenState::EntryBegin => EncodeAction::WriteEntryBegin {
                 kind: TokenKind::U64,
-                value: ValueRef::U64(self.entries_[self.outer_].0),
+                value: EncodeValue::U64(self.entries_[self.outer_].0),
             },
             MapVecGenState::SeqBegin => EncodeAction::WriteSeqBegin {
                 count: self.entries_[self.outer_].1.len(),
             },
             MapVecGenState::Value => EncodeAction::WriteValue {
                 kind: TokenKind::U64,
-                value: ValueRef::U64(self.entries_[self.outer_].1[self.inner_]),
+                value: EncodeValue::U64(self.entries_[self.outer_].1[self.inner_]),
             },
             MapVecGenState::SeqEnd => EncodeAction::WriteSeqEnd,
             MapVecGenState::EntryEnd => EncodeAction::WriteEntryEnd,
@@ -4855,7 +4855,7 @@ impl<'v> TrMessageEncoder<'v> for NestedMapGen<'v> {
             },
             NestedGenState::EntryBegin => EncodeAction::WriteEntryBegin {
                 kind: TokenKind::U64,
-                value: ValueRef::U64(self.entries_[self.outer_].0),
+                value: EncodeValue::U64(self.entries_[self.outer_].0),
             },
             NestedGenState::InnerBegin => EncodeAction::WriteMapBegin {
                 count: self.entries_[self.outer_].1.len(),
@@ -4864,9 +4864,9 @@ impl<'v> TrMessageEncoder<'v> for NestedMapGen<'v> {
                 let (key, value) = self.entries_[self.outer_].1[self.inner_];
                 EncodeAction::WriteEntry {
                     key_kind: TokenKind::U64,
-                    key: ValueRef::U64(key),
+                    key: EncodeValue::U64(key),
                     value_kind: TokenKind::U64,
-                    value: ValueRef::U64(value),
+                    value: EncodeValue::U64(value),
                 }
             }
             NestedGenState::InnerEnd => EncodeAction::WriteMapEnd,
@@ -5021,8 +5021,8 @@ impl TrMessageDecoder for IntegerKeyParser {
 /// 只写一个 entry 的 generator（key kind / key / value 由测试指定）。
 struct SingleEntryGen<'v> {
     key_kind_: TokenKind,
-    key_: ValueRef<'v>,
-    value_: ValueRef<'v>,
+    key_: EncodeValue<'v>,
+    value_: EncodeValue<'v>,
     state_: SingleEntryState,
 }
 
@@ -5036,7 +5036,7 @@ enum SingleEntryState {
 }
 
 impl<'v> SingleEntryGen<'v> {
-    fn new_(key_kind: TokenKind, key: ValueRef<'v>, value: ValueRef<'v>) -> Self {
+    fn new_(key_kind: TokenKind, key: EncodeValue<'v>, value: EncodeValue<'v>) -> Self {
         SingleEntryGen {
             key_kind_: key_kind,
             key_: key,
@@ -5055,9 +5055,9 @@ impl<'v> TrMessageEncoder<'v> for SingleEntryGen<'v> {
             SingleEntryState::Begin => EncodeAction::WriteMapBegin { count: 1usize },
             SingleEntryState::Entry => EncodeAction::WriteEntry {
                 key_kind: self.key_kind_,
-                key: self.key_,
+                key: self.key_.clone(),
                 value_kind: TokenKind::U64,
-                value: self.value_,
+                value: self.value_.clone(),
             },
             SingleEntryState::End => EncodeAction::WriteMapEnd,
             SingleEntryState::Done => EncodeAction::Done,
@@ -5368,22 +5368,22 @@ fn map_empty_roundtrip_() {
 #[test]
 fn map_integer_key_format_() {
     let config = compact_config_();
-    let cases: Vec<(TokenKind, ValueRef<'static>, &str)> = vec![
-        (TokenKind::U8, ValueRef::U8(200u8), r#"{"200":7}"#),
-        (TokenKind::I32, ValueRef::I32(-5i32), r#"{"-5":7}"#),
+    let cases: Vec<(TokenKind, EncodeValue<'static>, &str)> = vec![
+        (TokenKind::U8, EncodeValue::U8(200u8), r#"{"200":7}"#),
+        (TokenKind::I32, EncodeValue::I32(-5i32), r#"{"-5":7}"#),
         (
             TokenKind::U128,
-            ValueRef::U128(u128::MAX),
+            EncodeValue::U128(u128::MAX),
             r#"{"340282366920938463463374607431768211455":7}"#,
         ),
         (
             TokenKind::I128,
-            ValueRef::I128(i128::MIN),
+            EncodeValue::I128(i128::MIN),
             r#"{"-170141183460469231731687303715884105728":7}"#,
         ),
     ];
     for (kind, key, expected) in cases {
-        let mut generator = SingleEntryGen::new_(kind, key, ValueRef::U64(7u64));
+        let mut generator = SingleEntryGen::new_(kind, key, EncodeValue::U64(7u64));
         let bytes = encode_sync_generic_(&mut generator, &config).expect("整数 key 编码不应失败");
         assert_eq!(bytes, expected.as_bytes().to_vec(), "kind = {kind:?}");
     }
@@ -5517,8 +5517,11 @@ fn error_unsupported_map_key_decode_() {
 #[test]
 fn error_unsupported_map_key_encode_() {
     let config = compact_config_();
-    let mut generator =
-        SingleEntryGen::new_(TokenKind::Bool, ValueRef::Bool(true), ValueRef::U64(7u64));
+    let mut generator = SingleEntryGen::new_(
+        TokenKind::Bool,
+        EncodeValue::Bool(true),
+        EncodeValue::U64(7u64),
+    );
     match encode_sync_generic_(&mut generator, &config) {
         Err(error) => {
             assert_eq!(error.kind(), JsonEncodeKind::UnsupportedMapKey);

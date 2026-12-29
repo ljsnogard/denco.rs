@@ -1,0 +1,5 @@
+error: denco derive 暂不支持 enum payload 的借用容器（`Vec<&'a str>` 等 payload 留后续阶段；`&'a str` / `&'a [T]` payload 已支持）
+ --> tests/ui/enum_payload_borrowed_container_.rs:5:11
+  |
+5 |     Items(Vec<&'a str>),
+  |           ^^^^^^^^^^^^
