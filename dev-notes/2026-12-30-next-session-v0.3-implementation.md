@@ -136,3 +136,23 @@ cargo check --offline --features negative-probe --bin owned_old_fail
   - `dev-notes/experiments/v03-probe` 入库；
   - 本交接提示词与设计稿路径已更新。
 - 正式 crate 的路径依赖均按新布局调整；实验是独立 workspace。
+
+## 7. 依赖基线（2026-12-30 已刷新）
+
+`cancel_rs` 更新后，denco 依赖链中的本地仓库已同步到远端最新（从仓库根看
+`../<repo>`）：
+
+- `cancel_rs` main：`d3690aa`（`[abs_cancel]` ChildToken GAT 生命周期与
+  `clone_token`）
+- `buffex.rs` main：`ee09d5f`（Follow `abs_cancel` update）
+- `abs_art` main：`8685d75`（compio mock-clock 修复）
+- 未变化且与远端一致：`abs_sync.rs` `2bd5f72`、`abs_async_iter` `88cf05a`、
+  `str_util_rs` `bc492d6`、`abs_mm`（dev/0.3.0）`513f85e`、`mm_ptr`
+  （dev/0.2.0）`49f8398`；`anylr.rs` 不在 old-cantare 本地检出，锁定/远端
+  dev/0.2.0 均为 `1fadebad`。
+
+denco 根 `Cargo.lock` 已用这些新修订重新解析（锁文件被 .gitignore 忽略，
+不入库）；验证命令为 `cargo test --workspace --offline`、`cargo +stable build
+--workspace --offline`、`cargo check -p denco_demo --features driver --offline`，
+均通过。后续 agent 如需查看真正构建用的依赖源码，优先使用这里的本地仓库，
+而不是 cargo 缓存中的旧 git checkout。
