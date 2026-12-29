@@ -1,0 +1,20 @@
+[package]
+name = "v03-probe"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+abs_denco = { path = "../../../crates/abs_denco" }
+json_denco = { path = "../../../crates/json_denco" }
+
+[features]
+# 反面探针是“预期编译失败”的示例，默认不编译；需要复现时显式开启。
+negative-probe = []
+
+[[bin]]
+name = "owned_old_fail"
+path = "src/bin/owned_old_fail.rs"
+required-features = ["negative-probe"]

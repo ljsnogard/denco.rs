@@ -18,6 +18,9 @@
   3. 交接提示词只列「必读 dev-note + 必须跟进/关闭的 issue」，不内联会过时的设计细节。
 - **回填规则**：issue 定稿后，可把一个稳定、精简的结论摘要回填到对应 dev-note，并标注
   `定稿于 #<issue>`；两者冲突时以 issue 与最新代码为准。
+- **目录约定**：正式 crate 源码位于仓库 `crates/`；可复现实验工程位于
+  [`experiments/`](experiments/README.md)，已纳入 git，独立 Cargo workspace，不参与
+  正式构建。
 - **issue 索引**（新增 issue 时在此登记一行；关闭的保留编号并标注状态）：
   - [#1](https://github.com/ljsnogard/denco.rs/issues/1) 设计债：容器嵌套只能逐层扩展
     （derive 扁平 WireShape）→ 递归 schema + 可组合容器子机。
@@ -26,7 +29,7 @@
     [`2026-12-06-recursive-container-schema.md`](2026-12-06-recursive-container-schema.md)
   - [#2](https://github.com/ljsnogard/denco.rs/issues/2) MP 整数标识/计数字段的跨语言兼容
     缺口：Go int64 tag（`0xd3`）与 denco 无符号严格性；现状与边界见
-    [`denco_demo/docs/MATRIX.md`](../denco_demo/docs/MATRIX.md) §4 #6
+    [`crates/denco_demo/docs/MATRIX.md`](../crates/denco_demo/docs/MATRIX.md) §4 #6
   - [#5](https://github.com/ljsnogard/denco.rs/issues/5) 递归容器重构后续：语义未定项
     （map value 借用、enum payload Option、`Option<Option>`、包装内嵌套容器等）、
     旧路径收尾与性能优化；见该 issue 正文。
@@ -73,7 +76,7 @@
     [`v0.1-archived/2026-11-14-type-id-feature.md`](v0.1-archived/2026-11-14-type-id-feature.md)
   - [#17](https://github.com/ljsnogard/denco.rs/issues/17) `denco_macro` derive 的
     功能缺口：`where` 子句、非 allocator 类型参数与 const 泛型（serde 可迁移性）。
-    缺口位于 `denco_macro/src/schema_.rs` 的 `parse_schema_`、`GenericEntry` 与
+    缺口位于 `crates/denco_macro/src/schema_.rs` 的 `parse_schema_`、`GenericEntry` 与
     生成物 where 拼接；泛型字段还受「派生期展开静态 `Wire` 树」限制。
     **状态：open（2026-12-09 提出）。方案 A 已实现（PR #18）：`where` 子句与任意
     泛型参数保存/透传，allocator 约束可从声明或 `where` 识别。方案 B 已实现：

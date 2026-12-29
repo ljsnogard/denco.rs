@@ -125,7 +125,7 @@ let mp_enum_h  = MpFormatConfig::map_name_default()
     .with_enum_repr(MpEnumRepr::external_name());     // 外部标签 enum
 ```
 
-仓库自带的 [`denco_demo/`](denco_demo/) 用七种语言（Rust / Python / Go / Java / C++ / TypeScript / C#）× 四种驱动 × 四种 wire case 跑通了跨语言 UDS 互操作矩阵：**116 PASS / 0 FAIL / 3 SKIP**（3 个 SKIP 为无取消令牌驱动的取消自检），详见 [`MATRIX.md`](denco_demo/docs/MATRIX.md)。
+仓库自带的 [`crates/denco_demo/`](crates/denco_demo/) 用七种语言（Rust / Python / Go / Java / C++ / TypeScript / C#）× 四种驱动 × 四种 wire case 跑通了跨语言 UDS 互操作矩阵：**116 PASS / 0 FAIL / 3 SKIP**（3 个 SKIP 为无取消令牌驱动的取消自检），详见 [`MATRIX.md`](crates/denco_demo/docs/MATRIX.md)。
 
 ---
 
@@ -156,7 +156,7 @@ let mp_enum_h  = MpFormatConfig::map_name_default()
 ### 当前边界
 
 - **工具链**：仓库默认工具链为 nightly（[`rust-toolchain.toml`](rust-toolchain.toml)，测试与 `driver-buffex` 等异步特性需要）；默认 feature 的库构建支持 stable（`cargo +stable build --workspace`）。
-- **跨语言边界**：128 位整数、JSON bytes、时间/ext、NaN/Inf 不承诺跨语言互操作；非 Rust 对端承诺语义等价（详见 [`MATRIX.md`](denco_demo/docs/MATRIX.md)）。
+- **跨语言边界**：128 位整数、JSON bytes、时间/ext、NaN/Inf 不承诺跨语言互操作；非 Rust 对端承诺语义等价（详见 [`MATRIX.md`](crates/denco_demo/docs/MATRIX.md)）。
 - **尚未发布到 crates.io**：当前版本 `0.1.0`，驱动层使用 git 依赖（`abs_buff` / `cancel_rs`）。
 
 ---
@@ -172,20 +172,25 @@ cargo test --workspace
 cargo +stable build --workspace
 
 # 运行跨语言互操作矩阵（需先构建各语言 peer）
-denco_demo/scripts/run-all.sh --all-peers
+crates/denco_demo/scripts/run-all.sh --all-peers
 ```
 
 ---
 
 ## 6. 延伸阅读
 
+正式 crate 源码位于 [`crates/`](crates/)；可复现的设计实验位于
+[`dev-notes/experiments/`](dev-notes/experiments/README.md)（独立 workspace，不参与
+正式构建）。
+
 | 文档 | 内容 |
 | --- | --- |
 | [`docs/adding-a-format.md`](docs/adding-a-format.md) | 为 `denco` 实现新格式的架构导览、协议契约与实现清单 |
-| [`abs_denco/README.md`](abs_denco/README.md) | 抽象层 trait、驱动层与 `type-id` 详解 |
-| [`denco_macro/README.md`](denco_macro/README.md) | derive 宏属性、泛型与 allocator 规则 |
-| [`denco_demo/README.md`](denco_demo/README.md) | 多语言互操作 demo 构建与运行指南 |
-| [`denco_demo/docs/MATRIX.md`](denco_demo/docs/MATRIX.md) | case × 对端 × 驱动互操作判据矩阵 |
+| [`crates/abs_denco/README.md`](crates/abs_denco/README.md) | 抽象层 trait、驱动层与 `type-id` 详解 |
+| [`crates/denco_macro/README.md`](crates/denco_macro/README.md) | derive 宏属性、泛型与 allocator 规则 |
+| [`crates/denco_demo/README.md`](crates/denco_demo/README.md) | 多语言互操作 demo 构建与运行指南 |
+| [`crates/denco_demo/docs/MATRIX.md`](crates/denco_demo/docs/MATRIX.md) | case × 对端 × 驱动互操作判据矩阵 |
+| [`dev-notes/experiments/README.md`](dev-notes/experiments/README.md) | 可复现设计实验与运行方式（不参与 workspace） |
 | [`dev-notes/README.md`](dev-notes/README.md) | 架构决策摘要与 GitHub Issue 索引 |
 
 ## License
