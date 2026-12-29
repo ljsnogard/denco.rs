@@ -101,7 +101,17 @@ struct Config {
   直接使用 core/alloc 类型。
 - 缺省优先级：`#[denco(default)]` > codec `initial_value(&ctx)` > `MissingField`；
   显式 null 不触发 initial；固定顺序（MP Array）字段始终在场。
-- 适配器作为 map key 本轮仅支持 `Same`（目标 key 类型实现 `TrMapKey`）。
+- 适配器作为 map key 本轮仅支持 `Same`（目标 key 类型实现 `TrMapKey`；内置整数族、
+  `alloc::string::String` 与 `abs_str::String<Global>` 已实现）。
+- **手写 codec 类型作为字段**：普通字段位置仍沿用 derive 的嵌套用户类型入口
+  （调用目标的 inherent `denco_encoder` / `denco_decoder` / `__denco_decoder_in_`）。
+  手写 codec 类型（例如 `Value<A>` / `Recording<A>` 已内置这些入口）可以：
+  1. 实现同名 inherent 入口；或
+  2. 字段写 `#[denco(as = Same)]`（或 `encode_as`/`decode_as` 单侧——未指定方向对
+     用户类型自动回退 `Same`），经 trait 工厂委托 `TrEncode`/`TrDecode`。
+- **wire 元数据**：静态 untagged 叶子枚举与自定义 map key 仍依赖
+  `TokenKindMask` / `TrMapKey::KINDS` + `ElemKind`；本轮未单独引入通用适配器 wire
+  元数据 trait，缺少静态元数据的多形状场景由记录值回溯（`PickFirst` 等）承担。
 
 ## 6. 动态层 / 回溯适配器 / Layer（可选 `dynamic` feature）
 
