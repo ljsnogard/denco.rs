@@ -46,4 +46,4 @@ cargo check --offline --features negative-probe --bin owned_old_fail
 - 已验证：上述静态子机/适配器/allocator/重放机制，wire 字节与 1 字节窗口往返。
 - **未验证**（设计稿已列出，需在后续实现/实验中继续）：真实的
   `Value`/`DecodeAny` 动态协议与 JSON/MP 产品机集成、完整 Recording、Layer、
-  `initial_value` 派生生成、`denco-derive` 宏展开。
+  `initial_value` 派生生成、`denco_derive` 宏展开。

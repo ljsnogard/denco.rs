@@ -33,12 +33,12 @@ run_ cargo doc -p abs_denco -p json_denco -p mp_denco --features dynamic --no-de
 run_ cargo test -p abs_denco --features driver --offline
 
 # 6. type-id derive
-run_ cargo test -p denco-derive --features type-id --offline
+run_ cargo test -p denco_derive --features type-id --offline
 
 # 7. 端到端 demo（跨语言 JSON/MP 互操作 + 五种驱动）
 run_ cargo build -p denco_demo --features driver --offline
 
 # 8. import 风格门禁（AGENTS.md §5）
-run_ python3 ../format_use_imports.py --check crates/abs_denco crates/denco-derive crates/json_denco crates/mp_denco crates/denco_demo
+run_ python3 ../format_use_imports.py --check crates/abs_denco crates/denco_derive crates/json_denco crates/mp_denco crates/denco_demo
 
 echo "verify-v0.3: all checks passed"

@@ -1,7 +1,7 @@
 [workspace]
 members = [
     "crates/abs_denco",
-    "crates/denco-derive",
+    "crates/denco_derive",
     "crates/mp_denco",
     "crates/json_denco",
     # 跨语言 JSON / MessagePack 互操作 demo（publish = false；全部 target 关闭

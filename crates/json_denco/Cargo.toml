@@ -28,7 +28,7 @@ buffex_compio_adapt = { git = "https://github.com/ljsnogard/buffex.rs.git" }
 buffex_smol_adapt = { git = "https://github.com/ljsnogard/buffex.rs.git" }
 buffex_tokio_adapt = { git = "https://github.com/ljsnogard/buffex.rs.git" }
 cantok_rs = { git = "https://github.com/ljsnogard/cancel_rs.git" }
-denco-derive = { path = "../denco-derive" }
+denco_derive = { path = "../denco_derive" }
 gen_mcf2 = { git = "https://github.com/ljsnogard/cancel_rs.git" }
 
 compio = { version = "0.19.*", features = ["macros", "net", "runtime", "time"] }

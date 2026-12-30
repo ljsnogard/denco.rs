@@ -398,7 +398,7 @@ impl<A: Allocator, P: AllocProvider<A> + Clone> TrEncodeCtx for DecodeCtx<A, P> 
 ///
 /// # Examples
 ///
-/// 具体 derive 类型上的用法见 `crates/denco-derive/tests/tr_codec_.rs`；类型约束侧可以写：
+/// 具体 derive 类型上的用法见 `crates/denco_derive/tests/tr_codec_.rs`；类型约束侧可以写：
 ///
 /// ```ignore
 /// fn decode<T: TrDecode>(ctx: impl TrDecodeCtx<Alloc = T::Alloc> + Clone)

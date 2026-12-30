@@ -7,18 +7,18 @@ v0.3 是一次有意的 breaking 版本：trait 从「目标即 `Self`」扩展�
 [#29](https://github.com/ljsnogard/denco.rs/issues/29)、
 [#30](https://github.com/ljsnogard/denco.rs/issues/30)。
 
-## 1. derive crate：`denco_macro` → `denco-derive`
+## 1. derive crate：`denco_macro` → `denco_derive`
 
 - `crates/denco_macro` 冻结为 v0.2 legacy，**不再修改**且不参与 v0.3 workspace 构建
   （根 `Cargo.toml` `exclude = ["crates/denco_macro"]`；需要旧行为请使用
   `dev/v0.2.0` 分支）。
-- 新增独立 crate `crates/denco-derive`：package `denco-derive`，Rust 导入名
+- 新增独立 crate `crates/denco_derive`：package `denco_derive`，Rust 导入名
   `denco_derive`。所有第一方 crate（`json_denco` / `mp_denco` / `denco_demo`）与测试
   已迁移。
 
 ```toml
 # Cargo.toml
-denco-derive = { path = "../denco-derive" } # 或 crates.io 发布后的版本
+denco_derive = { path = "../denco_derive" } # 或 crates.io 发布后的版本
 ```
 
 ```rust
@@ -26,11 +26,11 @@ use denco_derive::{Decode, Encode};
 ```
 
 derive 名仍为 `Encode` / `Decode`；显式类型指纹 `TrHasTypeId` 仍由
-`denco-derive/type-id` + `abs_denco/type-id` 同时开启。旧 `#[denco(...)]` 属性
+`denco_derive/type-id` + `abs_denco/type-id` 同时开启。旧 `#[denco(...)]` 属性
 （`tag_width` / `tag` / `rename` / `alias` / `default` / `skip` / `tagged` /
 `untagged` / `decoder` / `encoder`）语义不变。
 
-- **支持面变化**：v0.3 的 `denco-derive` 新增 **tuple struct** 支持（wire 为字段
+- **支持面变化**：v0.3 的 `denco_derive` 新增 **tuple struct** 支持（wire 为字段
   序列，见 §8.1）。v0.2 的 `denco_macro` 在 schema 层同样拒绝 tuple struct
   （`denco derive 目前只支持具名字段 struct；tuple struct 暂不支持`），因此这不是
   相对 v0.2 的回归；更早的 v0.1 曾支持 unit / newtype / tuple 三种结构体。
@@ -173,7 +173,7 @@ json_denco = { path = "...", features = ["dynamic"] }
 
 历史事实：v0.1 支持 unit / newtype / tuple 结构体；v0.2 重写 derive 时只实现了具名
 字段 struct（`denco_macro` 的错误文案即「tuple struct 暂不支持」）；v0.3 的
-`denco-derive` 现在补回了 **tuple struct**，wire 为**字段序列**（JSON 数组 /
+`denco_derive` 现在补回了 **tuple struct**，wire 为**字段序列**（JSON 数组 /
 MessagePack 数组）。v0.2 同样没有 tuple struct 支持，所以这不是相对 v0.2 的回归。
 
 ```rust
@@ -517,8 +517,8 @@ struct Native<A: AllocatorClone> {
     set: BTreeSet<u32, A>,
 }
 // 若只需要默认容器，则 `BTreeSet<Same>` / `BTreeMap<_, V>` 适配器可直接使用。
-// 已完整验证见 `crates/denco-derive/tests/map_allocator_.rs`、
-// `crates/denco-derive/tests/set_hash_allocator_.rs`。
+// 已完整验证见 `crates/denco_derive/tests/map_allocator_.rs`、
+// `crates/denco_derive/tests/set_hash_allocator_.rs`。
 ```
 
 ### 8.8 `FromInto` / `TryFromInto` 的中间表示 `R` 必须 `Alloc = Global`

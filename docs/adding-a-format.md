@@ -19,7 +19,7 @@
 
 ```text
   ┌─────────────────────────────────────────────────────────────────────┐
-  │  用户类型 + denco-derive derive + 内置叶子 TrEncode / TrDecode       │  ← 一行不用改
+  │  用户类型 + denco_derive derive + 内置叶子 TrEncode / TrDecode       │  ← 一行不用改
   └──────────────────────────────┬──────────────────────────────────────┘
                                  │  TrMessageDecoder (Output)
                                  │  TrMessageEncoder<'v> (Value)

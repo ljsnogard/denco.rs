@@ -1,6 +1,6 @@
 //! denco 的格式无关 derive 宏（v0.3 复合层）。
 //!
-//! 本 crate 是 v0.3 的独立 derive crate（包名 `denco-derive`、导入名
+//! 本 crate 是 v0.3 的独立 derive crate（包名 `denco_derive`、导入名
 //! `denco_derive`）；旧 `denco_macro` 冻结在 v0.2 语义，不再与本 crate 共用。
 //!
 //! 本 crate 生成 **私有** 的复合层状态机，并在用户类型上生成 inherent 用户
@@ -35,7 +35,7 @@
 //! 生成物不 `pub`：它只通过 RPIT 出现在入口方法的返回位置，因此用户不需要、
 //! 也无法命名生成物；跨 crate 时同样只暴露 trait。
 //!
-//! 开启 `denco-derive/type-id`（并同时开启 `abs_denco/type-id`）后，额外提供
+//! 开启 `denco_derive/type-id`（并同时开启 `abs_denco/type-id`）后，额外提供
 //! 显式的 `TrHasTypeId` derive（`type-id` feature），生成结构化类型指纹；它不随
 //! [`macro@Encode`] / [`macro@Decode`] 附带，递归/手写/固定 ID 类型应手写
 //! `impl abs_denco::type_id::TrHasTypeId`。适配器属性（`as` / `encode_as` /

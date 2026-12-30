@@ -601,7 +601,7 @@ fn dynamic_composite_key_reports_unsupported_map_key_() {
 ///
 /// 元素子机用 [`AnyParser`] 实现（其 `start()` 是 `NeedAny`）；父机把子机 start
 /// 动作原样转发，并在子机 `Done` 后创建下一个子机、再次返回 `NeedAny`——与
-/// `denco-derive` 对动态用户元素的 `__other => __other` 转发一致。`SeqEnd` 由
+/// `denco_derive` 对动态用户元素的 `__other => __other` 转发一致。`SeqEnd` 由
 /// MP 产品机按 typed Seq 帧的 `entries == count` 合成，且 typed 帧不发
 /// `SourceSpan`。
 struct VecAnyParser {

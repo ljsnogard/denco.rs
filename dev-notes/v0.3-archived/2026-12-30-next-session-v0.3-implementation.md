@@ -34,7 +34,7 @@ issue 中记录决定，不要只留在聊天或 dev-notes 中。
   untagged 动态路径等）；
 - 校验、路径、限额、错误附件、wire 元数据；
 - 新的独立 proc-macro crate：
-  - 目录 `crates/denco-derive/`，Cargo 包名 `denco-derive`，导入名 `denco_derive`；
+  - 目录 `crates/denco_derive/`，Cargo 包名 `denco_derive`，导入名 `denco_derive`；
   - 不依赖、不修改 `crates/denco_macro/`；旧 `denco_macro` 保持 v0.2 语义；
   - 属性：`as` 不变，`serialize_as` 改为 `encode_as`，`deserialize_as` 改为
     `decode_as`；
@@ -116,12 +116,12 @@ cargo check --offline --features negative-probe --bin owned_old_fail
 
 1. 先把 `crates/abs_denco` 的 `TrEncode` / `TrDecode` 改为目标参数形式，迁移
    内置叶子、`TrMapKey`、现有生成物和 crates/tests 的调用点。
-2. 创建独立 `crates/denco-derive`，让它生成新 trait 的自身 impl、`as` /
+2. 创建独立 `crates/denco_derive`，让它生成新 trait 的自身 impl、`as` /
    `encode_as` / `decode_as`、trait 工厂字段、`initial_value`/缺省生成；
    **不要修改 `crates/denco_macro`**。
 3. 旧 `denco_macro` 在新 trait 下如何保留：按设计稿 §12.7 在 issue 定稿。候选是
    冻结为 v0.2 legacy（移出 v0.3 workspace 或单独分支）；当前第一方 v0.3 crates 全部
-   改用 `denco-derive`。
+   改用 `denco_derive`。
 4. 再推进适配器、owned 编码输出、`initial_value`、动态协议/Value、Recording/
    replay、回溯适配器、Layer/诊断。动态与回溯能力需要新探针验证后才能定稿具体
    协议形状；按设计稿 §2.2 的待验证清单执行。

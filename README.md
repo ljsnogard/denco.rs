@@ -149,7 +149,7 @@ let mp_enum_h  = MpFormatConfig::map_name_default()
 
 ### 核心能力
 
-- **状态机派生（`denco-derive`）**：具名 struct、enum（unit / newtype / tuple / struct variant）、任意深度嵌套容器（`Vec` / `VecDeque` / `LinkedList` / `BinaryHeap` / `BTreeSet` / `HashSet` / `BTreeMap` / `HashMap` / `[T; N]` / `Box` / `Rc` / `Arc`）、`where` 子句与泛型委托字段、`PhantomData` 自动跳过；
+- **状态机派生（`denco_derive`）**：具名 struct、enum（unit / newtype / tuple / struct variant）、任意深度嵌套容器（`Vec` / `VecDeque` / `LinkedList` / `BinaryHeap` / `BTreeSet` / `HashSet` / `BTreeMap` / `HashMap` / `[T; N]` / `Box` / `Rc` / `Arc`）、`where` 子句与泛型委托字段、`PhantomData` 自动跳过；
 - **叶子级无 tag 联合**：eligible 的叶子 enum 默认自动 untagged（`TokenKindMask` + `NeedValueOneOf`），整数重叠按值收敛、零回溯、零缓冲，且可作为自由 map 的自定义 key（`TrMapKey`）；
 - **内置叶子全覆盖**：15 种原始标量、`&str`、`&[u8]`、`alloc::string::String`、`Vec<u8, A>` 与 `abs_str::String<A>`（`str_alloc` feature）均直接实现 `TrEncode` / `TrDecode`；
 - **Allocator 与 Arena 友好**：核心 `no_std` + `alloc`，支持 `DefaultProvider` / `ValueProvider(&Arena)` 与 `&'a str` / `&'a [T]` arena 借用输出，也支持零拷贝借用解码（`TrBorrowingDecoder`）；
@@ -169,7 +169,7 @@ let mp_enum_h  = MpFormatConfig::map_name_default()
 - **跨语言边界**：128 位整数、JSON bytes、时间/ext、NaN/Inf 不承诺跨语言互操作；非 Rust 对端承诺语义等价（详见 [`MATRIX.md`](crates/denco_demo/docs/MATRIX.md)）。
 - **尚未发布到 crates.io**：当前版本 `0.1.0`，驱动层使用 git 依赖（`abs_buff` / `cancel_rs`）。
 - **v0.3 迁移与边界**：`crates/denco_macro` 冻结为 v0.2 legacy 并移出 v0.3 workspace；
-  第一方 v0.3 crates 使用 `crates/denco-derive`（导入名 `denco_derive`）。迁移要点、
+  第一方 v0.3 crates 使用 `crates/denco_derive`（导入名 `denco_derive`）。迁移要点、
   `dynamic` feature 与已知边界见 [`docs/migration-v0.3.md`](docs/migration-v0.3.md)。
 
 ---
@@ -200,7 +200,7 @@ crates/denco_demo/scripts/run-all.sh --all-peers
 | --- | --- |
 | [`docs/adding-a-format.md`](docs/adding-a-format.md) | 为 `denco` 实现新格式的架构导览、协议契约与实现清单 |
 | [`crates/abs_denco/README.md`](crates/abs_denco/README.md) | 抽象层 trait、驱动层与 `type-id` 详解 |
-| [`crates/denco-derive/src/lib.rs`](crates/denco-derive/src/lib.rs) | v0.3 derive 宏属性（`as`/`encode_as`/`decode_as`、泛型与 allocator 规则）；v0.2 `crates/denco_macro/` 已冻结为 legacy |
+| [`crates/denco_derive/src/lib.rs`](crates/denco_derive/src/lib.rs) | v0.3 derive 宏属性（`as`/`encode_as`/`decode_as`、泛型与 allocator 规则）；v0.2 `crates/denco_macro/` 已冻结为 legacy |
 | [`docs/migration-v0.3.md`](docs/migration-v0.3.md) | v0.2 → v0.3 迁移指南、`dynamic` feature 与已知边界 |
 | [`scripts/verify-v0.3.sh`](scripts/verify-v0.3.sh) | v0.3 验证矩阵（测试/clippy/doc/stable/no_std/五驱动/dynamic/demo） |
 | [`crates/denco_demo/README.md`](crates/denco_demo/README.md) | 多语言互操作 demo 构建与运行指南 |

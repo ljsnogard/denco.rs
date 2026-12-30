@@ -123,7 +123,7 @@
     与回溯适配器、`dynamic` feature 门控定稿。**状态：已实现（2026-12-30，`dev/v0.3.0`；待在 issue/PR 复核后合入）**；
     摘要同上。
   - [#30](https://github.com/ljsnogard/denco.rs/issues/30) denco v0.3：独立
-    `denco-derive` crate、`as`/`encode_as`/`decode_as` 属性与旧 `denco_macro`
+    `denco_derive` crate、`as`/`encode_as`/`decode_as` 属性与旧 `denco_macro`
     冻结/迁移定稿。**状态：已实现（2026-12-30，`dev/v0.3.0`；待在 issue/PR 复核后合入）**；摘要同上。
   - [#26](https://github.com/ljsnogard/denco.rs/issues/26) `abs_denco`：
     内置叶子类型缺少 `T → 消息层机器` 的类型级映射（自定义 codec 无法复用/校验

@@ -27,7 +27,7 @@ default = []
 # 引入它们，也就不会把 `abs_denco/driver` 泄漏给 workspace 的 feature 统一。
 driver = [
     "dep:abs_denco",
-    "dep:denco-derive",
+    "dep:denco_derive",
     "dep:json_denco",
     "dep:mp_denco",
     "dep:tokio",
@@ -93,7 +93,7 @@ test = false
 # 泄漏进 workspace 的默认 `cargo build/test`。
 abs_denco = { path = "../abs_denco", optional = true }
 # derive 用户入口与格式 wrapper（同一 workspace 的 path 依赖）。
-denco-derive = { path = "../denco-derive", optional = true }
+denco_derive = { path = "../denco_derive", optional = true }
 json_denco = { path = "../json_denco", optional = true }
 mp_denco = { path = "../mp_denco", optional = true }
 

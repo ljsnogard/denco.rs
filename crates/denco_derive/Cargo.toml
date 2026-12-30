@@ -1,5 +1,5 @@
 [package]
-name = "denco-derive"
+name = "denco_derive"
 version = "0.1.0"
 edition = "2024"
 description = "Derive macros for the denco v0.3 framework (independent from the v0.2 denco_macro crate)."

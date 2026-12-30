@@ -4,7 +4,7 @@
 //! 测试不依赖任何 format crate：下方 `Driver_` 是一个极简 token 层，按解码器返回
 //! 的 [`DecodeAction`] 从 `TestVal` 值树合成 `TokenEvent`；`actions_to_tree_` 把
 //! 编码动作序列还原成 `TestVal` 树，用于「编码 → 动作树 → 解码」往返验证。真实
-//! 格式的 1 字节窗口驱动由 `json_denco` / `mp_denco` 与 `denco-derive` 的集成测试
+//! 格式的 1 字节窗口驱动由 `json_denco` / `mp_denco` 与 `denco_derive` 的集成测试
 //! 覆盖。
 
 use std::alloc::{AllocError, Allocator, Global, Layout};

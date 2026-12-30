@@ -4,7 +4,7 @@
 //! 本文件不依赖 `abs_denco/dynamic` feature：`EncodeValue` 的 owned 变体、
 //! `EncodeAction::Fail` 与 `JsonEncodeKind::Message` 都是共享协议的无条件部分。
 //! 适配器（`DisplayFromStr` / `FromInto` 等）的端到端 owned 编码测试由
-//! `denco-derive` 侧测试覆盖；这里验证产品机层：
+//! `denco_derive` 侧测试覆盖；这里验证产品机层：
 //!
 //! * owned 字符串 / 字节串在 1 字节窗口（以及交替 0 字节窗口）下跨 `feed` 持有，
 //!   写出与借用路径完全一致的 JSON 字节；
