@@ -30,6 +30,12 @@ derive 名仍为 `Encode` / `Decode`；显式类型指纹 `TrHasTypeId` 仍由
 （`tag_width` / `tag` / `rename` / `alias` / `default` / `skip` / `tagged` /
 `untagged` / `decoder` / `encoder`）语义不变。
 
+- **支持面变化**：v0.3 的 `denco-derive` 新增 **tuple struct** 支持（wire 为字段
+  序列，见 §8.1）。v0.2 的 `denco_macro` 在 schema 层同样拒绝 tuple struct
+  （`denco derive 目前只支持具名字段 struct；tuple struct 暂不支持`），因此这不是
+  相对 v0.2 的回归；更早的 v0.1 曾支持 unit / newtype / tuple 三种结构体。
+  unit struct（`struct Unit;`）在 v0.3 仍不支持。
+
 ## 2. trait 入口迁移
 
 ```rust
@@ -95,8 +101,8 @@ struct Config {
 ```
 
 - `#[denco(as = A)]` 双向；`#[denco(encode_as = A)]` / `#[denco(decode_as = A)]`
-  单向。适配器可用于具名 struct 字段、enum payload（newtype/tuple/struct variant
-  字段）与整个类型（类型级属性转发到适配器）。
+  单向。适配器可用于具名 struct 字段、tuple struct 字段、enum payload
+  （newtype/tuple/struct variant 字段）与整个类型（类型级属性转发到适配器）。
 - 属性里的 `_` 解析为 `abs_denco::message::adapters::Same`（使用目标类型自身 codec）。
 - 容器适配器位于 `abs_denco::adapters`（`message::adapters` 的 re-export）：
   - `Vec<A>` 是与 `alloc::vec::Vec` **不同的 newtype**（避免与内置 `Vec<u8, A>` Bytes
@@ -155,7 +161,7 @@ json_denco = { path = "...", features = ["dynamic"] }
 见 `scripts/verify-v0.3.sh`：默认 workspace 测试/clippy/doc、stable 构建、`no_std`
 最小面、`dynamic` feature 测试、五种驱动测试、`type-id`、demo 构建。
 
-## 8. 本轮已知边界（含最小示例）
+## 8. 支持形状与已知边界（含最小示例）
 
 > 示例约定：为了突出边界，部分片段省略了 JSON/MP 驱动循环与 `use`；
 > `decode_json_dynamic` / `encode_json_dynamic` 表示用 `JsonDecoder` / `JsonEncoder`
@@ -163,22 +169,67 @@ json_denco = { path = "...", features = ["dynamic"] }
 > 后以 1 字节窗口驱动；`decode_recording` 表示用 `Recording::<Global>` 做同样的动态捕获。
 > 下列「编译失败」示例均已在 `dev/v0.3.0` 上实际编译核对报错文案。
 
-### 8.1 不支持 tuple struct
+### 8.1 tuple struct：已支持（字段序列）；unit struct 仍不支持
+
+历史事实：v0.1 支持 unit / newtype / tuple 结构体；v0.2 重写 derive 时只实现了具名
+字段 struct（`denco_macro` 的错误文案即「tuple struct 暂不支持」）；v0.3 的
+`denco-derive` 现在补回了 **tuple struct**，wire 为**字段序列**（JSON 数组 /
+MessagePack 数组）。v0.2 同样没有 tuple struct 支持，所以这不是相对 v0.2 的回归。
 
 ```rust
 use denco_derive::{Decode, Encode};
 
-// 编译失败：
-// error: denco derive 目前只支持具名字段 struct；tuple struct 暂不支持
-#[derive(Encode, Decode)]
-struct Wrapper(u32);
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct Pair(u32, Option<u16>, String);
 
-// 可行替代：具名字段，或手写 codec（`impl TrEncode`/`impl TrDecode`）
-#[derive(Encode, Decode)]
-struct GoodWrapper {
-    value: u32,
-}
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct Wrapper(u32); // 单字段 tuple struct → 1 元组 [u32]
+
+#[derive(Debug, PartialEq, Encode, Decode)]
+struct Empty(); // 无字段 tuple struct → 空数组
 ```
+
+以下字节均为 1 字节窗口实测（JSON 为 `compact_default()`；MP 为
+`map_tag_default()`）：
+
+| 值 | JSON | MP 字节（十六进制） |
+| --- | --- | --- |
+| `Pair(7, None, "hi")` | `[7,null,"hi"]` | `93 07 c0 a2 68 69` |
+| `Pair(7, Some(300), "hi")` | `[7,300,"hi"]` | `93 07 cd 01 2c a2 68 69` |
+| `Wrapper(300)` | `[300]` | `91 cd 01 2c` |
+| `Empty()` | `[]` | `90` |
+
+规则与边界：
+
+- 字段按声明顺序占位；`#[denco(skip)]` 与 `PhantomData<T>` 不上 wire，解码填
+  `Default::default()`（跳过字段的值不参与往返）。字段可写 `as` / `encode_as` /
+  `decode_as`，能力与具名 struct 字段一致（容器、嵌套用户类型、enum、map、借用
+  输出、泛型委托、自定义 allocator），而 tuple struct 本身也可作为具名字段 /
+  `Option` / `Vec` 等位置的嵌套用户类型。
+- `Option<T>` 字段**始终占位**：`None` 写显式 null，不随 `OptionRepr::Absent`
+  省略（否则后续位置错位）；解码时该位置的显式 null 落 `None`。容器型
+  `Option<Vec<T>>` / `Option<Inner>` 同样按 null 占位。
+- 字段上不能写 `rename` / `alias` / `tag` / `#[denco(default)]`（没有 key 与缺省
+  位置，可选性用 `Option<T>`）；`#[denco(untagged)]` / `#[denco(tagged)]` 只适用于
+  enum。宏期报错示例：
+  ```text
+  // error: tuple struct 字段按位置编码为序列，不支持 rename / alias / tag 属性
+  // error: tuple struct 字段按位置固定成序列，不支持 #[denco(default)]（可选字段请使用 Option<T>）
+  // error: #[denco(tagged)] / #[denco(untagged)] 只适用于 enum
+  ```
+- 单字段 `struct Wrapper(T)` 是 **1 元组**（`[T]`），**不**采用 serde 的 newtype
+  透明约定（`300`）；需要透明编码请用类型级适配器或手写 codec。
+- unit struct 仍不支持，请使用具名字段 struct 或 `struct Empty();`：
+  ```rust
+  // 编译失败：
+  // error: denco derive 暂不支持 unit struct（无字段结构体）；请使用具名字段 struct 或 tuple struct
+  #[derive(Encode, Decode)]
+  struct Unit;
+  ```
+- 解码错误：MP 数组头声明的元素数与字段数不符报 `CountMismatch`；JSON 没有长度头，
+  缺元素 / 多元素会表现为 token 层语法错误（不会静默截断）。
+- `TrHasTypeId`：tuple struct 使用 `STRUCT_TUPLE` 标签，按位置写入字段类型、不写
+  字段名，因此与把字段 rename 成 `"0"`/`"1"` 的同构具名 struct 指纹不同。
 
 ### 8.2 map key 适配器仅支持 `Same`
 
@@ -242,50 +293,126 @@ let _ = TwoAlloc::<Global, Global>::decoder_with_ctx(
 // （自行决定两个 allocator 的来源）。编码侧无需改动。
 ```
 
-### 8.4 `#[denco(untagged)]` 的动态重试路径（非叶子 payload）未启用
+### 8.4 `#[denco(untagged)]` 是严格断言，不会开启「动态 untagged」
 
-静态 untagged 只做「叶子 kind 集合 + 单次宽解码」的零缓冲收敛（`TokenKindMask`），
-不会记录整值并逐 variant 重试。因此：
+先澄清语义（定稿于 [#12](https://github.com/ljsnogard/denco.rs/issues/12)，摘要见
+[`2026-12-08-auto-untagged-derive.md`](../dev-notes/2026-12-08-auto-untagged-derive.md)）：
+
+| 属性 | eligible 的叶子 enum | 不可行（非叶子 / `Option` / 适配器 payload、kind 冲突等） |
+| --- | --- | --- |
+| 默认（auto） | 生成 untagged 表示 | **静默退回 tagged** |
+| `#[denco(untagged)]` | 生成 untagged 表示 | **宏展开期编译错误** |
+| `#[denco(tagged)]` | 生成 tagged 表示 | 生成 tagged 表示 |
+
+`#[denco(untagged)]` 与 auto 共用同一份**编译期**扫描，它不会扩大 untagged 的
+能力：只是把「不可行时静默退回 tagged」改成「不可行时明确报错」。非叶子 payload
+在显式 untagged 下被拒绝、在 auto 下退回 tagged，两者都不会变成 untagged；加标注
+不会开启「缓冲整值 → 逐 variant 重试」的回退路径。v0.3 的 typed 解码器没有这条
+路径；需要按尝试顺序解码时请用动态层的 `PickFirst` 等回溯适配器，或在字段上写
+`Value<Global>` 手动分发（§6）。
+
+eligible 的静态条件：所有 variant 为 unit 或单个 newtype 叶子 payload（标量 /
+`String` / `Vec<u8>` / `Unit`）；非整数族必须 wire-disjoint（`String|Char`、
+`Bytes|U128|I128`、`F32|F64` 至多一个）；整数族允许重叠并按 token 层的
+`TokenKind` 顺序 / 值域收敛（`u16` + `u32`：`300` → 窄的 `u16`，`70000` → `u32`）。
+以下都在同一份源码里实测（JSON `compact_default()`；MP `map_tag_default()`）：
+
+```rust
+use std::alloc::Global;
+use denco_derive::{Decode, Encode};
+
+// eligible：叶子 untagged（显式标记）
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Decode, Encode)]
+#[denco(untagged)]
+enum Key {
+    Num(u16),
+    Text(abs_str::String<Global>),
+}
+
+// 同一批 variant，显式 tagged
+#[derive(Debug, PartialEq, Decode, Encode)]
+#[denco(tagged)]
+enum TaggedKey {
+    Num(u16),
+    Text(abs_str::String<Global>),
+}
+
+// 非叶子 payload：auto 下静默退回 tagged（不写 untagged）
+#[derive(Debug, PartialEq, Decode, Encode)]
+enum AutoMixed {
+    Num(u16),
+    List(Vec<u32>),
+}
+```
+
+| 值 | JSON | MP 字节（十六进制） |
+| --- | --- | --- |
+| `Key::Num(300)` | `300` | `cd 01 2c` |
+| `Key::Text("42")` | `"42"` | `a2 34 32` |
+| `TaggedKey::Num(300)` | `["Num",300]` | `92 cd f5 53 cd 01 2c` |
+| `TaggedKey::Text("42")` | `["Text","42"]` | `92 cd 2d 5e a2 34 32` |
+| `AutoMixed::Num(7)` | `["Num",7]` | `92 cd f5 53 07` |
+| `AutoMixed::List([1,2])` | `["List",[1,2]]` | `92 cd 37 a1 92 01 02` |
+
+读法：
+
+- **untagged** 的 wire 就是 payload 本身：JSON 的 `300` / `"42"`、MP 的 `cd 01 2c`
+  （uint16 300）/ `a2 34 32`（str "42"）与裸 `u16` / `String` 编码完全相同，没有
+  variant 包裹；解码按 kind / 值域直接收敛回 variant。
+- **tagged** 在两种格式下都是 2 元数组 `[variant, payload]`：JSON 第 0 项是 variant
+  名；MP 第 0 项是固定宽度 u16 variant tag（`map_tag_default` 的默认 enum 表示，
+  FNV-1a32 低 16 位：`Num` → `0xf553`、`Text` → `0x2d5e`、`List` → `0x37a1`），
+  所以两种格式的字节形状不同但语义一致：`92` = fixarray(2)、`cd` = uint16。
+- `AutoMixed` 证明 auto 的回退：非叶子 variant 让整个 enum 保持 tagged，不会只把
+  叶子 variant 变成 untagged。
+
+显式 untagged 遇到非叶子 payload 是编译错误（auto 则退回 tagged）：
 
 ```rust
 use denco_derive::{Decode, Encode};
 
-#[derive(Encode, Decode)]
+#[derive(Decode, Encode)]
 struct Inner {
     id: u32,
 }
 
-// 编译失败：
+// 编译失败（显式 untagged + 非叶子 payload）：
 // error: #[denco(untagged)] 不可用：variant `Inner` 的 payload 不是叶子值；
 //        untagged 只支持标量 / String / Vec<u8> / Unit
-#[derive(Encode, Decode)]
+#[derive(Decode, Encode)]
 #[denco(untagged)]
 enum Shape {
     Inner(Inner),
     Num(u32),
 }
 
-// auto 模式（不写 untagged）：上例会自动退回 tagged，可正常编解码
-#[derive(Encode, Decode)]
-enum AutoShape {
-    Inner(Inner),
-    Num(u32),
-}
-// AutoShape::Num(7) 编码为 ["Num", 7]（JSON）；
-// 非叶子 payload 不会自动变成 untagged。
-
-// 叶子 untagged 正例（零缓冲、可用作 map key）：
-#[derive(Encode, Decode)]
-#[denco(untagged)]
-enum Key {
-    Num(u16),
-    Text(abs_str::String<std::alloc::Global>),
-}
-// Key::Num(300) 编码为 300，解码按值域收敛回 Num；文本 variant 走 String kind。
+// 不写 untagged：同一形状自动退回 tagged，可正常编解码。
 ```
 
-需要「多形状按尝试顺序解码」时，本轮用动态层替代：字段类型写 `Value<Global>`
-后手动按形状分发，或使用 §6 的 `PickFirst` 等回溯适配器（记录值 + 重放）。
+适配器 payload 同理：显式 `#[denco(untagged)]` 会在宏展开期报错（文案见 §8.5），
+auto 则退回 tagged。
+
+**MessagePack 特有：untagged 叶子 enum 可作为 map key。** 因为 untagged 表示在
+编译期确定为裸叶子，`Key` 同时实现 `TrDecode` / `TrMapKey`；MP 的 key 可以按具体
+kind 写成整数或字符串并保往返，而 JSON 的对象 key 恒为字符串，`"42"` 无法区分
+`Num(42)` 与 `Text("42")`，因此 JSON 两个方向都报 `UnsupportedMapKey`：
+
+```rust
+use std::collections::BTreeMap;
+use denco_derive::{Decode, Encode};
+
+// 复用上文 `Key`（untagged 叶子枚举；为 BTreeMap 还需要 Ord/Eq 等派生）。
+#[derive(Encode, Decode)]
+struct MapHolder {
+    map: BTreeMap<Key, u32>,
+}
+// map = { Key::Num(300): 1, Key::Text("42"): 2 }
+// MP（map_tag_default）：81 cd ef b1 82 cd 01 2c 01 a2 34 32 02
+//   = fixmap(1) [ struct 字段 map 的 tag 0xefb1 → fixmap(2) {
+//       uint16 300 → 1, str "42" → 2 } ]
+// JSON 编码 / 解码："UnsupportedMapKey"（对象 key 只能是字符串，整数/字符串联合
+// 无法无歧义映射）。
+```
 
 ### 8.5 没有通用适配器 wire 元数据契约
 
@@ -316,7 +443,10 @@ enum AutoScalar {
     Port(u16),
     Raw(u32),
 }
-// AutoScalar::Port(8080) 编码为 ["Port","8080"]（JSON，tagged）。
+// AutoScalar::Port(8080) 编码为 ["Port","8080"]（JSON，tagged）；
+// MP 下同样是 tagged：fixarray(2) [ u16 variant tag, str "8080" ]，
+// 不会因为格式是 MP 而变成 untagged（untagged 在编译期由 schema 决定，
+// `MpFormatConfig` 的 enum 表示配置对 untagged 类型不生效）。
 
 // 静态元数据的替代：叶子 kind 集合用 TokenKindMask；map key union 实现 TrMapKey；
 // 其余多形状尝试请用 `PickFirst` / `Recording` 回溯（§6）。
