@@ -55,6 +55,9 @@ pub(crate) fn expand_decode_(schema: &TypeSchema) -> Result<TokenStream2> {
         return expand_untagged_decode_(schema, untagged);
     }
     match &schema.shape {
+        TypeShape::Struct(struct_schema) if struct_schema.tuple_ => {
+            crate::tuple_::expand_tuple_struct_decode_(schema, struct_schema)
+        }
         TypeShape::Struct(struct_schema) => expand_struct_decode_(schema, struct_schema),
         TypeShape::Enum(enum_schema) => expand_enum_decode_(schema, enum_schema),
     }
@@ -924,7 +927,10 @@ fn old_entry_doc_tokens_(schema: &TypeSchema) -> TokenStream2 {
 /// 独立 arena），`TrEncode` 不受影响。
 ///
 /// 生成物只追加 trait impl，不触碰 parser 状态机。
-fn build_tr_decode_impl_(schema: &TypeSchema, delegate: Option<&DelegateDecode>) -> TokenStream2 {
+pub(super) fn build_tr_decode_impl_(
+    schema: &TypeSchema,
+    delegate: Option<&DelegateDecode>,
+) -> TokenStream2 {
     let self_ty = schema.self_ty_tokens_();
     let impl_params = schema.decode_entry_impl_params_();
     let generics = if impl_params.is_empty() {
@@ -1166,14 +1172,14 @@ fn child_factory_expr_(user_ty: &Type, alloc_ctx: &AllocContext) -> TokenStream2
 ///
 /// 子机在入口构造：0 allocator 父类型用 `B::Alloc`（由 `TrDecodeCtx` 提供），
 /// 1 allocator 父类型要求 `B::Alloc = A` 并使用父 provider。
-struct DelegateDecode {
+pub(super) struct DelegateDecode {
     /// 0 allocator 父类型的 `TrDecode::Alloc`（`<B1 as TrDecode>::Alloc`）；
     /// 1 allocator 父类型为 `None`（用父的 `A`）。
-    alloc_ty_: Option<TokenStream2>,
+    pub(super) alloc_ty_: Option<TokenStream2>,
     /// 基础约束（所有入口 / trait impl 共用）。
-    base_bounds_: Vec<TokenStream2>,
+    pub(super) base_bounds_: Vec<TokenStream2>,
     /// 0 allocator 父类型旧入口 `denco_decoder` 的额外 `Alloc = Global` 约束。
-    global_bounds_: Vec<TokenStream2>,
+    pub(super) global_bounds_: Vec<TokenStream2>,
 }
 
 /// 三个入口路径下的子机构造实参（顺序与 parser `new_` 的 child 参数一致）。
@@ -1187,7 +1193,7 @@ struct ChildCtorArgs {
 }
 
 /// 解析泛型委托的 allocator 策略并生成约束 / 构造表达式。
-fn delegate_decode_(schema: &TypeSchema) -> Result<Option<DelegateDecode>> {
+pub(super) fn delegate_decode_(schema: &TypeSchema) -> Result<Option<DelegateDecode>> {
     let types = schema.delegate_types_();
     if types.is_empty() {
         return Ok(None);
@@ -2176,7 +2182,7 @@ fn build_seq_machine_event_arms_(
 }
 
 /// 生成 struct 的 parser 状态机与 `denco_decoder` 入口。
-fn expand_struct_decode_(
+pub(super) fn expand_struct_decode_(
     schema: &TypeSchema,
     struct_schema: &StructSchema,
 ) -> Result<TokenStream2> {

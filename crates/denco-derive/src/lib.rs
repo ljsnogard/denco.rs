@@ -43,7 +43,8 @@
 //!
 //! # 类型支持
 //!
-//! - 具名 struct / enum（unit / newtype / tuple / struct variant）；
+//! - 具名 struct、tuple struct（`struct Pair(T0, T1)`）与 enum（unit / newtype /
+//!   tuple / struct variant）；unit struct 与 union 暂不支持；
 //! - **`where` 子句与泛型参数**（issue #17 方案 A）：生命周期、类型、const
 //!   泛型参数与 `where` 子句都会保存并转发到生成物（parser / generator /
 //!   入口 / `TrDecode` / `TrEncode` / `TrHasTypeId` impl）；allocator 约束可以
@@ -51,7 +52,8 @@
 //!   （`struct Foo<A> where A: Allocator`）。`where Self: ...` 自指谓词在内部
 //!   生成物上会被重写为用户类型（`Foo<...>`）；
 //! - **泛型委托字段**（issue #17 方案 B）：**必填直接位置**（具名 struct 字段、
-//!   enum newtype payload、tuple 元素、struct variant 字段）的声明类型是普通
+//!   tuple struct 字段、enum newtype payload、tuple 元素、struct variant 字段）
+//!   的声明类型是普通
 //!   类型参数 `B` 时，父机不展开 `B` 的 wire，而是在入口用
 //!   `B::decoder_with_ctx(ctx)` / `B::encoder_with_ctx(config)` 构造子机，随后
 //!   转发子机的 `start()` / 事件 / 生成器动作，并在 `Done` 后收尾：
@@ -162,8 +164,34 @@
 //!       `HashMap<K, V, S>` 同样支持自定义 hasher；
 //!     - `HashMap` / `HashSet` 的生成物引用 `::std::collections`，因此只要求
 //!       **用户 crate** 启用 std；`abs_denco` 仍是 no_std，不需要 `std` feature；
-//! - `#[denco(default)]` / `#[denco(skip)]`（struct 字段）；
+//! - `#[denco(default)]` / `#[denco(skip)]`（struct 字段；tuple struct 只支持
+//!   `skip` 与 `PhantomData`，见下）；
 //! - `PhantomData<T>` 字段自动跳过（不需要注解，见下）。
+//!
+//! # tuple struct（字段序列）
+//!
+//! `struct Pair(T0, T1, ...)` 的 wire 是**字段序列**（JSON 数组 / MessagePack
+//! 数组），位置固定：
+//!
+//! - 每个非跳过字段占一个位置，按声明顺序写出；`#[denco(skip)]` 与
+//!   `PhantomData<T>` 字段不上 wire，解码时填 `Default::default()`；
+//! - 字段可写 `as` / `encode_as` / `decode_as` 与 `skip`，能力与具名 struct
+//!   字段一致（含容器、借用输出、泛型委托、自定义 allocator）；字段上**不支持**
+//!   `rename` / `alias` / `tag` / `#[denco(default)]`（没有 key 与缺省位置，
+//!   宏期报错；可选性请用 `Option<T>`）；
+//! - `Option<T>` 字段**始终占位**：`None` 写显式 null（不受
+//!   `OptionRepr::Absent` 影响，否则后续位置错位）；解码时该位置的显式 null
+//!   落为 `None`（非 `Option` 字段收到 null 仍报类型错误）；
+//! - **单字段 tuple struct**（`struct Wrapper(T)`）按 1 元组编码为单元素序列
+//!   `[T]`；不采用 serde 的 newtype 透明约定。需要透明编码请使用类型级适配器
+//!   或手写 codec；
+//! - **unit struct**（`struct Empty;`）与 `union` 暂不支持；无字段 tuple struct
+//!   （`struct Empty();`）编码为空序列 `[]`；
+//! - 解码由私有具名影子 parser + 序列翻译包裹器实现，编码由具名 struct
+//!   generator + 动作翻译包裹器实现，因此具名 struct 的能力（0/1/≥2 allocator
+//!   的入口生成、`TrDecode`/`TrEncode`、泛型委托、借用输出、嵌套用户类型）对
+//!   tuple struct 同样成立；`TrHasTypeId` 对 tuple struct 使用独立的
+//!   `STRUCT_TUPLE` 标签（按位置写入字段类型，不写字段名）。
 //!
 //! # untagged 叶子 enum（默认 auto）
 //!
@@ -281,7 +309,7 @@
 //!
 //! # 暂不支持
 //!
-//! - tuple struct、union；
+//! - unit struct、union（无字段 tuple struct `struct Empty();` 是空序列，可用）；
 //! - **委托字段的非直接位置**：`Option<B>`、`Vec<B>`、`Box<B>`、map value，
 //!   以及 `Inner<B>` 这类把普通泛型参数作为用户类型实参的形态（需要 null /
 //!   元素形态或具体 wire 结构，属后续阶段）；const 泛型也不能作为数组长度
@@ -348,6 +376,8 @@
 //! - `#[denco(tag = 1234)]`：显式 tag（冲突直接编译错误）；
 //! - `#[denco(default)]`：字段可缺省，缺省时填 `Default::default()`；
 //! - `#[denco(skip)]`：字段不出现在 wire 上，值取 `Default::default()`；
+//!   （tuple struct 字段按位置编码，只支持 `skip`，不支持 `rename` / `alias` /
+//!   `tag` / `default`。）
 //! - `#[denco(as = ...)]` / `#[denco(encode_as = ...)]` / `#[denco(decode_as = ...)]`：
 //!   字段 / payload 级适配器（不透明子机委托；语义见上）；
 //! - `PhantomData<T>` 字段：自动「不参与 wire、不参与扫描」，不需要任何注解；
@@ -401,6 +431,7 @@ mod decode_;
 mod enc_machine_;
 mod encode_;
 mod schema_;
+mod tuple_;
 #[cfg(feature = "type-id")]
 mod type_id_;
 mod wire_;
@@ -433,7 +464,7 @@ pub fn derive_encode_(input: TokenStream) -> TokenStream {
     }
 }
 
-/// 为具名 struct 或 enum 派生 `abs_denco::type_id::TrHasTypeId`。
+/// 为 struct（具名 / tuple）或 enum 派生 `abs_denco::type_id::TrHasTypeId`。
 ///
 /// 本 derive 只在 `denco_macro/type-id` 开启时存在，并且必须与
 /// `abs_denco/type-id` 同时开启。它生成 `TYPE_ID_128` / `TYPE_ID_64` /

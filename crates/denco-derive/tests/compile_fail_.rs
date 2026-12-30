@@ -18,6 +18,9 @@
 //!   null / 元素形态信息的位置仍拒绝；必填直接字段 / payload 已支持委托；
 //! - 泛型委托的 allocator 边界：≥2 个 allocator 参数时无法确定子机 allocator；
 //! - `PhantomData<T>` 字段自动跳过，不能与 `#[denco(default)]` 同用。
+//! - tuple struct 字段按位置编码，不能写 `rename` / `alias` / `tag` /
+//!   `#[denco(default)]`；unit struct 与 `#[denco(untagged)]` 标在 struct 上
+//!   也按错误处理。
 //! - v0.3 适配器属性：`#[denco(as = ...)]` 的适配器缺少 `TrEncode` / `TrDecode`
 //!   impl 时在字段级与类型级都必须编译失败；`as` 不能与 `encode_as` /
 //!   `decode_as` 同时使用。
@@ -32,9 +35,11 @@
 //! the allocator type parameter arity required by borrowed output fields,
 //! non-direct generic delegate positions, the allocator bound of generic
 //! delegation (#17 plan B boundaries), and `PhantomData<T>` fields (auto-skipped,
-//! so `#[denco(default)]` on them is rejected). v0.3 adapter attributes are also
-//! covered: adapters missing `TrEncode` / `TrDecode` impls (field-level and
-//! type-level) and `as` conflicting with `encode_as` / `decode_as`.
+//! so `#[denco(default)]` on them is rejected). Tuple struct field attributes
+//! (`rename` / `alias` / `tag` / `default`), unit structs and `#[denco(untagged)]`
+//! on structs are rejected as well. v0.3 adapter attributes are also covered:
+//! adapters missing `TrEncode` / `TrDecode` impls (field-level and type-level) and
+//! `as` conflicting with `encode_as` / `decode_as`.
 
 /// 验证 derive 在不支持的类型形状上给出稳定、可读的编译错误。
 /// Verify that derive reports stable, readable compile errors for unsupported

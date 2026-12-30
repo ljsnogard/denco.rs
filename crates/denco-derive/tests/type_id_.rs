@@ -149,6 +149,20 @@ struct Deep {
 #[derive(denco_derive::TrHasTypeId)]
 struct Empty {}
 
+/// 测试类型：tuple struct（位置字段，含跳过字段）。
+#[derive(denco_derive::TrHasTypeId)]
+struct TuplePair(u8, #[denco(skip)] u16, u32);
+
+/// 测试类型：字段名恰好 rename 为 `"0"`/`"1"` 的具名 struct；用于验证 tuple
+/// struct 与具名 struct 的 schema 标签不同。
+#[derive(denco_derive::TrHasTypeId)]
+struct NamedZeroOne {
+    #[denco(rename = "0")]
+    first: u8,
+    #[denco(rename = "1")]
+    second: u32,
+}
+
 /// 测试类型：引用手写路径 ID 的递归类型。
 #[derive(denco_derive::TrHasTypeId)]
 struct Holder {
@@ -193,6 +207,8 @@ fn derived_ids_are_nonzero_and_distinct_() {
         Empty::TYPE_ID_128,
         Deep::TYPE_ID_128,
         TaggedEnum::TYPE_ID_128,
+        TuplePair::TYPE_ID_128,
+        NamedZeroOne::TYPE_ID_128,
     ];
     for id in ids {
         assert_ne!(id, 0);
@@ -207,6 +223,20 @@ fn derived_ids_are_nonzero_and_distinct_() {
     assert_ne!(Plain::TYPE_ID_32, 0);
     assert!(Plain::TYPE_NAME.ends_with("::Plain"));
     assert!(Node::TYPE_NAME.ends_with("::Node"));
+}
+
+/// 测试 tuple struct 与同位置/同类型的具名 struct 指纹不同。
+/// Test that a tuple struct and an equivalent named struct hash differently.
+///
+/// - 手段：比较 `TuplePair(u8, skip u16, u32)` 与 `NamedZeroOne { "0": u8, "1": u32 }`
+///   的 128 位指纹；后者字段类型与前者参与 wire 的字段一致。
+/// - 判定：两个指纹不相等（schema 标签分别为 STRUCT_TUPLE 与 STRUCT_NAMED）。
+/// - Means: compare the 128-bit ids of `TuplePair(u8, skip u16, u32)` and
+///   `NamedZeroOne { "0": u8, "1": u32 }`; their wire-participating field types match.
+/// - Verdict: the two ids differ (STRUCT_TUPLE vs STRUCT_NAMED schema tags).
+#[test]
+fn tuple_struct_id_differs_from_named_() {
+    assert_ne!(TuplePair::TYPE_ID_128, NamedZeroOne::TYPE_ID_128);
 }
 
 /// 测试三个宽度的 golden：由独立 Python 参考实现按 issue #8 §4 算出。

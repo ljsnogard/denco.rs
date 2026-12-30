@@ -49,11 +49,12 @@ pub mod tags {
     /// v2 新增：Bytes 单值（`Vec<u8>` / `&[u8]` / `Box<[u8]>` 等）。
     pub const BYTES: u8 = 0x16;
     pub const STRUCT_NAMED: u8 = 0x20;
-    /// 保留：v0.2 derive 暂不产生 tuple struct。
+    /// tuple struct（含单字段元组结构体）：按位置编码为序列。
     pub const STRUCT_TUPLE: u8 = 0x21;
-    /// 保留：v0.2 derive 暂不产生 newtype struct。
+    /// 保留：当前 derive 不产生 newtype struct（单字段元组结构体走
+    /// [`STRUCT_TUPLE`]，不是 serde 的 newtype 透明形状）。
     pub const STRUCT_NEWTYPE: u8 = 0x22;
-    /// 保留：v0.2 derive 暂不产生 unit struct。
+    /// 保留：当前 derive 不支持 unit struct。
     pub const STRUCT_UNIT: u8 = 0x23;
     pub const ENUM: u8 = 0x24;
     pub const PATH: u8 = 0x40;

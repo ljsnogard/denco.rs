@@ -714,6 +714,12 @@ pub(crate) enum Presence {
 pub(crate) struct FieldSchema {
     /// 字段标识符。
     pub ident: Ident,
+    /// 元组结构体字段的声明下标；具名字段为 `None`。
+    ///
+    /// 元组结构体按位置编码为序列，字段访问用 `self.0` / `value.0` 这类索引
+    /// （[`FieldSchema::member_tokens_`]）；`ident` 与 `name` 只作为内部占位
+    /// （`name` 为 `"0"` / `"1"`，供 type-id 等元数据使用）。
+    pub tuple_index_: Option<usize>,
     /// 字段的 Rust 类型（生成槽类型/用户值访问用）。
     pub ty: Type,
     /// 规范名（rename 后）。
@@ -740,10 +746,30 @@ pub(crate) struct FieldSchema {
     pub adapter_: AdapterAttrs,
 }
 
+impl FieldSchema {
+    /// 访问字段成员的 tokens：具名字段为标识符，元组结构体字段为下标字面量。
+    ///
+    /// 编码生成物拼在 `__value.#member` / `self.#member` 的成员位置使用。
+    pub(crate) fn member_tokens_(&self) -> TokenStream2 {
+        match self.tuple_index_ {
+            Some(index) => {
+                let index = zyn::proc_macro2::Literal::usize_unsuffixed(index);
+                quote! { #index }
+            }
+            None => {
+                let ident = &self.ident;
+                quote! { #ident }
+            }
+        }
+    }
+}
+
 /// struct 字段表。
 pub(crate) struct StructSchema {
     /// 字段（含 `skip` 字段；生成侧按 presence 过滤）。
     pub fields: Vec<FieldSchema>,
+    /// 是否为 tuple struct（`struct Name(T0, T1, ...)`）；wire 上是字段序列。
+    pub tuple_: bool,
 }
 
 /// enum payload 中的一个元素（newtype 单值 / tuple 元素）。
@@ -2616,11 +2642,15 @@ fn payload_element_(ty: Type, analyzed: AnalyzedNode, adapter_: AdapterAttrs) ->
 // struct / enum 解析
 // == ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ==== ====
 
-/// 解析具名字段列表为 `StructSchema`。
+/// 解析 struct 字段列表为 `StructSchema`。
 ///
 /// `position` 是该字段集合在父结构里的位置（顶层 struct 字段传
 /// [`ElemPosition::Field`]，enum struct variant 字段传
 /// [`ElemPosition::EnumStructField`]），只影响递归 wire 树的位置语义。
+///
+/// 顶层 tuple struct（`struct Pair(T0, T1)`）按位置编码成序列：字段 `name` 为
+/// `"0"` / `"1"`…，`tuple_index_` 记录下标，生成侧用下标访问成员（见
+/// [`FieldSchema::member_tokens_`]）。enum 的 tuple variant 不走本函数。
 fn struct_schema_(
     fields: &Fields,
     width: SchemaTagWidth,
@@ -2628,15 +2658,41 @@ fn struct_schema_(
     scope: &GenericScope<'_>,
     position: ElemPosition,
 ) -> Result<StructSchema> {
-    let Fields::Named(named) = fields else {
-        return Err(Error::new_spanned(
-            owner,
-            "denco derive 目前只支持具名字段 struct；tuple struct 暂不支持",
-        ));
+    let (field_list, tuple_mode): (Vec<Field>, bool) = match fields {
+        Fields::Named(named) => (named.named.iter().cloned().collect(), false),
+        Fields::Unnamed(unnamed) if position == ElemPosition::Field => {
+            (unnamed.unnamed.iter().cloned().collect(), true)
+        }
+        Fields::Unnamed(_) => {
+            return Err(Error::new_spanned(
+                owner,
+                "denco derive 的 enum tuple variant 由 variant 解析路径处理，不能作为 struct 字段列表解析",
+            ));
+        }
+        Fields::Unit => {
+            return Err(Error::new_spanned(
+                owner,
+                "denco derive 暂不支持 unit struct（无字段结构体）；请使用具名字段 struct 或 tuple struct",
+            ));
+        }
     };
     let mut parsed: Vec<(Field, FieldAttrs, AnalyzedNode, AdapterAttrs)> = Vec::new();
-    for field in &named.named {
+    for field in &field_list {
         let attrs = field_attrs_(&field.attrs)?;
+        if tuple_mode {
+            if attrs.rename.is_some() || !attrs.aliases.is_empty() || attrs.tag.is_some() {
+                return Err(Error::new_spanned(
+                    field,
+                    "tuple struct 字段按位置编码为序列，不支持 rename / alias / tag 属性",
+                ));
+            }
+            if attrs.default {
+                return Err(Error::new_spanned(
+                    field,
+                    "tuple struct 字段按位置固定成序列，不支持 #[denco(default)]（可选字段请使用 Option<T>）",
+                ));
+            }
+        }
         // `PhantomData<T>` 字段没有 wire 语义：自动「不参与 wire、不参与扫描」，
         // 不需要 `#[denco(skip)]`。它常用于给只有借用字段的类型占住 allocator
         // 参数，或纯标记；`#[denco(skip)]` 的既有语义（不上 wire + Default）不变。
@@ -2672,12 +2728,17 @@ fn struct_schema_(
     }
     let names: Vec<String> = parsed
         .iter()
-        .map(|(field, attrs, _, _)| {
-            let ident = field.ident.as_ref().expect("具名字段必有 ident");
-            attrs
-                .rename
-                .clone()
-                .unwrap_or_else(|| canonical_name_(ident))
+        .enumerate()
+        .map(|(index, (field, attrs, _, _))| {
+            if tuple_mode {
+                format!("{index}")
+            } else {
+                let ident = field.ident.as_ref().expect("具名字段必有 ident");
+                attrs
+                    .rename
+                    .clone()
+                    .unwrap_or_else(|| canonical_name_(ident))
+            }
         })
         .collect();
     let explicit: Vec<Option<u32>> = parsed
@@ -2709,7 +2770,11 @@ fn struct_schema_(
     }
     let mut fields = Vec::with_capacity(parsed.len());
     for (index, (field, attrs, analyzed, adapter_)) in parsed.into_iter().enumerate() {
-        let ident = field.ident.clone().expect("具名字段必有 ident");
+        let ident = if tuple_mode {
+            format_ident!("__tuple_field_{}", index)
+        } else {
+            field.ident.clone().expect("具名字段必有 ident")
+        };
         let presence = if attrs.skip || is_phantom_data_(&field.ty) {
             Presence::Skipped
         } else if attrs.default {
@@ -2730,10 +2795,14 @@ fn struct_schema_(
             allocator,
             node: analyzed.node,
             index,
+            tuple_index_: tuple_mode.then_some(index),
             adapter_,
         });
     }
-    Ok(StructSchema { fields })
+    Ok(StructSchema {
+        fields,
+        tuple_: tuple_mode,
+    })
 }
 
 /// 解析 enum variant 列表为 `EnumSchema`。

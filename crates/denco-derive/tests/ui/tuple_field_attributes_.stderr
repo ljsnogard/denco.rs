@@ -1,0 +1,23 @@
+error: tuple struct 字段按位置编码为序列，不支持 rename / alias / tag 属性
+ --> tests/ui/tuple_field_attributes_.rs:7:16
+  |
+7 | struct Renamed(#[denco(rename = "x")] u32);
+  |                ^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: tuple struct 字段按位置编码为序列，不支持 rename / alias / tag 属性
+  --> tests/ui/tuple_field_attributes_.rs:10:16
+   |
+10 | struct Aliased(#[denco(alias = "x")] u32);
+   |                ^^^^^^^^^^^^^^^^^^^^^^^^^
+
+error: tuple struct 字段按位置编码为序列，不支持 rename / alias / tag 属性
+  --> tests/ui/tuple_field_attributes_.rs:13:15
+   |
+13 | struct Tagged(#[denco(tag = 7)] u32);
+   |               ^^^^^^^^^^^^^^^^^^^^^
+
+error: tuple struct 字段按位置固定成序列，不支持 #[denco(default)]（可选字段请使用 Option<T>）
+  --> tests/ui/tuple_field_attributes_.rs:16:18
+   |
+16 | struct Defaulted(#[denco(default)] u32);
+   |                  ^^^^^^^^^^^^^^^^^^^^^

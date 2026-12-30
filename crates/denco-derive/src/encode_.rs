@@ -228,10 +228,15 @@ fn present_expr_(field: &FieldSchema, config: TokenStream2) -> TokenStream2 {
         Presence::Skipped => quote! { false },
         Presence::Required | Presence::Default => quote! { true },
         Presence::Optional => {
-            let field_ident = &field.ident;
+            // tuple struct 的字段是固定位置的序列元素：`None` 也必须写显式 null，
+            // 不能按 `OptionRepr::Absent` 省略（否则后续元素错位）。
+            if field.tuple_index_.is_some() {
+                return quote! { true };
+            }
+            let field_member = field.member_tokens_();
             quote! {
                 #config.option_repr == ::abs_denco::message::OptionRepr::Null
-                    || __value.#field_ident.is_some()
+                    || __value.#field_member.is_some()
             }
         }
     }
@@ -249,14 +254,15 @@ fn delegate_encode_bounds_(schema: &TypeSchema) -> Vec<TokenStream2> {
 /// struct 的嵌套子 generator 槽信息。
 struct StructChild {
     field_index: usize,
-    field_ident: Ident,
+    /// 字段成员访问 tokens（具名字段为标识符，tuple struct 字段为下标）。
+    field_member_: TokenStream2,
     slot_ident: Ident,
     generic_ident: Ident,
     /// 字段是否为 `Option<用户类型>`（`None` 在 `OptionRepr::Null` 下写 null）。
     optional: bool,
     /// 单值包装容器种类（`Box<T>` / `Rc<T>` / `Arc<T>`）。
     wrapper: Option<crate::schema_::WrapperKind>,
-    /// 是否为泛型委托（`Wire::Delegate`）；`field_ident` 的类型是类型参数 `B`。
+    /// 是否为泛型委托（`Wire::Delegate`）；字段成员的类型是类型参数 `B`。
     delegate: bool,
     /// 编码适配器类型（`as` / `encode_as`）；`Some` 表示不透明适配器子 generator。
     adapter_: Option<Type>,
@@ -280,7 +286,7 @@ fn struct_children_(fields: &[FieldSchema]) -> Result<Vec<StructChild>> {
             let ordinal = children.len();
             children.push(StructChild {
                 field_index: field.index,
-                field_ident: field.ident.clone(),
+                field_member_: field.member_tokens_(),
                 slot_ident: format_ident!("__child_{}_", ordinal),
                 generic_ident: format_ident!("__G{}", ordinal),
                 optional: false,
@@ -302,7 +308,7 @@ fn struct_children_(fields: &[FieldSchema]) -> Result<Vec<StructChild>> {
         let ordinal = children.len();
         children.push(StructChild {
             field_index: field.index,
-            field_ident: field.ident.clone(),
+            field_member_: field.member_tokens_(),
             slot_ident: format_ident!("__child_{}_", ordinal),
             generic_ident: format_ident!("__G{}", ordinal),
             optional: field.presence == Presence::Optional,
@@ -572,8 +578,8 @@ fn struct_vec_children_(fields: &[FieldSchema]) -> Vec<StructVecChild> {
 struct SeqMachineEnc {
     /// 字段下标。
     field_index_: usize,
-    /// 字段标识符（可选字段 `None` 分支取 `__value.field.as_ref()`）。
-    field_ident_: Ident,
+    /// 字段成员访问 tokens（可选字段 `None` 分支取 `__value.field.as_ref()`）。
+    field_member_: TokenStream2,
     /// 字段是否为 `Option<Vec<...>>`。
     field_optional_: bool,
     /// 机器类型（generator 槽类型）。
@@ -861,22 +867,22 @@ fn collect_seq_enc_machines_(
         };
         let tokens =
             crate::enc_machine_::emit_enc_machines_(&field.node, &field.ty, &mut ordinal, &ctx)?;
-        let field_ident = &field.ident;
+        let field_member = field.member_tokens_();
         // 数据引用表达式：数组借出 `&[E]`、owned 切片 / 单值包装解引用到内部
         // 值；`WrappedUser` 的转发 generator 不需要数据（`()`）。
-        let mut data_expr = quote! { (&__value.#field_ident) };
+        let mut data_expr = quote! { (&__value.#field_member) };
         let mut data_expr_optional = quote! { __vec };
         if is_wrapped_user {
             data_expr = quote! { () };
             data_expr_optional = quote! { () };
         } else if is_array {
-            data_expr = quote! { (&__value.#field_ident[..]) };
+            data_expr = quote! { (&__value.#field_member[..]) };
             data_expr_optional = quote! { (&__vec[..]) };
         } else if is_owned || is_wrapped {
             // `Box<[T]>` / `Rc<[T]>` / `Arc<[T]>` / `Box<T>` / `Rc<T>` / `Arc<T>`：
             // 一次解引用得到容器内部值，再借出（`&*field` 而非 `&**field`：后者
             // 对 `Rc<[T]>` / `Arc<String>` 会继续解引用到 unsized / `str`）。
-            data_expr = quote! { (&*__value.#field_ident) };
+            data_expr = quote! { (&*__value.#field_member) };
             data_expr_optional = quote! { (&**__vec) };
         }
         let mut factory_expr = quote! { () };
@@ -898,7 +904,7 @@ fn collect_seq_enc_machines_(
         });
         machines.push(SeqMachineEnc {
             field_index_: field.index,
-            field_ident_: field.ident.clone(),
+            field_member_: field.member_tokens_(),
             field_optional_: field.presence == Presence::Optional,
             machine_ty_: tokens.machine_ty_tokens_(),
             definitions_: tokens.definitions_().to_vec(),
@@ -920,14 +926,14 @@ fn build_seq_machine_begin_arms_(
         .map(|machine| {
             let field_index = machine.field_index_;
             let machine_slot = format_ident!("__machine_{}_", field_index);
-            let field_ident = &machine.field_ident_;
+            let field_member = &machine.field_member_;
             let ctor = &machine.ctor_;
             let ctor_optional = &machine.ctor_optional_;
             let kind_tokens = &machine.kind_tokens_;
             if machine.field_optional_ {
                 quote! {
                     #field_index => {
-                        match __value.#field_ident.as_ref() {
+                        match __value.#field_member.as_ref() {
                             ::core::option::Option::Some(__vec) => {
                                 let mut __machine = #ctor_optional;
                                 let __action = __machine.next();
@@ -1120,12 +1126,12 @@ fn expand_struct_encode_(
     let child_ctor_args: Vec<TokenStream2> = children
         .iter()
         .map(|child| {
-            let field_ident = &child.field_ident;
+            let field_member = &child.field_member_;
             if let Some(adapter) = &child.adapter_ {
                 let user_ty = &child.user_ty;
                 quote! {
                     <#adapter as ::abs_denco::message::TrEncode<#user_ty>>::encoder_with_ctx(
-                        &self.#field_ident,
+                        &self.#field_member,
                         *config,
                     )
                 }
@@ -1133,20 +1139,20 @@ fn expand_struct_encode_(
                 let user_ty = &child.user_ty;
                 quote! {
                     <#user_ty as ::abs_denco::message::TrEncode>::encoder_with_ctx(
-                        &self.#field_ident,
+                        &self.#field_member,
                         *config,
                     )
                 }
             } else if child.optional {
                 quote! {
-                    self.#field_ident
+                    self.#field_member
                         .as_ref()
                         .map(|__inner| __inner.denco_encoder(config))
                 }
             } else if child.wrapper.is_some() {
-                quote! { (&*self.#field_ident).denco_encoder(config) }
+                quote! { (&*self.#field_member).denco_encoder(config) }
             } else {
-                quote! { self.#field_ident.denco_encoder(config) }
+                quote! { self.#field_member.denco_encoder(config) }
             }
         })
         .collect();
@@ -1737,6 +1743,165 @@ fn expand_struct_encode_(
         .chain(all_generic_idents.iter().map(|ident| quote! { #ident }))
         .collect();
 
+    // tuple struct：外层包裹内层具名 struct generator，把 struct 动作翻译成
+    // 字段序列动作（WriteStructBegin→WriteSeqBegin、WriteField*→WriteValue、
+    // WriteStructEnd→WriteSeqEnd；丢弃字段 key 与 FieldBegin/FieldEnd，ack 反向映射）。
+    let (tuple_wrapper_tokens, entry_body) = if struct_schema.tuple_ {
+        let wrapper_ident = format_ident!("__DencoTupleEncode{}", ident);
+        let tuple_state_ident = format_ident!("__DencoTupleEncode{}State", ident);
+        let mut wrapper_params: Vec<TokenStream2> = vec![quote! { 'v }];
+        wrapper_params.extend(user_encode_params.iter().cloned());
+        wrapper_params.push(quote! { __G });
+        let mut wrapper_where_preds = schema.machine_where_predicates_();
+        wrapper_where_preds.extend(delegate_encode_bounds_(schema));
+        wrapper_where_preds.push(quote! {
+            __G: ::abs_denco::message::TrMessageEncoder<'v, Value = #value_ty>
+        });
+        let wrapper_where = schema_::where_tokens_(&wrapper_where_preds);
+        let wrapper_args: Vec<TokenStream2> = core::iter::once(quote! { 'v })
+            .chain(user_generic_args.iter().cloned())
+            .chain(core::iter::once(quote! { __G }))
+            .collect();
+        let tokens = quote! {
+            #[allow(non_camel_case_types)]
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            enum #tuple_state_ident {
+                StructBegin,
+                StructEnd,
+                Field,
+                Other,
+                None,
+            }
+
+            #[allow(non_camel_case_types)]
+            struct #wrapper_ident<#(#wrapper_params),*> #wrapper_where {
+                inner_: __G,
+                pending_: #tuple_state_ident,
+                depth_: usize,
+                marker_: ::core::marker::PhantomData<(&'v (), fn() -> #value_ty)>,
+            }
+
+            impl<#(#wrapper_params),*> #wrapper_ident<#(#wrapper_args),*> #wrapper_where {
+                fn new_(inner_: __G) -> Self {
+                    Self {
+                        inner_,
+                        pending_: #tuple_state_ident::None,
+                        depth_: 0usize,
+                        marker_: ::core::marker::PhantomData,
+                    }
+                }
+            }
+
+            #[automatically_derived]
+            impl<#(#wrapper_params),*> ::abs_denco::message::TrMessageEncoder<'v>
+                for #wrapper_ident<#(#wrapper_args),*> #wrapper_where
+            {
+                type Value = #value_ty;
+
+                const TAG_WIDTH: ::abs_denco::message::TagWidth =
+                    <__G as ::abs_denco::message::TrMessageEncoder<'v>>::TAG_WIDTH;
+
+                fn next(&mut self) -> ::abs_denco::message::EncodeAction<'v> {
+                    use ::abs_denco::message::{EncodeAck, EncodeAction};
+                    loop {
+                        match self.inner_.next() {
+                            EncodeAction::Done => {
+                                self.pending_ = #tuple_state_ident::None;
+                                return EncodeAction::Done;
+                            }
+                            EncodeAction::WriteStructBegin { count, key_width } => {
+                                // 只有最外层 struct 自己的开始动作翻译成序列开始；
+                                // 字段值里的嵌套用户类型 / enum struct 载荷会再次
+                                // 发出 `WriteStructBegin`，必须原样透传（含 ack）。
+                                if self.depth_ == 0usize {
+                                    self.depth_ = 1usize;
+                                    self.pending_ = #tuple_state_ident::StructBegin;
+                                    return EncodeAction::WriteSeqBegin { count };
+                                }
+                                self.depth_ += 1usize;
+                                self.pending_ = #tuple_state_ident::Other;
+                                return EncodeAction::WriteStructBegin { count, key_width };
+                            }
+                            EncodeAction::WriteStructEnd => {
+                                if self.depth_ == 1usize {
+                                    self.depth_ = 0usize;
+                                    self.pending_ = #tuple_state_ident::StructEnd;
+                                    return EncodeAction::WriteSeqEnd;
+                                }
+                                if self.depth_ > 1usize {
+                                    self.depth_ -= 1usize;
+                                }
+                                self.pending_ = #tuple_state_ident::Other;
+                                return EncodeAction::WriteStructEnd;
+                            }
+                            EncodeAction::WriteField { field, key_width, kind, value } => {
+                                if self.depth_ == 1usize {
+                                    self.pending_ = #tuple_state_ident::Field;
+                                    return EncodeAction::WriteValue { kind, value };
+                                }
+                                self.pending_ = #tuple_state_ident::Other;
+                                return EncodeAction::WriteField { field, key_width, kind, value };
+                            }
+                            EncodeAction::WriteFieldBegin { field, key_width } => {
+                                if self.depth_ == 1usize {
+                                    self.inner_.ack(EncodeAck::FieldBegin);
+                                    continue;
+                                }
+                                self.pending_ = #tuple_state_ident::Other;
+                                return EncodeAction::WriteFieldBegin {
+                                    field,
+                                    key_width,
+                                };
+                            }
+                            EncodeAction::WriteFieldEnd => {
+                                if self.depth_ == 1usize {
+                                    self.inner_.ack(EncodeAck::FieldEnd);
+                                    continue;
+                                }
+                                self.pending_ = #tuple_state_ident::Other;
+                                return EncodeAction::WriteFieldEnd;
+                            }
+                            __other => {
+                                self.pending_ = #tuple_state_ident::Other;
+                                return __other;
+                            }
+                        }
+                    }
+                }
+
+                fn ack(&mut self, __ack: ::abs_denco::message::EncodeAck) {
+                    use ::abs_denco::message::EncodeAck;
+                    match self.pending_ {
+                        #tuple_state_ident::StructBegin => {
+                            self.inner_.ack(EncodeAck::StructBegin);
+                        }
+                        #tuple_state_ident::StructEnd => {
+                            self.inner_.ack(EncodeAck::StructEnd);
+                        }
+                        #tuple_state_ident::Field => {
+                            self.inner_.ack(EncodeAck::Field);
+                        }
+                        #tuple_state_ident::Other | #tuple_state_ident::None => {
+                            self.inner_.ack(__ack);
+                        }
+                    }
+                    self.pending_ = #tuple_state_ident::None;
+                }
+            }
+        };
+        let wrapped = quote! {
+            #wrapper_ident::<'v, #(#user_generic_args,)* _>::new_(
+                #encoder_ident::new_(self, *config, #(#all_child_ctor_args),*),
+            )
+        };
+        (tokens, wrapped)
+    } else {
+        (
+            quote! {},
+            quote! { #encoder_ident::new_(self, *config, #(#all_child_ctor_args),*) },
+        )
+    };
+
     Ok(quote! {
         #(#seq_machine_definitions)*
 
@@ -1896,19 +2061,22 @@ fn expand_struct_encode_(
             }
         }
 
+        #tuple_wrapper_tokens
+
         impl<#(#user_encode_params),*> #value_ty
         #entry_where
         {
             /// 构造借用 `self` 的格式无关编码 generator。
             ///
             /// `config` 为复合层消息策略（`Option` 表示决定 `None` 字段是否
-            /// 省略；编码侧由 generator 执行）。
+            /// 省略；编码侧由 generator 执行；tuple struct 始终按位置写显式
+            /// null）。
             #[automatically_derived]
             pub fn #encoder_name<'v>(
                 &'v self,
                 config: &::abs_denco::message::MessageConfig,
             ) -> impl ::abs_denco::message::TrMessageEncoder<'v, Value = Self> + use<#use_tokens> {
-                #encoder_ident::new_(self, *config, #(#all_child_ctor_args),*)
+                #entry_body
             }
         }
 
@@ -1987,7 +2155,7 @@ fn build_encode_field_arm_(
     seq_machines: &[SeqMachineEnc],
 ) -> TokenStream2 {
     let index = field.index;
-    let field_ident = &field.ident;
+    let field_member = field.member_tokens_();
     let name = &field.name;
     let tag = field.tag;
     let kind_tokens = field_kind_tokens_(field);
@@ -2054,7 +2222,7 @@ fn build_encode_field_arm_(
         } else if field.presence == Presence::Optional {
             let payload_expr = leaf_payload_from_ref_(kind, quote! { (&**__inner) });
             quote! {
-                match __value.#field_ident.as_ref() {
+                match __value.#field_member.as_ref() {
                     ::core::option::Option::Some(__inner) => #payload_expr,
                     ::core::option::Option::None => {
                         ::abs_denco::message::EncodeValue::Null
@@ -2062,7 +2230,7 @@ fn build_encode_field_arm_(
                 }
             }
         } else {
-            leaf_payload_from_ref_(kind, quote! { (&*__value.#field_ident) })
+            leaf_payload_from_ref_(kind, quote! { (&*__value.#field_member) })
         };
         return quote! {
             #index => {
@@ -2079,7 +2247,7 @@ fn build_encode_field_arm_(
     if node.owned_bytes_() {
         let payload = if field.presence == Presence::Optional {
             quote! {
-                match __value.#field_ident.as_ref() {
+                match __value.#field_member.as_ref() {
                     ::core::option::Option::Some(__inner) => {
                         ::abs_denco::message::EncodeValue::Bytes(&**__inner)
                     }
@@ -2087,7 +2255,7 @@ fn build_encode_field_arm_(
                 }
             }
         } else {
-            quote! { ::abs_denco::message::EncodeValue::Bytes(&*__value.#field_ident) }
+            quote! { ::abs_denco::message::EncodeValue::Bytes(&*__value.#field_member) }
         };
         return quote! {
             #index => {
@@ -2122,13 +2290,13 @@ fn build_encode_field_arm_(
         let value_expr = if field.presence == Presence::Optional {
             let payload_expr = leaf_payload_from_ref_(kind, quote! { (&**__inner) });
             quote! {
-                match __value.#field_ident.as_ref() {
+                match __value.#field_member.as_ref() {
                     ::core::option::Option::Some(__inner) => #payload_expr,
                     ::core::option::Option::None => ::abs_denco::message::EncodeValue::Null,
                 }
             }
         } else {
-            leaf_payload_from_ref_(kind, quote! { (&*__value.#field_ident) })
+            leaf_payload_from_ref_(kind, quote! { (&*__value.#field_member) })
         };
         return quote! {
             #index => {
@@ -2156,7 +2324,7 @@ fn build_encode_field_arm_(
     if matches!(node.owned_slice_leaf_parts_(), Some((_, LeafKind::Bytes))) {
         let payload = if field.presence == Presence::Optional {
             quote! {
-                match __value.#field_ident.as_ref() {
+                match __value.#field_member.as_ref() {
                     ::core::option::Option::Some(__inner) => {
                         ::abs_denco::message::EncodeValue::Bytes(&**__inner)
                     }
@@ -2164,7 +2332,7 @@ fn build_encode_field_arm_(
                 }
             }
         } else {
-            quote! { ::abs_denco::message::EncodeValue::Bytes(&*__value.#field_ident) }
+            quote! { ::abs_denco::message::EncodeValue::Bytes(&*__value.#field_member) }
         };
         return quote! {
             #index => {
@@ -2182,7 +2350,7 @@ fn build_encode_field_arm_(
         return if field.presence == Presence::Optional {
             quote! {
                 #index => {
-                    match __value.#field_ident.as_ref() {
+                    match __value.#field_member.as_ref() {
                         ::core::option::Option::Some(_) => {
                             self.state_ = #state_ident::ChildBegin(#index);
                             EncodeAction::WriteFieldBegin {
@@ -2215,7 +2383,7 @@ fn build_encode_field_arm_(
         };
     }
     // 其余容器形态（批次 1–6）已由容器子机接管，不会走到这里。
-    let _ = field_ident;
+    let _ = field_member;
     quote! {
         #index => {
             self.state_ = #state_ident::Done;
@@ -2259,20 +2427,20 @@ fn field_kind_tokens_(field: &FieldSchema) -> TokenStream2 {
 
 /// 生成叶子字段的 `EncodeValue` 表达式。
 fn leaf_field_value_expr_(field: &FieldSchema, kind: LeafKind) -> TokenStream2 {
-    let field_ident = &field.ident;
+    let field_member = field.member_tokens_();
     if kind == LeafKind::Unit {
         return quote! { ::abs_denco::message::EncodeValue::Null };
     }
     if field.presence == Presence::Optional {
         let payload_expr = leaf_payload_from_ref_(kind, quote! { __inner });
         return quote! {
-            match __value.#field_ident.as_ref() {
+            match __value.#field_member.as_ref() {
                 ::core::option::Option::Some(__inner) => #payload_expr,
                 ::core::option::Option::None => ::abs_denco::message::EncodeValue::Null,
             }
         };
     }
-    leaf_payload_from_ref_(kind, quote! { (&__value.#field_ident) })
+    leaf_payload_from_ref_(kind, quote! { (&__value.#field_member) })
 }
 
 /// 从 `&T` 生成 `EncodeValue` 载荷表达式。
@@ -2306,17 +2474,17 @@ fn build_encode_seq_begin_arm_(field: &FieldSchema, state_ident: Ident) -> Optio
 
     let _ = container;
     let index = field.index;
-    let field_ident = &field.ident;
+    let field_member = field.member_tokens_();
     let kind_tokens = kind.token_kind();
     let _ = elem_optional;
     let vec_ref = if deref {
-        quote! { (&*__value.#field_ident) }
+        quote! { (&*__value.#field_member) }
     } else {
-        quote! { (&__value.#field_ident) }
+        quote! { (&__value.#field_member) }
     };
     let body = if field.presence == Presence::Optional {
         quote! {
-            match __value.#field_ident.as_ref() {
+            match __value.#field_member.as_ref() {
                 ::core::option::Option::Some(__vec) => {
                     let __len = __vec.len();
                     self.state_ = #state_ident::SeqElem(#index, 0usize);
@@ -2351,11 +2519,11 @@ fn build_encode_seq_elem_arm_(field: &FieldSchema, state_ident: Ident) -> Option
     let kind = elem.leaf_kind_();
     let deref = false;
     let index = field.index;
-    let field_ident = &field.ident;
+    let field_member = field.member_tokens_();
     let kind_tokens = kind.token_kind();
     let vec_access = if field.presence == Presence::Optional {
         quote! {
-            match __value.#field_ident.as_ref() {
+            match __value.#field_member.as_ref() {
                 ::core::option::Option::Some(__vec) => __vec,
                 ::core::option::Option::None => {
                     return EncodeAction::WriteSeqEnd;
@@ -2363,9 +2531,9 @@ fn build_encode_seq_elem_arm_(field: &FieldSchema, state_ident: Ident) -> Option
             }
         }
     } else if deref {
-        quote! { (&*__value.#field_ident) }
+        quote! { (&*__value.#field_member) }
     } else {
-        quote! { (&__value.#field_ident) }
+        quote! { (&__value.#field_member) }
     };
     let element = if kind == LeafKind::Unit {
         quote! { ::abs_denco::message::EncodeValue::Null }

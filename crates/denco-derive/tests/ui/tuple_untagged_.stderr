@@ -1,0 +1,5 @@
+error: #[denco(tagged)] / #[denco(untagged)] 只适用于 enum
+ --> tests/ui/tuple_untagged_.rs:8:8
+  |
+8 | struct Bad(u32);
+  |        ^^^

@@ -1,6 +1,6 @@
 //! `TrHasTypeId` 的代码生成。
 //!
-//! 生成逻辑只依赖 v0.2 的 [`TypeSchema`]（具名 struct / enum），把字段与
+//! 生成逻辑只依赖 [`TypeSchema`]（具名 struct / tuple struct / enum），把字段与
 //! 变体按 issue #8 §4 的 v2 规范语法展开成隐藏 `Hasher32` / `Hasher64` /
 //! `Hasher128` 的调用序列。哈希算法完全由 `abs_denco` 的 feature 决定。
 //!
@@ -17,7 +17,9 @@ use zyn::{
     syn::{Ident, Type},
 };
 
-use crate::schema_::{self, FieldSchema, Presence, TypeSchema, TypeShape, VariantShape};
+use crate::schema_::{
+    self, FieldSchema, Presence, StructSchema, TypeSchema, TypeShape, VariantShape,
+};
 
 /// 生成 `impl abs_denco::type_id::TrHasTypeId`。
 pub(crate) fn expand_(schema: &TypeSchema) -> TokenStream2 {
@@ -154,7 +156,7 @@ impl Width {
 /// 把 schema 展开为规范片段序列。
 fn segments_(schema: &TypeSchema) -> Vec<Segment> {
     match &schema.shape {
-        TypeShape::Struct(struct_schema) => struct_segments_(schema, &struct_schema.fields),
+        TypeShape::Struct(struct_schema) => struct_segments_(schema, struct_schema),
         TypeShape::Enum(enum_schema) => {
             let mut out = vec![Segment::Tag("ENUM")];
             push_path_(schema, &mut out);
@@ -192,11 +194,24 @@ fn segments_(schema: &TypeSchema) -> Vec<Segment> {
     }
 }
 
-/// 具名 struct 的片段序列。
-fn struct_segments_(schema: &TypeSchema, fields: &[FieldSchema]) -> Vec<Segment> {
+/// struct 的片段序列。
+///
+/// 具名 struct 与 tuple struct 的 wire 形状不同（对象 vs 序列），因此用不同的
+/// schema 标签；tuple struct 按位置取类型，不写字段名（与 enum tuple variant
+/// 的规范输入一致）。
+fn struct_segments_(schema: &TypeSchema, struct_schema: &StructSchema) -> Vec<Segment> {
+    let fields = participating_fields_(&struct_schema.fields);
+    if struct_schema.tuple_ {
+        let mut out = vec![Segment::Tag("STRUCT_TUPLE")];
+        push_path_(schema, &mut out);
+        out.push(Segment::U32(fields.len() as u32));
+        for field in fields {
+            out.push(Segment::Id(field.ty.clone()));
+        }
+        return out;
+    }
     let mut out = vec![Segment::Tag("STRUCT_NAMED")];
     push_path_(schema, &mut out);
-    let fields = participating_fields_(fields);
     out.push(Segment::U32(fields.len() as u32));
     for field in fields {
         out.push(Segment::Str(field.name.clone()));
@@ -390,6 +405,63 @@ mod tests_ {
         assert!(rendered.contains(&"str:fallback".to_owned()));
         assert!(rendered.contains(&"str:aliased".to_owned()));
         assert!(!rendered.iter().any(|item| item == "str:legacy"));
+    }
+
+    /// 测试 tuple struct 使用独立 schema 标签且不写字段名。
+    /// Test that tuple structs use the dedicated schema tag and omit field names.
+    ///
+    /// - 手段：分别解析 `struct Pair(u8, u16)` 与把字段 rename 成 `"0"`/`"1"` 的
+    ///   具名结构体，渲染片段序列。
+    /// - 判定：tuple struct 出现 `tag:STRUCT_TUPLE` 且不含任何 `str:` 片段；具名
+    ///   结构体仍是 `tag:STRUCT_NAMED`；两个序列不同（wire 形状不同不能撞指纹）。
+    /// - Means: parse `struct Pair(u8, u16)` and a named struct whose fields are
+    ///   renamed to `"0"`/`"1"`, then render both segment sequences.
+    /// - Verdict: the tuple struct renders `tag:STRUCT_TUPLE` with no `str:` segment,
+    ///   the named struct keeps `tag:STRUCT_NAMED`, and the sequences differ.
+    #[test]
+    fn tuple_struct_uses_distinct_tag_() {
+        let tuple: syn::DeriveInput = syn::parse_quote! {
+            struct Pair(u8, u16);
+        };
+        let named: syn::DeriveInput = syn::parse_quote! {
+            struct Pair {
+                #[denco(rename = "0")]
+                first: u8,
+                #[denco(rename = "1")]
+                second: u16,
+            }
+        };
+        let tuple_rendered = render_(&segments_(&schema_(tuple)));
+        let named_rendered = render_(&segments_(&schema_(named)));
+        assert!(tuple_rendered.contains(&"tag:STRUCT_TUPLE".to_owned()));
+        assert!(
+            !tuple_rendered
+                .iter()
+                .any(|item| item == "str:0" || item == "str:1")
+        );
+        assert!(named_rendered.contains(&"tag:STRUCT_NAMED".to_owned()));
+        assert!(named_rendered.iter().any(|item| item == "str:0"));
+        assert!(named_rendered.iter().any(|item| item == "str:1"));
+        assert_ne!(tuple_rendered, named_rendered);
+    }
+
+    /// 测试 tuple struct 的 skip / PhantomData 字段不参与片段序列。
+    /// Test that skipped and `PhantomData` tuple fields stay out of the segments.
+    ///
+    /// - 手段：解析带 `#[denco(skip)]` 与 `PhantomData` 字段的 tuple struct。
+    /// - 判定：参与字段数为 1，只出现 `u8` 的类型片段。
+    /// - Means: parse a tuple struct with a skipped field and a `PhantomData` field.
+    /// - Verdict: the participating count is 1 and only the `u8` type segment appears.
+    #[test]
+    fn tuple_struct_skips_non_wire_fields_() {
+        let input: syn::DeriveInput = syn::parse_quote! {
+            struct Partial(u8, #[denco(skip)] u16, core::marker::PhantomData<u32>);
+        };
+        let rendered = render_(&segments_(&schema_(input)));
+        assert!(rendered.contains(&"u32:1".to_owned()));
+        assert!(rendered.contains(&"id:u8".to_owned()));
+        assert!(!rendered.contains(&"id:u16".to_owned()));
+        assert!(!rendered.contains(&"id:u32".to_owned()));
     }
 
     /// 测试展开结果同时包含三个宽度与三个原生 hasher。

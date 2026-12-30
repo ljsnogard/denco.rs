@@ -1,0 +1,5 @@
+error: denco derive 暂不支持 unit struct（无字段结构体）；请使用具名字段 struct 或 tuple struct
+ --> tests/ui/unit_struct_.rs:7:8
+  |
+7 | struct Unit;
+  |        ^^^^
